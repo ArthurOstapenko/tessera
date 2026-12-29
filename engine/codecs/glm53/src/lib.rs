@@ -4,8 +4,8 @@
 mod glm53_test;
 
 use tessera_codec::{
-    Encoded, Error, PatchGrid as Prepared, Room, Tower, VisionCodec, decode_image, resize_bicubic,
-    run_chunks,
+    Encoded, Error, PatchGrid as Prepared, Room, Tower, VisionCodec, decode_image, parallel_tiles,
+    resize_bicubic, run_chunks,
 };
 use tessera_mem::Tensor;
 
@@ -164,14 +164,54 @@ fn prepare_bytes(bytes: &[u8]) -> Result<Prepared, Error> {
     prepare_rgb(&im.pixels, im.width, im.height)
 }
 
-/// Packs prepared images into `[M, 4, 1176]` CLIP-normalized patches.
-fn pack_batch(images: &[Prepared]) -> PackedBatch {
+/// Maps merge-block patch index `lp` to `(row, col)`.
+#[inline]
+fn patch_rc(lp: usize, mw: usize) -> (usize, usize) {
+    let blk = lp / 4;
+    let sub = lp & 3;
+    ((blk / mw) * 2 + (sub >> 1), (blk % mw) * 2 + (sub & 1))
+}
+
+/// Fills merge-ordered patches starting at `p0` with CLIP-normalized floats.
+fn patchify_range(rgb: &[u8], out: &mut [f32], lut: &[[f32; 256]; 3], mw: usize, p0: usize) {
+    let img_w = mw * MERGE * PATCH;
+    let frame = PATCH * PATCH;
+    for (dp, dst) in out.as_chunks_mut::<PATCH_DIM>().0.iter_mut().enumerate() {
+        let (pr, pc) = patch_rc(p0 + dp, mw);
+        let (y0, x0) = (pr * PATCH, pc * PATCH);
+        for py in 0..PATCH {
+            let row = &rgb[((y0 + py) * img_w + x0) * 3..][..PATCH * 3];
+            let base = py * PATCH;
+            for (px, ch) in row.as_chunks::<3>().0.iter().enumerate() {
+                let o = base + px;
+                let r = lut[0][ch[0] as usize];
+                let g = lut[1][ch[1] as usize];
+                let b = lut[2][ch[2] as usize];
+                dst[o] = r;
+                dst[frame + o] = r;
+                dst[2 * frame + o] = g;
+                dst[3 * frame + o] = g;
+                dst[4 * frame + o] = b;
+                dst[5 * frame + o] = b;
+            }
+        }
+    }
+}
+
+/// Builds the per-channel CLIP normalization lookup table.
+fn clip_lut() -> [[f32; 256]; 3] {
     let mut lut = [[0.0f32; 256]; 3];
     for c in 0..3 {
         for (u, cell) in lut[c].iter_mut().enumerate() {
             *cell = ((u as f64 / 255.0 - MEAN[c]) / STDV[c]) as f32;
         }
     }
+    lut
+}
+
+/// Packs prepared images into `[M, 4, 1176]` CLIP-normalized patches.
+fn pack_batch(images: &[Prepared]) -> PackedBatch {
+    let lut = clip_lut();
     let total_m: usize = images.iter().map(|im| im.merged(MERGE)).sum();
     let total_p = total_m * 4;
     let mut patches = vec![0.0f32; total_p * PATCH_DIM];
@@ -179,34 +219,21 @@ fn pack_batch(images: &[Prepared]) -> PackedBatch {
     let mut bounds = Vec::with_capacity(total_p * 2);
 
     let mut p_off = 0usize;
-    let frame = PATCH * PATCH;
     for im in images {
         let (mh, mw) = (im.vit_h / MERGE, im.vit_w / MERGE);
         let n_p = im.vit_h * im.vit_w;
         let (b0, b1) = (p_off as u32, (p_off + n_p) as u32);
-        let img_w = im.vit_w * PATCH;
+        let dst = &mut patches[p_off * PATCH_DIM..(p_off + n_p) * PATCH_DIM];
+        parallel_tiles(dst, PATCH_DIM, 64, 256, |p0, slice| {
+            patchify_range(&im.rgb, slice, &lut, mw, p0);
+        });
 
-        let mut p_idx = p_off;
         for mr in 0..mh {
             for mc in 0..mw {
                 for sub in 0..4 {
                     let (pr, pc) = (mr * 2 + sub / 2, mc * 2 + sub % 2);
-                    let dst = &mut patches[p_idx * PATCH_DIM..(p_idx + 1) * PATCH_DIM];
-                    for (c, chan) in lut.iter().enumerate() {
-                        let base = c * TEMPORAL * frame;
-                        for py in 0..PATCH {
-                            let gy = pr * PATCH + py;
-                            for px in 0..PATCH {
-                                let gx = pc * PATCH + px;
-                                let u = im.rgb[(gy * img_w + gx) * 3 + c] as usize;
-                                dst[base + py * PATCH + px] = chan[u];
-                            }
-                        }
-                        dst.copy_within(base..base + frame, base + frame);
-                    }
                     rot_coords.extend_from_slice(&[pr as u32, pc as u32, 0]);
                     bounds.extend_from_slice(&[b0, b1]);
-                    p_idx += 1;
                 }
             }
         }

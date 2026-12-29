@@ -66,3 +66,37 @@ pub mod intel;
 
 #[cfg(feature = "ax8860")]
 pub mod ax8860;
+
+/// Shared `Device` boilerplate for platform-backed contexts.
+#[cfg(any(feature = "intel", feature = "ax8860"))]
+macro_rules! device_platform_methods {
+    ($backend:expr, $error:path, $open:expr $(,)?) => {
+        type Kernel = Kernel;
+        type Graph = Graph;
+
+        const BACKEND: Backend = $backend;
+
+        fn open() -> Result<Self, Error> {
+            $open
+        }
+
+        fn error(msg: String) -> Error {
+            $error(msg)
+        }
+
+        fn caches() -> &'static Caches<Self> {
+            static CACHE: Caches<Context> = Caches::new();
+            &CACHE
+        }
+
+        fn name(&self) -> String {
+            self.0.platform.name.clone()
+        }
+
+        fn platform(&self) -> Platform {
+            self.0.platform.clone()
+        }
+    };
+}
+#[cfg(any(feature = "intel", feature = "ax8860"))]
+pub(crate) use device_platform_methods;

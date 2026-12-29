@@ -1,6 +1,9 @@
 //! Routed-expert families, each registered with `arch!`.
 
 pub mod bailing;
+mod bailing_offer;
+#[cfg(test)]
+mod bailing_offer_test;
 #[cfg(test)]
 mod bailing_test;
 pub mod ds41;

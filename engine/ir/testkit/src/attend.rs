@@ -894,6 +894,9 @@ mod group_step {
             ),
         ];
         let index = GroupIndex {
+            layer_norm: false,
+            rope_leading: false,
+            include_complete_cur: false,
             ratio: ratio as u32,
             rope: spec.rope as u32,
             theta: 1e4,

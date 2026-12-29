@@ -89,7 +89,7 @@ fn check_parity(g: &Graph, pins: Pins, rows: u64, tol: f32, exact_tol: f32, want
         let is_cuda = dev.platform.backend == "cuda";
         if is_cuda {
             let has = |name| plan.steps.iter().any(|s| s.kernel.name() == name);
-            let want_dec = rows <= 32 || dev.platform.arch.starts_with("sm_121");
+            let want_dec = rows <= 32 || dev.platform.arch.starts_with("sm_12");
             assert!((!want_dec || has("cuda_kda_decay")) && has("cuda_kda_bfa") == want_bfa);
         }
         let got = eval_plan(plan, &ws, &x, &settings);

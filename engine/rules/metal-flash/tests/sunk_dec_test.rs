@@ -55,6 +55,10 @@ fn trace_decode(c: Case, max_ctx: u64) -> Graph {
 }
 
 fn trace_decode_seqs(c: Case, max_ctx: u64, seqs: u64) -> Graph {
+    trace_decode_io(c, max_ctx, seqs, false, false)
+}
+
+fn trace_decode_io(c: Case, max_ctx: u64, seqs: u64, q_b: bool, o_b: bool) -> Graph {
     let rw = DimName::named("RelWin");
     let rd = DimName::named("RelDim");
     let model = Model::new(vec![
@@ -118,15 +122,16 @@ fn trace_decode_seqs(c: Case, max_ctx: u64, seqs: u64) -> Graph {
     let idx = [&slots, &pos];
     let k_all = k.append(&k_cache, idx);
     let v_all = v.append(&v_cache, idx);
+    let q_in = if q_b { q.scale(1.0) } else { q };
     let out = model.attend_rows_biased(
         c.mask,
         0.088_388_35,
-        [&q, &k_all, &v_all],
+        [&q_in, &k_all, &v_all],
         idx,
         None,
         [(c.sinks > 0).then_some(&sinks), rel_bias.as_ref()],
     );
-    model.finish([(Role::Logits, &out)])
+    model.finish([(Role::Logits, &if o_b { out.scale(1.0) } else { out })])
 }
 
 fn extra_shapes(c: Case, n: usize) -> (Vec<usize>, Vec<usize>) {
@@ -768,4 +773,60 @@ fn sunk_paged_fp8() {
     let pins = Pins::all(F32_FORM).kept(FP8_FORM);
     let paged = kept::named("paged");
     rel_launches(&settings, c, &weights, pins, paged, 0.995, &mut draws);
+}
+
+#[test]
+fn sunk_dec_bf16_io() {
+    let pins = Pins::all(BF16_FORM).kept(BF16_FORM).activations(BF16_FORM);
+    let apple = Device::guess(&host()).on(m4_pro(true)).pinned(pins.clone());
+    let cases = [
+        case(Mask::Causal, 12, 4, 0, 0, false),
+        case(Mask::Back(127), 12, 4, 2, 32, false),
+    ];
+    let (live, mut draws) = (metal_bf16(), Noise(503));
+    let (s1, s2) = (["sunk_dec_metal:splits=1"], ["sunk_dec_metal:splits=2"]);
+    let ok = |p: &Plan, w| {
+        let ns = kernels(p);
+        ns.contains(&w) && !ns.contains(&"widen") && !ns.contains(&"narrow")
+    };
+    for c in cases {
+        for (q_b, o_b) in [(false, false), (true, false), (false, true), (true, true)] {
+            let g = trace_decode_io(c, 384, 2, q_b, o_b);
+            assert!(ok(
+                &lower(&g, 0, &step_dims(&[(0, 0, 64)], 128), &apple).unwrap(),
+                METAL
+            ));
+            let Some(ref settings) = live else { continue };
+            let base = Device::guess(settings).pinned(pins.clone()).favoring(METAL);
+            let (mut store, mut runner) = (Store::default(), None);
+            for (segs, ctx, sp, expect) in [
+                (&[(0u32, 0u32, 128u32)][..], 128u64, &[][..], METAL),
+                (&[(0, 128, 128)][..], 256, &[][..], METAL),
+                (&[(0, 256, 1)][..], 257, &s1[..], KERNEL),
+                (&[(0, 257, 1)][..], 258, &s2[..], REDUCE),
+                (&[(0, 258, 8)][..], 266, &s2[..], REDUCE),
+            ] {
+                let ins = make_inputs(c, segs, &mut draws);
+                let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap();
+                let plan = lower(&g, 0, &step_dims(segs, ctx), &tuned(&base, sp)).unwrap();
+                assert!(ok(&plan, expect));
+                if expect == KERNEL {
+                    assert!(
+                        rule_step(&plan, METAL, Some(KERNEL))
+                            .kernel
+                            .needs()
+                            .group_bytes
+                            < 16_384
+                    );
+                }
+                let got = advance(&mut runner, plan, settings, None, &ins).remove(0);
+                assert_cos(
+                    got.floats().unwrap(),
+                    want[0].floats().unwrap(),
+                    0.999,
+                    expect,
+                );
+            }
+        }
+    }
 }

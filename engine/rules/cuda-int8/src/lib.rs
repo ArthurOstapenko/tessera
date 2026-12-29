@@ -79,16 +79,14 @@ tessera_lower::knob_table! {
     small_stream = 0, knob 0..=2;
     small_stream = 2, chip "sm_120";
     small_stream = 2, chip "sm_121";
-    small_mt48 = 0, knob 0..=1;
-    small_mt48 = 1, chip "sm_121";
+    small_mt48, knob 0..=1, unset;
     swizzle = 8, knob 1..=64;
     swizzle = 4, rows 65..=4096, chip "sm_121";
     swizzle = 16, chip "sm_120";
     fast_pipe = 1, knob 0..=1;
     mm_blk = 1, knob 1..=2;
     mm_blk = 2, chip "sm_121";
-    pipe_min_rows = 129, knob 1..=4096;
-    pipe_min_rows = 1, chip "sm_121";
+    pipe_min_rows, knob 1..=4096, unset;
     a8, knob 0..=1, unset;
     a8_min_rows = 17, knob 1..=4096;
     a8_min_n, knob 0..=8192, unset;
@@ -799,7 +797,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if !fits {
             return None;
         }
-        let sm_mt48 = mode == Mode::Small && !a8 && tune.small_mt48() != 0;
+        let sm_mt48 = mode == Mode::Small
+            && !a8
+            && tune.small_mt48().unwrap_or(usize::from(sm120 || sm121)) != 0;
         let mt = small_mt(site.m, sm_mt48);
         // Two halves of f16 x need registers and shared memory.
         let x_fits = a8 || mt == 16 || (mt < 64 && tune.small_blk() == 1);
@@ -848,7 +848,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Mode::Tall if ahead => pick_ahead_splits([site.m, site.n, site.k], tree.units, tune),
             Mode::Tall => 1,
         };
-        let wide_pipe = mode != Mode::Tall || site.m >= tune.pipe_min_rows();
+        let pipe_min = tune
+            .pipe_min_rows()
+            .unwrap_or(if sm120 || sm121 { 1 } else { 129 });
+        let wide_pipe = mode != Mode::Tall || site.m >= pipe_min;
         let fast_pipe = ahead || (tune.fast_pipe() != 0 && wide_pipe);
         // The tiles load one or two stages ahead themselves.
         let prefetch = match tune.prefetch() {

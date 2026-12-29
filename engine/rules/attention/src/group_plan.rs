@@ -32,6 +32,10 @@ pub(crate) fn pool_trip() -> Ops {
 /// Pooling geometry: per-slot raw state into the group cache.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupPool {
+    pub layer_norm: bool,
+    pub rope_leading: bool,
+    pub include_complete_cur: bool,
+
     pub seqs: usize,
     pub keeping: Keeping,
     pub rows: Extent,
@@ -55,6 +59,10 @@ impl GroupPool {
     ) -> Self {
         let ratio = site.cfg.ratio as usize;
         Self {
+            layer_norm: site.cfg.layer_norm,
+            rope_leading: site.cfg.rope_leading,
+            include_complete_cur: site.cfg.include_complete_cur,
+
             seqs: site.seqs,
             keeping,
             rows: site.pool_rows,
@@ -138,6 +146,10 @@ impl GroupPool {
 /// Batched group scoring and top-k selection geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupPick {
+    pub layer_norm: bool,
+    pub rope_leading: bool,
+    pub include_complete_cur: bool,
+
     pub batch: usize,
     pub rows: usize,
     pub max_groups: usize,
@@ -168,6 +180,10 @@ impl GroupPick {
         tile_groups: usize,
     ) -> Self {
         Self {
+            layer_norm: site.cfg.layer_norm,
+            rope_leading: site.cfg.rope_leading,
+            include_complete_cur: site.cfg.include_complete_cur,
+
             batch,
             rows: site.rows.most(),
             max_groups: pool.max_groups,

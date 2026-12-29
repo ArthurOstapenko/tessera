@@ -177,6 +177,24 @@ fn nvme_pool_exact() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn nvme_pool_writes() {
+    use crate::bounded_pool::save_slot_pools;
+    let syscw = || {
+        let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        let count = io.lines().find_map(|l| l.strip_prefix("syscw: "));
+        count.unwrap().parse::<u64>().unwrap()
+    };
+    let path = tessera_testkit::scratch(&format!("bkv_writes_{}.pool", std::process::id()));
+    let before = syscw();
+    save_slot_pools(&path, &[vec![HeadPool::new(64, 16, 16)]]).unwrap();
+    let writes = syscw() - before;
+    let _ = std::fs::remove_file(&path);
+    // At most one write per field, 11 fields here.
+    assert!(writes <= 11, "{writes} write calls");
+}
+
 #[test]
 fn bias_dirty_epoch() {
     use crate::bounded_bias::BiasUpload;

@@ -134,6 +134,37 @@ static __device__ __forceinline__ void tma_single_loop(
     end_sync();
     pipe.finish(active && lead);
 }
+template <class GetPol, class StageNext, class RunMma>
+static __device__ __forceinline__ void tma_single_b1_loop(
+    u32* wt0, u32* wt1, u64* mbar, GetPol get_pol, const u8* base, u64 stride,
+    u32 bytes, u32 n, StageNext stage_next, RunMma run_mma) {
+    if (threadIdx.x == 0u) {
+        u64 pol = get_pol();
+        tma_init2(mbar);
+        tma_issue(wt0, base, bytes, &mbar[0], pol);
+        if (n > 1u) tma_issue(wt1, base + stride, bytes, &mbar[1], pol);
+    }
+    matmul::cp_wait0();
+    prim::block_sync();
+    const u8* w_nxt = base + 2ull * stride;
+    for (u32 c = 0u; c < n; c++) {
+        u32 cur = c & 1u;
+        mbar_wait(mbar + cur, (c >> 1u) & 1u);
+        run_mma(cur ? wt1 : wt0);
+        if (c + 1u < n) {
+            prim::block_sync();
+            if (c + 2u < n) {
+                if (threadIdx.x == 0u) tma_issue(cur ? wt1 : wt0, w_nxt, bytes, mbar + cur, get_pol());
+                w_nxt += stride;
+            }
+            stage_next();
+            matmul::cp_wait0();
+            prim::block_sync();
+        }
+    }
+    prim::block_sync();
+    if (threadIdx.x == 0u) tma_inval2(mbar);
+}
 template <class StageNext, class Run0, class Run1>
 static __device__ __forceinline__ void tma_pair_loop(
     tma_pipe& pipe, const u8* base0, const u8* base1, u64 stride0, u64 stride1,

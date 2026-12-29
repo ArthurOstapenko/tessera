@@ -23,12 +23,10 @@ fn plan_and_pack_parity() {
     let small = plan(50, 50).unwrap();
     assert_eq!((small.target_h, small.target_w), (112, 112));
     assert_eq!((small.content_h, small.content_w), (112, 112));
-
     // Above 16-token floor: never upscales, zero-pads right/bottom.
     let rect = plan(150, 120).unwrap();
     assert_eq!((rect.target_w, rect.target_h), (168, 140));
     assert_eq!((rect.content_w, rect.content_h), (150, 120));
-
     let im = synthetic_rgb(150, 120, 3);
     let prep = prepare_rgb(&im.pixels, im.width, im.height).unwrap();
     assert_eq!((prep.vit_h, prep.vit_w), (10, 12));
@@ -61,4 +59,12 @@ fn plan_and_pack_parity() {
         assert!((batch.patches[base] - (im.pixels[c] as f32 - m) / s).abs() < 1e-5);
         assert!((batch.patches[last_base + base + frame - 1] + m / s).abs() < 1e-5);
     }
+}
+
+#[test]
+fn pack_parallel_parity() {
+    let p = prepare_rgb(&synthetic_rgb(476, 364, 5).pixels, 476, 364).unwrap();
+    let mut s = vec![0.0; 884 * PATCH_DIM];
+    super::patchify_range(&p.rgb, &mut s, &super::clip_lut(), p.vit_w / 2, 0);
+    assert_eq!(pack_batch(&[p]).patches, s);
 }

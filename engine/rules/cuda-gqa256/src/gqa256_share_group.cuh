@@ -31,15 +31,30 @@ static __device__ __forceinline__ u32 share_init_slots(
 template <u32 R, u32 THREADS, typename Smem>
 static __device__ __forceinline__ bool gqa_share_place(
     const u32* prep_buf, const u32* slots, mma::y_t* out, u32 rows, u32 queries,
-    u32 heads, u32 kv_heads, u32 ragged, u32 splits, u32 tid, Smem& sm) {
+    u32 keys, u32 heads, u32 kv_heads, u32 ragged, u32 splits, u32 tid, Smem& sm) {
     u32 split = blockIdx.x;
-    u32 gqa = heads / kv_heads, per_kv = (gqa + 7u) >> 3u, kg_groups = kv_heads * per_kv;
+    if (rows == 0u || split >= splits) return false;
+    u32 gqa = heads / kv_heads, per_kv = (gqa + 7u) >> 3u;
     u32 n_groups = (rows + R - 1u) / R;
-    u32 gb = blockIdx.y / kg_groups, kg = blockIdx.y % kg_groups;
-    if (gb >= n_groups || split >= splits) return false;
+    u32 kv_head, gb, h_sub;
+    // Group by KV head above 16 MB.
+    if (u64(kv_heads) * u64(keys) > 32768ull) {
+        u32 per_kv_blk = n_groups * per_kv;
+        kv_head = blockIdx.y / per_kv_blk;
+        if (kv_head >= kv_heads) return false;
+        u32 rem = blockIdx.y - kv_head * per_kv_blk;
+        gb = rem / per_kv;
+        h_sub = (rem - gb * per_kv) << 3u;
+    } else {
+        u32 kg_groups = kv_heads * per_kv;
+        gb = blockIdx.y / kg_groups;
+        if (gb >= n_groups) return false;
+        u32 kg = blockIdx.y - gb * kg_groups;
+        kv_head = kg / per_kv;
+        h_sub = (kg - kv_head * per_kv) << 3u;
+    }
     u32 group = (n_groups - 1u) - gb;
     u32 r_base = group * R;
-    u32 kv_head = kg / per_kv, h_sub = (kg % per_kv) << 3u;
     u32 h0 = kv_head * gqa + h_sub;
     u32 nh = (gqa - h_sub < 8u) ? (gqa - h_sub) : 8u;
     u32 n_blks = prep_buf[group];

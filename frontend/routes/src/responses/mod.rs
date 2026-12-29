@@ -152,7 +152,7 @@ struct Create {
     seed: Option<i64>,
     reasoning: Option<ReasoningSpec>,
     text: Option<TextSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::nullable")]
     stream: bool,
     metadata: Option<Value>,
     truncation: Option<String>,

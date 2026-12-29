@@ -397,6 +397,11 @@ fn delta_hh_metal_matches() {
     assert!(
         matches!(p_m4.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == "mdh_rec_v1_128")
     );
+    let m5s_dev = Device::guess(&host()).on(apple("applegpu_g17s", "M5 Max", 40, 614e9));
+    let p_m5s = lower(&g_m5, 0, &[(Seqs, 4), (Rows, 16)], &m5s_dev).unwrap();
+    assert!(
+        matches!(p_m5s.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == "mdh_rec_w16_128")
+    );
 
     let Some(settings) = metal() else { return };
     let mut draws = Noise(211);

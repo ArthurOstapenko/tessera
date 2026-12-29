@@ -551,8 +551,8 @@ fn check_hc_bf16_rows(s: &Settings) {
         wave(k, 1.13, 1.0),
         wave(4 * h, 0.71, 1.0),
     );
-    let gb10 = Device::guess(s).name.contains("GB10");
-    let m33 = ["mk_hc4_m64_tc", "mk_hc4_tc"][usize::from(gb10)];
+    let sm12x = matches!(Device::guess(s).platform.arch.as_str(), "sm_120" | "sm_121");
+    let m33 = ["mk_hc4_m64_tc", "mk_hc4_tc"][usize::from(sm12x)];
     let run = |m, b, e| run_hc_case(s, (h, k, m, b), (&w, &down.repeat(m), &hn.repeat(m)), e);
     for bf16 in [true, false] {
         let one = run(1, bf16, "mk_hc_m1");

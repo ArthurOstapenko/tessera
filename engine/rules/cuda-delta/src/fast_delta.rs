@@ -21,10 +21,13 @@ tessera_lower::knob_table! {
     scalar_wy = 1, chip "sm_120";
     scalar_wy = 1, chip "sm_121";
     prep_stream = 0, knob 0..=1;
+    prep_stream = 1, chip "sm_120";
     prep_stream = 1, chip "sm_121";
     rec_state_stream = 0, knob 0..=1;
+    rec_state_stream = 1, chip "sm_120";
     rec_state_stream = 1, chip "sm_121";
     rec_u_stream = 0, knob 0..=1;
+    rec_u_stream = 1, chip "sm_120";
     rec_u_stream = 1, chip "sm_121";
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=4, unset;

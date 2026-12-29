@@ -2,7 +2,7 @@ use crate::decide::{Kind, answer, answers, questions, system, template};
 use crate::mocks::{MockGenerator, MockTokens, json, loaded, loaded_as, refused};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tessera_tasks::api::{Decided, Field, FieldKind, Record, Scored};
+use tessera_tasks::api::{Decided, Field, FieldKind, Record, Scored, Tokens};
 fn asked(value: Value) -> Result<Vec<crate::decide::Question>, String> {
     questions(Some(&value)).map_err(|r| r.message)
 }
@@ -78,13 +78,18 @@ fn shapes_answers() {
     let score = answer(&qs[1], &[0.0, twice]);
     assert_eq!(score["legend"], json!({"0": "lo", "1": "hi"}));
     assert!(near(&score["score"], 2.0 / 3.0) && near(&score["confidence"], 2.0 / 3.0));
-    let slot = loaded(&Arc::new(MockGenerator::default()), false);
+    let generator = Arc::new(MockGenerator::default());
+    let slot = loaded(&generator, false);
     let body = json!({"model": "jev", "state": {"k": 1},
         "questions": {"c": {"type": "choice", "criteria": {"x": null, "y": null}}}});
     // The prompt passes the mocks' 16-token context.
-    refused(&slot, "/v1/systemone", body, "state");
+    refused(&slot, "/v1/systemone", body.clone(), "state");
     let (status, _) = json(&slot, "/v1/systemone", Some(json!({"questions": {}})));
     assert_eq!(status, 422);
+    let inkling = crate::fixtures::inkling(&generator, "none", None);
+    assert_eq!(json(&inkling, "/v1/systemone", Some(body)).0, 200);
+    let scored = MockTokens.decode(&generator.prompt.lock().unwrap());
+    assert!(scored.ends_with("<|message_model|><|content_text|>c: "));
 }
 /// Fixed logits, by field kind.
 struct Fixed;

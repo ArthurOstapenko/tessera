@@ -126,7 +126,7 @@ pub fn pins(
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = by_name[c.name.as_str()];
         let name = slice.stored.name();
-        let upgrade = (c.parts.is_empty() && c.rows.is_none())
+        let upgrade = (c.parts.is_empty() && c.rows.is_none() && !keep_csa_native(&w.path))
             .then(|| fixed_shape(graph, &w.ty.shape.0))
             .flatten()
             .and_then(|(e, d)| {
@@ -141,6 +141,14 @@ pub fn pins(
     }
     let pins = crate::names::pins(graph, &forms, layers);
     Ok(crate::names::attach_mixed(pins, graph, offer, &claims))
+}
+
+fn keep_csa_native(path: &[PathSeg]) -> bool {
+    matches!(path.first(), Some(PathSeg::Field(f)) if f == "csa")
+        && path.iter().any(|s| {
+            matches!(s, PathSeg::Field(f)
+            if matches!(f.as_str(), "w_kc" | "w_vc" | "indexer"))
+        })
 }
 
 fn is_router(path: &[PathSeg]) -> bool {
@@ -491,7 +499,7 @@ fn repack_matching(
         let src = pins.form(&w.path);
         let placement = base.as_ref().map(|s| s.graph.weights[idx].ty.placement);
         let dims = fixed_shape(graph, &w.ty.shape.0);
-        let picked = dims.and_then(|dims| {
+        let picked = dims.filter(|_| !keep_csa_native(&w.path)).and_then(|dims| {
             let cands = pick(idx, &w.path);
             let eligible = |t: Repack| {
                 let (from, into) = (src.name(), t.form.name());

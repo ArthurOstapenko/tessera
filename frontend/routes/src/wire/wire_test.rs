@@ -217,7 +217,7 @@ fn caps_parallel_calls() {
 #[test]
 fn openai_neutral_fields() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
-    let ok = json!({"messages": [{"role": "user", "content": "hi"}], "store": false, "metadata": {}, "service_tier": "auto", "prompt_cache_key": "session-1", "safety_identifier": "acct-1", "top_logprobs": null, "modalities": ["text"]});
+    let ok = json!({"messages": [{"role": "user", "content": "hi"}], "store": false, "metadata": {}, "service_tier": "auto", "prompt_cache_key": "session-1", "safety_identifier": "acct-1", "top_logprobs": null, "modalities": ["text"], "stream": null, "stream_options": {"include_usage": null}, "chat_template_kwargs": null});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(ok)).0, 200);
     let hi = json!([{"role": "user", "content": "hi"}]);
     let default_tier = json!({"messages": hi, "service_tier": "default"});

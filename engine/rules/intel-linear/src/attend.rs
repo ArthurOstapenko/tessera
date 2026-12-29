@@ -1,12 +1,13 @@
 //! Intel Xe2 XMX FlashAttention-2 prefill and split-KV decode rules.
 
+use tessera_attention::ragged_f32;
 use tessera_device::f32_only;
-use tessera_graph::{Mask, Op, Order};
+use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::kept::{Dense, Layout, RowMap};
+use tessera_lower::kept::{Layout, RowMap};
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Read, Shape, Source, Step, T,
-    Term, Tree,
+    Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
@@ -55,23 +56,7 @@ impl KvFmt {
     }
 }
 
-fn resolve_kept(tree: &Tree, k: T, v: T, most: usize) -> Option<RowMap> {
-    let (layout, context): (&'static dyn Layout, usize) =
-        if let Term::Op(Op::Append(ki)) = tree.node(k).term {
-            let Term::Op(Op::Append(vi)) = tree.node(v).term else {
-                return None;
-            };
-            let (_, kl, kc) = tree.kept_layout(ki)?;
-            let (_, vl, vc) = tree.kept_layout(vi)?;
-            if kl != vl || kc != vc {
-                return None;
-            }
-            (kl, kc)
-        } else if matches!(tree.node(v).term, Term::Op(Op::Append(_))) {
-            return None;
-        } else {
-            (&Dense, most)
-        };
+fn row_map(layout: &'static dyn Layout, context: usize) -> Option<RowMap> {
     let (mode, param) = if let Some(page) = layout.page() {
         (1, context.div_ceil(page))
     } else if layout.name() == "dense" {
@@ -314,46 +299,15 @@ fn reduce_launches(r: &IntelAttnReduce, step: &Step) -> Vec<Launch> {
 }
 
 fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Attend(a)) = &node.term else {
-        return None;
-    };
-    if !a.ragged
-        || a.tree
-        || a.picked
-        || a.sinks
-        || a.rel_bias
-        || a.slot_bias
-        || a.mask != Mask::Causal
-        || node.form.name() != "f32"
-    {
-        return None;
-    }
-    let (q, k, v, slots, positions) = (
-        node.args[0],
-        node.args[1],
-        node.args[2],
-        node.args[3],
-        node.args[4],
-    );
-    let kv_form = tree.node(k).form;
-    if tree.node(q).form.name() != "f32" || tree.node(v).form.name() != kv_form.name() {
+    let r = ragged_f32(tree, at, false, false)?;
+    let (q, k, v, slots, positions) = (r.q, r.k, r.v, r.slots, r.positions);
+    let (rows, heads, width, seqs, kv_heads, kv_form) =
+        (r.rows, r.heads, r.width, r.seqs, r.kv_heads, r.kv_form);
+    if !matches!(width, 64 | 128 | 256) {
         return None;
     }
     let fmt = KvFmt::from_name(kv_form.name())?;
-    let (&[rows, heads, width], &[seqs, most, kv_heads, _]) =
-        (&tree.node(q).shape[..], &tree.node(k).shape[..])
-    else {
-        return None;
-    };
-    if !matches!(width, 64 | 128 | 256)
-        || tree.node(v).shape.last() != Some(&width)
-        || kv_heads == 0
-        || !heads.is_multiple_of(kv_heads)
-    {
-        return None;
-    }
-    let kept = resolve_kept(tree, k, v, most)?;
+    let kept = row_map(r.kept, r.context)?;
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
     let keys = tree.node(k).extents[1];
@@ -370,7 +324,7 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         heads,
         kv_heads,
         width,
-        scale: a.scale,
+        scale: r.scale,
         kept,
         kv_form,
         fmt,

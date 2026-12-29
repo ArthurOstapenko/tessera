@@ -151,17 +151,17 @@ struct ToolDef {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Choice {
     Auto {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::nullable")]
         disable_parallel_tool_use: bool,
     },
     Any {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::nullable")]
         disable_parallel_tool_use: bool,
     },
     None,
     Tool {
         name: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::nullable")]
         disable_parallel_tool_use: bool,
     },
 }
@@ -212,9 +212,9 @@ struct Input {
     think_temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::nullable")]
     stop_sequences: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::nullable")]
     stream: bool,
     #[serde(default, deserialize_with = "thinking_budget")]
     thinking_budget: Option<u32>,

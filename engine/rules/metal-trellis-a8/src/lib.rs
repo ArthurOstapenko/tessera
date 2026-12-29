@@ -1,4 +1,4 @@
-//! Int8 activation prefill for rotated pmul1x-f16 on Metal tensor ops.
+//! Int8 activation prefill for rotated f16 books on Metal.
 
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -7,8 +7,9 @@ use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step};
 /// Kernel text, placed after the trellis and tensor-op text.
 pub const A8_METAL: &str = include_str!("a8.metal");
 
-/// The pmul1x-f16 codebook index.
+/// The pmul1x-f16 and mul1-f16 codebook indices.
 const PMUL1X_F16: u32 = 3;
+const MUL1_F16: u32 = 5;
 
 /// Inputs of one rotation block.
 const BLOCK: usize = 128;
@@ -24,6 +25,15 @@ const THREADS: usize = 256;
 /// Matmul group bytes: two int8 tiles and staged row scales.
 pub const SMEM: usize = 2 * 128 * 72 + ROWS * 4;
 
+/// Group memory for dense A8 matmul of height `bm`.
+pub fn dense_smem(bm: usize, mode: u32) -> usize {
+    if mode == 1 {
+        2 * 128 * 32 + bm * 4
+    } else {
+        SMEM
+    }
+}
+
 /// Matmul tile rows for A8 `mode`.
 pub fn tile_rows(mode: u32) -> usize {
     if mode == 2 { BLK_ROWS } else { ROWS }
@@ -36,18 +46,81 @@ const MAX_PRODUCT: usize = 127 * 127;
 pub fn mode([on, block]: [usize; 2], [k2, book]: [u32; 2], turned: bool, k: usize) -> u32 {
     // Row scales hold one int32 sum over all of `k`.
     let fits = block != 0 || k.saturating_mul(MAX_PRODUCT) <= i32::MAX as usize;
-    let form = book == PMUL1X_F16 && matches!(k2, 3..=6 | 8);
+    let form = (book == PMUL1X_F16 && matches!(k2, 3..=6 | 8 | 9))
+        || (book == MUL1_F16 && matches!(k2, 4 | 6 | 8 | 10 | 12));
     if on == 0 || !turned || !form || !fits {
         return 0;
     }
     1 + u32::from(block != 0)
 }
 
-/// The matmul entry of a nonzero `mode`.
-pub fn entry(mode: u32) -> &'static str {
+macro_rules! a8_tok_row {
+    ($pfx:literal, $kn:literal) => {
+        [
+            concat!("tm_", $pfx, "16_a8tok_", $kn),
+            concat!("tm_", $pfx, "32_a8tok_", $kn),
+            concat!("tm_", $pfx, "_a8tok_", $kn),
+            concat!("tm_", $pfx, "128_a8tok_", $kn),
+        ]
+    };
+}
+
+macro_rules! a8_blk_row {
+    ($kn:literal) => {
+        [
+            concat!("tm_picktx16_a8blk_", $kn),
+            concat!("tm_picktx32_a8blk_", $kn),
+        ]
+    };
+}
+
+fn tok_tier(bm: usize) -> usize {
+    match bm {
+        16 => 0,
+        32 => 1,
+        64 => 2,
+        128 => 3,
+        _ => panic!("unsupported A8 token bm {bm}"),
+    }
+}
+
+/// Dense matmul entry for tile height, book, width, and `mode`.
+pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
+    const FIXED: &[(u32, u32, [&str; 4])] = &[
+        (PMUL1X_F16, 4, a8_tok_row!("densetx", "k2")),
+        (PMUL1X_F16, 5, a8_tok_row!("densetx", "k2p5")),
+        (PMUL1X_F16, 6, a8_tok_row!("densetx", "k3")),
+        (PMUL1X_F16, 8, a8_tok_row!("densetx", "k4")),
+        (PMUL1X_F16, 9, a8_tok_row!("densetx", "k4p5")),
+        (MUL1_F16, 10, a8_tok_row!("densetx", "m1f_k5")),
+        (MUL1_F16, 12, a8_tok_row!("densetx", "m1f_k6")),
+    ];
     match mode {
-        1 => "tm_densetx_a8_tok",
-        2 => "tm_densetx_a8_blk",
+        2 => match book {
+            MUL1_F16 => "tm_densetx_a8_m1f_blk",
+            _ => "tm_densetx_a8_blk",
+        },
+        1 => {
+            let tier = tok_tier(bm);
+            if let Some((_, _, row)) = FIXED.iter().find(|&&(bk, k, _)| bk == book && k == bits) {
+                return row[tier];
+            }
+            if book == MUL1_F16 {
+                [
+                    "tm_densetx16_a8_m1f_tok",
+                    "tm_densetx32_a8_m1f_tok",
+                    "tm_densetx_a8_m1f_tok",
+                    "tm_densetx128_a8_m1f_tok",
+                ][tier]
+            } else {
+                [
+                    "tm_densetx16_a8_tok",
+                    "tm_densetx32_a8_tok",
+                    "tm_densetx_a8_tok",
+                    "tm_densetx128_a8_tok",
+                ][tier]
+            }
+        }
         _ => panic!("no A8 entry for mode {mode}"),
     }
 }
@@ -84,74 +157,66 @@ pub fn pick_prep_words(tiles: usize, bm: usize, k: usize, mode: u32) -> usize {
     rows * k / 4 + scales
 }
 
-/// Picked matmul entry for tile height, `bits`, and `mode`.
-pub fn pick_entry(bm: usize, bits: u32, mode: u32) -> &'static str {
-    let tier = match bm {
-        16 => 0,
-        32 => 1,
-        64 if mode == 1 => 2,
-        128 if mode == 1 => 3,
-        _ => panic!("unsupported picked A8 bm {bm} mode {mode}"),
-    };
-    const TOK_FIXED: &[(u32, [&str; 4])] = &[
-        (
-            4,
-            [
-                "tm_picktx16_a8tok_k2",
-                "tm_picktx32_a8tok_k2",
-                "tm_picktx_a8tok_k2",
-                "tm_picktx128_a8tok_k2",
-            ],
-        ),
-        (
-            5,
-            [
-                "tm_picktx16_a8tok_k2p5",
-                "tm_picktx32_a8tok_k2p5",
-                "tm_picktx_a8tok_k2p5",
-                "tm_picktx128_a8tok_k2p5",
-            ],
-        ),
-        (
-            6,
-            [
-                "tm_picktx16_a8tok_k3",
-                "tm_picktx32_a8tok_k3",
-                "tm_picktx_a8tok_k3",
-                "tm_picktx128_a8tok_k3",
-            ],
-        ),
-        (
-            8,
-            [
-                "tm_picktx16_a8tok_k4",
-                "tm_picktx32_a8tok_k4",
-                "tm_picktx_a8tok_k4",
-                "tm_picktx128_a8tok_k4",
-            ],
-        ),
+/// Picked matmul entry for tile height, book, width, and `mode`.
+pub fn pick_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
+    const TOK_FIXED: &[(u32, u32, [&str; 4])] = &[
+        (PMUL1X_F16, 4, a8_tok_row!("picktx", "k2")),
+        (PMUL1X_F16, 5, a8_tok_row!("picktx", "k2p5")),
+        (PMUL1X_F16, 6, a8_tok_row!("picktx", "k3")),
+        (PMUL1X_F16, 8, a8_tok_row!("picktx", "k4")),
+        (PMUL1X_F16, 9, a8_tok_row!("picktx", "k4p5")),
+        (MUL1_F16, 10, a8_tok_row!("picktx", "m1f_k5")),
+        (MUL1_F16, 12, a8_tok_row!("picktx", "m1f_k6")),
     ];
-    const BLK_FIXED: &[(u32, [&str; 2])] = &[
-        (4, ["tm_picktx16_a8blk_k2", "tm_picktx32_a8blk_k2"]),
-        (5, ["tm_picktx16_a8blk_k2p5", "tm_picktx32_a8blk_k2p5"]),
-        (6, ["tm_picktx16_a8blk_k3", "tm_picktx32_a8blk_k3"]),
-        (8, ["tm_picktx16_a8blk_k4", "tm_picktx32_a8blk_k4"]),
+    const BLK_FIXED: &[(u32, u32, [&str; 2])] = &[
+        (PMUL1X_F16, 4, a8_blk_row!("k2")),
+        (PMUL1X_F16, 5, a8_blk_row!("k2p5")),
+        (PMUL1X_F16, 6, a8_blk_row!("k3")),
+        (PMUL1X_F16, 8, a8_blk_row!("k4")),
+        (PMUL1X_F16, 9, a8_blk_row!("k4p5")),
+        (MUL1_F16, 10, a8_blk_row!("m1f_k5")),
+        (MUL1_F16, 12, a8_blk_row!("m1f_k6")),
     ];
     if mode == 2 {
-        if let Some((_, row)) = BLK_FIXED.iter().find(|&&(b, _)| b == bits) {
+        let tier = match bm {
+            16 => 0,
+            32 => 1,
+            _ => panic!("unsupported picked A8 bm {bm} mode {mode}"),
+        };
+        if let Some((_, _, row)) = BLK_FIXED
+            .iter()
+            .find(|&&(bk, k, _)| bk == book && k == bits)
+        {
             return row[tier];
         }
-        return ["tm_picktx16_a8_blk", "tm_picktx32_a8_blk"][tier];
+        return if book == MUL1_F16 {
+            ["tm_picktx16_a8_m1f_blk", "tm_picktx32_a8_m1f_blk"][tier]
+        } else {
+            ["tm_picktx16_a8_blk", "tm_picktx32_a8_blk"][tier]
+        };
     }
-    if let Some((_, row)) = TOK_FIXED.iter().find(|&&(b, _)| b == bits) {
+    let tier = tok_tier(bm);
+    if let Some((_, _, row)) = TOK_FIXED
+        .iter()
+        .find(|&&(bk, k, _)| bk == book && k == bits)
+    {
         return row[tier];
     }
-    [
-        "tm_picktx16_a8_tok",
-        "tm_picktx32_a8_tok",
-        "tm_picktx_a8_tok",
-        "tm_picktx128_a8_tok",
-    ][tier]
+    if book == MUL1_F16 {
+        [
+            "tm_picktx16_a8_m1f_tok",
+            "tm_picktx32_a8_m1f_tok",
+            "tm_picktx_a8_m1f_tok",
+            "tm_picktx128_a8_m1f_tok",
+        ][tier]
+    } else {
+        [
+            "tm_picktx16_a8_tok",
+            "tm_picktx32_a8_tok",
+            "tm_picktx_a8_tok",
+            "tm_picktx128_a8_tok",
+        ][tier]
+    }
 }
 
 /// Rotates picked tile rows and quantizes them to int8.

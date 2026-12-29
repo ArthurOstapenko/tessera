@@ -106,7 +106,7 @@ fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
         reads: vec![k.form.bytes(k.n * k.k) as f64, (k.m * k.k * x_w) as f64],
         written: (k.m * k.n * y_w) as f64,
         flight: 512.0,
-        ..Load::default()
+        group_bytes: (k.warps * 264 * 4) as f64,
     })
 }
 
