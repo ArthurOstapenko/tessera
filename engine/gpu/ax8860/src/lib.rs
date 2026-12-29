@@ -1,5 +1,9 @@
 //! AX8860P NPU codebooks, LUT helpers, dispatch planner, and EXLR8 transcoders.
 
+#[cfg_attr(not(all(feature = "ax8860", target_os = "linux")), allow(dead_code))]
+mod bpe;
+#[cfg(test)]
+mod bpe_test;
 #[cfg_attr(not(test), allow(dead_code))]
 mod codebooks;
 #[cfg(test)]
@@ -15,6 +19,8 @@ mod plan;
 mod plan_test;
 #[cfg(feature = "ax8860")]
 pub mod runner;
+#[cfg(feature = "ax8860")]
+pub mod serve;
 #[allow(dead_code)]
 mod transcode;
 #[cfg(test)]

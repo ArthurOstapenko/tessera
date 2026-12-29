@@ -94,36 +94,7 @@ fn roundtrip_bank_file(
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
-fn inspect_axmodel(
-    ctx: &tessera_gpukit::ax8860::Context,
-    path: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let data = std::fs::read(path)?;
-    let model = ctx.load_axmodel(&data)?;
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("model.axmodel");
-    println!(
-        "AXMODEL {label} file_bytes={} inputs={} outputs={}",
-        data.len(),
-        model.inputs().len(),
-        model.outputs().len()
-    );
-    for (i, spec) in model.inputs().iter().enumerate() {
-        println!(
-            "  in[{i:02}]  bytes={:12} shape={:?}",
-            spec.bytes, spec.shape
-        );
-    }
-    for (i, spec) in model.outputs().iter().enumerate() {
-        println!(
-            "  out[{i:02}] bytes={:12} shape={:?}",
-            spec.bytes, spec.shape
-        );
-    }
-    Ok(())
-}
+use tessera_ax8860::runner::inspect_axmodel;
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
