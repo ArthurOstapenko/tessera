@@ -623,6 +623,7 @@ fn realtime_live_speaker_tags() {
     let d = read_json(&mut s);
     assert!(d["speaker"] == "SPEAKER_01" && d["words"][0]["word"] == "hello");
     assert_eq!(d["words"][0]["speaker"], d["speaker"]);
+    assert_eq!(d["usage"], json!({"type": "duration", "seconds": 0.125}));
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
 

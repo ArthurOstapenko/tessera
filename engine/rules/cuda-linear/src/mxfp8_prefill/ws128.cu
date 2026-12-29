@@ -172,15 +172,17 @@ TESSERA_FN void ws_swizzle(u32 nb, u32 mb, u32 lin, bool do_swiz, u32& bx, u32& 
 
 template <u32 COUNT, bool SPLIT, bool PROD>
 TESSERA_FN WsTile ws_decode_tile(
-    u32 tile, u32 m, u32 n0, u32 n1, u32 n2, u32 pairs, u32 ks,
-    mma::y_t* y0, mma::y_t* y1, mma::y_t* y2,
+    u32 tile, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 pairs, u32 ks,
+    mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, mma::y_t* y3,
     const WsTmaDesc* w0m, const WsTmaDesc* ws0m,
     const WsTmaDesc* w1m, const WsTmaDesc* ws1m,
-    const WsTmaDesc* w2m, const WsTmaDesc* ws2m) {
+    const WsTmaDesc* w2m, const WsTmaDesc* ws2m,
+    const WsTmaDesc* w3m, const WsTmaDesc* ws3m) {
     u32 nb0 = (n0 + 127u) >> 7u;
     u32 nb1 = (COUNT >= 2u) ? ((n1 + 127u) >> 7u) : 0u;
-    u32 nb2 = (COUNT == 3u) ? ((n2 + 127u) >> 7u) : 0u;
-    u32 nb = nb0 + nb1 + nb2, mb = (m + 127u) >> 7u;
+    u32 nb2 = (COUNT >= 3u) ? ((n2 + 127u) >> 7u) : 0u;
+    u32 nb3 = (COUNT == 4u) ? ((n3 + 127u) >> 7u) : 0u;
+    u32 nb = nb0 + nb1 + nb2 + nb3, mb = (m + 127u) >> 7u;
     u32 per_p = nb * mb;
     u32 sp = SPLIT ? (tile / per_p) : 0u;
     u32 lin = SPLIT ? (tile - sp * per_p) : tile;
@@ -202,9 +204,12 @@ TESSERA_FN WsTile ws_decode_tile(
     } else if (COUNT == 2u || bx < nb0 + nb1) {
         mma::y_t* o = PROD ? nullptr : (SPLIT ? (y0 + u64(ks) * m * n0) : y1);
         return {PROD ? w1m : nullptr, PROD ? ws1m : nullptr, o, n1, by << 7u, (bx - nb0) << 7u, n1, sp, pair0, pair1};
-    } else {
+    } else if (COUNT == 3u || bx < nb0 + nb1 + nb2) {
         mma::y_t* o = PROD ? nullptr : (SPLIT ? (y0 + u64(ks) * m * (u64(n0) + n1)) : y2);
         return {PROD ? w2m : nullptr, PROD ? ws2m : nullptr, o, n2, by << 7u, (bx - nb0 - nb1) << 7u, n2, sp, pair0, pair1};
+    } else {
+        mma::y_t* o = PROD ? nullptr : (SPLIT ? (y0 + u64(ks) * m * (u64(n0) + n1 + n2)) : y3);
+        return {PROD ? w3m : nullptr, PROD ? ws3m : nullptr, o, n3, by << 7u, (bx - nb0 - nb1 - nb2) << 7u, n3, sp, pair0, pair1};
     }
 }
 
@@ -495,11 +500,12 @@ template <u32 COUNT, bool EPI, bool SPLIT, bool X2D = false>
 TESSERA_FN void ws128_run(
     const float* __restrict__ xpre,
     const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p,
-    mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2,
-    u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks, u32 mode,
+    mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, mma::y_t* __restrict__ y3,
+    u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k, u32 ks, u32 mode,
     const WsTmaDesc* w0m, const WsTmaDesc* ws0m,
     const WsTmaDesc* w1m, const WsTmaDesc* ws1m,
     const WsTmaDesc* w2m, const WsTmaDesc* ws2m,
+    const WsTmaDesc* w3m, const WsTmaDesc* ws3m,
     const WsTmaDesc* xm = nullptr, const WsTmaDesc* xsm = nullptr) {
 #if WS128_W_STAGES > 2
     using Smem = WsSmem;
@@ -538,7 +544,8 @@ TESSERA_FN void ws128_run(
 
     u32 nb = ((n0 + 127u) >> 7u)
            + ((COUNT >= 2u) ? ((n1 + 127u) >> 7u) : 0u)
-           + ((COUNT == 3u) ? ((n2 + 127u) >> 7u) : 0u);
+           + ((COUNT >= 3u) ? ((n2 + 127u) >> 7u) : 0u)
+           + ((COUNT == 4u) ? ((n3 + 127u) >> 7u) : 0u);
     u32 mb = (m + 127u) >> 7u;
     u32 total_tiles = nb * mb * (SPLIT ? ks : 1u);
     u32 cta_id = blockIdx.y * gridDim.x + blockIdx.x;
@@ -556,8 +563,8 @@ TESSERA_FN void ws128_run(
         // Independent cursors let W cross tiles before X.
         auto decode = [&](u32 id) {
             return ws_decode_tile<COUNT, SPLIT, true>(
-                id, m, n0, n1, n2, pairs, ks, nullptr, nullptr, nullptr,
-                w0m, ws0m, w1m, ws1m, w2m, ws2m);
+                id, m, n0, n1, n2, n3, pairs, ks, nullptr, nullptr, nullptr, nullptr,
+                w0m, ws0m, w1m, ws1m, w2m, ws2m, w3m, ws3m);
         };
         u32 wi = cta_id, xi = cta_id, half = 0u;
         WsTile wt = decode(wi), xt = wt;
@@ -603,8 +610,8 @@ TESSERA_FN void ws128_run(
         u32 p_state = 2u, p_sws = 1u;
         for (u32 tile_id = cta_id; tile_id < total_tiles; tile_id += cta_stride) {
             WsTile tile = ws_decode_tile<COUNT, SPLIT, true>(
-                tile_id, m, n0, n1, n2, pairs, ks, nullptr, nullptr, nullptr,
-                w0m, ws0m, w1m, ws1m, w2m, ws2m);
+                tile_id, m, n0, n1, n2, n3, pairs, ks, nullptr, nullptr, nullptr, nullptr,
+                w0m, ws0m, w1m, ws1m, w2m, ws2m, w3m, ws3m);
             u32 by = tile.r0 >> 7u;
 #pragma unroll 1
             for (u32 pair = tile.pair0; pair < tile.pair1; pair++) {
@@ -688,8 +695,8 @@ TESSERA_FN void ws128_run(
 #endif
         }
         WsTile tile = ws_decode_tile<COUNT, SPLIT, false>(
-            tile_id, m, n0, n1, n2, 0u, ks, y0, y1, y2,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            tile_id, m, n0, n1, n2, n3, 0u, ks, y0, y1, y2, y3,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
 #if WS128_W_STAGES > 2
         auto bbuf = reinterpret_cast<u32 (*)[16]>(&sm + 1) + warp * 8u;
         auto fbuf = reinterpret_cast<float (*)[36]>(&sm + 1) + warp * 8u;
@@ -812,31 +819,39 @@ TESSERA_FN void ws128_stk_run(
 #define WS128_TMA_PAIR(I) const __grid_constant__ WsTmaDesc w##I##m, const __grid_constant__ WsTmaDesc ws##I##m
 #define WS128_ENTRY(NAME, PARAMS, ...) \
     extern "C" __global__ __launch_bounds__(WS128_THREADS, WS128_MIN_BLK) void NAME PARAMS { WS128_BODY(__VA_ARGS__); }
-#define WS128_M1(E, S, O, B, M, K, KS, MD) ws128_run<1u, E, S>(xpre, O, B, out, nullptr, nullptr, M, n, 0u, 0u, K, KS, MD, &w0m, &ws0m, nullptr, nullptr, nullptr, nullptr)
-#define WS128_M2(S, Y0, Y1, KS) ws128_run<2u, false, S>(xpre, nullptr, nullptr, Y0, Y1, nullptr, m, n0, n1, 0u, k, KS, 0u, &w0m, &ws0m, &w1m, &ws1m, nullptr, nullptr)
-#define WS128_M3(S, Y0, Y1, Y2, KS) ws128_run<3u, false, S>(xpre, nullptr, nullptr, Y0, Y1, Y2, m, n0, n1, n2, k, KS, 0u, &w0m, &ws0m, &w1m, &ws1m, &w2m, &ws2m)
-#define WS128_M2F() ws128_run<2u, false, false, true>(nullptr, nullptr, nullptr, y0, y1, nullptr, m, n0, n1, 0u, k, 1u, 0u, &w0m, &ws0m, &w1m, &ws1m, nullptr, nullptr, &wxm, &wsxm)
-#define WS128_M3F() ws128_run<3u, false, false, true>(nullptr, nullptr, nullptr, y0, y1, y2, m, n0, n1, n2, k, 1u, 0u, &w0m, &ws0m, &w1m, &ws1m, &w2m, &ws2m, &wxm, &wsxm)
+#define WS128_M1(E, S, O, B, M, K, KS, MD) ws128_run<1u, E, S>(xpre, O, B, out, nullptr, nullptr, nullptr, M, n, 0u, 0u, 0u, K, KS, MD, &w0m, &ws0m, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)
+#define WS128_M2(S, Y0, Y1, KS) ws128_run<2u, false, S>(xpre, nullptr, nullptr, Y0, Y1, nullptr, nullptr, m, n0, n1, 0u, 0u, k, KS, 0u, &w0m, &ws0m, &w1m, &ws1m, nullptr, nullptr, nullptr, nullptr)
+#define WS128_M3(S, Y0, Y1, Y2, KS) ws128_run<3u, false, S>(xpre, nullptr, nullptr, Y0, Y1, Y2, nullptr, m, n0, n1, n2, 0u, k, KS, 0u, &w0m, &ws0m, &w1m, &ws1m, &w2m, &ws2m, nullptr, nullptr)
+#define WS128_M4(S, Y0, Y1, Y2, Y3, KS) ws128_run<4u, false, S>(xpre, nullptr, nullptr, Y0, Y1, Y2, Y3, m, n0, n1, n2, n3, k, KS, 0u, &w0m, &ws0m, &w1m, &ws1m, &w2m, &ws2m, &w3m, &ws3m)
+#define WS128_M2F() ws128_run<2u, false, false, true>(nullptr, nullptr, nullptr, y0, y1, nullptr, nullptr, m, n0, n1, 0u, 0u, k, 1u, 0u, &w0m, &ws0m, &w1m, &ws1m, nullptr, nullptr, nullptr, nullptr, &wxm, &wsxm)
+#define WS128_M3F() ws128_run<3u, false, false, true>(nullptr, nullptr, nullptr, y0, y1, y2, nullptr, m, n0, n1, n2, 0u, k, 1u, 0u, &w0m, &ws0m, &w1m, &ws1m, &w2m, &ws2m, nullptr, nullptr, &wxm, &wsxm)
+#define WS128_M4F() ws128_run<4u, false, false, true>(nullptr, nullptr, nullptr, y0, y1, y2, y3, m, n0, n1, n2, n3, k, 1u, 0u, &w0m, &ws0m, &w1m, &ws1m, &w2m, &ws2m, &w3m, &ws3m, &wxm, &wsxm)
 
 WS128_ENTRY(cuda_mxfp8p_ws128_plain, (const float* __restrict__ xpre, const u8* __restrict__, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, WS128_TMA_PAIR(0)), WS128_M1(false, false, nullptr, nullptr, m, k, 1u, 0u))
 WS128_ENTRY(cuda_mxfp8p_ws128_epi, (const float* __restrict__ xpre, const u8* __restrict__, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, WS128_TMA_PAIR(0)), WS128_M1(true, false, other, bias_p, m, k, 1u, mode))
 WS128_ENTRY(cuda_mxfp8p_ws128_sk, (const float* __restrict__ xpre, const u8* __restrict__, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 ks, WS128_TMA_PAIR(0)), WS128_M1(false, true, nullptr, nullptr, m, k, ks, 0u))
 WS128_ENTRY(cuda_mxfp8p_ws128_m2, (const float* __restrict__ xpre, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1)), WS128_M2(false, y0, y1, 1u))
 WS128_ENTRY(cuda_mxfp8p_ws128_m3, (const float* __restrict__ xpre, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2)), WS128_M3(false, y0, y1, y2, 1u))
+WS128_ENTRY(cuda_mxfp8p_ws128_m4, (const float* __restrict__ xpre, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, mma::y_t* __restrict__ y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2), WS128_TMA_PAIR(3)), WS128_M4(false, y0, y1, y2, y3, 1u))
 WS128_ENTRY(cuda_mxfp8p_ws128_m2_sk, (const float* __restrict__ xpre, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 k, u32 ks, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1)), WS128_M2(true, part, nullptr, ks))
 WS128_ENTRY(cuda_mxfp8p_ws128_m3_sk, (const float* __restrict__ xpre, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2)), WS128_M3(true, part, nullptr, nullptr, ks))
+WS128_ENTRY(cuda_mxfp8p_ws128_m4_sk, (const float* __restrict__ xpre, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ part, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k, u32 ks, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2), WS128_TMA_PAIR(3)), WS128_M4(true, part, nullptr, nullptr, nullptr, ks))
 #if WS128_W_STAGES == 2
 WS128_ENTRY(cuda_mxfp8p_ws128_m2_flat, (const u32* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(x)), WS128_M2F())
 WS128_ENTRY(cuda_mxfp8p_ws128_m2_flatr, (const float* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, u32 m, u32 n0, u32 n1, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(x)), WS128_M2F())
 WS128_ENTRY(cuda_mxfp8p_ws128_m3_flat, (const u32* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2), WS128_TMA_PAIR(x)), WS128_M3F())
 WS128_ENTRY(cuda_mxfp8p_ws128_m3_flatr, (const float* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2), WS128_TMA_PAIR(x)), WS128_M3F())
+WS128_ENTRY(cuda_mxfp8p_ws128_m4_flat, (const u32* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, mma::y_t* __restrict__ y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2), WS128_TMA_PAIR(3), WS128_TMA_PAIR(x)), WS128_M4F())
+WS128_ENTRY(cuda_mxfp8p_ws128_m4_flatr, (const float* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, mma::y_t* __restrict__ y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k, WS128_TMA_PAIR(0), WS128_TMA_PAIR(1), WS128_TMA_PAIR(2), WS128_TMA_PAIR(3), WS128_TMA_PAIR(x)), WS128_M4F())
 WS128_ENTRY(cuda_mxfp8p_ws128_stk, (const float* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ out, u32 batches, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 x_peeled, u32 o_bs, u32 o_rs, WS128_TMA_PAIR(0), WS128_TMA_PAIR(x)), ws128_stk_run<false>(out, batches, rows, n, k, block, first, x_peeled, o_bs, o_rs, &w0m, &ws0m, &wxm, &wsxm))
 WS128_ENTRY(cuda_mxfp8p_ws128_stk_prep, (const float* __restrict__, const u8* __restrict__, mma::y_t* __restrict__ out, u32 batches, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 x_peeled, u32 o_bs, u32 o_rs, WS128_TMA_PAIR(0), WS128_TMA_PAIR(x)), ws128_stk_run<true>(out, batches, rows, n, k, block, first, x_peeled, o_bs, o_rs, &w0m, &ws0m, &wxm, &wsxm))
 #endif
 
+#undef WS128_M4F
 #undef WS128_M3F
 #undef WS128_M2F
 
+#undef WS128_M4
 #undef WS128_M3
 #undef WS128_M2
 #undef WS128_M1

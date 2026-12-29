@@ -122,12 +122,13 @@ fn reads_contiguous_and_strided() {
 fn reads_module_tree_checkpoint() {
     let mut p = b"\x80\x02}X\x05\x00\x00\x00modelcultralytics.nn.tasks\nDetectionModel\n)\x81q\x01}X\x08\x00\x00\x00_modulesccollections\nOrderedDict\n)RX\x01\x00\x00\x000ctorch.nn.modules.conv\nConv2d\n)\x81}X\x0b\x00\x00\x00_parameters}X\x06\x00\x00\x00weightctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x02tQK\x00K\x02\x85K\x01\x85\x89}tRssX\x03\x00\x00\x00epsG".to_vec();
     p.extend(0.001f64.to_be_bytes());
-    p.extend(b"sbssX\x05\x00\x00\x00names}K\x00X\x06\x00\x00\x00personssbs.");
+    p.extend(b"sbssX\x05\x00\x00\x00names}K\x00X\x06\x00\x00\x00personssX\x04\x00\x00\x00yaml}X\x09\x00\x00\x00kpt_shape]K\x0caK\x02assbs.");
     let data = [1.5f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
     let t = Torch::open(&archive("modtree", &[("data.pkl", p), ("data/0", data)])).unwrap();
+    let kpt = [t.scalar("yaml.kpt_shape.0"), t.scalar("yaml.kpt_shape.1")];
     assert_eq!(
-        (t.floats("0.weight").unwrap(), t.scalar("0.eps")),
-        (vec![1.5, -2.5], Some(0.001))
+        (t.floats("0.weight").unwrap(), t.scalar("0.eps"), kpt),
+        (vec![1.5, -2.5], Some(0.001), [Some(12.0), Some(2.0)])
     );
     assert_eq!(t.labels().get(&0).map(String::as_str), Some("person"));
     assert!(parse(b"\x80\x02cbuiltins\ndict\n)\x81.").is_err());

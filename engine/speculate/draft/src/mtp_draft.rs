@@ -5,8 +5,8 @@ mod kv;
 use crate::DraftProbe;
 pub(crate) use crate::mtp_headless::take_cols;
 use crate::mtp_headless::{
-    ChainHid, all_ranks, draft_batch_headless, draft_mtp_headless, mtp_buckets, mtp_row_bucket,
-    pad_tail, push_picks, row_lp, run_first_batch,
+    ChainHid, all_ranks, draft_batch_headless, draft_mtp_headless, mtp_row_bucket, pad_tail,
+    push_picks, row_lp, run_first_batch,
 };
 use crate::spec_len::SpecLen;
 use crate::speculate::D2dCopy;
@@ -272,6 +272,9 @@ impl MtpDrafter {
 
     /// Warms selected rows. Empty selects all buckets.
     pub fn warm_buckets(&mut self, max_rows: usize, only: &[usize]) -> Result<(), Error> {
+        if let Some(steps) = self.core.runner.sync_cache_budget()? {
+            self.core.plans.set_max_steps(steps);
+        }
         let _trim = tessera_run::TrimGuard;
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
         let mut want_list = vec![Wants::NONE, self.wants()];
@@ -279,50 +282,26 @@ impl MtpDrafter {
         let (mut plans, mut jobs) = (Vec::new(), Vec::new());
         let c = &mut self.core;
         let (slots, dyn_dims) = (c.slots, &[Context, Segments]);
-        for filled in mtp_buckets(cap).into_iter().rev() {
-            if !only.is_empty() && !only.contains(&filled) {
-                continue;
-            }
-            let max_s = slots.min(filled).next_power_of_two().min(slots);
-            for &wants in &want_list {
-                let headed = self.has_head && wants != Wants::NONE;
-                let cap_p = if headed {
-                    mtp_row_bucket(slots.min(filled)).min(filled)
-                } else {
-                    1
-                };
-                for picks in mtp_buckets(cap_p) {
-                    let seg_h = picks.next_power_of_two().min(slots);
-                    let (mut segs, seg_hi) = if headed { (seg_h, seg_h) } else { (1, max_s) };
-                    loop {
-                        let sizes = [
-                            (Seqs, slots as u64),
-                            (Rows, filled as u64),
-                            (Context, context_bucket(filled, c.context)),
-                            (Segments, segs as u64),
-                            (Picks, picks as u64),
-                        ];
-                        let sz = &sizes[..if self.has_head { 5 } else { 4 }];
-                        let (p, _) = c
-                            .plans
-                            .wanting_shared(&c.graph, 0, wants, sz, dyn_dims, &c.device)?;
-                        if plans.last().is_none_or(|q| !std::sync::Arc::ptr_eq(q, &p)) {
-                            c.runner.gather(&p, &mut jobs);
-                            plans.push(p);
-                        }
-                        if segs >= seg_hi {
-                            break;
-                        }
-                        segs = segs.saturating_mul(2).min(seg_hi);
-                    }
-                }
+        let items = crate::warm::mtp_warm_items(cap, slots, self.has_head, &want_list, only);
+        for (wants, filled, picks, segs) in items {
+            let sizes = [
+                (Seqs, slots as u64),
+                (Rows, filled as u64),
+                (Context, context_bucket(filled, c.context)),
+                (Segments, segs as u64),
+                (Picks, picks as u64),
+            ];
+            let sz = &sizes[..if self.has_head { 5 } else { 4 }];
+            let (p, _) = c
+                .plans
+                .wanting_shared(&c.graph, 0, wants, sz, dyn_dims, &c.device)?;
+            if plans.last().is_none_or(|q| !std::sync::Arc::ptr_eq(q, &p)) {
+                c.runner.gather(&p, &mut jobs);
+                plans.push(p);
             }
         }
         c.runner.build(jobs)?;
-        for plan in plans {
-            c.runner.replan_shared(plan)?;
-        }
-        Ok(())
+        crate::warm::replan_warm(&mut *c.runner, plans)
     }
 
     /// Peak bytes this MTP drafter needs across launches.

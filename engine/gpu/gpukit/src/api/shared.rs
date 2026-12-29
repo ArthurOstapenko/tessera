@@ -278,12 +278,82 @@ macro_rules! shared_api {
 }
 pub(crate) use shared_api;
 
-use super::{Api, Context, Kernel};
+use super::{Api, Context, Handle, Kernel, Kind, lock_mut};
 use crate::Error;
 use crate::backend::Backend;
 use crate::device::{Caches, Device, IpcHandle, KernelStats, OVERLAP_LANE};
 use crate::platform::Platform;
 use std::cell::Cell;
+
+impl<A: Api> Context<A> {
+    /// Runs `record` and keeps its launches as one graph.
+    pub fn capture<E: From<Error>>(
+        &self,
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
+        self.capture_l2((0, 0, 0), record)
+    }
+
+    /// Runs `record` with an L2 persistence window into one graph.
+    pub fn capture_l2<E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Graph<A>, E> {
+        struct CaptureGuard<A: Api>(&'static A, Handle, Handle, bool, u8);
+        impl<A: Api> Drop for CaptureGuard<A> {
+            fn drop(&mut self) {
+                if self.3 {
+                    A::active_lane().with(|c| c.set(self.4));
+                    A::capturing().with(|c| c.set(std::ptr::null_mut()));
+                    let _ = self.0.end_capture(self.1, &mut self.2);
+                }
+                for (k, h) in [(Kind::Graph, self.2), (Kind::Stream, self.1)] {
+                    (!h.is_null()).then(|| self.0.destroy(k, h));
+                }
+            }
+        }
+        let (_l2, _hold, api) = (self.lock_l2(), self.hold(), self.0.api);
+        self.set_current()?;
+        let prev_lane = A::active_lane().with(Cell::get);
+        let z = (0, 0, 0);
+        let eff_l2 = if l2.0 == 0 || l2.1 == 0 || l2.2 == 0 {
+            z
+        } else {
+            l2
+        };
+        let (cached, prev_l2) = std::mem::take(&mut *lock_mut(&self.0.capture_stream));
+        let (stream, apply_l2) = match (cached as Handle, prev_l2 == eff_l2) {
+            (s, true) if !s.is_null() => (s, false),
+            (s, false) if !s.is_null() && eff_l2 != z => (s, true),
+            (s, _) => {
+                (!s.is_null()).then(|| api.destroy(Kind::Stream, s));
+                (api.stream()?, eff_l2 != z)
+            }
+        };
+        let mut g = CaptureGuard(api, stream, std::ptr::null_mut(), false, prev_lane);
+        if apply_l2 {
+            api.apply_capture_l2_persist(&self.0.own, g.1, eff_l2)?;
+        }
+        api.begin_capture(g.1)?;
+        g.3 = true;
+        A::capturing().with(|c| c.set(g.1));
+        A::active_lane().with(|c| c.set(0));
+        let recorded = record();
+        g.3 = false;
+        A::active_lane().with(|c| c.set(prev_lane));
+        A::capturing().with(|c| c.set(std::ptr::null_mut()));
+        // The capture ends either way, or the stream stays stuck.
+        let ended = api.end_capture(g.1, &mut g.2);
+        if recorded.is_ok() && ended.is_ok() {
+            let s = std::mem::replace(&mut g.1, std::ptr::null_mut());
+            *lock_mut(&self.0.capture_stream) = (s as usize, eff_l2);
+        }
+        self.drain_if_retired(api);
+        recorded.and(ended.map_err(E::from))?;
+        Ok(Graph::new(api, api.instantiate(g.2)?))
+    }
+}
 
 impl<A: Api> Device for Context<A> {
     type Kernel = Kernel<A>;

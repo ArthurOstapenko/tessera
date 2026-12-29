@@ -861,6 +861,7 @@ pub(super) fn mm_entry_blk(kind: MmKind, form: &str) -> (&'static str, &'static 
         Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
         Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
         F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
+        F32NarrowW8 => ("tessera_mm_f32_w8", "MM_F32_NARROW_W8_BLK"),
         Bf16Narrow => ("tessera_mm_bf16_narrow", "MM_BF16_NARROW_BLK"),
     }
 }

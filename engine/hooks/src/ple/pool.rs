@@ -122,7 +122,7 @@ struct BgShared {
     panicked: bool,
 }
 
-const BG_SPIN: Duration = Duration::from_millis(50);
+const BG_SPIN: Duration = Duration::from_millis(2);
 const TAKE_SPIN: Duration = Duration::from_millis(2);
 const KEEPALIVE_PERIOD: Duration = Duration::from_millis(5);
 const ACTIVE_WINDOW: Duration = Duration::from_millis(500);

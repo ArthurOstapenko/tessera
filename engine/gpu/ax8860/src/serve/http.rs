@@ -1,7 +1,9 @@
 //! HTTP endpoints and CLI entrypoint for the AX8860P server.
 
 use super::engine::{Engine, StepSlots, manifest_names};
-use super::gguf::{BOS_TOKEN_ID, EOS_TOKEN_ID, IM_END_ID, PleConfig, Vocab, encode_chat_prompt};
+use super::gguf::{
+    BOS_TOKEN_ID, EOS_TOKEN_ID, IM_END_ID, PleConfig, Vocab, encode_chat_prompt, load_selector,
+};
 use crate::bpe::drain_utf8;
 use crate::runner::{BankEntry, CmmPool, load_bank_map, stream_bank};
 
@@ -91,6 +93,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dflash_pack.json");
+    let mut dflash_selector_arg: Option<PathBuf> = None;
     let mut ver_head_axmodel: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
@@ -117,6 +120,11 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dflash-pack" => {
                 dflash_pack = PathBuf::from(args.next().ok_or("missing value for --dflash-pack")?)
+            }
+            "--dflash-selector" => {
+                dflash_selector_arg = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --dflash-selector")?,
+                ))
             }
             "--dfl-inject-axmodel" => {
                 let _ = args
@@ -419,10 +427,15 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_model = None;
     let mut dfl_in = Vec::new();
     let mut dfl_out = Vec::new();
+    let mut dfl_selector = None;
     if dflash {
         let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
-        let pack_entries: Vec<(String, BankEntry)> = if dflash_pack.exists() {
-            let val: serde_json::Value = serde_json::from_slice(&fs::read(&dflash_pack)?)?;
+        let pack_val: Option<serde_json::Value> = if dflash_pack.exists() {
+            Some(serde_json::from_slice(&fs::read(&dflash_pack)?)?)
+        } else {
+            None
+        };
+        let pack_entries: Vec<(String, BankEntry)> = if let Some(ref val) = pack_val {
             let def_file = val
                 .get("file")
                 .and_then(|v| v.as_str())
@@ -466,6 +479,13 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Vec::new()
         };
+        let banks_dir = pack_entries.iter().find_map(|(_, e)| {
+            if e.file.contains("dflash2-banks") {
+                pack_dir.join(&e.file).parent().map(PathBuf::from)
+            } else {
+                None
+            }
+        });
         let mut used = vec![false; pack_entries.len()];
         let mut bound = 0usize;
         let db = fs::read(&dfl_axmodel)?;
@@ -538,9 +558,26 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("  [dfl_out {i:02}] bytes={} shape={:?}", sp.bytes, sp.shape);
             dfl_out.push(ptr);
         }
+        let model_rank = dm.outputs().get(3).and_then(|sp| {
+            if sp.shape.len() >= 2 && sp.shape[1] > 0 {
+                Some(sp.shape[1] as usize)
+            } else if sp.bytes > 0 && (sp.bytes as usize).is_multiple_of(8 * 4) {
+                Some((sp.bytes as usize) / (8 * 4))
+            } else {
+                None
+            }
+        });
+        dfl_selector = load_selector(
+            dflash_selector_arg.as_deref(),
+            pack_val.as_ref(),
+            pack_dir,
+            banks_dir.as_deref(),
+            model_rank,
+        )?;
         dfl_model = Some(dm);
     }
 
+    let has_selector = dfl_selector.is_some();
     let rope_bytes = rope.len();
     let gguf_file = gguf_path.as_ref().and_then(|p| fs::File::open(p).ok());
     let mut engine = Engine {
@@ -563,6 +600,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         dfl_model,
         dfl_in,
         dfl_out,
+        dfl_selector,
         ver_probe,
         _pool: pool,
     };
@@ -571,7 +609,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} ple={has_ple} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} ple={has_ple} selector={has_selector} load={:.2}s",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -591,7 +629,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
                 let resp = format!(
-                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"vocab\":{vocab_size},\"rope_bytes\":{rope_bytes},\"gguf_embd\":{has_gguf}}}"
+                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"vocab\":{vocab_size},\"rope_bytes\":{rope_bytes},\"gguf_embd\":{has_gguf},\"selector\":{has_selector}}}"
                 );
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }

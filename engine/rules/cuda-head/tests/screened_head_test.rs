@@ -325,12 +325,12 @@ fn screened_head_cuda_sampled() {
     }
     let pw = pk2(&gd(&mut rng, v * k, 127., 1. / 256.), k);
     let mk_s = |i| SR::new(if i % 3 == 0 { 0. } else { 0.7 }, 0.9, 0.05, 0.37, 16);
-    for item in
-        "0:1:_s1,0:2:_s2,0:48:,1:8:_mma,1:24:_mma2,1:48:_mma4,1:96:_mma6,1:128:_mma8".split(',')
-    {
+    let cs = "0:1:_s1,0:2:_s2,0:48:,0:64:,1:8:_mma,1:24:_mma2,1:48:_mma4,1:64:_mma4,1:96:_mma6,1:128:_mma8";
+    for item in cs.split(',') {
         let p: Vec<_> = item.split(':').collect();
         let (bf, rows): (usize, usize) = (p[0].parse().unwrap(), p[1].parse().unwrap());
-        let x = gd(&mut rng, rows * k, 8., 1. / 16.);
+        let mut x = gd(&mut rng, rows * k, 8., 1. / 16.);
+        let _ = (rows == 64).then(|| x[63 * k + 5] = f32::NAN);
         let sp: Vec<_> = (0..rows as u32).map(mk_s).collect();
         let v_of = |i| VR::new(sp[i], [3, NO_DRAFT][i & 1], (rows - 1 - i) as u32);
         let vr: Vec<_> = (0..rows).map(v_of).collect();

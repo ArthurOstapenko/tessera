@@ -53,6 +53,13 @@ const MAX_STEPS: usize = MAX_PLAN_BYTES / 2048;
 /// Tighter plan step budget on unified-memory hosts (~256 MiB).
 const UNIFIED_STEPS: usize = (256 * 1024 * 1024) / 2048;
 
+/// Unified step budget scaled to `host_memory` (~1/256 RAM).
+pub(crate) fn unified_steps_for(host_memory: u64) -> usize {
+    usize::try_from((host_memory / 256) / 2048)
+        .unwrap_or(usize::MAX)
+        .max(UNIFIED_STEPS)
+}
+
 /// Each runtime dimension's bucket, bound at launch.
 pub type Bound = Vec<(DimName, u32)>;
 
@@ -101,10 +108,14 @@ impl Cache {
     }
 
     fn touch(&mut self, key: &Key) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+        if self.order.back() != Some(key) {
+            let moved = self
+                .order
+                .iter()
+                .position(|k| k == key)
+                .and_then(|pos| self.order.remove(pos));
+            self.order.push_back(moved.unwrap_or_else(|| key.clone()));
         }
-        self.order.push_back(key.clone());
     }
 
     fn insert(&mut self, key: Key, plan: Plan) -> Arc<Plan> {
@@ -325,12 +336,21 @@ impl Cache {
 
     /// Scales the step budget for discrete or unified host memory.
     pub fn set_unified(&mut self, unified: bool) {
-        self.max_steps = if unified { UNIFIED_STEPS } else { MAX_STEPS };
+        self.max_steps = match unified {
+            true => unified_steps_for(tessera_platform::platform::host_memory()),
+            false => MAX_STEPS,
+        };
     }
 
     /// Sets the step budget, keeping at least `UNIFIED_STEPS`.
     pub fn set_max_steps(&mut self, max_steps: usize) {
         self.max_steps = max_steps.max(UNIFIED_STEPS);
+    }
+
+    /// Current step budget enforced before LRU eviction.
+    #[cfg(test)]
+    pub(crate) fn max_steps(&self) -> usize {
+        self.max_steps
     }
 
     pub fn len(&self) -> usize {

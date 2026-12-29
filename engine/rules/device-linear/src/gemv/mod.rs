@@ -33,6 +33,8 @@ tessera_lower::knob_table! {
     narrow_max_n = 0, knob 0..=4096;
     narrow_warps = 4, knob 1..=16;
     prefetch, knob 0..=1, unset;
+    direct_x = 0, knob 0..=1;
+    l2_prefetch = 0, knob 0..=2;
     load_hint, knob 0..=2, unset;
     load_hint = 1, chip "sm_121";
     unroll, knob 1..=8, unset;
@@ -205,6 +207,8 @@ fn spec(k: &FastGemv) -> Spec {
             };
             let smem = if planar {
                 0
+            } else if k.direct_x {
+                warps * 268 * 4
             } else {
                 1024 * 4 + warps * 268 * 4
             };
@@ -214,7 +218,13 @@ fn spec(k: &FastGemv) -> Spec {
                 smem,
                 n.div_ceil(warps),
                 Ops {
-                    shared: if planar { 0.0 } else { 3.0 },
+                    shared: if planar {
+                        0.0
+                    } else if k.direct_x {
+                        2.0
+                    } else {
+                        3.0
+                    },
                     e4m3: 32.0,
                     ..trip(40, 48, 3, 48)
                 },
@@ -332,7 +342,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
         self.warps, self.custom_warps, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.rocm, self.early, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits), self.max_groups),
+        (self.x_bf16, self.y_bf16, self.rocm, self.early, self.prefetch, self.direct_x, self.l2_prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits), self.max_groups),
     )),
     unproven,
     pdl,
@@ -347,6 +357,8 @@ struct FastGemv {
     custom_warps: bool,
     min_blocks: Option<u32>,
     prefetch: Option<u32>,
+    direct_x: bool,
+    l2_prefetch: Option<u32>,
     load_hint: Option<u32>,
     unroll: Option<u32>,
     max_groups: usize,
@@ -412,6 +424,8 @@ fn gemv_source(k: &FastGemv) -> Source {
     for (name, val) in [
         (blk_def(k.kind), k.min_blocks),
         ("GEMV_MXFP8_PREFETCH", k.prefetch),
+        ("GEMV_MXFP8_DIRECT_X", k.direct_x.then_some(1)),
+        ("GEMV_MXFP8_L2_PF", k.l2_prefetch),
         ("GEMV_MXFP8_LOAD", k.load_hint.filter(|_| !k.kind.is_bf16())),
         ("GEMV_BF16_EVICT", k.load_hint.filter(|_| k.kind.is_bf16())),
         ("GEMV_MXFP8_UNROLL", k.unroll),
@@ -664,7 +678,8 @@ fn check_gemv(
     let bf16 = kind.is_bf16();
     let target = crate::plan_target(tree, 1);
     let u = |v: Option<usize>| v.map(|x| x as u32);
-    let (mut prefetch, mut load_hint, mut unroll) = (None, None, None);
+    let (mut prefetch, mut direct_x, mut l2_prefetch, mut load_hint, mut unroll) =
+        (None, false, None, None, None);
     let (warps, custom_warps, min_blocks) = if rocm {
         let threads = match kind {
             GemvKind::Bf16Narrow | GemvKind::Bf16R4 | GemvKind::F32Narrow => THREADS,
@@ -684,6 +699,8 @@ fn check_gemv(
         } else {
             t.warps()
         };
+        direct_x = t.direct_x() != 0;
+        l2_prefetch = (t.l2_prefetch() > 0).then_some(t.l2_prefetch() as u32);
         (prefetch, load_hint, unroll) = (u(t.prefetch()), u(t.load_hint()), u(t.unroll()));
         (w, w != WARPS, u(t.min_blocks()))
     } else if kind == GemvKind::Int4 {
@@ -718,6 +735,8 @@ fn check_gemv(
         custom_warps,
         min_blocks,
         prefetch,
+        direct_x,
+        l2_prefetch,
         load_hint,
         unroll,
         max_groups,

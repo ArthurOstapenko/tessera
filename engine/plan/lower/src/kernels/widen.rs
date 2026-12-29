@@ -137,9 +137,12 @@ fn narrow_mxfp8(x: Buf<F32>, mut out: BufMut<U8>, blocks: u32) {
     }
     let src = gid() as u64 * 32;
     let mut amax = 0.0f32;
-    for j in 0..32u32 {
-        let v = f32::from_bits(x[src + j as u64].to_bits() & 0x7fff_ffffu32);
-        amax = max(amax, v);
+    for q in 0..8u32 {
+        let v = x.load4(src + (q * 4) as u64);
+        amax = max(amax, f32::from_bits(v.x.to_bits() & 0x7fff_ffffu32));
+        amax = max(amax, f32::from_bits(v.y.to_bits() & 0x7fff_ffffu32));
+        amax = max(amax, f32::from_bits(v.z.to_bits() & 0x7fff_ffffu32));
+        amax = max(amax, f32::from_bits(v.w.to_bits() & 0x7fff_ffffu32));
     }
     let bits = (amax * 0.002232142857f32).to_bits();
     let mut e = bits >> 23;
@@ -158,8 +161,14 @@ fn narrow_mxfp8(x: Buf<F32>, mut out: BufMut<U8>, blocks: u32) {
     let inv = f32::from_bits((254 - e) << 23);
     let dst = gid() as u64 * 33;
     out[dst] = e;
-    for j in 0..32u32 {
-        out[dst + 1 + j as u64] = to_e4m3(x[src + j as u64] * inv);
+    for q in 0..8u32 {
+        let off = (q * 4) as u64;
+        let v = x.load4(src + off);
+        let at = dst + 1 + off;
+        out[at] = to_e4m3(v.x * inv);
+        out[at + 1] = to_e4m3(v.y * inv);
+        out[at + 2] = to_e4m3(v.z * inv);
+        out[at + 3] = to_e4m3(v.w * inv);
     }
 }
 

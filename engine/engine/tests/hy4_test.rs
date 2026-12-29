@@ -29,6 +29,20 @@ fn step_matches_forward_engram() {
     let mut eng = open_target(&step, &w, 16, &host_settings());
     eng.set_ple(PleStore::open(ple_cfg).unwrap());
     check_steps(&mut eng, &all_rows, &[4], &want);
+    // Fused Engram lowers to cuda_hy4_engram on sm_121.
+    use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
+    use tessera_lower::{Device, Pins, Platform, lower};
+    let (bf, mut cf) = (tessera_engine::form::BF16_FORM, Config::hy4_flash(1, 4096));
+    let dv = Device::guess(&<_>::default()).on(Platform::preset("cuda", "sm_121").unwrap());
+    let dv = dv.pinned(Pins::all(bf).activations(bf).outputs(bf));
+    let mut d = [(Rows, 1), (Picks, 1), (Seqs, 1), (Context, 4096)];
+    for i in 0..8usize {
+        (cf.multimodal, d[0].1) = (i >= 4, [1, 4, 64, 4096][i % 4]);
+        let mut p = lower(&stepper::<PlainLatent>(&cf), 0, &d, &dv).unwrap();
+        p.steps
+            .retain(|s| s.kernel.source().entry() == "tessera_hy4_engram_bf16");
+        assert_eq!(p.steps.len(), 4);
+    }
 }
 
 /// Steps `chunks` of `rows`, then single rows, against `want`.

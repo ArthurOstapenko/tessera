@@ -12,6 +12,8 @@ use tessera_lower::{
 };
 
 const ENGRAM_SRC: &str = include_str!("engram.cu");
+pub(crate) const ENGRAM_LOCAL: &[(&str, &str)] =
+    &[("engram_common.cuh", include_str!("engram_common.cuh"))];
 const MAX_HC: usize = 16;
 const FAST_THREADS: usize = 320;
 const FAST_MAX_HIDDEN: usize = FAST_THREADS * 16;
@@ -24,19 +26,19 @@ const F_HAS_MASK: u32 = 1 << 4;
 const F_MASK_BF16: u32 = 1 << 5;
 const F_OUT_BF16: u32 = 1 << 6;
 
-tessera_device::device_module!(ds41_engram_mod = Cuda("ds41_engram.cu", ENGRAM_SRC));
+tessera_device::device_module!(ds41_engram_mod = Cuda("ds41_engram.cu", ENGRAM_SRC, ENGRAM_LOCAL));
 
 tessera_lower::knob_table! {
     kernel "cuda_ds41_engram" as EngramTune;
     enabled = 1, knob 0..=1;
 }
 
-fn form_bf16(tree: &Tree, id: T) -> Option<bool> {
+pub(crate) fn form_bf16(tree: &Tree, id: T) -> Option<bool> {
     let form = tree.node(id).form;
     plain_io(form).then(|| form.name() == "bf16")
 }
 
-fn pack_flags(bits: [bool; 7]) -> u32 {
+pub(crate) fn pack_flags<const N: usize>(bits: [bool; N]) -> u32 {
     bits.into_iter()
         .enumerate()
         .fold(0u32, |acc, (i, on)| acc | (u32::from(on) << i))
@@ -51,7 +53,11 @@ fn pack_flags(bits: [bool; 7]) -> u32 {
     emits = eng_emits,
     needs = needs(Backend::Cuda, self.smem(), self.threads()),
     order = Order::PerConfig,
-    source = eng_source(self.fast()),
+    source = pick_source(
+        ds41_engram_mod(),
+        self.fast(),
+        ["tessera_ds41_engram_bf16_s2", "tessera_ds41_engram_generic"],
+    ),
     launches = eng_launches,
     load = eng_load,
     load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.mask_off)),
@@ -90,16 +96,10 @@ impl Ds41Engram {
     }
 }
 
-fn eng_source(fast: bool) -> Source {
-    let text = ds41_engram_mod();
-    let entry = if fast {
-        "tessera_ds41_engram_bf16_s2"
-    } else {
-        "tessera_ds41_engram_generic"
-    };
+pub(crate) fn pick_source(text: &'static str, fast: bool, entries: [&'static str; 2]) -> Source {
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
-        entry,
+        entry: entries[usize::from(!fast)],
     }
 }
 
@@ -118,6 +118,46 @@ fn eng_emits(k: &Ds41Engram, form: &dyn Stored) -> bool {
     io_match(k.has(F_OUT_BF16), form)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct EngMeta {
+    pub rows: Extent,
+    pub hc: usize,
+    pub hidden: usize,
+    pub flags: u32,
+    pub threads: usize,
+    pub smem: usize,
+}
+
+pub(crate) fn build_launch(mut args: Vec<Arg>, m: EngMeta, extra: Option<u32>) -> Vec<Launch> {
+    args.extend([
+        Arg::size(m.rows),
+        Arg::count(m.hc),
+        Arg::count(m.hidden),
+        Arg::count(m.flags as usize),
+    ]);
+    if let Some(v) = extra {
+        args.push(Arg::count(v as usize));
+    }
+    vec![Launch {
+        args,
+        shape: Shape::grid((m.rows.most().max(1), 1), m.threads),
+    }]
+}
+
+pub(crate) fn build_load(m: EngMeta, reads: Vec<f64>, written: f64) -> Option<Load> {
+    let rows = m.rows.most().max(1);
+    Some(Load {
+        threads: rows * m.threads,
+        group: m.threads,
+        trips: m.hc as f64,
+        reads,
+        written,
+        flight: m.threads as f64,
+        group_bytes: m.smem as f64,
+        ..Load::default()
+    })
+}
+
 fn eng_launches(k: &Ds41Engram, step: &Step) -> Vec<Launch> {
     let mask = if k.has(F_HAS_MASK) {
         if k.mask_off == 0 {
@@ -128,25 +168,26 @@ fn eng_launches(k: &Ds41Engram, step: &Step) -> Vec<Launch> {
     } else {
         step.read(0)
     };
-    let grid = k.rows.most().max(1);
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            mask,
-            step.out(),
-            Arg::value(&k.eps_q),
-            Arg::value(&k.eps_k),
-            Arg::value(&k.scale),
-            Arg::size(k.rows),
-            Arg::count(k.hc),
-            Arg::count(k.hidden),
-            Arg::count(k.flags as usize),
-        ],
-        shape: Shape::grid((grid, 1), k.threads()),
-    }]
+    let m = EngMeta {
+        rows: k.rows,
+        hc: k.hc,
+        hidden: k.hidden,
+        flags: k.flags,
+        threads: k.threads(),
+        smem: k.smem(),
+    };
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.read(3),
+        mask,
+        step.out(),
+        Arg::value(&k.eps_q),
+        Arg::value(&k.eps_k),
+        Arg::value(&k.scale),
+    ];
+    build_launch(args, m, None)
 }
 
 fn eng_load(k: &Ds41Engram, _: usize) -> Option<Load> {
@@ -164,23 +205,23 @@ fn eng_load(k: &Ds41Engram, _: usize) -> Option<Load> {
     if k.has(F_HAS_MASK) {
         reads.push((rows * b(F_MASK_BF16)) as f64);
     }
-    let nt = k.threads();
-    Some(Load {
-        threads: rows * nt,
-        group: nt,
-        trips: k.hc as f64,
-        reads,
-        written: (h_elems * b(F_OUT_BF16)) as f64,
-        flight: nt as f64,
-        group_bytes: k.smem() as f64,
-        ..Load::default()
-    })
+    let m = EngMeta {
+        rows: k.rows,
+        hc: k.hc,
+        hidden: k.hidden,
+        flags: k.flags,
+        threads: k.threads(),
+        smem: k.smem(),
+    };
+    build_load(m, reads, (h_elems * b(F_OUT_BF16)) as f64)
 }
 
-fn peel_expand(tree: &Tree, t: T, want_axis: u32, want_shape: &[usize]) -> Option<T> {
-    if tree.root(t) {
-        return None;
-    }
+pub(crate) fn peel_expand_any(
+    tree: &Tree,
+    t: T,
+    want_axis: u32,
+    want_shape: &[usize],
+) -> Option<T> {
     let n = tree.node(t);
     let Term::Op(Op::View(View::Expand { axis, .. })) = n.term else {
         return None;
@@ -199,7 +240,13 @@ fn peel_expand(tree: &Tree, t: T, want_axis: u32, want_shape: &[usize]) -> Optio
     ok.then(|| tree.strip_reshapes(src))
 }
 
-fn peel_row_slice(tree: &Tree, t: T, trail: usize) -> Option<(T, usize)> {
+pub(crate) fn peel_expand(tree: &Tree, t: T, want_axis: u32, want_shape: &[usize]) -> Option<T> {
+    (!tree.root(t))
+        .then(|| peel_expand_any(tree, t, want_axis, want_shape))
+        .flatten()
+}
+
+pub(crate) fn peel_row_slice(tree: &Tree, t: T, trail: usize) -> Option<(T, usize)> {
     if tree.root(t) {
         return None;
     }
@@ -278,12 +325,12 @@ fn match_kv_slice(tree: &Tree, t: T, axis: u32, want_start: u64, want_len: usize
     Some(n.args[0])
 }
 
-fn weight_shape_ok(shape: &[usize], hc: usize, hidden: usize) -> bool {
+pub(crate) fn shape_matches(shape: &[usize], want: &[usize]) -> bool {
     let trimmed: Vec<usize> = shape.iter().copied().skip_while(|&d| d == 1).collect();
-    trimmed == [hc, hidden]
+    trimmed == want
 }
 
-fn match_rms_mul(tree: &Tree, t: T, hc: usize, hidden: usize) -> Option<(T, T, f32)> {
+pub(crate) fn match_rms_mul(tree: &Tree, t: T, want: &[usize]) -> Option<(T, T, f32)> {
     let &[l, r] = tree.inner(t, &Term::Stage(Stage::Mul))? else {
         return None;
     };
@@ -297,11 +344,33 @@ fn match_rms_mul(tree: &Tree, t: T, hc: usize, hidden: usize) -> Option<(T, T, f
         if !eps.is_finite() || eps < 0.0 {
             continue;
         }
-        if weight_shape_ok(&tree.node(w_id).shape, hc, hidden) {
+        if shape_matches(&tree.node(w_id).shape, want) {
             return Some((tree.node(rms_id).args[0], w_id, eps));
         }
     }
     None
+}
+
+pub(crate) fn match_gate_chain(tree: &Tree, sig_id: T, hid_ax: u32) -> Option<(T, T, f32)> {
+    let &[ss_id] = tree.inner(sig_id, &Term::Stage(Stage::Act(Act::Sigmoid)))? else {
+        return None;
+    };
+    let &[sc_id] = tree.inner(ss_id, &Term::Stage(Stage::Act(Act::SignedSqrt)))? else {
+        return None;
+    };
+    let (mean_id, scale) = match tree.node(sc_id).term {
+        Term::Stage(Stage::Scale(s)) if !tree.root(sc_id) && s.is_finite() => {
+            (tree.node(sc_id).args[0], s)
+        }
+        _ => (sc_id, 1.0f32),
+    };
+    let &[prod_id] = tree.inner(mean_id, &Term::Op(Op::Mean(hid_ax)))? else {
+        return None;
+    };
+    let &[p0, p1] = tree.inner(prod_id, &Term::Stage(Stage::Mul))? else {
+        return None;
+    };
+    Some((p0, p1, scale))
 }
 
 fn match_engram_pair(
@@ -343,31 +412,14 @@ fn match_engram_pair(
         (gate_hc, None)
     };
 
-    let &[ss_id] = tree.inner(sig_id, &Term::Stage(Stage::Act(Act::Sigmoid)))? else {
-        return None;
-    };
-    let &[sc_id] = tree.inner(ss_id, &Term::Stage(Stage::Act(Act::SignedSqrt)))? else {
-        return None;
-    };
-    let (mean_id, scale) = match tree.node(sc_id).term {
-        Term::Stage(Stage::Scale(s)) if !tree.root(sc_id) && s.is_finite() => {
-            (tree.node(sc_id).args[0], s)
-        }
-        _ => (sc_id, 1.0f32),
-    };
-    let &[prod_id] = tree.inner(mean_id, &Term::Op(Op::Mean(hid_ax)))? else {
-        return None;
-    };
-    let &[p0, p1] = tree.inner(prod_id, &Term::Stage(Stage::Mul))? else {
-        return None;
-    };
+    let (p0, p1, scale) = match_gate_chain(tree, sig_id, hid_ax)?;
 
     let (qw, kw, eps_q, eps_k) = [(p0, p1), (p1, p0)].into_iter().find_map(|(qb, kb)| {
-        let (q_in, qw, eps_q) = match_rms_mul(tree, qb, hc, hidden)?;
+        let (q_in, qw, eps_q) = match_rms_mul(tree, qb, &[hc, hidden])?;
         if q_in != h {
             return None;
         }
-        let (keys, kw, eps_k) = match_rms_mul(tree, kb, hc, hidden)?;
+        let (keys, kw, eps_k) = match_rms_mul(tree, kb, &[hc, hidden])?;
         if tree.elements(keys) != row_cnt * hc * hidden {
             return None;
         }

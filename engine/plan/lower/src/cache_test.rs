@@ -82,6 +82,14 @@ mod tests {
         let dev = scale_add_device();
         let mut cache = Cache::default();
         cache.set_unified(true);
+        assert_eq!(
+            [0, 64 << 30, 128 << 30, 256 << 30].map(crate::cache::unified_steps_for),
+            [131_072, 131_072, 262_144, 524_288]
+        );
+        assert_eq!(
+            cache.max_steps(),
+            crate::cache::unified_steps_for(tessera_platform::platform::host_memory())
+        );
         let upto = [Context, Segments];
         let s1 = [(Rows, 4), (Context, 256), (Segments, 1)];
         let s2 = [(Rows, 4), (Context, 2048), (Segments, 4)];

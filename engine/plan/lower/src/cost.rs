@@ -106,10 +106,47 @@ pub struct Device {
     #[serde(skip)]
     #[partial_eq(skip)]
     memo: RefCell<Memo>,
+    /// Keyed timed estimates, avoiding `k.sizes()` allocation on hits.
+    #[serde(skip)]
+    #[partial_eq(skip)]
+    timed_fast: RefCell<TimedFast>,
     /// Unmeasured chip-model estimates, without source hashing.
     #[serde(skip)]
     #[partial_eq(skip)]
     model_memo: RefCell<ModelMemo>,
+}
+
+/// Fast non-cryptographic hasher for internal cost memos.
+#[derive(Clone, Copy, Default, Debug)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
 }
 
 /// Seconds per unit of work for an unmeasured kernel.
@@ -123,12 +160,17 @@ fn sample(step: &Step, seconds: f64) -> Sample {
     Sample::new(kernel, source, sizes, work, seconds)
 }
 
-/// Seconds by zone, kernel, sizes, work, and coldness.
-type MemoKey = (ZoneKind, &'static str, Arc<str>, u64, Vec<usize>, u64, bool);
-type Memo = HashMap<MemoKey, f64>;
+/// Seconds by zone, kernel, source, sizes, work, and coldness.
+type MemoKey = (ZoneKind, &'static str, u64, Vec<usize>, u64, bool);
+type Memo = HashMap<MemoKey, Option<f64>, FastBuildHasher>;
+
+/// Keyed timed estimates without `sizes()` lookup.
+type TimedFastKey = (ZoneKind, &'static str, u64, u64, u64, bool);
+type TimedFast = HashMap<TimedFastKey, Option<f64>, FastBuildHasher>;
 
 /// Unmeasured chip-model estimates and kernel print hashes, by key.
-type ModelMemo = HashMap<(ZoneKind, &'static str, u64, usize, u64), (Option<f64>, u64)>;
+type ModelMemo =
+    HashMap<(ZoneKind, &'static str, u64, usize, u64), (Option<f64>, u64), FastBuildHasher>;
 
 /// The kernel's debug print hash, zero in release builds.
 fn printed(k: &dyn Kernel) -> u64 {
@@ -331,6 +373,7 @@ impl Device {
     fn touch(&mut self) {
         self.generation = fresh();
         self.memo.get_mut().clear();
+        self.timed_fast.get_mut().clear();
         self.model_memo.get_mut().clear();
     }
 
@@ -548,8 +591,14 @@ impl Device {
 
     /// Seconds for one cold launch that reads `weights` from memory.
     pub(crate) fn seconds_streaming(&self, z: u32, k: &KernelRef, len: usize, w: &[usize]) -> f64 {
-        let w: Vec<f64> = w.iter().map(|&b| b as f64).collect();
-        self.estimate_with(z, &**k, || k.identity(), len, (true, &w))
+        if w.len() <= 8 {
+            let mut buf = [0.0f64; 8];
+            buf.iter_mut().zip(w).for_each(|(d, &b)| *d = b as f64);
+            self.estimate_with(z, &**k, || k.identity(), len, (true, &buf[..w.len()]))
+        } else {
+            let w: Vec<f64> = w.iter().map(|&b| b as f64).collect();
+            self.estimate_with(z, &**k, || k.identity(), len, (true, &w))
+        }
     }
 
     /// Estimated seconds for one warm launch writing `len` elements.
@@ -586,25 +635,32 @@ impl Device {
         if !self.barred.is_empty() && self.barred.iter().any(|b| b == k.name()) {
             return f64::INFINITY;
         }
-        let timed = if own { &self.timed } else { &self.host };
-        let chip = self.model.as_ref().filter(|_| own);
+        let (timed, chip, load_key) = (
+            if own { &self.timed } else { &self.host },
+            self.model.as_ref().filter(|_| own),
+            k.load_key(),
+        );
         // Only a matching sample prices under the timed key.
         if timed.has(k.name()) {
-            let (work, (entry, source)) = (k.work(len), identity());
-            let key = (
-                kind,
-                k.name(),
-                entry,
-                source,
-                k.sizes(),
-                work.to_bits(),
-                cold,
-            );
-            if let Some(seconds) = self.memo.borrow().get(&key) {
-                return *seconds;
-            }
-            if let Some(s) = timed.estimate(k.name(), Some(source), &key.4, work, cold) {
-                self.memo.borrow_mut().insert(key, s);
+            let (work, (_, source)) = (k.work(len), identity());
+            let found = if let Some(lk) = load_key {
+                let key = (kind, k.name(), source, lk, work.to_bits(), cold);
+                let hit = self.timed_fast.borrow().get(&key).copied();
+                hit.unwrap_or_else(|| {
+                    let s = timed.estimate(k.name(), Some(source), &k.sizes(), work, cold);
+                    self.timed_fast.borrow_mut().insert(key, s);
+                    s
+                })
+            } else {
+                let key = (kind, k.name(), source, k.sizes(), work.to_bits(), cold);
+                let hit = self.memo.borrow().get(&key).copied();
+                hit.unwrap_or_else(|| {
+                    let s = timed.estimate(k.name(), Some(source), &key.3, work, cold);
+                    self.memo.borrow_mut().insert(key, s);
+                    s
+                })
+            };
+            if let Some(s) = found {
                 return s;
             }
         }
@@ -620,31 +676,28 @@ impl Device {
             }
             .seconds
         };
-        let sh = streamed
-            .iter()
-            .fold(0, |h: u64, w| h.rotate_left(7) ^ w.to_bits());
-        let est = if let Some(load_key) = k.load_key() {
-            let (key, fresh, print) = (
-                (kind, k.name(), load_key, len, sh),
-                || k.load(len).map(|l| priced(&l)),
-                printed(k),
-            );
+        let est = if let Some(load_key) = load_key {
+            let sh = streamed
+                .iter()
+                .fold(0, |h: u64, w| h.rotate_left(7) ^ w.to_bits());
+            let key = (kind, k.name(), load_key, len, sh);
             let hit = self.model_memo.borrow().get(&key).copied();
             if let Some((est, seen)) = hit {
                 // Another kernel under this key must load alike.
-                if cfg!(debug_assertions) && seen != print {
+                if cfg!(debug_assertions) && seen != printed(k) {
+                    let fresh = k.load(len).map(|l| priced(&l));
                     assert_eq!(
                         est.map(f64::to_bits),
-                        fresh().map(f64::to_bits),
+                        fresh.map(f64::to_bits),
                         "{}: load_key misses a field",
                         k.name()
                     );
-                    self.model_memo.borrow_mut().insert(key, (est, print));
+                    self.model_memo.borrow_mut().insert(key, (est, printed(k)));
                 }
                 est
             } else {
-                let est = fresh();
-                self.model_memo.borrow_mut().insert(key, (est, print));
+                let est = k.load(len).map(|l| priced(&l));
+                self.model_memo.borrow_mut().insert(key, (est, printed(k)));
                 est
             }
         } else {

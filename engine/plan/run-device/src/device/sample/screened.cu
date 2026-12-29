@@ -7,7 +7,7 @@
 #define SCR_TILE 256u
 #define SCR_ROWS 4u
 #define SCR_UNROLL 2u
-#define SCR_MASK 32u
+#define SCR_MASK 64u
 #define SCR_CAP 65536u
 #define SCR_TOPK_MAX 64u
 
@@ -443,8 +443,7 @@ extern "C" __global__ __launch_bounds__(SCR_THREADS, 2) void screen_rescore(
     unsigned int last = min((blockIdx.x + 1u) * SCR_TILE, vocab);
     float* bv = sv + warp * SCR_MASK;
     unsigned int* bi = si + warp * SCR_MASK;
-    bv[lane] = scr_neg_inf();
-    bi[lane] = vocab;
+    for (unsigned int q = lane; q < SCR_MASK; q += 32u) bv[q] = scr_neg_inf(), bi[q] = vocab;
     __syncwarp();
 
     unsigned long long a_off = static_cast<unsigned long long>(plan_rows) * k;
@@ -452,7 +451,7 @@ extern "C" __global__ __launch_bounds__(SCR_THREADS, 2) void screen_rescore(
     const float* b_base = a_base + static_cast<unsigned long long>(plan_rows) * vocab;
     for (unsigned int g = blockIdx.x * SCR_TILE + warp * 32u; g < last; g += SCR_WARPS * 32u) {
         unsigned int id = g + lane;
-        unsigned int want = 0u;
+        unsigned long long want = 0ull;
         for (unsigned int q = 0u; q < n_req; ++q) {
             unsigned int m = modes[q];
             if (m == SCR_MODE_FULL
@@ -465,20 +464,20 @@ extern "C" __global__ __launch_bounds__(SCR_THREADS, 2) void screen_rescore(
             float u = a_base[idx] + b_base[idx];
             float f = thresh[q];
             bool need = !(u < f) || !isfinite(u) || !isfinite(f);
-            want |= static_cast<unsigned int>(need) << q;
+            want |= static_cast<unsigned long long>(need) << q;
         }
-        for (unsigned int any = __ballot_sync(0xffffffffu, want != 0u); any != 0u; any &= any - 1u) {
+        for (unsigned int any = __ballot_sync(0xffffffffu, want != 0ull); any != 0u; any &= any - 1u) {
             unsigned int j = __ffs(any) - 1u;
-            unsigned int qmask = __shfl_sync(0xffffffffu, want, j);
+            unsigned long long qmask = __shfl_sync(0xffffffffu, want, j);
             unsigned int vid = g + j;
-            unsigned int rem = qmask;
-            while (rem != 0u) {
+            unsigned long long rem = qmask;
+            while (rem != 0ull) {
                 unsigned int qids[SCR_ROWS];
                 unsigned int rmap[SCR_ROWS];
                 unsigned int cnt = 0u;
-                while (rem != 0u && cnt < SCR_ROWS) {
-                    unsigned int q = __ffs(rem) - 1u;
-                    rem &= rem - 1u;
+                while (rem != 0ull && cnt < SCR_ROWS) {
+                    unsigned int q = static_cast<unsigned int>(__ffsll(static_cast<long long>(rem)) - 1);
+                    rem &= rem - 1ull;
                     qids[cnt] = q;
                     rmap[cnt] = params[q].row;
                     ++cnt;
