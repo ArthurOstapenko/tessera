@@ -57,7 +57,10 @@ tessera_device::device_module!(
     pub(crate) trellis_source_with = Cuda(
         "trellis.kernel",
         TRELLIS,
-        &[("pmcgx_dec.cuh", include_str!("pmcgx_dec.cuh"))]
+        &[
+            ("pmcgx_dec.cuh", include_str!("pmcgx_dec.cuh")),
+            ("prefill_wide.cuh", include_str!("prefill_wide.cuh")),
+        ]
     )
 );
 tessera_device::device_module!(
@@ -328,15 +331,13 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     let m1f_db = is_mul1_f16(d.book)
         && tile < 32
         && ((d.k2 == 12 && tune.m1f_db() != 0) || (dec_tma && matches!(d.k2, 8 | 10 | 12)));
-    let min_blocks = if k4p5_tma > 0 || dec_tma {
-        match tile {
-            8 => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
-            16 => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
-            _ => tune.min_blocks(),
-        }
-    } else {
-        tune.min_blocks()
+    let min_blocks = match tile {
+        8 => tune.t8_min_blocks(),
+        16 => tune.t16_min_blocks(),
+        32 => tune.t4_min_blocks(),
+        _ => None,
     }
+    .or_else(|| tune.min_blocks())
     .map(|v| v as u32);
     let mma = TrellisMma {
         m,
@@ -348,6 +349,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         m1f_db,
         k4p5_tma,
         dec_tma,
+        dec_evict: tune.dec_evict() != 0,
         bits: d.k2,
         book: d.book,
         turned,

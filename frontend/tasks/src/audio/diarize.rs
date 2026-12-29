@@ -268,6 +268,27 @@ pub fn group_words(words: &[WordTimestamp], language: Option<&str>) -> Vec<Audio
     out
 }
 
+/// Timed segments of a plain transcription.
+fn plain_segments(out: &Transcription) -> Vec<AudioSegment> {
+    if !out.segments.is_empty() {
+        return out.segments.clone();
+    }
+    if let Some(words) = &out.words {
+        return group_words(words, out.language.as_deref());
+    }
+    if !out.text.is_empty() {
+        return vec![AudioSegment {
+            start: 0.0,
+            end: out.duration,
+            speaker: None,
+            text: Some(out.text.clone()),
+            language: out.language.clone(),
+            words: None,
+        }];
+    }
+    Vec::new()
+}
+
 /// Converts any audio outcome into timed JSONL-ready segments.
 pub fn outcome_segments(outcome: &AudioOutcome) -> Vec<AudioSegment> {
     match outcome {
@@ -298,25 +319,7 @@ pub fn outcome_segments(outcome: &AudioOutcome) -> Vec<AudioSegment> {
             }
             segs
         }
-        AudioOutcome::Plain(out) => {
-            if !out.segments.is_empty() {
-                return out.segments.clone();
-            }
-            if let Some(words) = &out.words {
-                return group_words(words, out.language.as_deref());
-            }
-            if !out.text.is_empty() {
-                return vec![AudioSegment {
-                    start: 0.0,
-                    end: out.duration,
-                    speaker: None,
-                    text: Some(out.text.clone()),
-                    language: out.language.clone(),
-                    words: None,
-                }];
-            }
-            Vec::new()
-        }
+        AudioOutcome::Plain(out) => plain_segments(out),
     }
 }
 
@@ -478,6 +481,14 @@ struct DiarizedJson<'a> {
     words: Option<Vec<&'a WordTimestamp>>,
 }
 
+#[derive(Serialize)]
+struct VerboseSeg<'a> {
+    id: usize,
+    start: f64,
+    end: f64,
+    text: Option<&'a str>,
+}
+
 fn rttm_token(raw: &str, fallback: &str) -> String {
     let clean: String = raw
         .trim()
@@ -585,31 +596,24 @@ pub fn format_plain(out: &Transcription, format: &str) -> Result<AudioBody, Tran
     let lang = out.language.as_deref().unwrap_or_default();
     match format {
         "text" => Ok(AudioBody::text(out.text.as_bytes().to_vec())),
-        "jsonl" => {
-            let segs = if !out.segments.is_empty() {
-                out.segments.clone()
-            } else if let Some(words) = &out.words {
-                group_words(words, out.language.as_deref())
-            } else if !out.text.is_empty() {
-                vec![AudioSegment {
-                    start: 0.0,
-                    end: out.duration,
-                    speaker: None,
-                    text: Some(out.text.clone()),
-                    language: out.language.clone(),
-                    words: None,
-                }]
-            } else {
-                Vec::new()
-            };
-            format_jsonl(&segs)
-        }
+        "jsonl" => format_jsonl(&plain_segments(out)),
         "verbose_json" => {
+            let segs = plain_segments(out);
+            let mut segments = Vec::with_capacity(segs.len());
+            for (id, seg) in segs.iter().enumerate() {
+                segments.push(VerboseSeg {
+                    id,
+                    start: seg.start,
+                    end: seg.end,
+                    text: seg.text.as_deref(),
+                });
+            }
             let mut v = serde_json::json!({
                 "task": "transcribe",
                 "language": lang,
                 "duration": out.duration,
                 "text": out.text,
+                "segments": segments,
             });
             if let Some(words) = &out.words {
                 v["words"] = serde_json::to_value(words)

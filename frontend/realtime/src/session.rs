@@ -693,7 +693,14 @@ impl RealtimeSession {
         let eid = self.next_event();
         self.send(
             tx,
-            transcript_done(&eid, &item, &transcript, turn_speaker.as_deref(), &words),
+            transcript_done(
+                &eid,
+                &item,
+                &transcript,
+                turn_dur,
+                turn_speaker.as_deref(),
+                &words,
+            ),
         )?;
         metrics::transcribed(marks.map_or(self.arrived, |m| m.endpoint));
         if let Some(dialog) = &self.dialog {

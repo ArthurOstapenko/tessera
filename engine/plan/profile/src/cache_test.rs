@@ -9,50 +9,59 @@ use tessera_graph::DimName;
 
 #[test]
 fn graph_budget_memory() {
-    assert_eq!(graph_budget(0, false), (MAX_GRAPHS, MAX_GRAPH_STEPS));
-    assert_eq!(
-        graph_budget(LARGE_MEM_BYTES - 1, false),
-        (MAX_GRAPHS, MAX_GRAPH_STEPS)
-    );
-    assert_eq!(
-        graph_budget(LARGE_MEM_BYTES, false),
-        (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
-    );
-    assert_eq!(prepared_budget(false), MAX_PREPARED_STEPS);
-    const { assert!(UNIFIED_PREPARED_STEPS < MAX_PREPARED_STEPS) };
-    // GB10 is integrated without pinned-memory support.
-    let gb10 = tessera_gpukit::Platform::preset("cuda", "sm_121").unwrap();
-    assert!(gb10.integrated && !gb10.row.as_ref().unwrap().pinned);
-    assert_eq!(
-        graph_budget(128 << 30, gb10.integrated),
-        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
-    );
-    assert_eq!(prepared_budget(gb10.integrated), UNIFIED_PREPARED_STEPS);
-    // Headroom-scaled unified budget preserves tight floors and caps growth.
-    assert_eq!(unified_excess(0, Some(64 << 30)), 0);
-    assert_eq!(unified_excess(128 << 30, None), 0);
-    assert_eq!(unified_excess(128 << 30, Some(PRESSURE_FLOOR_MAX)), 0);
-    let (ug, us, up) = (
-        UNIFIED_MAX_GRAPHS,
-        UNIFIED_GRAPH_STEPS,
+    let (ug, us) = (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS);
+    let (mg, ms) = (MAX_GRAPHS, MAX_GRAPH_STEPS);
+    let (lg, ls) = (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS);
+    let (up, mp, pf) = (
         UNIFIED_PREPARED_STEPS,
-    );
-    let (mg, ms, mp, pf) = (
-        MAX_GRAPHS,
-        MAX_GRAPH_STEPS,
         MAX_UNIFIED_PLAN_STEPS,
         PRESSURE_FLOOR_MAX,
     );
     let (g8, d0) = (8 << 30, MAX_PREPARED_STEPS);
+    assert_eq!(graph_budget(0, false), (mg, ms));
+    assert_eq!(graph_budget(LARGE_MEM_BYTES - 1, false), (mg, ms));
+    assert_eq!(graph_budget(LARGE_MEM_BYTES, false), (lg, ls));
+    assert_eq!(prepared_budget(false), d0);
+    const { assert!(UNIFIED_PREPARED_STEPS < MAX_PREPARED_STEPS) };
+    // GB10 is integrated without pinned-memory support.
+    let gb10 = tessera_gpukit::Platform::preset("cuda", "sm_121").unwrap();
+    assert!(gb10.integrated && !gb10.row.as_ref().unwrap().pinned);
+    assert_eq!(graph_budget(128 << 30, gb10.integrated), (lg, 524_288));
+    assert_eq!(prepared_budget(gb10.integrated), up);
+    // Proportional unified budgets and OOM floors across 16..256 GiB.
+    let ub = |t, a| unified_budget(unified_excess(t, Some(a)));
+    for (gib, init, crit, pres, avail, ample) in [
+        (16u64, (ug, us), 128u64, 256u64, 1024u64, (ug, us, 294_912)),
+        (32, (ug, us), 256, 512, 2560, (ug, us, 786_432)),
+        (64, (mg, ms), 512, 1024, 9 * 1024, (lg, 524_288, 3_145_728)),
+        (128, (lg, 524_288), 1024, 2048, 18 * 1024, (lg, ls, mp)),
+        (256, (lg, ls), 1024, 2048, 66 * 1024, (lg, ls, mp)),
+    ] {
+        let (t, c, p, a) = (gib << 30, (crit << 20) - 1, (pres << 20) - 1, avail << 20);
+        assert_eq!(graph_budget(t, true), init);
+        assert_eq!(CacheTrim::unified(t, Some(c)), CacheTrim::Full);
+        assert_eq!(CacheTrim::unified(t, Some(p)), CacheTrim::Partial);
+        assert_eq!(CacheTrim::unified(t, Some(a)), CacheTrim::None);
+        assert_eq!((ub(t, p), ub(t, a)), ((ug, us, up), ample));
+    }
+    assert_eq!(graph_budget(0, true), (ug, us));
+    assert_eq!(graph_budget(512 << 30, true), (lg, ls));
+    assert_eq!(graph_budget(u64::MAX, true), (lg, ls));
+    // Headroom-scaled unified budget preserves tight floors and caps growth.
+    assert_eq!(unified_excess(0, Some(64 << 30)), 0);
+    assert_eq!(unified_excess(128 << 30, None), 0);
+    assert_eq!(unified_excess(128 << 30, Some(pf)), 0);
     assert_eq!(unified_excess(128 << 30, Some(pf + g8)), g8);
     for (ex, want, disc) in [
         (0, (ug, us, up), d0),
         (256 << 20, (ug, us, up), d0),
         (2 << 30, (ug, us, 786_432), d0),
         (4 << 30, (mg, ms, 1_572_864), 524_288),
-        (g8, (mg, ms, 3_145_728), 1_048_576),
-        (32 << 30, (mg, ms, mp), mp),
-        (64 << 30, (mg, ms, mp), mp),
+        (g8, (lg, 524_288, 3_145_728), 1_048_576),
+        (16 << 30, (lg, ls, mp), 2_097_152),
+        (32 << 30, (lg, ls, mp), mp),
+        (64 << 30, (lg, ls, mp), mp),
+        (u64::MAX, (lg, ls, mp), mp),
     ] {
         assert_eq!((unified_budget(ex), discrete_plan_budget(ex)), (want, disc));
     }

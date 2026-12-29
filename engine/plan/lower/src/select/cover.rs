@@ -5,11 +5,11 @@ use super::trace::{Trace, Why};
 use crate::cost::Device;
 use crate::form::{F32_FORM, in_scope};
 use crate::kernels::{AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Scatter, Widen};
-use crate::rule::{Draft, Read, Rule, ways};
-use crate::select::Home;
+use crate::rule::{Draft, Read, Rule, RuleBuckets, Ways, term_kind, ways};
 use crate::tree::{T, Term, Tree};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use tessera_graph::{Op, PathSeg, Stage};
+use tessera_graph::{Op, Stage};
 use tessera_sim::ZoneKind;
 
 /// The cheapest cover found at one node, in one zone.
@@ -114,6 +114,10 @@ pub(crate) struct Cover<'a> {
     pub(crate) rules: Vec<&'static Rule>,
     /// Rules that target the device's GPU backend.
     pub(crate) gpu_rules: Vec<&'static Rule>,
+    /// Pre-bucketed rules by node category for all zones.
+    pub(crate) all_buckets: RuleBuckets,
+    /// Pre-bucketed rules by node category for GPU zones.
+    pub(crate) gpu_buckets: RuleBuckets,
     /// The rule the device favors, if it names one.
     pub(crate) favorite: Option<&'static Rule>,
     /// Number of zones stored per tree node in `best`.
@@ -126,6 +130,10 @@ pub(crate) struct Cover<'a> {
     pub(crate) bare: Vec<T>,
     /// Whether weights are too many for the cache.
     pub(crate) streams: bool,
+    /// Precomputed streamed byte spans per weighed tree node.
+    pub(crate) weight_spans: Vec<Option<usize>>,
+    /// Memoized `favorite` runnability per `(node, zone_kind)`.
+    pub(crate) fav_memo: RefCell<Vec<u8>>,
     /// Each graph node's region label, when the recipe scopes choices.
     pub(crate) labels: Option<Vec<String>>,
     /// Each way's rule, kernels and seconds by node, when explaining.
@@ -133,6 +141,8 @@ pub(crate) struct Cover<'a> {
     pub(crate) trace: Option<Trace>,
     /// Rules with a fitting way at any solved node.
     pub(crate) offered: BTreeSet<&'static str>,
+    /// Fast duplicate guard for `offered`, indexed by `rules`.
+    pub(crate) offered_seen: Vec<bool>,
 }
 
 /// A way's rule, kernels and estimated cost.
@@ -248,13 +258,18 @@ impl<'a> Cover<'a> {
 
     /// A root's cheapest zone, counting its readers' moves.
     pub(crate) fn settle(&mut self, t: T) -> Option<u32> {
-        let (len, wanted) = (self.tree.bytes(t), self.wanted[t.0 as usize].clone());
+        let len = self.tree.bytes(t);
         let mut best: Option<(u32, f64)> = None;
-        let mut placed = Vec::new();
+        let mut placed = self.trace.is_some().then(Vec::new);
         for z in self.zones() {
-            let moves = wanted.iter().map(|w| self.device.transfer(z, *w, len));
-            let (made, moved) = (self.solve(t, z), moves.sum::<Option<f64>>());
-            placed.push((z, made, moved));
+            let made = self.solve(t, z);
+            let moved = self.wanted[t.0 as usize]
+                .iter()
+                .map(|w| self.device.transfer(z, *w, len))
+                .sum::<Option<f64>>();
+            if let Some(p) = &mut placed {
+                p.push((z, made, moved));
+            }
             let (Some(made), Some(moved)) = (made, moved) else {
                 continue;
             };
@@ -263,7 +278,7 @@ impl<'a> Cover<'a> {
             }
         }
         let zone = best.map(|(z, _)| z);
-        if let Some(trace) = &mut self.trace {
+        if let (Some(trace), Some(placed)) = (&mut self.trace, placed) {
             trace.settled(t, placed, zone);
         }
         zone
@@ -406,6 +421,9 @@ impl<'a> Cover<'a> {
         let mut skip = Vec::new();
         let mut read_buf = Vec::new();
         let mut write_buf = Vec::new();
+        let mut ws_buf = Vec::new();
+        let (term, has_region) = (term_kind(&n.term), !self.tree.regions_at(t).is_empty());
+        let rules_len = self.bucket(kind, term, has_region).len();
         let (best, offered, runnable, proposed) = loop {
             let (mut best, mut fallback): (Option<Choice>, Option<Choice>) = (None, None);
             let (mut offered, mut runnable) = (Vec::new(), Vec::new());
@@ -424,15 +442,8 @@ impl<'a> Cover<'a> {
                     best = Some(Choice::new("append", Vec::new(), cost));
                 }
             }
-            let (rules_len, has_region) = (
-                self.rules_in(kind).len(),
-                !self.tree.regions_at(t).is_empty(),
-            );
             for ri in 0..rules_len {
-                let rule = self.rules_in(kind)[ri];
-                if rule.propose.regions() && !has_region {
-                    continue;
-                }
+                let (id, rule) = self.bucket(kind, term, has_region)[ri];
                 let drafts = if self.priced.is_some() {
                     self.tree.knobs.set_rule(rule.name);
                     let out = rule.propose.at(self.tree, t);
@@ -445,24 +456,37 @@ impl<'a> Cover<'a> {
                     continue;
                 };
                 proposed = true;
-                if drafts.len() == 1 && !fits(&drafts[0], kind) {
-                    self.note(t, zone, rule.name, &drafts, Why::Kind);
+                if drafts.is_empty() {
                     continue;
                 }
-                let mut fitting = ways(drafts);
-                if self.trace.is_some() {
-                    for way in &fitting {
-                        if !way.iter().all(|d| fits(d, kind)) {
-                            self.note(t, zone, rule.name, way, Why::Kind);
+                let one_way =
+                    drafts.len() == 1 || drafts[1..].iter().all(|d| d.choice == drafts[0].choice);
+                let fitting = if one_way {
+                    if !drafts.iter().all(|d| fits(d, kind)) {
+                        self.note(t, zone, rule.name, &drafts, Why::Kind);
+                        continue;
+                    }
+                    Ways::One(Some(drafts))
+                } else {
+                    let mut all = ways(drafts);
+                    if self.trace.is_some() {
+                        for way in &all {
+                            if !way.iter().all(|d| fits(d, kind)) {
+                                self.note(t, zone, rule.name, way, Why::Kind);
+                            }
                         }
                     }
-                }
-                fitting.retain(|w| w.iter().all(|d| fits(d, kind)));
-                if fitting.is_empty() {
-                    continue;
-                }
+                    all.retain(|w| w.iter().all(|d| fits(d, kind)));
+                    if all.is_empty() {
+                        continue;
+                    }
+                    Ways::Many(all.into_iter())
+                };
                 offered.push(rule.name);
-                self.offered.insert(rule.name);
+                if !self.offered_seen[id] {
+                    self.offered_seen[id] = true;
+                    self.offered.insert(rule.name);
+                }
                 for drafts in fitting {
                     seen += 1;
                     if skip.contains(&seen) {
@@ -472,7 +496,8 @@ impl<'a> Cover<'a> {
                         self.note(t, zone, rule.name, &drafts, why);
                         continue;
                     }
-                    let swallowed = self.swallows(rule, t, &drafts, kind);
+                    reads_into(&drafts, &mut read_buf);
+                    let swallowed = self.swallows_reads(rule, t, &read_buf, kind);
                     if !swallowed {
                         let kernels = match drafts.as_slice() {
                             [only] => WayKernels::One(only.kernel.name()),
@@ -482,7 +507,7 @@ impl<'a> Cover<'a> {
                         };
                         runnable.push((rule.name, kernels));
                     }
-                    let bufs = (&mut read_buf, &mut write_buf);
+                    let bufs = (read_buf.as_slice(), &mut write_buf, &mut ws_buf);
                     let cost = match self.price(t, zone, rule, &drafts, bufs) {
                         Ok(cost) => cost,
                         Err(why) => {
@@ -598,22 +623,20 @@ impl<'a> Cover<'a> {
         Ok(())
     }
 
-    /// Prices `drafts` and fills `bufs` with their reads and writes.
+    /// Prices `drafts` using precomputed `read_buf` and scratch buffers.
     fn price(
         &mut self,
         t: T,
         zone: u32,
         rule: &Rule,
         drafts: &[Draft],
-        (read_buf, write_buf): (&mut Vec<T>, &mut Vec<T>),
+        (read_buf, write_buf, ws_buf): (&[T], &mut Vec<T>, &mut Vec<usize>),
     ) -> Result<f64, Why> {
-        let seconds = drafts
-            .iter()
-            .map(|d| self.seconds(zone, d))
-            .sum::<Option<f64>>();
-        let mut cost = seconds.ok_or(Why::Seconds)?;
+        let mut cost = 0.0;
+        for d in drafts {
+            cost += self.seconds_with(zone, d, ws_buf).ok_or(Why::Seconds)?;
+        }
         cost += self.widening(zone, drafts) + self.narrowing(zone, t, drafts);
-        reads_into(drafts, read_buf);
         // Roots a cover absorbs no longer cost their own.
         writes_into(drafts, write_buf);
         let absorbed = self
@@ -748,24 +771,34 @@ impl<'a> Cover<'a> {
         }
     }
 
+    fn bucket(&self, kind: ZoneKind, term: usize, has_region: bool) -> &[(usize, &'static Rule)] {
+        match kind {
+            ZoneKind::Gpu => self.gpu_buckets.get(term, has_region),
+            _ => self.all_buckets.get(term, has_region),
+        }
+    }
+
+    /// Seconds for one draft, reusing `ws` for streamed spans.
+    fn seconds_with(&self, zone: u32, d: &Draft, ws: &mut Vec<usize>) -> Option<f64> {
+        let form = d.writes.map_or(F32_FORM, |w| self.tree.node(w).form);
+        ws.clear();
+        if self.streams {
+            let span = |r: &Read| match r {
+                Read::Node(t) => self.weight_spans[t.0 as usize],
+                _ => None,
+            };
+            ws.extend(d.reads.iter().filter_map(span));
+        }
+        Some(
+            self.device
+                .launch_secs(zone, &d.kernel, d.len, |n| form.bytes(n), ws)?
+                .0,
+        )
+    }
+
     /// Seconds for one draft. A module's sum costs the engine's.
     pub(crate) fn seconds(&self, zone: u32, d: &Draft) -> Option<f64> {
-        let form = d.writes.map_or(F32_FORM, |w| self.tree.node(w).form);
-        let span = |r: &Read| match r {
-            Read::Node(t) if self.tree.weighed(*t) => {
-                Some(self.tree.weight_span(*t, &self.device.pins))
-            }
-            _ => None,
-        };
-        let ws: Vec<usize> = if self.streams {
-            d.reads.iter().filter_map(span).collect()
-        } else {
-            Vec::new()
-        };
-        let secs = self
-            .device
-            .launch_secs(zone, &d.kernel, d.len, |n| form.bytes(n), &ws)?;
-        Some(secs.0)
+        self.seconds_with(zone, d, &mut Vec::new())
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.
@@ -784,7 +817,7 @@ impl<'a> Cover<'a> {
                 let form = self.tree.node(t).form;
                 if form.narrow() && !d.kernel.accepts(i, form) {
                     let len = self.tree.elements(t);
-                    let cold = cold && self.streams && self.tree.weighed(t);
+                    let cold = cold && self.streams && self.weight_spans[t.0 as usize].is_some();
                     let widen = Widen { len, form };
                     seconds += self.device.seconds_in(zone, &widen, len, cold);
                 }
@@ -818,29 +851,56 @@ impl<'a> Cover<'a> {
         seconds
     }
 
-    /// Whether a cover hides a node the favorite takes here.
-    pub(crate) fn swallows(&self, rule: &Rule, t: T, drafts: &[Draft], kind: ZoneKind) -> bool {
+    /// Memoized check for whether `favorite` runs at `(n, kind)`.
+    fn fav_runs(&self, favorite: &Rule, n: T, kind: ZoneKind) -> bool {
+        let idx = n.0 as usize * 3 + (kind as usize);
+        let cached = self.fav_memo.borrow()[idx];
+        if cached != 0 {
+            return cached == 2;
+        }
+        let ok = !(favorite.propose.regions() && self.tree.regions_at(n).is_empty())
+            && favorite.propose.at(self.tree, n).is_some_and(|drafts| {
+                let p = &self.device.platform;
+                let runs = |d: &Draft| {
+                    fits(d, kind) && d.kernel.needs().fits(p) && grid_mismatch(d, kind).is_none()
+                };
+                ways(drafts).into_iter().any(|w| w.iter().all(runs))
+            });
+        self.fav_memo.borrow_mut()[idx] = 1 + u8::from(ok);
+        ok
+    }
+
+    /// Whether a cover reading `read_buf` hides a favored node.
+    fn swallows_reads(&self, rule: &Rule, t: T, read_buf: &[T], kind: ZoneKind) -> bool {
         let Some(favorite) = self.favorite.filter(|f| f.name != rule.name) else {
             return false;
         };
-        let inside = self.tree.inside(t, &reads(drafts));
-        let regions = favorite.propose.regions();
-        for n in inside {
-            if n == t || (regions && self.tree.regions_at(n).is_empty()) {
-                continue;
-            }
-            let Some(drafts) = favorite.propose.at(self.tree, n) else {
-                continue;
-            };
-            let platform = &self.device.platform;
-            let runs = |d: &Draft| {
-                fits(d, kind) && d.kernel.needs().fits(platform) && grid_mismatch(d, kind).is_none()
-            };
-            if ways(drafts).into_iter().any(|w| w.iter().all(runs)) {
-                return true;
+        let inner = |a: &&T| !read_buf.contains(a) && !self.tree.leaf(**a);
+        let mut stack: Vec<T> = self
+            .tree
+            .node(t)
+            .args
+            .iter()
+            .filter(inner)
+            .copied()
+            .collect();
+        let mut seen = Vec::new();
+        while let Some(n) = stack.pop() {
+            if !seen.contains(&n) {
+                seen.push(n);
+                if self.fav_runs(favorite, n, kind) {
+                    return true;
+                }
+                stack.extend(self.tree.node(n).args.iter().filter(inner).copied());
             }
         }
         false
+    }
+
+    /// Whether a cover hides a node the favorite takes here.
+    pub(crate) fn swallows(&self, rule: &Rule, t: T, drafts: &[Draft], kind: ZoneKind) -> bool {
+        self.favorite.is_some_and(|f| f.name != rule.name)
+            && self.swallows_reads(rule, t, &reads(drafts), kind)
     }
 
     /// Roots the chosen cover of `t` in `zone` computes.
@@ -874,53 +934,7 @@ impl<'a> Cover<'a> {
     }
 }
 
-/// Concise human description of tree node `t`.
-pub(crate) fn site_label(tree: &Tree<'_>, t: T) -> String {
-    let n = tree.node(t);
-    match &n.term {
-        Term::Op(Op::Matmul) => {
-            let (x, w) = (tree.node(n.args[0]), tree.node(n.args[1]));
-            format!("matmul {:?} x {:?} ({})", x.shape, w.shape, w.form.name())
-        }
-        Term::Op(Op::Attend(a)) => {
-            let q = tree.node(n.args[0]);
-            let k = tree.node(n.args[1]);
-            let kind = match (a.ragged, a.picked) {
-                (true, true) => "attend ragged+listed",
-                (true, false) => "attend ragged",
-                (false, true) => "attend listed",
-                (false, false) => "attend",
-            };
-            format!("{kind} {:?} k={:?} ({})", q.shape, k.shape, k.form.name())
-        }
-        Term::Op(op) => format!("{op:?} {:?} ({})", n.shape, n.form.name()),
-        Term::Stage(s) => format!("{s:?} {:?} ({})", n.shape, n.form.name()),
-        Term::Leaf(_) => format!("leaf {:?} ({})", n.shape, n.form.name()),
-    }
-}
-
-/// Stable graph location for `t`: region, weight, and node id.
-pub(crate) fn graph_site(tree: &Tree<'_>, labels: Option<&[String]>, t: T) -> String {
-    let n = tree.node(t);
-    let id = n.from.0;
-    let region = labels
-        .filter(|_| !tree.g.regions.is_empty())
-        .and_then(|l| l.get(id as usize))
-        .map(String::as_str);
-    let weight = n.args.iter().find_map(|&a| match tree.node(a).term {
-        Term::Leaf(Home::Weight(w) | Home::Part(w, _)) => {
-            let p = &tree.g.weights[w as usize].path;
-            (!p.is_empty()).then(|| PathSeg::dotted(p))
-        }
-        _ => None,
-    });
-    match (region, weight) {
-        (Some(r), Some(w)) => format!("{r}:{w}@n{id}"),
-        (Some(r), None) => format!("{r}@n{id}"),
-        (None, Some(w)) => format!("{w}@n{id}"),
-        (None, None) => format!("n{id}"),
-    }
-}
+pub(crate) use super::{graph_site, site_label};
 
 /// Built-in collective stage handled directly by `Cover::choose`.
 fn collective_stage(term: &Term) -> Option<&Stage> {

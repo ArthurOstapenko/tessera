@@ -69,6 +69,72 @@ TESSERA_FN void cp_wait1() {}
 TESSERA_FN void cp_wait0() {}
 #endif
 
+TESSERA_FN u32 smem_addr(const void* p) {
+    return static_cast<u32>(__cvta_generic_to_shared(p));
+}
+template <u32 OFF = 0u>
+TESSERA_FN u32 lds_u32(u32 a) {
+    u32 v;
+    if constexpr (OFF == 0u) asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
+    else asm("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF));
+    return v;
+}
+template <u32 OFF = 0u>
+TESSERA_FN uint2 lds_v2_u32(u32 a) {
+    uint2 v;
+    if constexpr (OFF == 0u) {
+        asm("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a));
+    } else {
+        asm("ld.shared.v2.u32 {%0,%1}, [%2 + %3];" : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF));
+    }
+    return v;
+}
+template <u32 OFF = 0u>
+TESSERA_FN float2 lds_v2_f32(u32 a) {
+    float2 v;
+    if constexpr (OFF == 0u) {
+        asm("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a));
+    } else {
+        asm("ld.shared.v2.f32 {%0,%1}, [%2 + %3];" : "=f"(v.x), "=f"(v.y) : "r"(a), "n"(OFF));
+    }
+    return v;
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+TESSERA_FN u64 tma_pol(bool keep_l2) {
+    u64 pol;
+    if (keep_l2) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+    else asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+TESSERA_FN void mbar_init(u64* bar, u32 n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n"
+                 :: "r"(smem_addr(bar)), "r"(n) : "memory");
+}
+TESSERA_FN void tma_init2(u64* mbar) {
+    mbar_init(&mbar[0], 1u);
+    mbar_init(&mbar[1], 1u);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
+TESSERA_FN void tma_inval2(u64* mbar) {
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(smem_addr(&mbar[0])) : "memory");
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(smem_addr(&mbar[1])) : "memory");
+}
+TESSERA_FN void mbar_wait(u64* bar, u32 phase) {
+    asm volatile(
+        "{.reg .pred p; W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x989680; @!p bra W;}\n"
+        :: "r"(smem_addr(bar)), "r"(phase) : "memory");
+}
+TESSERA_FN void tma_issue(void* smem, const void* gmem, u32 bytes, u64* bar, u64 pol) {
+    u32 ba = smem_addr(bar);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n"
+                 :: "r"(ba), "r"(bytes) : "memory");
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1], %2, [%3], %4;\n"
+        :: "r"(smem_addr(smem)), "l"(gmem), "r"(bytes), "r"(ba), "l"(pol) : "memory");
+}
+#endif
+
 TESSERA_FN float load_b1(const u8* p, u32 col, bool bf16) {
     return bf16 ? __uint_as_float(u32(reinterpret_cast<const u16*>(p)[col]) << 16u)
                 : reinterpret_cast<const float*>(p)[col];

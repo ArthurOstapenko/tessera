@@ -26,8 +26,18 @@ constexpr u32 TM_THREADS = 256u;
 #ifndef TM_SWIGLU
 #define TM_SWIGLU 0
 #endif
+#ifndef TM_TMA
+#define TM_TMA 0
+#endif
+#if TM_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define TM_USE_TMA 1
+#else
+#define TM_USE_TMA 0
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
 #define TM_BLK_DEF 2
+#elif TM_NT <= 2 && TM_K2 > 8u && TM_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define TM_BLK_DEF 3
 #elif TM_NT > 1 || TM_K2 > 8u
 #define TM_BLK_DEF 2
 #else
@@ -58,8 +68,18 @@ union alignas(16) tm_smem {
     u32 is_last;
 };
 #else
+#if TM_TMA
+constexpr u32 TM_BTAB = TM_NT * TM_CHUNK * 512u;
+#else
 constexpr u32 TM_BTAB = ((TM_NT * TM_CHUNK) > 4u) ? (TM_NT * TM_CHUNK * 512u) : 2048u;
-#if TM_DB
+#endif
+#if TM_TMA
+union alignas(128) tm_smem {
+    struct { u32 btab[TM_BTAB]; u32 wtiles[2][256u * TM_K2]; u64 mbar[2]; } k;
+    float out[8u * TM_NT][128];
+    u32 is_last;
+};
+#elif TM_DB
 union alignas(16) tm_smem {
     struct { u32 btab[TM_BTAB]; u32 wtiles[2][256u * TM_K2]; } k;
     float out[8u * TM_NT][128];
@@ -72,6 +92,166 @@ union alignas(16) tm_smem {
     u32 is_last;
 };
 #endif
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ __forceinline__ u32 tm_saddr(const void* p) {
+    return static_cast<u32>(__cvta_generic_to_shared(p));
+}
+
+template <u32 OFF = 0u>
+static __device__ __forceinline__ uint2 tm_lds2(u32 a) {
+    uint2 v;
+    if constexpr (OFF == 0u) asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a));
+    else asm volatile("ld.shared.v2.u32 {%0,%1}, [%2 + %3];" : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF));
+    return v;
+}
+
+template <u32 OFF = 0u>
+static __device__ __forceinline__ u32 tm_lds1(u32 a) {
+    u32 v;
+    if constexpr (OFF == 0u) asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
+    else asm volatile("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF));
+    return v;
+}
+
+struct tm_k6_map {
+    u32 wp2, wp1, r, sh;
+};
+
+static __device__ __forceinline__ tm_k6_map tm_k6_make_map(const u32* wtiles, u32 j, u32 lane) {
+    u32 r = lane & 3u, q4 = lane >> 2u, sh = (r & 1u) ? 6u : 22u;
+    u32 p2 = q4 * 6u + (r >= 2u ? ((r - 1u) << 1u) : 0u);
+    u32 p1 = (r == 0u) ? ((q4 == 0u) ? 47u : (q4 * 6u - 1u)) : (q4 * 6u + (r << 1u));
+    u32 wb = tm_saddr(wtiles) + j * 192u;
+    return {wb + (p2 << 2u), wb + (p1 << 2u), r, sh};
+}
+
+// Loads K2=12 words via aligned 64b and 32b SMEM ops.
+template <u32 OFF = 0u>
+static __device__ __forceinline__ void tm_k6_fetch(
+    u32 wp2, u32 wp1, u32 r, u32& a, u32& b, u32& c) {
+    uint2 v = tm_lds2<OFF>(wp2);
+    u32 s = (r < 3u) ? tm_lds1<OFF>(wp1) : 0u;
+    a = (r == 0u) ? s : ((r == 1u) ? v.y : v.x);
+    b = (r == 0u) ? v.x : ((r == 1u) ? s : v.y);
+    c = (r == 0u) ? v.y : s;
+}
+
+static __device__ __forceinline__ void tm_k6_unpack(
+    u32 a, u32 b, u32 c, u32 sh, u32 fa[4]) {
+    u32 hi = trellis::shf_l(b, a, sh), lo = trellis::shf_l(c, b, sh);
+    u32 s0 = hi >> 16u, s1 = (hi >> 10u) & 0xFFFFu;
+    u32 s2 = (hi >> 4u) & 0xFFFFu, s3 = trellis::shf_l(lo, hi, 18u) >> 16u;
+    u32 s4 = trellis::shf_l(lo, hi, 24u) >> 16u, s5 = trellis::shf_l(lo, hi, 30u) >> 16u;
+    u32 s6 = (lo >> 12u) & 0xFFFFu, s7 = (lo >> 6u) & 0xFFFFu;
+    fa[0] = trellis::decode_mul1_f16_int_f16x2(s0, s1);
+    fa[2] = trellis::decode_mul1_f16_int_f16x2(s2, s3);
+    fa[1] = trellis::decode_mul1_f16_int_f16x2(s4, s5);
+    fa[3] = trellis::decode_mul1_f16_int_f16x2(s6, s7);
+}
+
+template <u32 NT, u32 U>
+static __device__ __forceinline__ void tm_k6_step(
+    u32 wp2, u32 wp1, u32 r, u32 sh, u32 ba, u32 bstep,
+    u32& a, u32& b, u32& c, float (*acc)[4]) {
+    constexpr bool NEXT = (U < 7u);
+    constexpr u32 NOFF = (U + 1u) * 1536u, BO = U * 256u;
+    u32 an = 0u, bn = 0u, cn = 0u, fa[4];
+    if constexpr (NEXT) tm_k6_fetch<NOFF>(wp2, wp1, r, an, bn, cn);
+    tm_k6_unpack(a, b, c, sh, fa);
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        uint2 b2 = tm_lds2<BO>(ba + ti * bstep);
+        u32 fb[2] = {b2.x, b2.y};
+        trellis::mma_m16n8k16(acc[ti], fa, fb);
+    }
+    if constexpr (NEXT) tm_k6_step<NT, U + 1u>(wp2, wp1, r, sh, ba, bstep, an, bn, cn, acc);
+}
+
+// Pipelined K2=12 MMA with hoisted map and constant offsets.
+template <u32 NT>
+static __device__ __forceinline__ void tm_k6_mma_map(
+    const tm_k6_map& m, u32 w_off, const u32* xb, u32 xts, float (*acc)[4]) {
+    u32 wp2 = m.wp2 + w_off, wp1 = m.wp1 + w_off;
+    u32 ba = tm_saddr(xb), bstep = xts << 2u;
+    u32 a, b, c;
+    tm_k6_fetch<0u>(wp2, wp1, m.r, a, b, c);
+    tm_k6_step<NT, 0u>(wp2, wp1, m.r, m.sh, ba, bstep, a, b, c, acc);
+}
+
+template <u32 NT>
+static __device__ __forceinline__ void tm_k6_mma(
+    const u32* wtiles, const u32* xb, u32 xts, u32 j, u32 lane, float (*acc)[4]) {
+    tm_k6_map m = tm_k6_make_map(wtiles, j, lane);
+    tm_k6_mma_map<NT>(m, 0u, xb, xts, acc);
+}
+
+// Compact K2=12 MMA for cold unaligned fallback paths.
+template <u32 NT>
+static __device__ __forceinline__ void tm_k6_mma_compact(
+    const u32* wtiles, const u32* xb, u32 xts, u32 j, u32 lane, float (*acc)[4]) {
+    tm_k6_map m = tm_k6_make_map(wtiles, j, lane);
+    u32 ba = tm_saddr(xb), bstep = xts << 2u;
+#pragma unroll 1
+    for (u32 u = 0u; u < 8u; u++) {
+        u32 a, b, c, fa[4];
+        tm_k6_fetch<0u>(m.wp2, m.wp1, m.r, a, b, c);
+        tm_k6_unpack(a, b, c, m.sh, fa);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            uint2 b2 = tm_lds2<0u>(ba + ti * bstep);
+            u32 fb[2] = {b2.x, b2.y};
+            trellis::mma_m16n8k16(acc[ti], fa, fb);
+        }
+        m.wp2 += 1536u; m.wp1 += 1536u; ba += 256u;
+    }
+}
+#endif
+
+#if TM_USE_TMA
+static __device__ __forceinline__ u64 tm_tma_pol(bool evict) {
+    u64 pol;
+    if (evict) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    else asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+static __device__ __forceinline__ void tm_tma_init(u64* mbar) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" :: "r"(tm_saddr(&mbar[0])) : "memory");
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" :: "r"(tm_saddr(&mbar[1])) : "memory");
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
+
+static __device__ __forceinline__ void tm_tma_inval(u64* mbar) {
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(tm_saddr(&mbar[0])) : "memory");
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(tm_saddr(&mbar[1])) : "memory");
+}
+
+static __device__ __forceinline__ void tm_tma_load(
+    void* smem, const void* gmem, u32 bytes, u64* bar, u64 pol) {
+    u32 ba = tm_saddr(bar);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n"
+                 :: "r"(ba), "r"(bytes) : "memory");
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1], %2, [%3], %4;\n"
+        :: "r"(tm_saddr(smem)), "l"(gmem), "r"(bytes), "r"(ba), "l"(pol) : "memory");
+}
+
+static __device__ __forceinline__ bool tm_elect_one() {
+    u32 pred;
+    asm volatile(
+        "{.reg .pred p; elect.sync _|p, 0xFFFFFFFF; selp.b32 %0, 1, 0, p;}"
+        : "=r"(pred));
+    return pred != 0u;
+}
+
+static __device__ __forceinline__ void tm_tma_wait(u64* bar, u32 phase) {
+    asm volatile(
+        "{.reg .pred p; W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x989680; @!p bra W;}\n"
+        :: "r"(tm_saddr(bar)), "r"(phase) : "memory");
+}
 #endif
 
 #if TM_SWIGLU && !TM_SPLIT && TM_DIRECT && TM_K2 == 8u
@@ -181,10 +361,10 @@ static __device__ __forceinline__ void tm_mma_tile(
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u64 sG;
     const u8* gb = tm_block_ptr<K2>(w, ob, ib0, n, k, sG);
-    trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
     trellis::with_acc<BOOK, NT>(acc, lane, [&](trellis::AccTile* dst_acc) {
 #if TM_DIRECT && TM_K2 == 8u
         (void)blk_per;
+        trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
         constexpr bool EV = (TM_EVICT != 0) || (TM_SWIGLU != 0 && TM_SPLIT == 0);
         trellis::blk_direct_k4<BOOK, NT, EV>(gb, j, lane, wm, sm.k.btab, [&]() {
             trellis::stage_direct<true>(x, su, ib0, k, nr, j, lane,
@@ -194,16 +374,115 @@ static __device__ __forceinline__ void tm_mma_tile(
         constexpr u32 CHUNK = TM_CHUNK;
         constexpr bool EVICT = TM_EVICT != 0;
         bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
+#if TM_USE_TMA
+        if (aligned && ((sG & 15ull) == 0ull)) {
+            if (blk_per == 0u) return;
+            constexpr u32 BLK_BYTES = 1024u * K2;
+            static_assert((sizeof(sm.k.btab) & 127u) == 0u, "TMA wtiles[0] must be 128B-aligned");
+            static_assert((sizeof(sm.k.wtiles[0]) & 127u) == 0u, "TMA wtiles[1] must be 128B-aligned");
+            static_assert(BLK_BYTES == sizeof(sm.k.wtiles[0]), "TMA burst size mismatch");
+            u64 pol = tm_tma_pol(EVICT);
+            if (tid == 0u) {
+                tm_tma_init(sm.k.mbar);
+                tm_tma_load(sm.k.wtiles[0], gb, BLK_BYTES, &sm.k.mbar[0], pol);
+                if (blk_per > 1u) tm_tma_load(sm.k.wtiles[1], gb + sG, BLK_BYTES, &sm.k.mbar[1], pol);
+            }
+            const u8* gb_next = gb + 2u * sG;
+            tm_k6_map k6m{};
+            trellis::word_map wm{};
+            if constexpr (K2 == 12u && BOOK == trellis::BOOK_MUL1_F16) {
+                k6m = tm_k6_make_map(sm.k.wtiles[0], j, lane);
+            } else {
+                wm = trellis::book_map<K2, BOOK>(lane);
+            }
+            for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
+                u32 nb = min(CHUNK, blk_per - c0);
+                if (c0 > 0u && c0 + 1u >= blk_per) prim::block_sync();
+                tm_stage_chunk(x, su, ib0, c0, nb, k, r0, nr, j, lane, sm.k.btab);
+                prim::block_sync();
+                const u32* xb = sm.k.btab + (lane << 1u);
+                u32 xts = nb * 512u;
+                for (u32 g = 0u; g < nb; g++) {
+                    u32 ki = c0 + g, slot = ki & 1u;
+                    tm_tma_wait(&sm.k.mbar[slot], (ki >> 1u) & 1u);
+                    const u32* xg = xb + g * 512u;
+                    if constexpr (K2 == 12u && BOOK == trellis::BOOK_MUL1_F16) {
+                        tm_k6_mma_map<NT>(k6m, slot * BLK_BYTES, xg, xts, dst_acc);
+                    } else {
+                        trellis::blk_mma_k2<K2, BOOK, NT>(sm.k.wtiles[slot], xg, xts, j, wm, dst_acc);
+                    }
+                    if (ki + 2u < blk_per) {
+                        prim::block_sync();
+                        if (j == 0u && tm_elect_one()) {
+                            tm_tma_load(sm.k.wtiles[slot], gb_next, BLK_BYTES, &sm.k.mbar[slot], pol);
+                        }
+                        gb_next += sG;
+                    }
+                }
+            }
+            prim::block_sync();
+            if (tid == 0u) tm_tma_inval(sm.k.mbar);
+            return;
+        }
+        // Cold unaligned fallback without nw register bloat.
+        for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
+            u32 nb = min(CHUNK, blk_per - c0);
+            if (c0 > 0u) prim::block_sync();
+            tm_stage_chunk(x, su, ib0, c0, nb, k, r0, nr, j, lane, sm.k.btab);
+            const u32* xb = sm.k.btab + (lane << 1u);
+            u32 xts = nb * 512u;
+            for (u32 g = 0u; g < nb; g++) {
+                if (g > 0u) prim::block_sync();
+                for (u32 i = tid; i < 256u * K2; i += 256u) {
+                    sm.k.wtiles[0][i] = trellis::ld_nc_u32(gb + (i << 2u));
+                }
+                prim::block_sync();
+                gb += sG;
+                if constexpr (K2 == 12u && BOOK == trellis::BOOK_MUL1_F16) {
+                    tm_k6_mma_compact<NT>(sm.k.wtiles[0], xb + g * 512u, xts, j, lane, dst_acc);
+                } else {
+                    trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
+                    trellis::blk_mma_k2<K2, BOOK, NT>(sm.k.wtiles[0], xb + g * 512u, xts, j, wm, dst_acc);
+                }
+            }
+        }
+#else
+        trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
         u32 nw[trellis::blk_regs<K2>];
         trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
-#if TM_DB
+#if TM_DB || TM_TMA
         u32 buf = 0u;
 #endif
         for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
             u32 nb = min(CHUNK, blk_per - c0);
             if (c0 > 0u) prim::block_sync();
             tm_stage_chunk(x, su, ib0, c0, nb, k, r0, nr, j, lane, sm.k.btab);
-#if TM_DB
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if constexpr (K2 == 12u && BOOK == trellis::BOOK_MUL1_F16) {
+                const u32* xb = sm.k.btab + (lane << 1u);
+                u32 xts = nb * 512u;
+                for (u32 g = 0u; g < nb; g++) {
+#if TM_DB || TM_TMA
+                    u32* wt = sm.k.wtiles[buf];
+#else
+                    if (g > 0u) prim::block_sync();
+                    u32* wt = sm.k.wtiles;
+#endif
+                    trellis::blk_store_k2<12u>(nw, tid, wt);
+                    prim::block_sync();
+                    if (c0 + g + 1u < blk_per) {
+                        gb += sG;
+                        trellis::blk_load_k2<12u, EVICT>(gb, tid, aligned, nw);
+                    }
+                    tm_k6_mma<NT>(wt, xb + g * 512u, xts, j, lane, dst_acc);
+#if TM_DB || TM_TMA
+                    buf ^= 1u;
+#endif
+                }
+                continue;
+            }
+#endif
+#if TM_DB || TM_TMA
             trellis::blk_stream_db_k2<K2, BOOK, NT, 256u * K2, EVICT>(
                 gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf,
                 sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
@@ -213,6 +492,7 @@ static __device__ __forceinline__ void tm_mma_tile(
                 sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
 #endif
         }
+#endif
 #endif
     });
 }

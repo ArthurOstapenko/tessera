@@ -1,4 +1,5 @@
 #pragma once
+#define DTR_IN_MMA_CU 1
 #ifndef DTR_PRE_ROT
 #define DTR_PRE_ROT 0
 #endif
