@@ -57,7 +57,7 @@ impl Engine {
         if snap == 0 {
             return true;
         }
-        let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
+        let per_snap = snap.saturating_mul(self.local_ranks.max(1) as u64);
         // Host-wide available memory, device buffers too on unified memory.
         let [total, free] = sizer::host();
         let quarter = || (8 << 30).min(total / 4) as usize >> 20;
