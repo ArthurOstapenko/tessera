@@ -139,6 +139,7 @@ jobs:
         run: |
           tools/scripts/install-test.sh
           tools/scripts/release-check-test.sh
+      - run: tools/scripts/lint-ratchet-test.sh
       - id: stickler
         uses: kindlingai/tessera-stickler@7fcab86ac58a8b23c72b18130b65def8901ecfad # v0.4.32
         with:

@@ -36,7 +36,12 @@ fi
 
 if [ "${LABEL_FILES:-false}" = true ]; then
     gh api --paginate "$repo/pulls/$PR/files" >"$tmp/files"
-    tools/scripts/review-paths.sh <"$tmp/files" | tools/scripts/protected.sh >"$tmp/hits"
+    # protected.sh reads lint files at the merge base. Without it, each lint change needs review.
+    base=$(jq -r '.base.sha' "$tmp/pr.json")
+    merge_base=$(gh api "$repo/compare/$base...$SHA" --jq .merge_base_commit.sha) ||
+        echo "No merge base for $SHA. Each lint change needs review."
+    tools/scripts/review-paths.sh <"$tmp/files" |
+        MERGE_BASE="${merge_base:-}" SHA="$SHA" tools/scripts/protected.sh >"$tmp/hits"
     PR="$PR" BIG_PR_LINES=5000 tools/scripts/big-pr.sh <"$tmp/files" >>"$tmp/hits"
     if [ -s "$tmp/hits" ]; then
         cat "$tmp/hits"
