@@ -23,6 +23,9 @@ pub mod runner;
 mod selector;
 #[cfg(feature = "ax8860")]
 pub mod serve;
+#[cfg(feature = "ax8860")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod stage;
 #[allow(dead_code)]
 mod transcode;
 #[cfg(test)]

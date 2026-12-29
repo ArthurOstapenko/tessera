@@ -1,6 +1,8 @@
 //! OpenAI-compatible HTTP server for Qwen4-35B on AX8860P.
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+mod chat;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 mod engine;
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 mod gguf;

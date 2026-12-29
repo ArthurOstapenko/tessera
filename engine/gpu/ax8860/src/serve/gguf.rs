@@ -12,7 +12,6 @@ pub(super) const EOS_TOKEN_ID: u32 = 248_046;
 pub(super) use crate::bpe::Vocab;
 
 pub(super) const PLE_OFFSET: u64 = 18_130_579_456;
-pub(super) const PLE_ROW_BYTES: u64 = 136;
 
 pub(super) struct PleConfig {
     heads_per_ngram: usize,
@@ -52,7 +51,8 @@ impl PleConfig {
         })
     }
 
-    pub(super) fn row_ids(&self, history: &[u32]) -> Vec<u64> {
+    pub(super) fn fill_row_ids(&self, history: &[u32], out: &mut Vec<u64>) {
+        out.clear();
         let cur = i64::from(*history.last().unwrap_or(&0));
         let prev1 = if history.len() >= 2 {
             i64::from(history[history.len() - 2])
@@ -67,23 +67,12 @@ impl PleConfig {
         let two = cur.wrapping_mul(self.multipliers[0]) ^ prev1.wrapping_mul(self.multipliers[1]);
         let m2 = self.multipliers.get(2).copied().unwrap_or(0);
         let three = two ^ prev2.wrapping_mul(m2);
-        let mut out = Vec::with_capacity(self.offsets.len());
         for (h, (&off, &vsz)) in self.offsets.iter().zip(self.vocab_sizes.iter()).enumerate() {
             let raw = if h < self.heads_per_ngram { two } else { three } as u64;
             let idx = (off as u64).wrapping_add(raw % (vsz.max(1) as u64));
             out.push(idx);
         }
-        out
     }
-}
-
-pub(super) use crate::selector::f16_to_f32;
-
-pub(super) fn f32_to_bf16_le(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    let lsb = (bits >> 16) & 1;
-    let bf16 = (bits.wrapping_add(0x7fff + lsb) >> 16) as u16;
-    bf16.to_le_bytes()
 }
 
 pub(super) fn f32_row_bf16(src: &[u8]) -> [u8; 64] {
@@ -272,4 +261,119 @@ pub(super) fn load_selector(
         sel.order()
     );
     Ok(Some(sel))
+}
+
+pub(super) fn load_pack_banks(
+    json_path: &std::path::Path,
+    default_bin: &str,
+) -> Result<
+    (
+        serde_json::Value,
+        std::collections::HashMap<String, crate::stage::BankMeta>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use crate::stage::BankMeta;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    let val: serde_json::Value = serde_json::from_slice(&std::fs::read(json_path)?)?;
+    let base_dir = json_path.parent().unwrap_or(Path::new("."));
+    let default_file = val
+        .get("file")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_bin);
+    let mut map = HashMap::new();
+    if let Some(obj) = val
+        .get("banks")
+        .or_else(|| val.get("tensors"))
+        .and_then(|v| v.as_object())
+    {
+        for (name, entry) in obj {
+            let rel = entry
+                .get("file")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_file);
+            let raw_path = PathBuf::from(rel);
+            let path = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                base_dir.join(raw_path)
+            };
+            let offset = entry
+                .get("off")
+                .or_else(|| entry.get("offset"))
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("missing off for bank {name} in {}", json_path.display()))?;
+            let bytes = entry
+                .get("bytes")
+                .or_else(|| entry.get("nbytes"))
+                .or_else(|| entry.get("size"))
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| {
+                    format!("missing bytes for bank {name} in {}", json_path.display())
+                })?;
+            if bytes > 0 {
+                map.insert(
+                    name.clone(),
+                    BankMeta {
+                        path,
+                        offset,
+                        bytes,
+                    },
+                );
+            }
+        }
+    }
+    Ok((val, map))
+}
+
+pub(super) fn discover_ver_pack(
+    explicit: Option<&std::path::Path>,
+    ver_head: Option<&std::path::Path>,
+    kdir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let head_path = ver_head?;
+    let dir = head_path.parent()?;
+    let stem = head_path.file_stem()?.to_string_lossy();
+    let kdir_banks = kdir.join("qwen4exp-banks.json");
+    let candidates = [
+        dir.join(format!("{stem}.json")),
+        dir.join(format!("{stem}_pack.json")),
+        dir.join("ver_head_pack.json"),
+        dir.join("qwen4exp-banks.json"),
+    ];
+    candidates
+        .into_iter()
+        .find(|cand| cand.exists() && *cand != kdir_banks)
+}
+
+pub(super) fn alloc_stream_bank(
+    ctx: &tessera_gpukit::ax8860::Context,
+    pool: &mut crate::runner::CmmPool<'_>,
+    name: &str,
+    meta: &crate::stage::BankMeta,
+    alloc_bytes: usize,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    use tessera_gpukit::device::Device;
+    if !meta.path.exists() {
+        return Err(format!(
+            "bank tensor {name} backing file missing: {}",
+            meta.path.display()
+        )
+        .into());
+    }
+    let ptr = pool.alloc_cached(alloc_bytes)?;
+    let raw_bytes = meta.bytes as usize;
+    if raw_bytes < alloc_bytes {
+        ctx.zero(ptr, alloc_bytes)?;
+    }
+    crate::runner::stream_bank(ctx, &meta.path, meta.offset, raw_bytes, ptr)?;
+    if raw_bytes < alloc_bytes {
+        ctx.flush_cache(ptr, alloc_bytes)?;
+    }
+    Ok(ptr)
 }
