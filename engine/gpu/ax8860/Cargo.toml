@@ -15,3 +15,6 @@ ax_tinyc = { package = "open-ax8860-tinyc", version = "0.1.2" }
 serde_json = { version = "1", optional = true }
 tessera-gpukit = { workspace = true }
 tessera-mem = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

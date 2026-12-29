@@ -8,6 +8,8 @@ mod bpe_test;
 mod codebooks;
 #[cfg(test)]
 mod codebooks_test;
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+mod interpreter;
 #[cfg_attr(not(test), allow(dead_code))]
 mod lut;
 #[cfg(test)]

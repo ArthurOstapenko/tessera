@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Table layout inside `dflash2-selector-f16.bin`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,18 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
         return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
     }
     f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Process-wide F16 to `f32` lookup table.
+pub(crate) fn f16_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = f16_to_f32(i as u16);
+        }
+        table.try_into().unwrap_or_else(|_| unreachable!())
+    })
 }
 
 /// Predecessor and successor F16 codebooks for greedy chain selection.
@@ -241,6 +254,7 @@ impl Selector {
             ));
         };
 
+        let lut = f16_lut();
         let mut out = Vec::with_capacity(n_slots);
         let mut lhs = vec![0.0f32; self.rank];
         let mut prev_tok = anchor_tok;
@@ -250,7 +264,7 @@ impl Selector {
             let proj_row = &proj[proj_base..proj_base + self.rank];
             let has_pred = if let Some(pred) = self.pred_row(prev_tok) {
                 for d in 0..self.rank {
-                    lhs[d] = f16_to_f32(pred[d]) * proj_row[d];
+                    lhs[d] = lut[pred[d] as usize] * proj_row[d];
                 }
                 true
             } else {
@@ -271,10 +285,15 @@ impl Selector {
                     continue;
                 };
                 let score = if has_pred {
-                    let mut pair = 0.0f32;
-                    for d in 0..self.rank {
-                        pair += lhs[d] * f16_to_f32(succ[d]);
+                    if j + 1 < top_k {
+                        let next_id = cands[row_base + j + 1];
+                        if next_id >= 0
+                            && let Some(next_succ) = self.succ_row(next_id as u32)
+                        {
+                            prefetch_row(next_succ);
+                        }
                     }
+                    let pair = dot_f32_f16(&lhs, succ, lut);
                     if pair.is_finite() { base + pair } else { base }
                 } else {
                     base
@@ -290,6 +309,97 @@ impl Selector {
         }
         Ok(out)
     }
+}
+
+#[inline]
+fn prefetch_row(row: &[u16]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ptr = row.as_ptr() as *const u8;
+        let bytes = row.len() * 2;
+        let mut off = 0usize;
+        while off < bytes {
+            unsafe {
+                std::arch::asm!(
+                    "prfm pldl1keep, [{p}]",
+                    p = in(reg) ptr.add(off),
+                    options(nostack, preserves_flags, readonly)
+                );
+            }
+            off += 64;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = row;
+    }
+}
+
+#[inline]
+fn dot_f32_f16(lhs: &[f32], succ: &[u16], lut: &[f32; 65536]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("fp16") && lhs.len() == succ.len() {
+            return unsafe { dot_f32_f16_neon(lhs, succ) };
+        }
+    }
+    let n = lhs.len().min(succ.len());
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let chunks = n / 4;
+    for c in 0..chunks {
+        let d = c * 4;
+        s0 += lhs[d] * lut[succ[d] as usize];
+        s1 += lhs[d + 1] * lut[succ[d + 1] as usize];
+        s2 += lhs[d + 2] * lut[succ[d + 2] as usize];
+        s3 += lhs[d + 3] * lut[succ[d + 3] as usize];
+    }
+    let mut pair = (s0 + s1) + (s2 + s3);
+    for d in (chunks * 4)..n {
+        pair += lhs[d] * lut[succ[d] as usize];
+    }
+    pair
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn dot_f32_f16_neon(lhs: &[f32], succ: &[u16]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = lhs.len();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut d = 0usize;
+    let lptr = lhs.as_ptr();
+    let sptr = succ.as_ptr();
+    while d + 8 <= n {
+        let h8 = unsafe { vld1q_u16(sptr.add(d)) };
+        let f_lo: float32x4_t;
+        let f_hi: float32x4_t;
+        unsafe {
+            std::arch::asm!(
+                "fcvtl {lo:v}.4s, {h:v}.4h",
+                "fcvtl2 {hi:v}.4s, {h:v}.8h",
+                h = in(vreg) h8,
+                lo = out(vreg) f_lo,
+                hi = lateout(vreg) f_hi,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        let l0 = unsafe { vld1q_f32(lptr.add(d)) };
+        let l1 = unsafe { vld1q_f32(lptr.add(d + 4)) };
+        acc0 = vfmaq_f32(acc0, l0, f_lo);
+        acc1 = vfmaq_f32(acc1, l1, f_hi);
+        d += 8;
+    }
+    let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    let lut = f16_lut();
+    while d < n {
+        sum += lhs[d] * lut[succ[d] as usize];
+        d += 1;
+    }
+    sum
 }
 
 /// Independent per-slot argmax fallback when no selector is loaded.

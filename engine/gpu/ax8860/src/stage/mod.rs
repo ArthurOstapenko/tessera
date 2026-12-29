@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::selector::f16_to_f32;
+use crate::selector::f16_lut;
 use tessera_gpukit::ax8860::IoSpec;
 
 /// Canonical 15-input order for `ver_head_2stage`.
@@ -37,8 +37,8 @@ pub(crate) const PLE_ROW_BYTES: usize = 136;
 /// Decoded BF16 PLE row width in bytes.
 pub(crate) const PLE_BF16_BYTES: usize = 256;
 
-/// Default bounded PLE cache capacity (~8.5 MB).
-pub(crate) const DEFAULT_PLE_CACHE: usize = 32_768;
+/// Default bounded PLE cache capacity (~68 MB).
+pub(crate) const DEFAULT_PLE_CACHE: usize = 262_144;
 
 /// File offset and byte size for a weight bank tensor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -406,6 +406,7 @@ pub(crate) fn decode_head(kind: HeadOutput, raw: &[u8]) -> Result<Vec<i32>, Stri
 }
 
 /// Converts `f32` to round-to-nearest-even BF16 bytes.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 pub(crate) fn f32_to_bf16(v: f32) -> [u8; 2] {
     let bits = v.to_bits();
     let lsb = (bits >> 16) & 1;
@@ -414,17 +415,64 @@ pub(crate) fn f32_to_bf16(v: f32) -> [u8; 2] {
 }
 
 /// Decodes one 136-byte Q8_0 PLE row into 256 BF16 bytes.
-fn decode_ple(raw: &[u8; PLE_ROW_BYTES], out: &mut [u8; PLE_BF16_BYTES]) {
-    let mut cursor = 0usize;
+#[inline]
+pub(crate) fn decode_ple(raw: &[u8; PLE_ROW_BYTES], out: &mut [u8; PLE_BF16_BYTES]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { decode_ple_neon(raw, out) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let lut = f16_lut();
+        let mut cursor = 0usize;
+        for block in 0..4usize {
+            let base = block * 34;
+            let scale = lut[u16::from_le_bytes([raw[base], raw[base + 1]]) as usize];
+            for &qb in &raw[base + 2..base + 34] {
+                let v = f32::from(qb as i8) * scale;
+                let bytes = f32_to_bf16(v);
+                out[cursor] = bytes[0];
+                out[cursor + 1] = bytes[1];
+                cursor += 2;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_ple_neon(raw: &[u8; PLE_ROW_BYTES], out: &mut [u8; PLE_BF16_BYTES]) {
+    use std::arch::aarch64::*;
+    let lut = f16_lut();
+    let v_bias = vdupq_n_u32(0x7fff);
+    let v_one = vdupq_n_u32(1);
+    let out_u16 = out.as_mut_ptr() as *mut u16;
+    let raw_ptr = raw.as_ptr();
     for block in 0..4usize {
         let base = block * 34;
-        let scale = f16_to_f32(u16::from_le_bytes([raw[base], raw[base + 1]]));
-        for &qb in &raw[base + 2..base + 34] {
-            let v = f32::from(qb as i8) * scale;
-            let bytes = f32_to_bf16(v);
-            out[cursor] = bytes[0];
-            out[cursor + 1] = bytes[1];
-            cursor += 2;
+        let bits = u16::from_le_bytes([raw[base], raw[base + 1]]);
+        let v_scale = vdupq_n_f32(lut[bits as usize]);
+        for half in 0..2usize {
+            let q16 = unsafe { vld1q_s8(raw_ptr.add(base + 2 + half * 16) as *const i8) };
+            let lo8 = vmovl_s8(vget_low_s8(q16));
+            let hi8 = vmovl_s8(vget_high_s8(q16));
+            let dst_base = block * 32 + half * 16;
+            for (qi, s16) in [
+                vget_low_s16(lo8),
+                vget_high_s16(lo8),
+                vget_low_s16(hi8),
+                vget_high_s16(hi8),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let f = vmulq_f32(vcvtq_f32_s32(vmovl_s16(s16)), v_scale);
+                let u = vreinterpretq_u32_f32(f);
+                let lsb = vandq_u32(vshrq_n_u32::<16>(u), v_one);
+                let rounded = vaddq_u32(u, vaddq_u32(v_bias, lsb));
+                let bf16 = vshrn_n_u32::<16>(rounded);
+                unsafe { vst1_u16(out_u16.add(dst_base + qi * 4), bf16) };
+            }
         }
     }
 }
@@ -441,7 +489,9 @@ pub(crate) struct PleCache {
     hand: usize,
     entries: Vec<PleEntry>,
     index: HashMap<u64, usize>,
+    #[cfg(test)]
     raw_buf: [u8; PLE_ROW_BYTES],
+    #[cfg(test)]
     bf16_buf: [u8; PLE_BF16_BYTES],
     hits: u64,
     misses: u64,
@@ -455,14 +505,69 @@ impl PleCache {
             hand: 0,
             entries: Vec::new(),
             index: HashMap::new(),
+            #[cfg(test)]
             raw_buf: [0u8; PLE_ROW_BYTES],
+            #[cfg(test)]
             bf16_buf: [0u8; PLE_BF16_BYTES],
             hits: 0,
             misses: 0,
         }
     }
 
+    /// Returns cached BF16 bytes on hit.
+    #[inline]
+    pub(crate) fn get_cached(&mut self, row_id: u64) -> Option<&[u8; PLE_BF16_BYTES]> {
+        if let Some(&slot) = self.index.get(&row_id) {
+            self.hits += 1;
+            self.entries[slot].referenced = true;
+            return Some(&self.entries[slot].bf16);
+        }
+        None
+    }
+
+    /// Inserts an already-decoded BF16 row into the cache on miss.
+    pub(crate) fn insert_decoded(
+        &mut self,
+        row_id: u64,
+        bf16: [u8; PLE_BF16_BYTES],
+    ) -> Option<usize> {
+        self.misses += 1;
+        if self.cap == 0 {
+            return None;
+        }
+        if let Some(&slot) = self.index.get(&row_id) {
+            return Some(slot);
+        }
+        let slot = if self.entries.len() < self.cap {
+            let idx = self.entries.len();
+            self.entries.push(PleEntry {
+                row_id,
+                referenced: false,
+                bf16,
+            });
+            idx
+        } else {
+            while self.entries[self.hand].referenced {
+                self.entries[self.hand].referenced = false;
+                self.hand = (self.hand + 1) % self.cap;
+            }
+            let idx = self.hand;
+            self.hand = (self.hand + 1) % self.cap;
+            let evicted = self.entries[idx].row_id;
+            self.index.remove(&evicted);
+            self.entries[idx] = PleEntry {
+                row_id,
+                referenced: false,
+                bf16,
+            };
+            idx
+        };
+        self.index.insert(row_id, slot);
+        Some(slot)
+    }
+
     /// Returns cached BF16 row or loads and decodes on miss.
+    #[cfg(test)]
     pub(crate) fn get_or_load<E>(
         &mut self,
         row_id: u64,
@@ -473,37 +578,14 @@ impl PleCache {
             self.entries[slot].referenced = true;
             return Ok(&self.entries[slot].bf16);
         }
-        self.misses += 1;
         load(row_id, &mut self.raw_buf)?;
         decode_ple(&self.raw_buf, &mut self.bf16_buf);
-        if self.cap == 0 {
-            return Ok(&self.bf16_buf);
+        let bf16 = self.bf16_buf;
+        if let Some(slot) = self.insert_decoded(row_id, bf16) {
+            Ok(&self.entries[slot].bf16)
+        } else {
+            Ok(&self.bf16_buf)
         }
-        if self.entries.len() < self.cap {
-            let slot = self.entries.len();
-            self.entries.push(PleEntry {
-                row_id,
-                referenced: false,
-                bf16: self.bf16_buf,
-            });
-            self.index.insert(row_id, slot);
-            return Ok(&self.entries[slot].bf16);
-        }
-        while self.entries[self.hand].referenced {
-            self.entries[self.hand].referenced = false;
-            self.hand = (self.hand + 1) % self.cap;
-        }
-        let slot = self.hand;
-        self.hand = (self.hand + 1) % self.cap;
-        let evicted = self.entries[slot].row_id;
-        self.index.remove(&evicted);
-        self.entries[slot] = PleEntry {
-            row_id,
-            referenced: false,
-            bf16: self.bf16_buf,
-        };
-        self.index.insert(row_id, slot);
-        Ok(&self.entries[slot].bf16)
     }
 
     pub(crate) fn len(&self) -> usize {
