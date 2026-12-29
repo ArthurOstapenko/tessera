@@ -27,7 +27,7 @@ const VERSION: u32 = 1;
 pub struct Secs(pub f64);
 
 /// One device's timed launches, by kernel name.
-#[derive(Serialize, Deserialize, Clone, Debug, derive_more::PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, derive_more::PartialEq)]
 pub struct Device {
     /// The hardware that ran the samples.
     pub name: String,
@@ -84,7 +84,7 @@ pub struct Device {
     #[serde(skip)]
     legacy: Vec<(String, u64)>,
     /// Where kept rows lie.
-    #[serde(skip, default = "dense")]
+    #[serde(skip)]
     pub kept: &'static dyn Layout,
     /// Shared paged KV row capacity across all slots.
     #[serde(skip)]
@@ -168,44 +168,6 @@ fn model(name: &str, fit: Option<Fit>, platform: &LowerPlatform) -> Option<Arc<d
         gb,
     )
     .map(Arc::from)
-}
-
-fn dense() -> &'static dyn Layout {
-    tessera_codegen::kept::DENSE
-}
-
-impl Default for Device {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            fit: None,
-            model: None,
-            cluster: Cluster::default(),
-            ranks: Vec::new(),
-            parts: Vec::new(),
-            rank: 0,
-            platform: LowerPlatform::default(),
-            timed: Timings::default(),
-            host: Timings::default(),
-            favor: None,
-            require_favored: false,
-            barred: Vec::new(),
-            scoped: Vec::new(),
-            made: Vec::new(),
-            pins: Pins::default(),
-            compute: Compute::default(),
-            knobs: Knobs::default(),
-            legacy: Vec::new(),
-            kept: dense(),
-            kept_rows: None,
-            kept_alloc_rows: None,
-            index_rows: None,
-            config: None,
-            generation: 0,
-            memo: RefCell::default(),
-            model_memo: RefCell::default(),
-        }
-    }
 }
 
 /// The platform of the GPU `settings` picks, if it opens.
@@ -359,10 +321,15 @@ impl Device {
     }
 
     fn changed(mut self) -> Self {
+        self.touch();
+        self
+    }
+
+    /// A fresh generation, with no estimates kept.
+    fn touch(&mut self) {
         self.generation = fresh();
         self.memo.get_mut().clear();
         self.model_memo.get_mut().clear();
-        self
     }
 
     /// Changes with anything that could alter a plan.
@@ -748,9 +715,7 @@ impl Device {
 
     /// Adds timed launches. A launch timed before is replaced.
     pub fn fit<'a>(&mut self, samples: impl IntoIterator<Item = (&'a Step, f64)>) {
-        self.generation = fresh();
-        self.memo.get_mut().clear();
-        self.model_memo.get_mut().clear();
+        self.touch();
         let timed = samples
             .into_iter()
             .map(|(s, seconds)| (s.kernel.name(), sample(s, seconds)));
@@ -759,9 +724,7 @@ impl Device {
 
     /// Adds cold times for launches already sampled warm.
     pub fn fit_cold<'a>(&mut self, samples: impl IntoIterator<Item = (&'a Step, f64)>) {
-        self.generation = fresh();
-        self.memo.get_mut().clear();
-        self.model_memo.get_mut().clear();
+        self.touch();
         let timed = samples
             .into_iter()
             .map(|(s, seconds)| (s.kernel.name(), sample(s, seconds)));
