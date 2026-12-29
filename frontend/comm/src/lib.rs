@@ -30,8 +30,11 @@ use tessera_engine::sums::{self, Sum};
 use tessera_engine::whole;
 use tessera_engine::{DType, Grid, Knobs, Settings};
 
-/// How long a rank waits for the others.
+/// How long ranks wait to share a local file.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a starting rank waits for its peers.
+pub(crate) const JOIN_WAIT: Duration = Duration::from_secs(600);
 
 /// Room for every token's logits, and then some.
 pub const CAPACITY: usize = 64 << 20;
@@ -200,7 +203,7 @@ fn link(
 
 /// Joins rank `rank` of `addrs` on `listener`. Lower ranks call.
 pub fn sockets(rank: u32, listener: TcpListener, addrs: &[SocketAddr]) -> Result<Sockets, Error> {
-    sockets_within(rank, listener, addrs, PATIENCE, None)
+    sockets_within(rank, listener, addrs, JOIN_WAIT, None)
 }
 
 /// Joins `rank` within `wait`, stopping when `abort` flips.
@@ -382,7 +385,8 @@ fn call(
                 stream.set_nodelay(true).map_err(|e| (e, None))?;
                 return Ok(stream);
             }
-            Err(e) if transient(&e) => {
+            // The system can give up on one attempt before `deadline`.
+            Err(e) if transient(&e) || e.kind() == ErrorKind::TimedOut => {
                 last = Some(e);
                 let left = match remaining(deadline, abort) {
                     Ok(left) => left,

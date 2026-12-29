@@ -335,7 +335,7 @@ impl Ranks {
         Ok(())
     }
 
-    /// Connects pre-load peer sockets with `PATIENCE`, keeping them open.
+    /// Connects pre-load peer sockets, keeping them open.
     pub fn meet_peers(&mut self, progress: &Progress) -> Result<Option<PeerLink>, String> {
         if self.alone() || tessera_engine::sizer::counting() {
             return Ok(None);

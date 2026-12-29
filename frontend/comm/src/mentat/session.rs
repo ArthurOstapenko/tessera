@@ -7,6 +7,7 @@ use super::elect::{ElectOpts, ElectedRank, PlanError, ShapeMode, elect};
 use super::rails::{mesh_fabric_with, node_view, probe_problems};
 use super::ring::{ROOTS_META, format_roots, ring_fabric_with};
 use super::wire::{Daemon, Gpu, Machine};
+use crate::JOIN_WAIT;
 use crate::roce::roce_ports;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -18,9 +19,6 @@ use tessera_engine::comm::{Fabric, Port, Transport};
 
 /// Default TCP port for multi-rank peer rendezvous.
 const DEFAULT_PEER_PORT: u16 = 29500;
-
-/// Default election timeout in seconds (`0` waits forever).
-const DEFAULT_JOIN_TIMEOUT: u64 = 600;
 
 /// Mentat cluster flags and environment defaults for one server.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,7 +152,7 @@ impl ClusterSession {
         let ranks = cfg.effective_ranks();
         let shape = cfg.shape.unwrap_or(ShapeMode::Mesh);
         let peer_port = cfg.peer_port.unwrap_or(DEFAULT_PEER_PORT);
-        let timeout = Duration::from_secs(cfg.join_timeout.unwrap_or(DEFAULT_JOIN_TIMEOUT));
+        let timeout = Duration::from_secs(cfg.join_timeout.unwrap_or(JOIN_WAIT.as_secs()));
 
         let (mut local_lan, local_node_ip, local_node_id) = match daemon.local_status() {
             Ok(snap) => {
