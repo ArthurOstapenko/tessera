@@ -274,9 +274,11 @@ impl Table {
 
     /// Applies every rule. Call it after each change.
     pub fn settle(&mut self, now: f64) {
-        for s in &mut self.seats {
+        for (at, s) in self.seats.iter_mut().enumerate() {
+            // Busy steps skip the table, so the holder's count lags.
+            let done = s.running == 0 && self.holder != Some(at);
             if let Place::Draining(since) = s.place
-                && (s.running == 0 || now - since >= s.seconds)
+                && (done || now - since >= s.seconds)
             {
                 s.place = Place::Leaving;
             }
@@ -314,7 +316,8 @@ impl Table {
         match turn {
             Turn::Step { admit } => {
                 let s = &mut self.seats[at];
-                s.asked = false;
+                // A granted step is busy until it reports.
+                (s.asked, s.busy) = (false, true);
                 // Busy steps skip the table, so the grant ends fresh.
                 if admit {
                     s.fresh = false;
