@@ -199,14 +199,14 @@ kernel void add(global uint *out, uint value) {
         assert_eq!(back, bytes);
 
         if let Ok(peer) = intel::Context::new(1) {
-            let handle = ctx.ipc_export(src.device_ptr())?;
-            let remote = peer.ipc_open(handle)?;
+            let handle = ctx.ipc().unwrap().export(src.device_ptr())?;
+            let remote = peer.ipc().unwrap().import(handle)?;
             let kp = peer.compile(SOURCE, "add")?;
             let mut args = KernelArgs::new();
             args.device_ptr(remote).u32(7);
             launch_1d(&peer, &kp, 4, &mut args)?;
             peer.finish()?;
-            peer.ipc_close(remote);
+            peer.ipc().unwrap().unmap(remote);
             ctx.download(src.device_ptr(), &mut bytes)?;
             assert_eq!(bytes, [17u32.to_ne_bytes(); 4].concat().as_slice());
         }

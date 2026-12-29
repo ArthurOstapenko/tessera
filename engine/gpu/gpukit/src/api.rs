@@ -479,24 +479,10 @@ impl<A: Api> Context<A> {
     }
 
     forward_context! {
-        pub fn bind_numa(&self) -> () { if let Some(n) = self.0.numa_node { crate::numa::bind_cpu(n); } };
         pub(crate) fn own(&self) -> &A::Own { &self.0.own };
         pub fn api(&self) -> &'static A { self.0.api };
         pub fn name(&self) -> &str { &self.0.name };
         pub fn set_current(&self) -> Result<(), Error> { self.0.api.set_current(&self.0.own, self.0.device) };
-        pub fn set_lane(&self, lane: u8) -> () { A::active_lane().with(|c| c.set(lane)) };
-        pub fn active_lane(&self) -> u8 { A::active_lane().with(Cell::get) };
-        pub fn record_lane(&self, lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.record_event(e, s) }) };
-        pub fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.wait_event(s, e) }) };
-        pub fn queue_upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, bytes.len()); a.upload_async(ptr, bytes, self.stream_of(a, self.active_lane())?) }) };
-        pub fn queue_download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download_async(ptr, bytes, self.stream_of(a, self.active_lane())?)) };
-        pub fn release(&self) -> () { if let Some(g) = self.0.gate.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { g.open(); } };
-        pub fn register(&self, host: *mut u8, size: usize) -> Result<u64, Error> { self.locked(|a| a.register(host.cast(), size)) };
-        pub fn unregister(&self, host: *mut u8) -> () { self.with_current(|a| a.unregister(host.cast())) };
-        pub fn ipc_export(&self, ptr: u64) -> Result<IpcHandle, Error> { self.locked(|a| a.ipc_export(ptr)) };
-        pub fn ipc_open(&self, handle: IpcHandle) -> Result<u64, Error> { self.locked(|a| a.ipc_open(handle)) };
-        pub fn ipc_close(&self, ptr: u64) -> () { self.with_current(|a| a.ipc_close(ptr)) };
-        pub fn stats(&self, kernel: &Kernel<A>) -> Option<KernelStats> { self.locked(|a| Ok(a.stats(kernel.raw))).ok().flatten() };
         pub fn compile_kernel(&self, source: &str, entry: &str) -> Result<Kernel<A>, Error> { self.compile_kernel_with(source, entry, &[]) };
     }
 

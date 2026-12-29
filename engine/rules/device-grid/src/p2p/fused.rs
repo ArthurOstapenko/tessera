@@ -541,11 +541,13 @@ pub(crate) struct Peers<D: Device> {
 
 impl<D: Device> Drop for Peers<D> {
     fn drop(&mut self) {
-        for (ptr, len) in self.resident.drain(..) {
-            self.ctx.evict(ptr, len);
+        if let Some(residency) = self.ctx.residency() {
+            self.resident
+                .drain(..)
+                .for_each(|(ptr, len)| residency.evict(ptr, len));
         }
-        for ptr in self.opened.drain(..) {
-            self.ctx.ipc_close(ptr);
+        if let Some(ipc) = self.ctx.ipc() {
+            self.opened.drain(..).for_each(|ptr| ipc.unmap(ptr));
         }
     }
 }

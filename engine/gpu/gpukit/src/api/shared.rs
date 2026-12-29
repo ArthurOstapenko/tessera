@@ -287,7 +287,7 @@ pub(crate) use shared_api;
 use super::{Api, Context, Handle, Kernel, Kind, lock_mut};
 use crate::Error;
 use crate::backend::Backend;
-use crate::device::{Caches, Device, IpcHandle, KernelStats, OVERLAP_LANE};
+use crate::device::{Caches, Device, Ipc, IpcHandle, KernelStats, OVERLAP_LANE};
 use crate::platform::Platform;
 use std::cell::Cell;
 
@@ -299,6 +299,20 @@ macro_rules! forward_device {
         $(fn $afn($($aa: $aat),*) -> $aret { $($ae)* })*
         $(fn $sfn(&$this, $($sa: $sat),*) -> $sret { $($se)* })*
     };
+}
+
+impl<A: Api> Ipc for Context<A> {
+    fn export(&self, ptr: u64) -> Result<IpcHandle, Error> {
+        self.locked(|a| a.ipc_export(ptr))
+    }
+
+    fn import(&self, handle: IpcHandle) -> Result<u64, Error> {
+        self.locked(|a| a.ipc_open(handle))
+    }
+
+    fn unmap(&self, ptr: u64) {
+        self.with_current(|a| a.ipc_close(ptr));
+    }
 }
 
 impl<A: Api> Device for Context<A> {
@@ -326,29 +340,27 @@ impl<A: Api> Device for Context<A> {
             gate() -> Result<bool, Error> { Context::gate(self).map(|_| true) };
             global(kernel: &Kernel<A>, name: &str) -> Result<Option<u64>, Error> { Context::global(self, kernel, name) };
             ticks() -> f64 { A::ticks(self) };
-            release() -> () { Context::release(self); };
+            release() -> () { if let Some(g) = self.0.gate.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { g.open(); } };
             programmatic(on: bool) -> () { A::programmatic(on); };
             launch_l2(l2: (u64, usize, usize, bool)) -> () { A::launch_l2(l2); };
             pin(size: usize) -> Result<(u64, u64), Error> { Context::pin(self, size) };
             pin_fallback(size: usize) -> Result<(u64, u64), Error> { Context::pin_fallback(self, size) };
             unpin(host: u64) -> () { Context::unpin(self, host); };
             numa_node() -> Option<u32> { self.0.numa_node };
-            bind_numa() -> () { Context::bind_numa(self); };
-            register(host: *mut u8, size: usize) -> Result<u64, Error> { Context::register(self, host, size) };
-            unregister(host: *mut u8) -> () { Context::unregister(self, host); };
-            ipc_export(ptr: u64) -> Result<IpcHandle, Error> { Context::ipc_export(self, ptr) };
-            ipc_open(handle: IpcHandle) -> Result<u64, Error> { Context::ipc_open(self, handle) };
-            ipc_close(ptr: u64) -> () { Context::ipc_close(self, ptr); };
+            bind_numa() -> () { if let Some(n) = self.0.numa_node { crate::numa::bind_cpu(n); } };
+            register(host: *mut u8, size: usize) -> Result<u64, Error> { self.locked(|a| a.register(host.cast(), size)) };
+            unregister(host: *mut u8) -> () { self.with_current(|a| a.unregister(host.cast())) };
+            ipc() -> Option<&dyn Ipc> { Some(self) };
             resident(kernel: &Kernel<A>, threads: u32, shared: u32) -> Result<u32, Error> { Context::resident(self, kernel, threads, shared) };
-            stats(kernel: &Kernel<A>) -> Option<KernelStats> { Context::stats(self, kernel) };
+            stats(kernel: &Kernel<A>) -> Option<KernelStats> { self.locked(|a| Ok(a.stats(kernel.raw))).ok().flatten() };
             graphs() -> bool { true };
             has_lanes() -> bool { true };
-            set_lane(lane: u8) -> () { Context::set_lane(self, lane); };
-            active_lane() -> u8 { Context::active_lane(self) };
-            record_lane(lane: u8, slot: usize) -> Result<(), Error> { Context::record_lane(self, lane, slot) };
-            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Context::wait_lane(self, lane, slot) };
-            queue_upload(ptr: u64, pinned: &[u8]) -> Result<(), Error> { Context::queue_upload(self, ptr, pinned) };
-            queue_download(ptr: u64, pinned: &mut [u8]) -> Result<(), Error> { Context::queue_download(self, ptr, pinned) };
+            set_lane(lane: u8) -> () { A::active_lane().with(|c| c.set(lane)) };
+            active_lane() -> u8 { A::active_lane().with(Cell::get) };
+            record_lane(lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.record_event(e, s) }) };
+            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.wait_event(s, e) }) };
+            queue_upload(ptr: u64, bytes: &[u8]) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, bytes.len()); a.upload_async(ptr, bytes, self.stream_of(a, self.active_lane())?) }) };
+            queue_download(ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download_async(ptr, bytes, self.stream_of(a, self.active_lane())?)) };
             capturing() -> bool { !A::capturing().with(Cell::get).is_null() };
             can_rebind_graph(graph: &Graph<A>, spans: &[(u64, u64)]) -> bool { Context::can_rebind_graph(self, graph, spans) };
             rebind_graph(graph: &mut Graph<A>, remaps: &[super::Remap]) -> Result<bool, Error> { Context::rebind_graph(self, graph, remaps) };
@@ -390,7 +402,7 @@ impl<A: Api> Device for Context<A> {
         &self,
         record: impl FnOnce() -> Result<(), E>,
     ) -> Result<Graph<A>, E> {
-        Context::capture(self, record)
+        self.capture_tracked((0, 0, 0), &[], record)
     }
 
     fn capture_l2<E: From<Error>>(
@@ -398,7 +410,7 @@ impl<A: Api> Device for Context<A> {
         l2: (u64, usize, usize),
         record: impl FnOnce() -> Result<(), E>,
     ) -> Result<Graph<A>, E> {
-        Context::capture_l2(self, l2, record)
+        self.capture_tracked(l2, &[], record)
     }
 
     fn capture_l2_tracked<E: From<Error>>(
@@ -516,23 +528,6 @@ impl<A: Api> Context<A> {
         }
         self.0.work_finished.fetch_max(target, Ordering::Release);
         Ok(())
-    }
-
-    /// Runs `record` and keeps its launches as one graph.
-    pub fn capture<E: From<Error>>(
-        &self,
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        self.capture_l2((0, 0, 0), record)
-    }
-
-    /// Runs `record` with an L2 persistence window into one graph.
-    pub fn capture_l2<E: From<Error>>(
-        &self,
-        l2: (u64, usize, usize),
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        self.capture_tracked(l2, &[], record)
     }
 
     /// Runs `record` while tracking launches referencing `track` spans.

@@ -39,9 +39,9 @@ impl<D: Device> Area<D> {
         table: &mut [u64; MAX_RANKS],
     ) -> Result<Self, Error> {
         let (rank, ranks) = (boot.rank(), boot.ranks());
-        let resident = resolved.resident && D::BACKEND == Gpu::Intel;
-        let page = ctx.resident_page(area_bytes(ranks));
-        let payload = resident_payload(resolved.one_shot_max);
+        let residency = ctx.residency();
+        let page = residency.map_or(1, |r| r.page(area_bytes(ranks)));
+        let pinning = residency.filter(|_| resolved.resident);
         // Page padding keeps every residency range aligned in bounds.
         let area = DeviceBuffer::alloc(ctx, area_bytes(ranks).next_multiple_of(page))?;
         area.zero()?;
@@ -53,13 +53,12 @@ impl<D: Device> Area<D> {
         )?;
         ctx.finish()?;
 
-        let exported = ctx.ipc_export(area.device_ptr());
-        let mine: &[u8] = match &exported {
-            Ok(h) => &h.0,
-            Err(_) => &[],
-        };
-        let raw_handles = boot.exchange(mine)?;
-        exported?;
+        let exported = ctx
+            .ipc()
+            .ok_or_else(|| D::error("this device has no GPU IPC".into()))
+            .and_then(|ipc| Ok((ipc, ipc.export(area.device_ptr())?)));
+        let raw_handles = boot.exchange(exported.as_ref().map_or(&[], |(_, h)| &h.0[..]))?;
+        let (ipc, _) = exported?;
         if raw_handles.len() != ranks as usize {
             return Err(Error::Comm(CommError::Fit("handle count mismatch".into())));
         }
@@ -73,32 +72,31 @@ impl<D: Device> Area<D> {
             resident: Vec::new(),
         };
         let mut open_err: Option<Error> = None;
-        let mut residency_err: Option<Error> = None;
+        let mut residency_err = None;
         for (p, raw) in raw_handles.iter().enumerate() {
             if p == rank as usize {
                 continue;
             }
             let bytes: [u8; 64] = raw.as_slice().try_into().expect("64-byte handle");
-            match ctx.ipc_open(IpcHandle(bytes)) {
-                Ok(ptr) => {
-                    peers.opened.push(ptr);
-                    table[p] = ptr;
-                    // Best effort: residency must never fail the transport.
-                    if resident && residency_err.is_none() {
-                        for (off, len) in resident_ranges(ranks, payload, page) {
-                            match ctx.make_resident(ptr + off as u64, len) {
-                                Ok(()) => peers.resident.push((ptr + off as u64, len)),
-                                Err(e) => {
-                                    residency_err = Some(Error::Gpu(e));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+            let ptr = match ipc.import(IpcHandle(bytes)) {
+                Ok(ptr) => ptr,
                 Err(e) => {
                     open_err = Some(e.into());
                     break;
+                }
+            };
+            peers.opened.push(ptr);
+            table[p] = ptr;
+            // Best effort: residency must never fail the transport.
+            if let Some(residency) = pinning.filter(|_| residency_err.is_none()) {
+                let payload = resident_payload(resolved.one_shot_max);
+                for (off, len) in resident_ranges(ranks, payload, page) {
+                    let at = ptr + off as u64;
+                    residency_err = residency.make_resident(at, len).err();
+                    if residency_err.is_some() {
+                        break;
+                    }
+                    peers.resident.push((at, len));
                 }
             }
         }

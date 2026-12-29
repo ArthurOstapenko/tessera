@@ -30,6 +30,26 @@ pub struct KernelAttrs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpcHandle(pub [u8; 64]);
 
+/// Shares allocations between GPU processes.
+pub trait Ipc {
+    /// Exports a device allocation for peer GPU processes.
+    fn export(&self, ptr: u64) -> Result<IpcHandle, Error>;
+    /// Maps a peer GPU allocation into this device's address space.
+    fn import(&self, handle: IpcHandle) -> Result<u64, Error>;
+    /// Unmaps an allocation that `import` mapped.
+    fn unmap(&self, ptr: u64);
+}
+
+/// Controls which mapped peer memory stays resident.
+pub trait Residency {
+    /// Makes a mapped peer allocation resident on this device.
+    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error>;
+    /// Drops residency for a range `make_resident` pinned. Best effort.
+    fn evict(&self, ptr: u64, len: usize);
+    /// Page size residency ranges of `size` bytes must align to.
+    fn page(&self, size: usize) -> usize;
+}
+
 /// The lane host copies queue on, below compute priority.
 pub const COPY_LANE: u8 = 2;
 
@@ -244,30 +264,14 @@ pub trait Device: Clone + Send + Sync + 'static {
 
     fn unregister(&self, _host: *mut u8) {}
 
-    /// Exports a device allocation for peer GPU processes.
-    fn ipc_export(&self, _ptr: u64) -> Result<IpcHandle, Error> {
-        Err(Self::error("this device has no GPU IPC".into()))
+    /// Memory sharing with peer GPU processes, where supported.
+    fn ipc(&self) -> Option<&dyn Ipc> {
+        None
     }
 
-    /// Maps a peer GPU allocation into this device's address space.
-    fn ipc_open(&self, _handle: IpcHandle) -> Result<u64, Error> {
-        Err(Self::error("this device has no GPU IPC".into()))
-    }
-
-    /// Unmaps a peer GPU allocation opened with `ipc_open`.
-    fn ipc_close(&self, _ptr: u64) {}
-
-    /// Makes a mapped peer allocation resident on this device.
-    fn make_resident(&self, _ptr: u64, _len: usize) -> Result<(), Error> {
-        Err(Self::error("this device has no residency control".into()))
-    }
-
-    /// Drops residency for a range `make_resident` pinned. Best effort.
-    fn evict(&self, _ptr: u64, _len: usize) {}
-
-    /// Page size residency ranges of `size` bytes must align to.
-    fn resident_page(&self, _size: usize) -> usize {
-        64 * 1024
+    /// Residency control for mapped peer memory, where supported.
+    fn residency(&self) -> Option<&dyn Residency> {
+        None
     }
 
     /// Blocks of `kernel` one unit holds at once.

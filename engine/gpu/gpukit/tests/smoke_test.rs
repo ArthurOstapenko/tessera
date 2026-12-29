@@ -52,7 +52,7 @@ mod cu {
     pub use tessera_gpukit::{
         Error,
         cuda::{BufferPool, Context, ContextConfig, Kernel, KernelArgs, launch_1d},
-        device::{DeviceBuffer, OVERLAP_LANE},
+        device::{Device, DeviceBuffer, OVERLAP_LANE},
     };
     pub type Buf = DeviceBuffer<Context>;
     pub const N: usize = 1024;
@@ -166,6 +166,7 @@ fn multi_lane_graph() {
 #[cfg(feature = "cuda")]
 #[test]
 fn overlap_lane_work_sync() {
+    use tessera_gpukit::device::Device;
     assert_eq!(cu::OVERLAP_LANE, 4);
     let Some((ctx, k, mut pool)) = cu::open_saxpy() else {
         return;
