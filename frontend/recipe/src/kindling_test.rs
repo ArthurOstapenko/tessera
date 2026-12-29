@@ -86,12 +86,8 @@ fn v2_index_cache() {
     // Stale cache falls back offline and bad parse skips cache.
     let miss = fc("main", "m", &cache, ttl, |_| Ok(None), id).unwrap();
     assert!(miss.is_none() && fc("main", "e", &cache, ttl, err, id).is_err());
-    assert_eq!(
-        fc("main", "a", &cache, Duration::ZERO, err, id)
-            .unwrap()
-            .as_deref(),
-        Some("v2")
-    );
+    let offline = fc("main", "a", &cache, Duration::ZERO, err, id).unwrap();
+    assert_eq!(offline.as_deref(), Some("v2"));
     let bad = fc("main", "b", &cache, ttl, |_| Ok(Some("{".into())), js);
     assert!(bad.is_err() && !cache.join("kindling/main/b").exists());
     // Failed atomic rename cleans up temporary file.

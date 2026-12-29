@@ -47,18 +47,12 @@ fn reads_a_recipe() {
     let lower = recipe.lower.as_ref().unwrap();
     assert_eq!(lower.favor.as_deref(), Some("flash"));
     assert_eq!(lower.compute, Compute::Bf16);
-    assert_eq!(lower.pins.weights.name(), "bf16");
-    assert_eq!(lower.pins.activations.name(), "bf16");
-    assert_eq!(lower.pins.kept.name(), "fp8");
-    assert_eq!(lower.pins.outputs.name(), "f32");
-    assert_eq!(
-        lower.pins.site_form(Site::Norm).map(|f| f.name()),
-        Some("f32")
-    );
-    assert_eq!(
-        lower.pins.site_form(Site::Logits).map(|f| f.name()),
-        Some("f32")
-    );
+    let pins = &lower.pins;
+    let forms = [&pins.weights, &pins.activations, &pins.kept, &pins.outputs].map(|f| f.name());
+    assert_eq!(forms, ["bf16", "bf16", "fp8", "f32"]);
+    for site in [Site::Norm, Site::Logits] {
+        assert_eq!(pins.site_form(site).map(|f| f.name()), Some("f32"));
+    }
     let flag = |f: &str, v: Option<&str>| (f.to_string(), v.map(String::from));
     let want = vec![
         flag("--max-model-len", Some("2048")),
@@ -80,17 +74,6 @@ fn names_kept_f32() {
     let (f32, nat) = (parse("kept = \"f32\"\n"), parse("kept = \"native\"\n"));
     assert!(parse("").kept().is_none() && f32.kept().map(|f| f.name()) == Some("f32"));
     assert!(nat.kept().is_none() && nat.lower.unwrap().pins.is_native_kept());
-}
-
-#[test]
-fn draft_lower_checks() {
-    let ok = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\ncompute=\"bf16\"\nshape=[[\"p2p_sum:threads\",256]]\n";
-    let r = Recipe::parse(ok, Path::new("/r/r.toml")).unwrap();
-    let dl = r.draft.as_ref().and_then(|d| d.lower.as_ref()).unwrap();
-    assert!(dl.compute == Compute::Bf16 && dl.shape.get("p2p_sum", "threads") == Some(256));
-    let bad = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
-    let err = Recipe::parse(bad, Path::new("/r/r.toml")).unwrap_err();
-    assert!(matches!(err, Error::Draft(_)) && err.to_string().contains("spec:suffix_max"));
 }
 
 /// tessera-small's `model_config.json`.

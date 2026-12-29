@@ -89,12 +89,8 @@ fn applies_profile() {
     assert_eq!(batch.active_profile.as_deref(), Some("batch"));
     assert!(batch.profile.is_empty());
     assert_eq!(batch.about.as_deref(), Some("Batched serving without MTP"));
-    assert_eq!(
-        batch.serve.get("slots").and_then(|v| v.as_integer()),
-        Some(16)
-    );
-    assert!(!batch.serve.contains_key("mtp"));
-    assert!(!batch.serve.contains_key("spec_len"));
+    assert_eq!(batch.serve["slots"].as_integer(), Some(16));
+    assert!(!batch.serve.contains_key("mtp") && !batch.serve.contains_key("spec_len"));
     assert_eq!(batch.overrides()["config.json"]["base_only"], 1);
     assert_eq!(batch.overrides()["config.json"]["shared"], "from_batch");
 
@@ -107,51 +103,44 @@ fn applies_profile() {
     assert_eq!(reparsed.name, gb2.name);
     assert_eq!(reparsed.weights, gb2.weights);
     assert_eq!(reparsed.flags(), gb2.flags());
-    assert_eq!(reparsed.lower.as_ref().unwrap().compute, Compute::Bf16);
-    assert_eq!(
-        reparsed.lower.as_ref().unwrap().favor.as_deref(),
-        Some("custom_tp2")
-    );
+    let back = reparsed.lower.as_ref().unwrap();
+    assert!(back.compute == Compute::Bf16 && back.favor.as_deref() == Some("custom_tp2"));
 }
 
 #[test]
 fn matches_filter() {
     let base = Recipe::parse(STACK, Path::new("/r/recipe.toml")).unwrap();
-
-    let pro = host(
-        "cuda",
-        "sm_120a",
-        "NVIDIA RTX PRO 6000 Blackwell",
-        1,
-        96,
-        false,
-    );
-    let r = base.resolve_profile(None, Some(&pro)).unwrap();
-    assert_eq!(r.selection, Selection::Auto);
-    assert_eq!(r.profile.as_deref(), Some("pro6000"));
-    assert!(r.mismatches.is_empty());
-    assert_eq!(
-        r.recipe.serve.get("manifest").and_then(|v| v.as_str()),
-        Some("bit350-v3")
-    );
-
-    let gb1 = host("cuda", "sm_121", "NVIDIA GB10", 1, 128, true);
-    let r = base.resolve_profile(None, Some(&gb1)).unwrap();
-    assert_eq!(r.selection, Selection::Auto);
-    assert_eq!(r.profile.as_deref(), Some("gb10x1"));
-
-    let gb2 = host("cuda", "sm_121a", "NVIDIA GB10", 2, 128, true);
-    let r = base.resolve_profile(None, Some(&gb2)).unwrap();
-    assert_eq!(r.selection, Selection::Auto);
-    assert_eq!(r.profile.as_deref(), Some("gb10x2"));
-
+    for (on, want, manifest) in [
+        (
+            host("cuda", "sm_120a", "RTX PRO 6000", 1, 96, false),
+            "pro6000",
+            "bit350-v3",
+        ),
+        (host("cuda", "sm_121", "GB10", 1, 128, true), "gb10x1", "k4"),
+        (
+            host("cuda", "sm_121a", "GB10", 2, 128, true),
+            "gb10x2",
+            "k4",
+        ),
+    ] {
+        let r = base.resolve_profile(None, Some(&on)).unwrap();
+        assert!(
+            r.selection == Selection::Auto && r.mismatches.is_empty(),
+            "{want}"
+        );
+        assert_eq!(r.profile.as_deref(), Some(want));
+        assert_eq!(r.recipe.serve["manifest"].as_str(), Some(manifest));
+    }
     let mac = host("metal", "apple9", "Apple M4 Max", 1, 64, true);
     let err = base.resolve_profile(None, Some(&mac)).unwrap_err();
     assert!(matches!(err, Error::Profile(_)));
     let msg = err.to_string();
-    assert!(msg.contains("pro6000"), "{msg}");
-    assert!(msg.contains("gb10x1"), "{msg}");
-    assert!(msg.contains("gb10x2"), "{msg}");
+    assert!(
+        ["pro6000", "gb10x1", "gb10x2"]
+            .iter()
+            .all(|p| msg.contains(p)),
+        "{msg}"
+    );
 
     // Explicit override succeeds even on mismatched hardware and reports mismatches.
     let forced = base.resolve_profile(Some("pro6000"), Some(&mac)).unwrap();
@@ -165,9 +154,8 @@ fn unknown_profile() {
     let base = Recipe::parse(STACK, Path::new("/r/recipe.toml")).unwrap();
     let err = base.apply_profile("missing").unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("unknown profile"), "{msg}");
-    assert!(msg.contains("pro6000"), "{msg}");
-    assert!(msg.contains("gb10x2"), "{msg}");
+    let named = ["unknown profile", "pro6000", "gb10x2"];
+    assert!(named.iter().all(|p| msg.contains(p)), "{msg}");
 }
 
 #[test]
@@ -187,19 +175,18 @@ fn filter_bounds() {
     let ok = host(
         "cuda",
         "sm_120a",
-        "NVIDIA RTX PRO 6000 Blackwell Workstation",
+        "NVIDIA RTX PRO 6000 Blackwell",
         4,
         96,
         false,
     );
     assert!(f.matches(&ok), "{:?}", f.mismatches(&ok));
-
     let small_vram = host("cuda", "sm_120", "NVIDIA RTX PRO 6000", 2, 48, false);
+    let why = f.mismatches(&small_vram);
     assert!(!f.matches(&small_vram));
     assert!(
-        f.mismatches(&small_vram)
-            .iter()
-            .any(|m| m.starts_with("min_vram_gib:"))
+        why.iter().any(|m| m.starts_with("min_vram_gib:")),
+        "{why:?}"
     );
 }
 
@@ -224,6 +211,9 @@ fn profile_draft_lower() {
     let empty = Recipe::parse("name=\"m\"\n[weights]\npath=\"w\"\n[draft.lower]\n", p).unwrap();
     let round = reload(&empty);
     assert!(get(&round).is_some());
+    let bad = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
+    let err = Recipe::parse(bad, p).unwrap_err();
+    assert!(matches!(err, Error::Draft(_)) && err.to_string().contains("spec:suffix_max"));
 }
 
 const TIERS: &str = r#"
@@ -249,10 +239,8 @@ fn tiers_follow_ram() {
 
 #[test]
 fn profile_p2p_weights() {
-    let m1 =
-        "magnet:?xt=urn:btmh:1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let m2 =
-        "magnet:?xt=urn:btmh:1220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let btmh = |c: &str| format!("magnet:?xt=urn:btmh:1220{}", c.repeat(64));
+    let (m1, m2) = (btmh("a"), btmh("b"));
     let e1 = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111";
     let e2 = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222";
     let hf = "org/m@0123456789abcdef0123456789abcdef01234567";
@@ -263,21 +251,13 @@ fn profile_p2p_weights() {
     );
     let base = Recipe::parse(&text, Path::new("/r/recipe.toml")).unwrap();
     let dual = base.apply_profile("dual").unwrap();
-    assert_eq!(
-        (
-            dual.weights.hf.as_deref(),
-            dual.weights.magnet.as_deref(),
-            dual.weights.revision.as_deref()
-        ),
-        (Some(hf), Some(m2), Some("v2"))
+    let w = &dual.weights;
+    assert!(
+        w.hf.as_deref() == Some(hf) && w.magnet == Some(m2) && w.revision.as_deref() == Some("v2")
     );
-    assert!(dual.weights.extra_magnets["clip"] == e1 && dual.weights.extra_magnets["draft"] == e2);
+    assert!(w.extra_magnets["clip"] == e1 && w.extra_magnets["draft"] == e2);
     let reparsed = reload(&dual);
     assert_eq!(reparsed.weights, dual.weights);
-    let local = base.apply_profile("local").unwrap();
-    assert!(
-        local.weights.path == Some("local/w".into())
-            && local.weights.hf.is_none()
-            && local.weights.magnet.is_none()
-    );
+    let w = base.apply_profile("local").unwrap().weights;
+    assert!(w.path == Some("local/w".into()) && w.hf.is_none() && w.magnet.is_none());
 }

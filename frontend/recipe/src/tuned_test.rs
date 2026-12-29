@@ -16,12 +16,13 @@ fn keeps_layout() {
         text.starts_with("# head\nname = \"t\"\n\n[weights]"),
         "{text}"
     );
-    assert!(text.contains("# keep me\ncompute = \"bf16\""), "{text}");
-    assert!(
-        text.contains("shape = [\n  [\"argmax:parts\", 4],\n  [\"batch:rows\", 64],\n]"),
-        "{text}"
-    );
-    assert!(text.contains("kv_dtype = \"bf16\"\nslots = 4"), "{text}");
+    for kept in [
+        "# keep me\ncompute = \"bf16\"",
+        "shape = [\n  [\"argmax:parts\", 4],\n  [\"batch:rows\", 64],\n]",
+        "kv_dtype = \"bf16\"\nslots = 4",
+    ] {
+        assert!(text.contains(kept), "{text}");
+    }
     let got = Recipe::parse(&text, Path::new("r.toml"))
         .unwrap()
         .lower
@@ -85,13 +86,8 @@ fn overlay() {
 
     let stated =
         json!({"kv_cache_tokens": 8192, "slots": 2, "max_model_len": 4096, "kv_dtype": "fp8"});
-    let pool = tuned_overlay(
-        None,
-        &at(None, stated.as_object().unwrap()),
-        &patch("r"),
-        "n",
-    )
-    .unwrap();
+    let stated = stated.as_object().unwrap();
+    let pool = tuned_overlay(None, &at(None, stated), &patch("r"), "n").unwrap();
     let doc: Value = serde_json::from_str(&pool).unwrap();
     let serve = &doc["overlays"]["cuda"]["overlays"]["sm_120a"]["scoped"][0]["serve"];
     assert_eq!(

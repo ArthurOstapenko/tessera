@@ -15,6 +15,11 @@ fn owned(list: &[&str]) -> Vec<String> {
     list.iter().map(|n| n.to_string()).collect()
 }
 
+/// Whitespace-separated `names`.
+fn ws(names: &str) -> Vec<String> {
+    names.split_whitespace().map(str::to_string).collect()
+}
+
 /// `names` except those in `left_out`.
 fn without<'a>(names: &'a [String], left_out: &[&str]) -> Vec<&'a str> {
     let all = names.iter().map(String::as_str);
@@ -56,30 +61,12 @@ fn diffusers_folders() {
 
 #[test]
 fn plain_repo() {
-    let names = owned(&[
-        "config.json",
-        "model.safetensors",
-        "tokenizer-compat/tokenizer.json",
-        "tokenizer-compat/chat_template.jinja",
-        "tokenizer-compat/extra.json",
-        "tokenizer-compat/extra.jinja",
-        "speech_tokenizer/config.json",
-        "speech_tokenizer/model.safetensors",
-        "speech_tokenizer/other.safetensors",
-        "x.bin",
-        "onnx/config.json",
-    ]);
-    assert_eq!(
-        wanted(&names, None),
-        [
-            "config.json",
-            "model.safetensors",
-            "tokenizer-compat/tokenizer.json",
-            "tokenizer-compat/chat_template.jinja",
-            "speech_tokenizer/config.json",
-            "speech_tokenizer/model.safetensors",
-        ]
-    );
+    let keep = "config.json model.safetensors tokenizer-compat/tokenizer.json \
+        tokenizer-compat/chat_template.jinja speech_tokenizer/config.json \
+        speech_tokenizer/model.safetensors";
+    let drop = " tokenizer-compat/extra.json tokenizer-compat/extra.jinja \
+        speech_tokenizer/other.safetensors x.bin onnx/config.json";
+    assert_eq!(wanted(&ws(&format!("{keep}{drop}")), None), ws(keep));
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
     assert_eq!(wanted(&pt_only, None), ["config.json", "model.pt"]);
     let multi_pt = owned(&["config.json", "yolo26n.pt", "yolo26m.pt", "sub/other.json"]);
@@ -99,38 +86,19 @@ fn plain_repo() {
 
 #[test]
 fn exlr8_one_width() {
-    let names = owned(&[
-        "config.json",
-        "tokenizer-compat/tokenizer.json",
-        "tokenizer-compat/chat_template.jinja",
-        "tokenizer-compat/extra.json",
-        "tokenizer-compat/extra.jinja",
-        "codec/exlr8-codec.safetensors",
-        "codec/other.safetensors",
-        "speech_tokenizer/config.json",
-        "speech_tokenizer/model.safetensors",
-        "speech_tokenizer/other.safetensors",
-        "dense/exlr8-dense-000.safetensors",
-        "dense/exlr8-extra-audio.safetensors",
-        "dense/exlr8-extra-vision.safetensors",
-        "dense/exlr8-vocab.safetensors",
-        "manifests/exlr8-manifest-bit309.json",
-        "engram/exlr8-engram-L001.bin",
-        "engram/exlr8-engram-L001.json",
-        "ple/exlr8-ple-L001.bin",
-        "ple/exlr8-ple-L001.json",
-        "ple/exlr8-ple-L001.sha256",
-        "drafter/dflash.q4_0.pack",
-        "drafter/config.json",
-        "drafter/dflash2-melded.safetensors",
-        "drafter/notes.md",
-        "experts/exlr8-layer-001.index.safetensors",
-        "experts/exlr8-layer-001.k2.safetensors",
-        "experts/exlr8-layer-001.k3.safetensors",
-        "experts/exlr8-layer-001.k4.safetensors",
-        "hashes/exlr8-layer-001.k3.sha256",
-        "index-slices/tp4/k3/rank0.safetensors",
-    ]);
+    let names = ws("config.json tokenizer-compat/tokenizer.json \
+        tokenizer-compat/chat_template.jinja tokenizer-compat/extra.json \
+        tokenizer-compat/extra.jinja codec/exlr8-codec.safetensors codec/other.safetensors \
+        speech_tokenizer/config.json speech_tokenizer/model.safetensors \
+        speech_tokenizer/other.safetensors dense/exlr8-dense-000.safetensors \
+        dense/exlr8-extra-audio.safetensors dense/exlr8-extra-vision.safetensors \
+        dense/exlr8-vocab.safetensors manifests/exlr8-manifest-bit309.json \
+        engram/exlr8-engram-L001.bin engram/exlr8-engram-L001.json ple/exlr8-ple-L001.bin \
+        ple/exlr8-ple-L001.json ple/exlr8-ple-L001.sha256 drafter/dflash.q4_0.pack \
+        drafter/config.json drafter/dflash2-melded.safetensors drafter/notes.md \
+        experts/exlr8-layer-001.index.safetensors experts/exlr8-layer-001.k2.safetensors \
+        experts/exlr8-layer-001.k3.safetensors experts/exlr8-layer-001.k4.safetensors \
+        hashes/exlr8-layer-001.k3.sha256 index-slices/tp4/k3/rank0.safetensors");
     let at = |k| exlr8_files(&names, k, None, &Manifest::default()).join(" ");
     let head = "config.json tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja \
                 codec/exlr8-codec.safetensors speech_tokenizer/config.json \
@@ -166,25 +134,13 @@ fn exlr8_manifest_widths() {
         }
     }"#;
     let widths = Manifest::parse(manifest).unwrap();
-    let names = owned(&[
-        "config.json",
-        "dense/exlr8-vocab.safetensors",
-        "manifests/exlr8-manifest-mixed.json",
-        "experts/exlr8-layer-003.index.safetensors",
-        "experts/exlr8-layer-003.k2.safetensors",
-        "experts/exlr8-layer-003.k3.safetensors",
-        "experts/exlr8-layer-003.k4.safetensors",
-        "experts/exlr8-layer-023.index.safetensors",
-        "experts/exlr8-layer-023.k2.safetensors",
-        "experts/exlr8-layer-023.k3.safetensors",
-        "experts/exlr8-layer-023.k4.safetensors",
-        "experts/exlr8-layer-078.index.safetensors",
-        "experts/exlr8-layer-078.k3.safetensors",
-        "experts/exlr8-layer-079.index.safetensors",
-        "experts/exlr8-layer-079.k2p5.safetensors",
-        "experts/exlr8-layer-079.k3.safetensors",
-        "experts/exlr8-layer-079.k4.safetensors",
-    ]);
+    let mut names = ws("config.json dense/exlr8-vocab.safetensors \
+        manifests/exlr8-manifest-mixed.json");
+    let tiers = "003.index 003.k2 003.k3 003.k4 023.index 023.k2 023.k3 023.k4 078.index 078.k3 \
+        079.index 079.k2p5 079.k3 079.k4";
+    for tier in tiers.split_whitespace() {
+        names.push(format!("experts/exlr8-layer-{tier}.safetensors"));
+    }
     let got = exlr8_files(&names, 3, Some("mixed"), &widths);
     let left_out = [
         "experts/exlr8-layer-003.k3.safetensors",
@@ -243,18 +199,11 @@ fn small_spans_joins_gaps() {
 }
 
 fn check_safe_manifest() {
-    let names = owned(&[
-        "config.json",
-        "dense/exlr8-vocab.safetensors",
-        "manifests/exlr8-manifest-bit225.json",
-        "manifests/exlr8-manifest-ov225.safetensors",
-        "manifests/exlr8-manifest-ov325.safetensors",
-        "manifests/exlr8-manifest-dup.json",
-        "manifests/exlr8-manifest-dup.safetensors",
-        "experts/exlr8-layer-003.index.safetensors",
-        "experts/exlr8-layer-003.k2.safetensors",
-        "experts/exlr8-layer-003.k4.safetensors",
-    ]);
+    let names = ws("config.json dense/exlr8-vocab.safetensors \
+        manifests/exlr8-manifest-bit225.json manifests/exlr8-manifest-ov225.safetensors \
+        manifests/exlr8-manifest-ov325.safetensors manifests/exlr8-manifest-dup.json \
+        manifests/exlr8-manifest-dup.safetensors experts/exlr8-layer-003.index.safetensors \
+        experts/exlr8-layer-003.k2.safetensors experts/exlr8-layer-003.k4.safetensors");
     assert_eq!(
         pick_manifest("r", "bit225", &names).unwrap(),
         Pick::Json("manifests/exlr8-manifest-bit225.json".into())
@@ -306,12 +255,10 @@ fn check_safe_manifest() {
     assert!(ov_files.contains(&"manifests/exlr8-manifest-ov225.safetensors"));
     assert!(!ov_files.contains(&"manifests/exlr8-manifest-ov325.safetensors"));
     let json_files = exlr8_files(&names, 3, Some("bit225"), &widths);
-    assert!(
-        !json_files
-            .iter()
-            .any(|n| n.ends_with(".safetensors") && n.starts_with("manifests/"))
-    );
-    let all_files = exlr8_files(&names, 3, None, &Manifest::default());
+    let safe = |n: &&str| n.ends_with(".safetensors") && n.starts_with("manifests/");
+    assert!(!json_files.iter().any(safe));
+    let none = Manifest::default();
+    let all_files = exlr8_files(&names, 3, None, &none);
     assert!(all_files.contains(&"manifests/exlr8-manifest-ov225.safetensors"));
 
     // Dense overrides fetch only winning files.
@@ -325,10 +272,7 @@ fn check_safe_manifest() {
     let unified = owned(&[v, d0, m0, b0, mf]);
     let mx = Manifest::parse(r#"{"dense":["mxfp8"],"layers":{}}"#).unwrap();
     assert_eq!(exlr8_files(&unified, 3, Some("ov248"), &mx), [v, m0, mf]);
-    assert_eq!(
-        exlr8_files(&unified, 3, None, &Manifest::default()),
-        [v, d0, mf]
-    );
+    assert_eq!(exlr8_files(&unified, 3, None, &none), [v, d0, mf]);
 
     // PLE overrides fetch only the selected sharded option.
     let (p0, ps0) = (
@@ -338,11 +282,10 @@ fn check_safe_manifest() {
     let pr = owned(&[v, p0, ps0, mf]);
     let sm = Manifest::parse(r#"{"ple":"small","layers":{}}"#).unwrap();
     assert_eq!(exlr8_files(&pr, 3, Some("ov248"), &sm), [v, ps0, mf]);
-    assert_eq!(exlr8_files(&pr, 3, None, &Manifest::default()), [v, p0, mf]);
+    assert_eq!(exlr8_files(&pr, 3, None, &none), [v, p0, mf]);
 }
 
 fn check_sole_manifest() {
-    let ws = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
     let k4_repo = ws(
         "config.json dense/exlr8-vocab.safetensors dense/exlr8-dense.safetensors \
         dense/exlr8-mtp.safetensors manifests/exlr8-manifest-k4.json manifests/README.md \
@@ -459,21 +402,15 @@ fn stop((url, server): (String, JoinHandle<()>)) {
 fn check_sparse_ranges() {
     use RangeFault::{MissingRange, OverLength, OverStream, Short, WrongRange};
     let size: u64 = 16 << 20;
-    let headers = |name, size| header_only(Files::Headers, name, size);
+    let head = |name, size| header_only(Files::Headers, name, size);
     let whole = |name| header_only(Files::Whole, name, size);
-    assert!(headers(
-        "experts/exlr8-layer-003.index.safetensors",
-        size - 1
-    ));
-    assert!(headers("ple/exlr8-ple-L001.bin", size));
-    assert!(!headers("ple/exlr8-ple-L001.json", size));
-    assert!(headers("drafter/dflash.q4_0.pack", size));
+    assert!(head("experts/exlr8-layer-003.index.safetensors", size - 1));
+    assert!(head("ple/exlr8-ple-L001.bin", size));
+    assert!(!head("ple/exlr8-ple-L001.json", size));
+    assert!(head("drafter/dflash.q4_0.pack", size));
     assert!(!whole("dense/exlr8-dense-000.safetensors"));
     assert!(!whole("drafter/dflash.q4_0.pack"));
-    let scale_bytes: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let scale_bytes = [1.5f32, 2.5, 3.5, 4.5].map(f32::to_le_bytes).concat();
     let hdr = format!(
         r#"{{"__metadata__":{{"format":"exlr8-v4-manifest","manifest":"{{}}"}},"scale":{{"dtype":"F32","shape":[4],"data_offsets":[0,16]}},"big":{{"dtype":"U8","shape":[{}],"data_offsets":[16,{}]}}}}"#,
         size - 1024,
@@ -527,11 +464,7 @@ fn check_sparse_ranges() {
     for (tag, fault, want) in [
         ("short_scale", Short(data_start, 8), short),
         ("wrong_range", WrongRange(data_start), "wrong Content-Range"),
-        (
-            "missing_range",
-            MissingRange(data_start),
-            "missing Content-Range",
-        ),
+        ("missing", MissingRange(data_start), "missing Content-Range"),
         ("over_len", OverLength(data_start, 4), over),
         ("over_stream", OverStream(data_start, 4), over),
     ] {
@@ -639,7 +572,7 @@ fn redirect_keeps_token() {
 
 /// Companion drafter repositories keep every `dense/*/exlr8-vocab.safetensors` variant.
 #[test]
-fn draft_companion_vocab_variants() {
+fn draft_vocab_variants() {
     let v = "dense/exlr8-vocab.safetensors";
     let bf = "dense/bf16/exlr8-vocab.safetensors";
     let dc = "drafter/config.json";

@@ -27,12 +27,10 @@ fn glm53_gb10x4_reads() {
         ("--moe", Some("tp")),
         ("--sums", Some("arx")),
     ] {
-        assert!(
-            flags
-                .iter()
-                .any(|(f, v)| f == want.0 && v.as_deref() == want.1),
-            "missing flag {want:?}"
-        );
+        let has = flags
+            .iter()
+            .any(|(f, v)| f == want.0 && v.as_deref() == want.1);
+        assert!(has, "missing flag {want:?}");
     }
 }
 

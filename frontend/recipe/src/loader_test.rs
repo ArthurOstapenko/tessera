@@ -94,9 +94,8 @@ fn answer(
             assert!(target.ends_with("?ttl=300s"), "missing ttl: {target}");
         }
         if !body.is_empty() {
-            asks.lock()
-                .unwrap()
-                .push(serde_json::from_slice(&body).unwrap());
+            let ask = serde_json::from_slice(&body).unwrap();
+            asks.lock().unwrap().push(ask);
         }
         (
             200,
@@ -111,6 +110,13 @@ fn answer(
 /// Recorded requests or deletions from a mock server.
 type Log<T> = Arc<Mutex<Vec<T>>>;
 
+/// Whether `deleted` holds a release of a `tessera-m-k3-` request.
+fn released(deleted: &Log<String>) -> bool {
+    let gone = deleted.lock().unwrap();
+    gone.iter()
+        .any(|p| p.starts_with("/requests/tessera-m-k3-"))
+}
+
 /// A loader at `addr` over `store`.
 fn loader_at(addr: String, store: PathBuf, token: Option<&str>) -> ModelLoader {
     ModelLoader {
@@ -124,7 +130,7 @@ fn loader_at(addr: String, store: PathBuf, token: Option<&str>) -> ModelLoader {
 }
 
 /// A mock model-loader over `files`, on a socket or TCP.
-fn mock_full(
+fn mock(
     name: &str,
     files: &[(&str, Vec<u8>)],
     tcp: Option<&str>,
@@ -165,16 +171,6 @@ fn mock_full(
     (loader_at(addr, dir, tcp), asks, deleted)
 }
 
-fn mock(
-    name: &str,
-    files: &[(&str, Vec<u8>)],
-    tcp: Option<&str>,
-    state: &'static str,
-) -> (ModelLoader, Log<Value>) {
-    let (loader, asks, _) = mock_full(name, files, tcp, state);
-    (loader, asks)
-}
-
 fn fetch(loader: &ModelLoader, width: Option<u32>, manifest: Option<&str>) -> PathBuf {
     let p = Progress::default();
     snapshot(loader, SPEC, width, manifest, None, WHOLE, &p).unwrap()
@@ -194,7 +190,7 @@ fn sizing_ranges() {
     let spans = json!([{"offset":0,"length":base},{"offset":base+200000,"length":4}]);
     for (path, ranges) in [(model, spans), ("d.pack", json!([{"offset":0,"length":1}]))] {
         files[1].0 = path;
-        let (loader, asks) = mock(path, &files, Some("secret"), "ready");
+        let (loader, asks, _) = mock(path, &files, Some("secret"), "ready");
         let file = (path != model).then_some(path);
         let dir = snapshot(&loader, SPEC, None, None, file, HEADERS, &p).unwrap();
         let last = asks.lock().unwrap().last().cloned().unwrap();
@@ -211,19 +207,16 @@ fn sizing_ranges() {
 #[cfg(unix)]
 #[test]
 fn exlr8_tier_spans() {
-    let layers = r#"{"layers": {"1": {"gate": 3, "up": 3, "down": 3}}, "dense": {"0": {"q": 3}}}"#;
-    let dense = safetensors("0", &["norm", "q.k2", "q.k3"]);
+    let layers = br#"{"layers": {"1": {"gate": 3, "up": 3, "down": 3}}, "dense": {"0": {"q": 3}}}"#;
+    let (dense, vocab) = (
+        safetensors("0", &["norm", "q.k2", "q.k3"]),
+        safetensors("0", &["embed"]),
+    );
     let files = [
         ("config.json", b"{}".to_vec()),
-        (
-            "dense/exlr8-vocab.safetensors",
-            safetensors("0", &["embed"]),
-        ),
+        ("dense/exlr8-vocab.safetensors", vocab),
         ("dense/exlr8-dense-000.safetensors", dense.clone()),
-        (
-            "manifests/exlr8-manifest-x.json",
-            layers.as_bytes().to_vec(),
-        ),
+        ("manifests/exlr8-manifest-x.json", layers.to_vec()),
         ("experts/exlr8-layer-001.index.safetensors", vec![1]),
         ("experts/exlr8-layer-001.k2.safetensors", vec![2]),
         ("experts/exlr8-layer-001.k3.safetensors", vec![3]),
@@ -231,35 +224,24 @@ fn exlr8_tier_spans() {
         ("drafter/d.pack", vec![5]),
         ("ple/p.bin", vec![6]),
     ];
-    let (loader, asks) = mock("exlr8", &files, None, "ready");
+    let (loader, asks, _) = mock("exlr8", &files, None, "ready");
     let dir = fetch(&loader, Some(3), Some("x"));
     assert_eq!(dir, loader.store.join("models/m/main"));
     let last = asks.lock().unwrap().last().cloned().unwrap();
-    let include: Vec<&str> = last["include"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert!(include.contains(&"experts/exlr8-layer-001.k3.safetensors"));
-    assert!(include.contains(&"drafter/d.pack") && include.contains(&"ple/p.bin"));
-    assert!(
-        !include
-            .iter()
-            .any(|n| n.ends_with(".k2.safetensors") || n.ends_with(".k4.safetensors"))
-    );
-    assert!(!include.contains(&"dense/exlr8-dense-000.safetensors"));
+    let include = last["include"].as_array().unwrap();
+    let has = |n: &str| include.contains(&json!(n));
+    for (tier, want) in [("k2", false), ("k3", true), ("k4", false)] {
+        let at = format!("experts/exlr8-layer-001.{tier}.safetensors");
+        assert_eq!(has(&at), want, "{tier}");
+    }
+    assert!(has("drafter/d.pack") && has("ple/p.bin"));
+    assert!(!has("dense/exlr8-dense-000.safetensors"));
     let base = dense.len() as u64 - 3 * T;
     let ranged = &last["ranges"][0];
     assert_eq!(ranged["path"], "dense/exlr8-dense-000.safetensors");
-    let spans: Vec<(u64, u64)> = ranged["ranges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| (r["offset"].as_u64().unwrap(), r["length"].as_u64().unwrap()))
-        .collect();
     // The header, then norm and q.k3, never q.k2.
-    assert_eq!(spans, [(0, base + T), (base + 2 * T, T)]);
+    let spans = json!([{"offset": 0, "length": base + T}, {"offset": base + 2 * T, "length": T}]);
+    assert_eq!(ranged["ranges"], spans);
     assert_eq!(last["model"], "m");
     assert_eq!(last["revision"], "main");
 }
@@ -271,7 +253,7 @@ fn tcp_token_plain() {
         ("model.safetensors", safetensors("0", &["w"])),
         ("README.md", b"x".to_vec()),
     ];
-    let (loader, asks) = mock("tcp", &files, Some("secret"), "ready");
+    let (loader, asks, _) = mock("tcp", &files, Some("secret"), "ready");
     fetch(&loader, None, None);
     let last = asks.lock().unwrap().last().cloned().unwrap();
     // A second boot asks for the same pieces.
@@ -330,26 +312,15 @@ fn errors_name_cause() {
         let err = snapshot(loader, spec, None, None, None, WHOLE, &p).unwrap_err();
         err.to_string()
     };
-    let (bad, _, bad_del) = mock_full("invalid", &files, None, "invalid");
+    let (bad, _, bad_del) = mock("invalid", &files, None, "invalid");
     assert!(fail(&bad, COMMIT).contains("is invalid: bad"));
-    assert!(
-        bad_del
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.starts_with("/requests/tessera-m-k3-"))
-    );
-    let (stuck, _, _) = mock_full("stuck", &files, None, "fetching");
+    assert!(released(&bad_del));
+    let (stuck, _, _) = mock("stuck", &files, None, "fetching");
     let msg = fail(&stuck, COMMIT);
     assert!(msg.contains("tessera-m-k3-") && msg.contains("is stuck after 10 polls: bad"));
-    let (loader, _, del) = mock_full("pins", &files, None, "ready");
+    let (loader, _, del) = mock("pins", &files, None, "ready");
     assert!(fail(&loader, &"f".repeat(40)).contains("the recipe pins"));
-    assert!(
-        del.lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.starts_with("/requests/tessera-m-k3-"))
-    );
+    assert!(released(&del));
     let down = ModelLoader {
         addr: "unix:/tmp/tl-none.sock".into(),
         ..loader
@@ -360,16 +331,10 @@ fn errors_name_cause() {
 #[test]
 fn lease_releases() {
     let files = [("config.json", b"{}".to_vec())];
-    let (loader, _, deleted) = mock_full("release", &files, Some("secret"), "ready");
+    let (loader, _, deleted) = mock("release", &files, Some("secret"), "ready");
     fetch(&loader, None, None);
     release_requests();
-    assert!(
-        deleted
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.starts_with("/requests/tessera-m-k3-"))
-    );
+    assert!(released(&deleted));
 }
 
 #[test]
@@ -408,11 +373,8 @@ fn read_req(s: &mut impl Read) -> (String, String) {
         h.clear();
     }
     r.read_exact(&mut vec![0; len]).unwrap();
-    let mut parts = line.split(' ');
-    (
-        parts.next().unwrap_or_default().into(),
-        parts.next().unwrap_or_default().into(),
-    )
+    let mut parts = line.split(' ').map(String::from);
+    (parts.next().unwrap(), parts.next().unwrap())
 }
 
 /// Serves `reply(method, target)` as JSON on a TCP address.
@@ -463,14 +425,11 @@ fn p2p_snapshot_fallback() {
         magnet_revision: None,
         p2p,
     };
-    assert_eq!(
-        run(Target::Magnet {
-            magnet: &mag_rec,
-            revision: Some("main")
-        })
-        .unwrap(),
-        want
-    );
+    let magnet = Target::Magnet {
+        magnet: &mag_rec,
+        revision: Some("main"),
+    };
+    assert_eq!(run(magnet).unwrap(), want);
     assert_eq!(run(hub(true)).unwrap(), want);
     assert!(run(hub(false)).is_err());
 }

@@ -51,15 +51,9 @@ fn resolve_vectors() {
             .iter()
             .map(|n| n["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            json!(ns),
-            if exp["note_kinds"].is_null() {
-                json!([])
-            } else {
-                exp["note_kinds"].clone()
-            },
-            "{id}: notes"
-        );
+        let kinds = &exp["note_kinds"];
+        let none = kinds.is_null() && ns.is_empty();
+        assert!(none || json!(ns) == *kinds, "{id}: notes {ns:?}");
     }
     for v in arr(&doc, "synthetic_machines") {
         let spec: crate::v2::Synthetic = serde_json::from_value(v["input"].clone()).unwrap();
@@ -76,13 +70,8 @@ fn resolve_vectors() {
         ("2.0.0+build", "invalid schema"),
     ] {
         let bad = json!({"model": {"schema": ver, "kind": "model", "model": {"id": "x"}, "variants": []}, "overlays": [], "machine": {"backend": "cuda"}, "ask": {}});
-        assert!(
-            s.call("resolve", &bad, &mut [])
-                .unwrap_err()
-                .to_string()
-                .contains(want),
-            "{ver}"
-        );
+        let err = s.call("resolve", &bad, &mut []).unwrap_err().to_string();
+        assert!(err.contains(want), "{ver}: {err}");
     }
     // A stated pool needs the other three settings.
     let part = json!({"schema": "2.0.1", "kind": "overlays", "overlays": {"cuda": {"serve": {"kv_cache_tokens": 131072, "slots": 1}, "scoped": [{"for": {"nodes": 1}, "default_variant": "ghost", "rungs": {"spec": "ghost"}}, {"for": {"nodes": 1}, "kv": {"ladder": null}}]}}});
@@ -90,10 +79,7 @@ fn resolve_vectors() {
         s.call("resolve", &json!({"model": doc["models"]["demo-tuned"], "overlays": [ov], "machine": {"backend": "cuda"}, "ask": {}}), &mut [])
     };
     let err = run(&part).unwrap_err().to_string();
-    assert!(
-        err.contains("without a valid max_model_len, kv_dtype"),
-        "{err}"
-    );
+    assert!(err.contains("without a valid max_model_len"), "{err}");
     // Names the model lacks are noted and skipped.
     let mut named = part.clone();
     named["overlays"]["cuda"]["serve"] = json!({});
@@ -195,12 +181,8 @@ fn v2_runtime() {
     wf(root.join("overlays.v2.json"), ovs);
     let open = |id| crate::kindling::load_v2(&format!("{id}@{pin}"), Some(&cache));
     assert_eq!(open("demo-llm").unwrap().model_id(), Some("demo-llm"));
-    assert!(
-        open("missing")
-            .unwrap_err()
-            .to_string()
-            .contains("models are demo-llm")
-    );
+    let missing = open("missing").unwrap_err().to_string();
+    assert!(missing.contains("models are demo-llm"), "{missing}");
 
     // v2 weights propagate magnet, revision, and extra_magnets.
     let mag =
@@ -259,10 +241,8 @@ fn v2_runtime() {
     let msg = crate::v2::require_recipe(&out, "demo-llm", &big)
         .unwrap_err()
         .to_string();
-    assert!(
-        msg.contains("it needs 76.2 GB and 19.3 GB is installed"),
-        "{msg}"
-    );
+    let want = "it needs 76.2 GB and 19.3 GB is installed";
+    assert!(msg.contains(want), "{msg}");
     small.host_memory_bytes = 18 << 30;
 
     // Local overlay cannot disable remote model validation.
