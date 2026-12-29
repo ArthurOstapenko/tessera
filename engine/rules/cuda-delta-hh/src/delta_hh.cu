@@ -30,6 +30,14 @@ using namespace tessera;
 #endif
 #endif
 
+#if defined(TESSERA_CUDA)
+#define DH_PDL_WAIT() TESSERA_PDL_WAIT()
+#define DH_PDL_GO() TESSERA_PDL_GO()
+#else
+#define DH_PDL_WAIT() ((void)0)
+#define DH_PDL_GO() ((void)0)
+#endif
+
 namespace {
 
 TESSERA_FN u32 cdh_min(u32 a, u32 b) { return a < b ? a : b; }
@@ -268,10 +276,6 @@ TESSERA_FN void cdh_run(
     u32 seq = pair / heads, head = pair % heads;
     if (seq >= seqs || rows == 0u) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, cursor = 0u;
-    if constexpr (!SINGLE_PASS) {
-        cursor = cdh_first_row<CHUNK, THREADS>(sm, slots, seq, rows, tid);
-        if (cursor >= rows) return;
-    }
     u32 kv_head = head / (heads / kv_heads);
     u32 i_slice = lane / J_WARP, i_base = i_slice * I_PER;
     u32 j_sub = lane & (J_WARP - 1u);
@@ -279,6 +283,11 @@ TESSERA_FN void cdh_run(
     bool in_bounds = j_col < width;
     u64 st_off = (u64(pair) * u64(DK) + u64(i_base)) * u64(width) + u64(j_col);
     CdhVec<VEC> st[I_PER], last = {};
+    DH_PDL_WAIT();
+    if constexpr (!SINGLE_PASS) {
+        cursor = cdh_first_row<CHUNK, THREADS>(sm, slots, seq, rows, tid);
+        if (cursor >= rows) return;
+    }
     if constexpr (ONE) {
         if (slots[0] != seq || !in_bounds) return;
         if (positions[0] == 0u) cdh_zero<I_PER>(st);
@@ -288,6 +297,7 @@ TESSERA_FN void cdh_run(
         last = cdh_token_hh<DK, VEC, HAS_BF16, J_WARP>(
             st, q, k, v, rate, u64(kv_head) * u64(hh), q_off, u64(head) * u64(hh),
             width, i_base, j_col, hh, fade, scale, io);
+        DH_PDL_GO();
         if (i_slice == 0u) last.store(out, u64(head) * u64(width) + u64(j_col), bf_out);
         if (commit) cdh_store<I_PER>(st, keep + st_off, width);
         return;
@@ -331,24 +341,18 @@ TESSERA_FN void cdh_run(
             }
             if constexpr (!SINGLE_PASS) { if (cursor < rows) __syncthreads(); }
         }
+        DH_PDL_GO();
         if (commit && ready && in_bounds) cdh_store<I_PER>(st, keep + st_off, width);
     }
 }
 
 }  // namespace
 
-#if defined(TESSERA_CUDA)
-#define DH_ENTER() TESSERA_PDL()
-#elif defined(TESSERA_HIP)
-#define DH_ENTER() ((void)0)
-#endif
-
 #define DH_KERNEL(SYM, BOUNDS, DK, CH, VL, DEC, ONE, BF)                                          \
     extern "C" __global__ BOUNDS void SYM(                                                        \
         const float* q, const float* k, const float* v, const float* g, const float* b,           \
         const u32* sl, const u32* pos, const float* st, float* y, float* keep,                    \
         float sc, u32 nseq, u32 nh, u32 nkv, u32 dv, u32 nr, u32 flags) {                         \
-        DH_ENTER();                                                                               \
         cdh_run<DK, CH, VL, DEC, ONE, BF>(q, k, v, g, b, sl, pos, st, y, keep, sc, nseq, nh, nkv, \
                                           dv, nr, flags);                                         \
     }
@@ -370,7 +374,6 @@ TESSERA_FN void cdh_run(
         const float* q, const float* k, const float* v, const float* g, const float* b,           \
         const u32* sl, const u32* pos, const float* st, float* y, float* keep,                    \
         float sc, u32 nseq, u32 nh, u32 nkv, u32 dv, u32 nr, u32 flags) {                         \
-        DH_ENTER();                                                                               \
         cdh_run<DK, CH, VL, DEC, ONE, BF, CDH_N16_THREADS, 2u>(q, k, v, g, b, sl, pos, st, y, keep, sc,       \
                                                    nseq, nh, nkv, dv, nr, flags);                 \
     }

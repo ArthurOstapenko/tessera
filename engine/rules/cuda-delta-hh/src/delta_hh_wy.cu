@@ -22,7 +22,13 @@ struct alignas(128) RecSmem64 {
             u32 buf_s[2][HH_V16_TILE][HH_STRIDE_K];
         } s12;
         struct {
-            float rhs[HH_CHUNK][HH_V16_TILE];
+            union {
+                float rhs[HH_CHUNK][HH_V16_TILE];
+                struct {
+                    float4 q0[2][32][2];
+                    float4 q1[2][32];
+                } cq_part;
+            } ru;
             float u_f32[HH_CHUNK][HH_V16_TILE];
             u32 u_hilo[3][HH_V16_TILE][HH_STRIDE_U64];
         } s34;
@@ -122,7 +128,6 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
     const u32* __restrict__ scan_buf, const SlimChunkPrep64* __restrict__ preps,
     float* __restrict__ out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-    TESSERA_PDL();
     u32 pair = blockIdx.y;
     u32 seq, head;
     hh_divmod_small(pair, heads, seq, head);
@@ -137,6 +142,7 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
 
     __shared__ RecSmem64 sm;
 
+    TESSERA_PDL_WAIT();
     if (scan_buf[1] != 0u) {
         hh_seq_fallback<HH_V16_TILE, HH_V16_NT>(
             sm.w.seq, q, k, v, decay, rate, slots, positions, state, out, keep,
@@ -323,8 +329,8 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
                                   k, kv_heads, kh, hh, nd.cnt * hh, tid);
             }
             if (owns_k) {
-                *reinterpret_cast<float2*>(&sm.w.s34.rhs[r0][hh_rhs16_col(r0, vc)]) = make_float2(rhs00, rhs01);
-                *reinterpret_cast<float2*>(&sm.w.s34.rhs[r0 + 8u][hh_rhs16_col(r0 + 8u, vc)]) = make_float2(rhs10, rhs11);
+                *reinterpret_cast<float2*>(&sm.w.s34.ru.rhs[r0][hh_rhs16_col(r0, vc)]) = make_float2(rhs00, rhs01);
+                *reinterpret_cast<float2*>(&sm.w.s34.ru.rhs[r0 + 8u][hh_rhs16_col(r0 + 8u, vc)]) = make_float2(rhs10, rhs11);
             }
             __syncthreads();
 
@@ -334,7 +340,7 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
             if (owns_k) {
                 if ((wm << 4u) < L) {
                     hh_solve_t_rhs_tf32<HH_V16_TILE>(
-                        u_acc, u_peak, prep.t_frag, sm.w.s34.rhs, wm, wn << 3u, lane);
+                        u_acc, u_peak, prep.t_frag, sm.w.s34.ru.rhs, wm, wn << 3u, lane);
                 }
 #pragma unroll 1
                 for (u32 half = 0u; half < 2u; half++) {
@@ -361,10 +367,54 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
             if (__syncthreads_or(bad_u ? 1 : 0) != 0) use_seq = true;
             if (!use_seq) {
                 bool bad_o = false;
+                float pq0 = pq_reg[0], pq1 = pq_reg[1], pq2 = pq_reg[2], pq3 = pq_reg[3];
+                float op[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (owns_q && (wm << 4u) < cnt) {
-                    bad_o = hh_solve_cq_u_tf32<HH_V16_TILE>(
-                        pq_reg, prep.cq0_frag, prep.cq1_frag, sm.w.s34.u_f32, wm, wn << 3u, lane, cnt, hh,
-                        v_base + vc < width, v_base + vc + 1u < width);
+                    u32 mb = wm << 4u;
+                    u32 r_end = (mb + 16u < cnt) ? (mb + 16u) : cnt;
+                    u32 steps = (r_end * hh + 7u) >> 3u;
+                    u32 mid = (steps + 1u) >> 1u;
+                    hh_solve_cq_u_range<HH_V16_TILE>(
+                        pq_reg, op, prep.cq0_frag, prep.cq1_frag, sm.w.s34.u_f32, wm, wn << 3u, lane, 0u, mid);
+                } else if (warp >= 4u && warp < 8u) {
+                    u32 h_qm = (warp - 4u) >> 1u, h_wn = (warp - 4u) & 1u;
+                    if ((h_qm << 4u) < cnt) {
+                        u32 mb = h_qm << 4u;
+                        u32 r_end = (mb + 16u < cnt) ? (mb + 16u) : cnt;
+                        u32 steps = (r_end * hh + 7u) >> 3u;
+                        u32 mid = (steps + 1u) >> 1u;
+                        if (mid < steps) {
+                            float ho[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            hh_solve_cq_u_range<HH_V16_TILE>(
+                                ho, op, prep.cq0_frag, prep.cq1_frag, sm.w.s34.u_f32, h_qm, h_wn << 3u, lane, mid, steps);
+                            if (h_qm == 0u) {
+                                sm.w.s34.ru.cq_part.q0[h_wn][lane][0] = make_float4(ho[0], ho[1], ho[2], ho[3]);
+                                sm.w.s34.ru.cq_part.q0[h_wn][lane][1] = make_float4(op[0], op[1], op[2], op[3]);
+                            } else {
+                                sm.w.s34.ru.cq_part.q1[h_wn][lane] = make_float4(ho[0], ho[1], op[0], op[1]);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+                if (owns_q && (wm << 4u) < cnt) {
+                    u32 mb = wm << 4u;
+                    u32 r_end = (mb + 16u < cnt) ? (mb + 16u) : cnt;
+                    u32 steps = (r_end * hh + 7u) >> 3u;
+                    u32 mid = (steps + 1u) >> 1u;
+                    if (mid < steps) {
+                        if (wm == 0u) {
+                            float4 ho = sm.w.s34.ru.cq_part.q0[wn][lane][0];
+                            float4 hp = sm.w.s34.ru.cq_part.q0[wn][lane][1];
+                            pq_reg[0] += ho.x; pq_reg[1] += ho.y; pq_reg[2] += ho.z; pq_reg[3] += ho.w;
+                            op[0] += hp.x; op[1] += hp.y; op[2] += hp.z; op[3] += hp.w;
+                        } else {
+                            float4 hp = sm.w.s34.ru.cq_part.q1[wn][lane];
+                            pq_reg[0] += hp.x; pq_reg[1] += hp.y; op[0] += hp.z; op[1] += hp.w;
+                        }
+                    }
+                    bad_o = hh_check_cq_bad(pq_reg, op, pq0, pq1, pq2, pq3, wm, g, cnt,
+                                            v_base + vc < width, v_base + vc + 1u < width);
                 }
                 if (__syncthreads_or(bad_o ? 1 : 0) != 0) use_seq = true;
             }
@@ -423,6 +473,7 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
         cid = next_cid;
     }
 
+    TESSERA_PDL_GO();
     if (owns_k && (fl & 16u) != 0u && (store & 1u) != 0u) {
         u64 state_base = u64(pair) * u64(HH_DK) * u64(width) + u64(v_base);
         hh_store_s<HH_V16_TILE, HH_V16_NT>(s_reg, keep, state_base, width, v_base, warp, g, t);

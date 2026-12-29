@@ -13,7 +13,7 @@ using namespace tessera;
 #define CDH_CO_GROUPS 4
 #endif
 #define CDH_CO_THREADS (CDH_CO_WARPS * 32)
-#define CDH_CO_MAX_GRP (65536 / CDH_CO_THREADS / (CDH_CO_WARPS == 2 ? 128 : 80))
+#define CDH_CO_MAX_GRP (65536 / CDH_CO_THREADS / (CDH_CO_WARPS == 2 ? (CDH_CO_HH == 0 ? 160 : 128) : 80))
 #define CDH_CO_RES ((CDH_CO_GROUPS) < CDH_CO_MAX_GRP ? (CDH_CO_GROUPS) : CDH_CO_MAX_GRP)
 static_assert(CDH_CO_WARPS == 2 || CDH_CO_WARPS == 4, "CDH_CO_WARPS");
 
@@ -308,7 +308,6 @@ TESSERA_FN void co_run(
     const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* __restrict__ out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-    TESSERA_PDL();
     constexpr u32 DK = 128u, I_PER = 32u / WARPS, K_SLOTS = (FIXED_HH > 0u) ? FIXED_HH : 4u;
     constexpr bool BF_Q = (IO_MASK & 1u) != 0u, BF_K = (IO_MASK & 2u) != 0u, BF_V = (IO_MASK & 4u) != 0u;
     constexpr bool BF_DEC = (IO_MASK & 8u) != 0u, BF_B = (IO_MASK & 16u) != 0u, BF_OUT = (IO_MASK & 32u) != 0u;
@@ -318,16 +317,17 @@ TESSERA_FN void co_run(
     u32 tmp = blockIdx.x, j_tile = tmp % j_tiles;
     tmp /= j_tiles;
     u32 h = tmp % heads, rank = tmp / heads, tid = threadIdx.x, sg = tid >> 5u, lane = tid & 31u;
+    u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (sg << 2u) | i_sub;
+    u32 i_base = i_part * I_PER, j_col = (j_tile << 5u) + (j_sub << 2u);
+    u32 kh = h / (heads / kv_heads), hh = (FIXED_HH > 0u) ? FIXED_HH : (store >> 8u);
+    StateStream stream;
+    TESSERA_PDL_WAIT();
     ActiveSlot act;
     if (!co_pick_slot(slots, positions, rows, seqs, rank, lane, act)) return;
     u32 s = act.slot, m = act.mask, pos_lane = act.pos_lane, base = act.base;
     __shared__ CoSmem<WARPS, K_SLOTS, COMMIT> sm;
     if constexpr (COMMIT) { (void)q; (void)out; (void)scale; }
-    u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (sg << 2u) | i_sub;
-    u32 i_base = i_part * I_PER, j_col = (j_tile << 5u) + (j_sub << 2u);
-    u32 kh = h / (heads / kv_heads), hh = (FIXED_HH > 0u) ? FIXED_HH : (store >> 8u);
     u32 pos0 = __shfl_sync(0xFFFFFFFFu, pos_lane, u32(__ffs(m) - 1));
-    StateStream stream;
     u64 st_off = ((u64(s) * u64(heads) + u64(h)) * u64(DK) + u64(i_base)) * u64(width) + u64(j_col);
     float4 st[I_PER];
     if (pos0 == 0u) {
@@ -401,6 +401,7 @@ TESSERA_FN void co_run(
         m = __ballot_sync(0xFFFFFFFFu, rl < rows && slots[rl] == s);
         if (m != 0u) pos_lane = (rl < rows) ? positions[rl] : 0u;
     }
+    TESSERA_PDL_GO();
     if (COMMIT || (store & 1u) != 0u) {
 #pragma unroll
         for (u32 u = 0u; u < I_PER; u++) stream.commit(keep + st_off + u64(u) * u64(width), st[u]);

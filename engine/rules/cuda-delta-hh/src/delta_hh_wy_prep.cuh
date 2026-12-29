@@ -71,11 +71,12 @@ struct alignas(16) PrepSmem64 {
     float exp_g[32];
     float exp_last[32];
     float beta[HH_CHUNK];
-    u32 buf_k[HH_CHUNK][HH_STRIDE_K];
-    u32 buf_q[HH_MAX_TOKS_CAP][HH_STRIDE_K];
-    float L_mat[HH_CHUNK][HH_CHUNK];
+    union {
+        struct { u32 buf_k[HH_CHUNK][HH_STRIDE_K], buf_q[HH_MAX_TOKS_CAP][HH_STRIDE_K]; } qk;
+        float L_mat[HH_CHUNK][HH_CHUNK];
+    } u;
 };
-static_assert(sizeof(PrepSmem64) == 40032u, "PrepSmem64 size");
+static_assert(sizeof(PrepSmem64) == 23648u, "PrepSmem64 size");
 
 TESSERA_FN u32 hh_descs_off(u32 seqs) {
     return 4u + ((seqs + 3u) & ~3u);
@@ -692,10 +693,10 @@ TESSERA_FN void prep_write_l_block(
         float l11 = (r1 < L && c1 < r1) ? (br1 * __expf(float(gr1 - gc1)) * k11) : 0.0f;
         if (!(fabsf(l00) <= 4.0f && fabsf(l01) <= 4.0f && fabsf(l10) <= 4.0f && fabsf(l11) <= 4.0f))
             bad = true;
-        sm.L_mat[r0][hh_sw64_f(r0, c0)] = l00;
-        sm.L_mat[r0][hh_sw64_f(r0, c1)] = l01;
-        sm.L_mat[r1][hh_sw64_f(r1, c0)] = l10;
-        sm.L_mat[r1][hh_sw64_f(r1, c1)] = l11;
+        sm.u.L_mat[r0][hh_sw64_f(r0, c0)] = l00;
+        sm.u.L_mat[r0][hh_sw64_f(r0, c1)] = l01;
+        sm.u.L_mat[r1][hh_sw64_f(r1, c0)] = l10;
+        sm.u.L_mat[r1][hh_sw64_f(r1, c1)] = l11;
     }
 }
 
@@ -745,7 +746,6 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void
     const u32* __restrict__ slots, const u32* __restrict__ positions,
     u32* __restrict__ scan_buf,
     u32 seqs, u32 rows, u32 max_toks, u32 max_chunks) {
-    TESSERA_PDL();
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u, lane = tid & 31u;
 
@@ -756,10 +756,10 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void
         sm_total = 0u;
         sm_overflow = 0u;
     }
-    __syncthreads();
-
     u32* seq_head = scan_buf + 4u;
     SlimChunkDesc64* descs = reinterpret_cast<SlimChunkDesc64*>(scan_buf + hh_descs_off(seqs));
+    __syncthreads();
+    TESSERA_PDL_WAIT();
 
     for (u32 seq = warp; seq < seqs; seq += 8u) {
         bool hit = false;
@@ -777,20 +777,21 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void
         while (cursor < rows) {
             u32 cnt = 0u, next_cur = rows, action = 0u, dup_r = 0xFFFFFFFFu, new_prev = prev_pos;
             bool fast = false;
-            if (max_toks <= rows - cursor) {
-                u32 sl = (lane < max_toks) ? slots[cursor + lane] : seq;
-                u32 po = (lane < max_toks) ? positions[cursor + lane] : 0u;
+            u32 rem = (rows - cursor < max_toks) ? (rows - cursor) : max_toks;
+            if (rem > 0u) {
+                u32 sl = (lane < rem) ? slots[cursor + lane] : seq;
+                u32 po = (lane < rem) ? positions[cursor + lane] : 0u;
                 u32 prev_po = __shfl_up_sync(0xFFFFFFFFu, po, 1);
-                bool ok = (lane >= max_toks) ||
+                bool ok = (lane >= rem) ||
                     ((sl == seq) &&
                      (lane == 0u ? (loaded == 0u || (po != 0u && po != prev_pos))
                                  : (po != 0u && po != prev_po)));
                 if (__all_sync(0xFFFFFFFFu, ok ? 1 : 0)) {
                     u32 po0 = __shfl_sync(0xFFFFFFFFu, po, 0);
-                    u32 po_last = __shfl_sync(0xFFFFFFFFu, po, max_toks - 1u);
-                    if (lane < max_toks) sm_rows[warp][lane] = cursor + lane;
-                    cnt = max_toks;
-                    next_cur = cursor + max_toks;
+                    u32 po_last = __shfl_sync(0xFFFFFFFFu, po, rem - 1u);
+                    if (lane < rem) sm_rows[warp][lane] = cursor + lane;
+                    cnt = rem;
+                    next_cur = cursor + rem;
                     action = (loaded == 0u) ? ((po0 == 0u) ? 2u : 1u) : 0u;
                     dup_r = 0xFFFFFFFFu;
                     new_prev = po_last;
@@ -863,6 +864,7 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void
     }
 
     __syncthreads();
+    TESSERA_PDL_GO();
     if (tid == 0u) {
         u32 ov = sm_overflow;
         scan_buf[0] = ov ? 0u : sm_total;
@@ -879,15 +881,12 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
     const u32* __restrict__ scan_buf,
     SlimChunkPrep64* __restrict__ preps,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 store) {
-    TESSERA_PDL();
-    u32 cid = blockIdx.x;
-    u32 head = blockIdx.y;
-    if (cid >= scan_buf[0] || head >= heads) return;
-
-    const SlimChunkDesc64* descs = hh_scan_descs(scan_buf, seqs);
-    const SlimChunkDesc64& desc = descs[cid];
-    u32 cnt = desc.cnt;
-    if (desc.dup_r != 0xFFFFFFFFu || cnt <= 1u) return;
+    u32 cid = blockIdx.x, head = blockIdx.y;
+    if (head >= heads) return;
+    if (gridDim.x <= 65535u && gridDim.y == heads) {
+        u32 lin = head * gridDim.x + cid;
+        cid = lin / heads; head = lin - cid * heads;
+    }
 
     u32 io = (store >> 1u) & 63u, hh = store >> 8u;
     bool bf_q = (io & 1u) != 0u, bf_k = (io & 2u) != 0u;
@@ -901,9 +900,7 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
     u32 kh, gqa_grp, tmp;
     hh_divmod_small(heads, kv_heads, gqa_grp, tmp);
     hh_divmod_small(head, gqa_grp, kh, tmp);
-    u32 L = cnt * hh;
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
 
     __shared__ PrepSmem64 sm;
     if (tid < HH_CHUNK) {
@@ -912,28 +909,30 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
         if (tk >= HH_MAX_TOKS_CAP) tk = HH_MAX_TOKS_CAP - 1u;
         sm.tok_step[tid] = (tk << 8u) | m;
     }
+    TESSERA_PDL_WAIT();
+    if (cid >= scan_buf[0]) return;
+
+    const SlimChunkDesc64& desc = hh_scan_descs(scan_buf, seqs)[cid];
+    u32 cnt = desc.cnt;
+    if (desc.dup_r != 0xFFFFFFFFu || cnt <= 1u) return;
+    u32 L = cnt * hh;
     if (tid < cnt) sm.row_idx[tid] = desc.row_idx[tid];
     __syncthreads();
 
     SlimChunkPrep64& prep = preps[u64(cid) * u64(heads) + u64(head)];
     if (tid < CDH_WY_THREADS)
-        prep_issue_qk_async(sm.buf_k, sm.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, k_u4, q_u4, tid);
+        prep_issue_qk_async(sm.u.qk.buf_k, sm.u.qk.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, k_u4, q_u4, tid);
     bool bad = prep_scan_decay_rate(sm, decay, rate, heads, head, cnt, hh, L, bf_d, bf_b, warp, lane);
     if (tid < CDH_WY_THREADS)
-        bad |= prep_finish_qk_bufs(sm.buf_k, sm.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, bf_q, bf_k, k_u4, q_u4, tid);
+        bad |= prep_finish_qk_bufs(sm.u.qk.buf_k, sm.u.qk.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, bf_q, bf_k, k_u4, q_u4, tid);
     bad |= !(fabsf(scale) <= 64.0f);
-    if (__syncthreads_or(bad ? 1 : 0) != 0) {
-        if (tid == 0u) prep.bad = 1u;
-        return;
-    }
+    if (__syncthreads_or(bad ? 1 : 0) != 0) { if (tid == 0u) prep.bad = 1u; return; }
 
-    u32 a_k = hh_smem_addr(&sm.buf_k[0][0]);
-    u32 a_q = hh_smem_addr(&sm.buf_q[0][0]);
+    u32 a_k = hh_smem_addr(&sm.u.qk.buf_k[0][0]), a_q = hh_smem_addr(&sm.u.qk.buf_q[0][0]);
 
     // Warps 8..11 can take the first Q tile.
     if (WY_THREADS == 256 || warp >= 4u) {
-        u32 qm = (warp & 4u) << 2u;
-        u32 nb = (warp & 3u) << 4u;
+        u32 qm = (warp & 4u) << 2u, nb = (warp & 3u) << 4u;
         if (qm < cnt && nb < L && nb < (qm + 16u) * hh) {
             float qk[2][4] = {{0.0f}}, dummy[2][4];
             hh_gemm_ab_k128<false, true>(qk, dummy, a_q, 0u, a_k, qm, 0u, nb);
@@ -941,34 +940,31 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
         }
     }
 
+    float c0[2][4] = {{0.0f}}, c1[2][4] = {{0.0f}};
+    u32 mb0 = 0u, nb0 = 0u;
     if (warp == 2u || warp == 3u) {
-        u32 mb0 = (warp == 3u) ? 0u : 32u;
-        u32 mb1 = mb0 + 16u;
-        float c0[2][4] = {{0.0f}}, c1[2][4] = {{0.0f}};
-        hh_gemm_ab_k128<true, false>(c0, c1, a_k, a_k, a_k, mb0, mb1, 0u);
-        prep_write_l_block(sm, mb0, 0u, L, g, t, c0, bad);
-        prep_write_l_block(sm, mb1, 0u, L, g, t, c1, bad);
+        mb0 = (warp == 3u) ? 0u : 32u;
+        hh_gemm_ab_k128<true, false>(c0, c1, a_k, a_k, a_k, mb0, mb0 + 16u, 0u);
     } else if (warp < 8u) {
-        u32 mb = 0u, nb = 0u;
         switch (warp) {
-            case 0u: mb = 16u; nb = 16u; break;
-            case 1u: mb = 32u; nb = 16u; break;
-            case 4u: mb = 48u; nb = 16u; break;
-            case 5u: mb = 32u; nb = 32u; break;
-            case 6u: mb = 48u; nb = 32u; break;
-            default: mb = 48u; nb = 48u; break;
+            case 0u: mb0 = 16u; nb0 = 16u; break;
+            case 1u: mb0 = 32u; nb0 = 16u; break;
+            case 4u: mb0 = 48u; nb0 = 16u; break;
+            case 5u: mb0 = 32u; nb0 = 32u; break;
+            case 6u: mb0 = 48u; nb0 = 32u; break;
+            default: mb0 = 48u; nb0 = 48u; break;
         }
-        float c0[2][4] = {{0.0f}}, dummy[2][4];
-        hh_gemm_ab_k128<false, false>(c0, dummy, a_k, 0u, a_k, mb, 0u, nb);
-        prep_write_l_block(sm, mb, nb, L, g, t, c0, bad);
+        hh_gemm_ab_k128<false, false>(c0, c1, a_k, 0u, a_k, mb0, 0u, nb0);
     }
-    if (__syncthreads_or(bad ? 1 : 0) != 0) {
-        if (tid == 0u) prep.bad = 1u;
-        return;
-    }
+    __syncthreads();
+    if (warp == 2u || warp == 3u) {
+        prep_write_l_block(sm, mb0, 0u, L, g, t, c0, bad);
+        prep_write_l_block(sm, mb0 + 16u, 0u, L, g, t, c1, bad);
+    } else if (warp < 8u) prep_write_l_block(sm, mb0, nb0, L, g, t, c0, bad);
+    if (__syncthreads_or(bad ? 1 : 0) != 0) { if (tid == 0u) prep.bad = 1u; return; }
 
     // Extra threads skip all merge tiles.
-    hh_invert_64x64(sm.L_mat, L, tid, warp, lane);
+    hh_invert_64x64(sm.u.L_mat, L, tid, warp, lane);
 
 #pragma unroll 1
     for (u32 tile = warp; tile < 20u; tile += WY_THREADS / 32u) {
@@ -976,17 +972,15 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
         u32 step = tile - wm * (wm + 1u);
         u32 r0 = (wm << 4u) + g, r1 = r0 + 8u;
         u32 c_lo = (step << 3u) + t, c_hi = c_lo + 4u;
-        float v0 = (r0 < L && c_lo <= r0) ? sm.L_mat[r0][hh_sw64_f(r0, c_lo)] : 0.0f;
-        float v1 = (r1 < L && c_lo <= r1) ? sm.L_mat[r1][hh_sw64_f(r1, c_lo)] : 0.0f;
-        float v2 = (r0 < L && c_hi <= r0) ? sm.L_mat[r0][hh_sw64_f(r0, c_hi)] : 0.0f;
-        float v3 = (r1 < L && c_hi <= r1) ? sm.L_mat[r1][hh_sw64_f(r1, c_hi)] : 0.0f;
-        if (!(fabsf(v0) <= 16.0f && fabsf(v1) <= 16.0f &&
-              fabsf(v2) <= 16.0f && fabsf(v3) <= 16.0f)) {
-            bad = true;
-        }
+        float v0 = (r0 < L && c_lo <= r0) ? sm.u.L_mat[r0][hh_sw64_f(r0, c_lo)] : 0.0f;
+        float v1 = (r1 < L && c_lo <= r1) ? sm.u.L_mat[r1][hh_sw64_f(r1, c_lo)] : 0.0f;
+        float v2 = (r0 < L && c_hi <= r0) ? sm.u.L_mat[r0][hh_sw64_f(r0, c_hi)] : 0.0f;
+        float v3 = (r1 < L && c_hi <= r1) ? sm.u.L_mat[r1][hh_sw64_f(r1, c_hi)] : 0.0f;
+        if (!(fabsf(v0) <= 16.0f && fabsf(v1) <= 16.0f && fabsf(v2) <= 16.0f && fabsf(v3) <= 16.0f)) bad = true;
         prep.t_frag[tile][lane] = make_float4(v0, v1, v2, v3);
     }
 
+    TESSERA_PDL_GO();
     if (tid < 32u) {
         prep.exp_g[tid] = sm.exp_g[tid];
         prep.exp_last[tid] = sm.exp_last[tid];
