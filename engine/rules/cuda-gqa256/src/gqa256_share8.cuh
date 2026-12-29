@@ -446,11 +446,11 @@ static __device__ __forceinline__ void share8_store(
 }
 
 static __device__ __forceinline__ void gqa256_fp8_share8_body(
-    const mma::x_t* q, const u32* slots, mma::y_t* out, float scale, u32 rows, u32 queries, u32 heads,
-    u32 ragged, u32 splits, const share8_args& a, gqa256_fp8_share8_smem& sm) {
+    const mma::x_t* q, const u32* slots, mma::y_t* out, float scale, u32 rows, u32 queries, u32 keys,
+    u32 heads, u32 ragged, u32 splits, const share8_args& a, gqa256_fp8_share8_smem& sm) {
     constexpr float LOG2E = 1.4426950408889634f;
     if (!gqa_share_place<8u, GQA_SHARE8_THREADS>(
-            a.prep, slots, out, rows, queries, heads, a.kv_heads, ragged, splits, threadIdx.x, sm)) {
+            a.prep, slots, out, rows, queries, keys, heads, a.kv_heads, ragged, splits, threadIdx.x, sm)) {
         return;
     }
     prim::block_sync();

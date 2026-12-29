@@ -11,7 +11,7 @@ use tessera_lower::{
     load_key,
 };
 
-const SHARE_PREP_SMEM: usize = 16_592;
+const SHARE_PREP_SMEM: usize = 16_656;
 const SHARE2_ATTEND_SMEM: usize = 18_432;
 const SHARE4_ATTEND_SMEM: usize = 31_488;
 const SHARE8_ATTEND_SMEM: usize = 34_048;
@@ -275,6 +275,7 @@ fn attend_launches(k: &FastGqa256ShareAttend, step: &Step) -> Vec<Launch> {
         Arg::value(&k.scale),
         Arg::size(k.rows),
         Arg::count(k.queries),
+        Arg::size(k.keys),
         Arg::count(k.context),
         Arg::count(k.heads),
         Arg::count(k.kv_heads),
