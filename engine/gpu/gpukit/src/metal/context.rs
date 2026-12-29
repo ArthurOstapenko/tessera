@@ -4,22 +4,22 @@ use super::lock;
 use crate::backend::Backend;
 use crate::cache::{self, DiskCache};
 use crate::device::{Caches, Device};
-use crate::launch::{Bound, KernelArgs, Launch};
+use crate::launch::{KernelArgs, Launch};
 use crate::metal::expand::expand;
-use crate::metal::graph::{Buf, Graph, KeptRef, Op, Recording};
+use crate::metal::graph::{Buf, Graph, KeptRef, Op, Recording, encode_eager, mtl_size};
 use crate::metal::pipeline_cache::{self as disk, Pipelines};
 use crate::pending::{Pending, PendingCmd, PendingEnc, PendingOps};
 use crate::platform::{Asked, Platform};
 use crate::{Error, Limits};
-use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{msg_send, sel};
 use objc2_foundation::{NSError, NSRange, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary, MTLResource,
-    MTLResourceOptions, MTLResourceUsage, MTLSize,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary, MTLResidencySet,
+    MTLResidencySetDescriptor, MTLResourceOptions, MTLResourceUsage,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -29,63 +29,120 @@ use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 unsafe extern "C" {
     fn getpagesize() -> c_int;
 }
-
 fn page_size() -> usize {
-    let size = unsafe { getpagesize() };
-    usize::try_from(size).expect("positive page size")
+    usize::try_from(unsafe { getpagesize() }).expect("positive page size")
 }
-
 /// Marks `bufs` resident for indirect GPU-address reads and writes.
-fn use_buffers<'a>(
-    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-    bufs: impl IntoIterator<Item = &'a Buf>,
-) {
+fn use_buffers(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, bufs: &[Buf]) {
     let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
     for buf in bufs {
-        let res: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**buf);
-        enc.useResource_usage(res, usage);
+        enc.useResource_usage(ProtocolObject::from_ref(&**buf), usage);
     }
 }
-
 /// Monotonic context identifier that never recycles across drops.
 static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Queue command buffer capacity for chunked graph replays.
 const MAX_COMMAND_BUFFERS: usize = 256;
 /// Dispatches before the first barrier flush wakes the GPU.
 const FIRST_CHUNK: usize = 64;
 /// Dispatches per subsequent barrier-aligned chunk during graph replay.
 const NEXT_CHUNK: usize = 512;
+/// Shorter than the one-second residency timeout of macOS.
+const RENEWAL: Duration = Duration::from_millis(500);
 
+/// Wired buffer set, or nothing before macOS 15.
+#[derive(Default)]
+struct Wired(Option<Retained<ProtocolObject<dyn MTLResidencySet>>>);
+
+impl Wired {
+    fn new(device: &ProtocolObject<dyn MTLDevice>) -> Self {
+        let ok = device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:));
+        Self(
+            ok.then(|| {
+                device
+                    .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+                    .ok()
+            })
+            .flatten(),
+        )
+    }
+    fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+    fn add(&self, buffer: &Buf) {
+        if let Some(set) = &self.0 {
+            set.addAllocation(ProtocolObject::from_ref(&**buffer));
+            set.commit();
+            set.requestResidency();
+        }
+    }
+    fn remove(&self, buffer: &Buf) {
+        if let Some(set) = &self.0
+            && set.containsAllocation(ProtocolObject::from_ref(&**buffer))
+        {
+            set.removeAllocation(ProtocolObject::from_ref(&**buffer));
+            set.commit();
+        }
+    }
+    fn renew(&self) {
+        if let Some(set) = &self.0 {
+            set.requestResidency();
+        }
+    }
+    #[cfg(test)]
+    fn count(&self) -> Option<usize> {
+        self.0.as_ref().map(|set| set.allocationCount())
+    }
+}
+/// Calls `renew` on a background thread until `ctx` drops.
+fn keep_wired<T: Send + Sync + 'static>(ctx: &Arc<T>, renew: fn(&T)) -> Result<(), Error> {
+    let ctx = Arc::downgrade(ctx);
+    std::thread::Builder::new()
+        .name("metal-residency".into())
+        .spawn(move || {
+            while let Some(ctx) = ctx.upgrade() {
+                renew(&ctx);
+                drop(ctx);
+                std::thread::sleep(RENEWAL);
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| Error::Metal(format!("residency thread: {e}")))
+}
 /// Buffers by GPU virtual address, plus host-keyed entries.
 #[derive(Default)]
-struct Allocs {
-    /// Sorted by `base` for cache-friendly binary search on launch.
+pub(super) struct Allocs {
     entries: Vec<(u64, u64, Buf)>,
     by_host: BTreeMap<u64, u64>,
     host_gen: u64,
+    wired: Wired,
 }
-
 impl Allocs {
+    fn new(device: &ProtocolObject<dyn MTLDevice>) -> Self {
+        Self {
+            wired: Wired::new(device),
+            ..Self::default()
+        }
+    }
     fn add(&mut self, buffer: Buf) -> Result<u64, Error> {
         let base = buffer.gpuAddress();
         if base == 0 {
             return Err(Error::Gpu("buffer has no GPU address"));
         }
-        let end = base + buffer.length() as u64;
+        let entry = (base, base + buffer.length() as u64, buffer);
         let idx = self.entries.partition_point(|e| e.0 < base);
         if self.entries.get(idx).is_some_and(|e| e.0 == base) {
-            self.entries[idx] = (base, end, buffer);
+            self.entries[idx] = entry;
         } else {
-            self.entries.insert(idx, (base, end, buffer));
+            self.entries.insert(idx, entry);
         }
         Ok(base)
     }
-
     fn add_host(&mut self, buffer: Buf, host: u64) -> Result<u64, Error> {
         let base = self.add(buffer)?;
         if let Some(old) = self.by_host.insert(host, base)
@@ -96,49 +153,51 @@ impl Allocs {
         self.host_gen = self.host_gen.wrapping_add(1);
         Ok(base)
     }
-
     fn remove_host(&mut self, host: u64) {
         if let Some(base) = self.by_host.remove(&host) {
             self.remove(base);
         }
     }
-
-    fn host_iter(&self) -> impl Iterator<Item = &Buf> {
-        self.by_host.values().filter_map(|base| {
-            self.entries
-                .binary_search_by_key(base, |e| e.0)
-                .ok()
-                .map(|idx| &self.entries[idx].2)
-        })
+    fn is_host(&self, gpu_addr: u64) -> bool {
+        self.by_host.values().any(|&b| b == gpu_addr)
     }
-
     fn host_buffers(&self) -> Vec<Buf> {
-        self.host_iter().cloned().collect()
+        self.by_host
+            .values()
+            .filter_map(|base| self.entries.binary_search_by_key(base, |e| e.0).ok())
+            .map(|idx| self.entries[idx].2.clone())
+            .collect()
     }
-
     fn use_host(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
-        use_buffers(enc, self.host_iter());
-    }
-
-    fn remove(&mut self, ptr: u64) {
-        if let Ok(idx) = self.entries.binary_search_by_key(&ptr, |e| e.0) {
-            self.entries.remove(idx);
+        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        for base in self.by_host.values() {
+            if let Ok(idx) = self.entries.binary_search_by_key(base, |e| e.0) {
+                enc.useResource_usage(ProtocolObject::from_ref(&*self.entries[idx].2), usage);
+            }
         }
     }
-
-    /// The buffer holding `ptr`, and how far in it lies.
+    fn remove(&mut self, ptr: u64) {
+        let Ok(idx) = self.entries.binary_search_by_key(&ptr, |e| e.0) else {
+            return;
+        };
+        let (_, _, buffer) = self.entries.remove(idx);
+        let before = self.by_host.len();
+        self.by_host.retain(|_, &mut base| base != ptr);
+        if self.by_host.len() != before {
+            self.host_gen = self.host_gen.wrapping_add(1);
+        }
+        self.wired.remove(&buffer);
+    }
+    /// The buffer holding `ptr`, and its byte offset.
     #[inline]
-    fn find(&self, ptr: u64) -> Result<(&Buf, usize), Error> {
+    pub(super) fn find(&self, ptr: u64) -> Result<(&Buf, usize), Error> {
         let idx = self.entries.partition_point(|e| e.0 <= ptr);
-        if idx > 0 {
-            let (base, end, ref buffer) = self.entries[idx - 1];
-            if ptr < end {
-                return Ok((buffer, (ptr - base) as usize));
-            }
+        if idx > 0 && ptr < self.entries[idx - 1].1 {
+            let (base, _, ref buffer) = self.entries[idx - 1];
+            return Ok((buffer, (ptr - base) as usize));
         }
         Err(Error::Metal(format!("no buffer at {ptr:#x}")))
     }
-
     fn find_span(&self, ptr: u64, len: usize) -> Result<(&Buf, usize), Error> {
         let (buf, at) = self.find(ptr)?;
         if at.checked_add(len).is_none_or(|end| end > buf.length()) {
@@ -156,40 +215,36 @@ impl PendingCmd for CmdBuf {
     fn commit_open(&self) {
         autoreleasepool(|_| self.commit());
     }
-
     fn wait_done(&self) {
         autoreleasepool(|_| self.waitUntilCompleted());
     }
 }
-
 impl PendingEnc for CompEnc {
     fn end_open(&self) {
         autoreleasepool(|_| self.endEncoding());
     }
 }
-
 struct MetalOps<'a> {
     queue: &'a ProtocolObject<dyn MTLCommandQueue>,
 }
-
 impl PendingOps for MetalOps<'_> {
     type Cmd = CmdBuf;
     type Enc = CompEnc;
-
     fn new_cmd(&mut self, unretained: bool) -> Result<CmdBuf, Error> {
         autoreleasepool(|_| {
-            let cmd = match unretained {
-                true => self.queue.commandBufferWithUnretainedReferences(),
-                false => self.queue.commandBuffer(),
-            };
-            cmd.ok_or(Error::Gpu("command buffer"))
+            if unretained {
+                self.queue.commandBufferWithUnretainedReferences()
+            } else {
+                self.queue.commandBuffer()
+            }
+            .ok_or(Error::Gpu("command buffer"))
         })
     }
-
     fn open_enc(&mut self, cmd: &CmdBuf, concurrent: bool) -> Result<CompEnc, Error> {
-        let kind = match concurrent {
-            true => MTLDispatchType::Concurrent,
-            false => MTLDispatchType::Serial,
+        let kind = if concurrent {
+            MTLDispatchType::Concurrent
+        } else {
+            MTLDispatchType::Serial
         };
         RESIDENT.with(|r| r.set((0, 0)));
         autoreleasepool(|_| {
@@ -197,15 +252,12 @@ impl PendingOps for MetalOps<'_> {
                 .ok_or(Error::Gpu("encoder"))
         })
     }
-
     fn end_enc(&mut self, enc: CompEnc) {
         enc.end_open();
     }
-
     fn commit(&mut self, cmd: &CmdBuf) {
         autoreleasepool(|_| cmd.commit());
     }
-
     fn wait(&mut self, cmd: &CmdBuf) -> Result<(f64, f64), Error> {
         autoreleasepool(|_| {
             cmd.waitUntilCompleted();
@@ -216,7 +268,6 @@ impl PendingOps for MetalOps<'_> {
         })
     }
 }
-
 thread_local! {
     /// This thread's open command buffer. Encoders are not shared.
     static PENDING: RefCell<Option<MetalPending>> = const { RefCell::new(None) };
@@ -227,9 +278,7 @@ thread_local! {
     /// `(encoder_ptr, host_gen)` last marked resident on this thread.
     static RESIDENT: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
 }
-
 struct CaptureGuard;
-
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
         CAPTURING.with(|c| {
@@ -237,7 +286,6 @@ impl Drop for CaptureGuard {
         });
     }
 }
-
 struct Inner {
     id: u64,
     drain_failures: Arc<AtomicU64>,
@@ -249,30 +297,24 @@ struct Inner {
     msl_bfloat: OnceLock<bool>,
     tensor_ops: OnceLock<bool>,
 }
-
 impl Drop for Inner {
     fn drop(&mut self) {
         super::forget_drain_failures(self.id);
     }
 }
-
 // SAFETY: Metal objects are thread-safe, and the buffers are locked.
 unsafe impl Send for Inner {}
 unsafe impl Sync for Inner {}
-
 /// A Metal device, command queue and compiled pipelines.
 #[derive(Clone)]
 pub struct Context(Arc<Inner>);
-
 /// A compiled kernel, bound to a device.
 #[derive(Clone)]
 pub struct ComputePipeline {
     pub pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
-
 fn finish_pending(pending: MetalPending, ops: &mut MetalOps<'_>) -> Result<f64, Error> {
-    let owner = pending.owner;
-    let target = super::target_ticket(owner);
+    let (owner, target) = (pending.owner, super::target_ticket(pending.owner));
     match pending.finish(ops) {
         Ok(secs) => {
             super::finish_ticket(owner, target);
@@ -285,11 +327,9 @@ fn finish_pending(pending: MetalPending, ops: &mut MetalOps<'_>) -> Result<f64, 
         }
     }
 }
-
 fn compile_error(err: Retained<NSError>) -> Error {
     Error::Compile(err.localizedDescription().to_string())
 }
-
 pub(super) fn alloc_error(requested: usize, max_buffer: usize) -> Error {
     Error::Metal(format!(
         "buffer allocation failed: requested {requested} bytes, maxBufferLength {max_buffer} bytes"
@@ -307,46 +347,50 @@ impl Context {
         let id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
         let drain_failures = Arc::new(AtomicU64::new(0));
         super::register_drain_failures(id, Arc::downgrade(&drain_failures));
-        Ok(Self(Arc::new(Inner {
+        let allocs = Allocs::new(&device);
+        let renews = allocs.wired.is_some();
+        let inner = Arc::new(Inner {
             id,
             drain_failures,
             arch: super::gpu_arch(&device),
             device,
             queue,
             pipelines: Pipelines::shared(),
-            allocs: Mutex::new(Allocs::default()),
+            allocs: Mutex::new(allocs),
             msl_bfloat: OnceLock::new(),
             tensor_ops: OnceLock::new(),
-        })))
+        });
+        if renews {
+            keep_wired(&inner, |ctx| lock(&ctx.allocs).wired.renew())?;
+        }
+        Ok(Self(inner))
     }
-
     /// Whether `source` compiles into a pipeline for kernel `p`.
     fn supports(&self, source: &str) -> bool {
         let lib = self.compile_library(source);
         lib.is_ok_and(|lib| disk::builds(&self.0.device, &lib))
     }
-
-    /// Whether the compiler supports MSL 3.1 bfloat tiles.
     fn supports_msl_bfloat(&self) -> bool {
-        let probe = || self.supports(disk::BFLOAT_PROBE);
-        *self.0.msl_bfloat.get_or_init(probe)
+        *self
+            .0
+            .msl_bfloat
+            .get_or_init(|| self.supports(disk::BFLOAT_PROBE))
     }
-
-    /// Whether MSL 4.0 tensor ops run on matrix units.
     fn supports_tensor_ops(&self) -> bool {
-        let probe = || disk::tensor_probe(&self.0.arch).is_some_and(|p| self.supports(p));
-        *self.0.tensor_ops.get_or_init(probe)
+        *self
+            .0
+            .tensor_ops
+            .get_or_init(|| disk::tensor_probe(&self.0.arch).is_some_and(|p| self.supports(p)))
     }
-
     /// Apple GPUs run 32 lanes together. The rest is asked.
     pub fn limits(&self) -> Limits {
-        let device = &self.0.device;
-        let max_buf = device.maxBufferLength() as u64;
+        let d = &self.0.device;
+        let max_buf = d.maxBufferLength() as u64;
         Limits {
             lanes: 32,
-            group_bytes: device.maxThreadgroupMemoryLength(),
+            group_bytes: d.maxThreadgroupMemoryLength(),
             dynamic_group_bytes: 0,
-            group_threads: device.maxThreadsPerThreadgroup().width,
+            group_threads: d.maxThreadsPerThreadgroup().width,
             compiler: true,
             pdl: false,
             msl_bfloat: self.supports_msl_bfloat(),
@@ -354,7 +398,6 @@ impl Context {
             max_buffer_bytes: (max_buf > 0).then_some(max_buf),
         }
     }
-
     /// Compile a source string (quoted includes expanded) to a library.
     pub fn compile_library(
         &self,
@@ -362,7 +405,6 @@ impl Context {
     ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, Error> {
         self.expanded_library(expand(source, &[]))
     }
-
     fn expanded_library(
         &self,
         expanded: String,
@@ -371,21 +413,18 @@ impl Context {
             return Ok(lib);
         }
         let opts = disk::options(&expanded);
-        let src = NSString::from_str(&expanded);
         let lib = self
             .0
             .device
-            .newLibraryWithSource_options_error(&src, opts.as_deref());
-        let lib = lib.map_err(compile_error)?;
+            .newLibraryWithSource_options_error(&NSString::from_str(&expanded), opts.as_deref())
+            .map_err(compile_error)?;
         self.0.pipelines.insert_library(expanded, lib.clone());
         Ok(lib)
     }
-
     /// Compile one kernel, cached by entry and text.
     pub fn compile_kernel(&self, source: &str, entry: &str) -> Result<ComputePipeline, Error> {
         self.compile_cached(&cache::current(), source, entry)
     }
-
     /// Compile one kernel, in memory and then in `disk`.
     pub(super) fn compile_cached(
         &self,
@@ -393,29 +432,27 @@ impl Context {
         source: &str,
         entry: &str,
     ) -> Result<ComputePipeline, Error> {
-        // Two texts may share an entry. The label holds both.
-        let mut hasher = DefaultHasher::new();
-        source.hash(&mut hasher);
-        let label = format!("{entry}#{:016x}", hasher.finish());
+        let mut h = DefaultHasher::new();
+        source.hash(&mut h);
+        let label = format!("{entry}#{:016x}", h.finish());
         if let Some(pipeline) = self.0.pipelines.get(&label) {
             return Ok(ComputePipeline { pipeline });
         }
         let expanded = expand(source, &[]);
         let path = disk.path(disk::key(&self.0.arch, &expanded, entry), "metallib");
         if let Some(at) = &path
-            && let Some(library) = disk::load(&self.0.device, at)
-            && let Ok(pipeline) = self.pipeline(&library, entry, &label)
+            && let Some(lib) = disk::load(&self.0.device, at)
+            && let Ok(pipe) = self.pipeline(&lib, entry, &label)
         {
-            return Ok(pipeline);
+            return Ok(pipe);
         }
-        let library = self.expanded_library(expanded)?;
-        let pipeline = self.pipeline(&library, entry, &label)?;
+        let lib = self.expanded_library(expanded)?;
+        let pipe = self.pipeline(&lib, entry, &label)?;
         if let Some(at) = &path {
-            disk::store(&self.0.device, &library, entry, at);
+            disk::store(&self.0.device, &lib, entry, at);
         }
-        Ok(pipeline)
+        Ok(pipe)
     }
-
     /// `entry` in `library`, cached under `label`.
     pub(super) fn pipeline(
         &self,
@@ -423,23 +460,21 @@ impl Context {
         entry: &str,
         label: &str,
     ) -> Result<ComputePipeline, Error> {
-        let function = library
+        let func = library
             .newFunctionWithName(&NSString::from_str(entry))
             .ok_or(Error::Gpu("Metal kernel entry not found"))?;
         let pipeline = self
             .0
             .pipelines
-            .compile_compute(&self.0.device, &function, label)?;
+            .compile_compute(&self.0.device, &func, label)?;
         Ok(ComputePipeline { pipeline })
     }
-
     /// Bytes `at` in the buffer holding `ptr`, `len` long.
     fn span(&self, ptr: u64, len: usize) -> Result<NonNull<u8>, Error> {
         let allocs = lock(&self.0.allocs);
         let (buffer, at) = allocs.find_span(ptr, len)?;
         Ok(unsafe { buffer.contents().cast::<u8>().add(at) })
     }
-
     /// Encodes a copy or zero blit on open buffer.
     fn blit_pending(&self, dst: u64, src: Option<u64>, size: usize) -> Result<bool, Error> {
         PENDING.with(|cell| {
@@ -459,7 +494,7 @@ impl Context {
                     return Ok(false);
                 }
                 Some((sb, soff, same))
-            } else if allocs.by_host.values().any(|&b| b == db.gpuAddress()) {
+            } else if allocs.is_host(db.gpuAddress()) {
                 // Direct host writes do not wait for this queue.
                 return Ok(false);
             } else {
@@ -493,28 +528,30 @@ impl Context {
             Ok(true)
         })
     }
-
-    /// Allocates a zeroed shared Metal buffer.
+    /// Allocates a wired and zeroed shared Metal buffer.
     fn make_buffer(&self, size: usize) -> Result<Buf, Error> {
         let (req, dev) = (size.max(4), &self.0.device);
         let buffer = dev
             .newBufferWithLength_options(req, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| alloc_error(req, dev.maxBufferLength()))?;
-        let all = buffer.length();
-        unsafe { std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>(), 0, all) };
+        lock(&self.0.allocs).wired.add(&buffer);
+        unsafe {
+            std::ptr::write_bytes(buffer.contents().as_ptr().cast::<u8>(), 0, buffer.length())
+        };
         Ok(buffer)
     }
-
     pub(super) fn id(&self) -> u64 {
         self.0.id
     }
-
+    #[cfg(test)]
+    pub(super) fn wired_count(&self) -> Option<usize> {
+        lock(&self.0.allocs).wired.count()
+    }
     fn ops(&self) -> MetalOps<'_> {
         MetalOps {
             queue: &self.0.queue,
         }
     }
-
     fn reject_capture(&self, what: &str) -> Result<(), Error> {
         if self.capturing() {
             return Err(Error::Metal(format!(
@@ -523,7 +560,6 @@ impl Context {
         }
         Ok(())
     }
-
     fn drain_other(
         &self,
         pending: &mut Option<MetalPending>,
@@ -534,7 +570,6 @@ impl Context {
         }
         Ok(())
     }
-
     fn with_recording(&self, f: impl FnOnce(&mut Recording)) -> bool {
         CAPTURING.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -545,14 +580,12 @@ impl Context {
             true
         })
     }
-
     /// This thread's open encoder, or a new command buffer's.
     fn encoder(&self, pending: &mut Option<MetalPending>) -> Result<CompEnc, Error> {
         let mut ops = self.ops();
         self.drain_other(pending, &mut ops)?;
         Pending::acquire(pending, self.id(), CONCURRENT.with(Cell::get), &mut ops)
     }
-
     fn fence_concurrent(&self) {
         PENDING.with(|p| {
             if let Some(pending) = p.borrow_mut().as_mut()
@@ -562,7 +595,6 @@ impl Context {
             }
         });
     }
-
     fn replay_graph(&self, graph: &Graph, chunks: (usize, usize)) -> Result<(), Error> {
         let (first_chunk, next_chunk) = (chunks.0.clamp(8, 256), chunks.1.clamp(32, 2048));
         let data = &graph.0;
@@ -604,14 +636,7 @@ impl Context {
                                 }
                             }
                         }
-                        Op::Dispatch {
-                            pipeline,
-                            grid,
-                            block,
-                            shared,
-                            bufs,
-                            bytes,
-                        } => {
+                        Op::Dispatch { .. } => {
                             let p = match &mut *pending {
                                 Some(p) => p,
                                 None => {
@@ -637,38 +662,7 @@ impl Context {
                                 use_buffers(enc, &data.host_bufs);
                                 resident_enc = enc_ptr;
                             }
-                            let pid = (&**pipeline as *const _) as usize;
-                            if last_pipe != pid {
-                                enc.setComputePipelineState(pipeline);
-                                last_pipe = pid;
-                            }
-                            for arg in &data.bufs[bufs.start as usize..bufs.end as usize] {
-                                unsafe {
-                                    enc.setBuffer_offset_atIndex(
-                                        arg.buf.as_deref(),
-                                        arg.offset,
-                                        arg.index as usize,
-                                    );
-                                }
-                            }
-                            for arg in &data.byte_args[bytes.start as usize..bytes.end as usize] {
-                                let start = arg.start as usize;
-                                let slice = &data.bytes[start..start + arg.len as usize];
-                                let at = NonNull::from(slice).cast();
-                                unsafe {
-                                    enc.setBytes_length_atIndex(
-                                        at,
-                                        slice.len(),
-                                        arg.index as usize,
-                                    );
-                                }
-                            }
-                            if *shared > 0 {
-                                unsafe {
-                                    enc.setThreadgroupMemoryLength_atIndex(*shared as usize, 0);
-                                }
-                            }
-                            enc.dispatchThreadgroups_threadsPerThreadgroup(*grid, *block);
+                            data.encode_dispatch(enc, &mut last_pipe, op);
                             p.mark_dispatch();
                         }
                     }
@@ -681,7 +675,6 @@ impl Context {
 
 impl Launch for Context {
     type Kernel = ComputePipeline;
-
     fn launch(
         &self,
         kernel: &ComputePipeline,
@@ -690,19 +683,14 @@ impl Launch for Context {
         shared_bytes: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        let size = |(x, y, z): (u32, u32, u32)| MTLSize {
-            width: x as usize,
-            height: y as usize,
-            depth: z as usize,
-        };
         let recorded = CAPTURING.with(|slot| {
             let mut slot = slot.borrow_mut();
             let rec = slot.as_mut().filter(|r| r.owner() == self.id())?;
             let allocs = lock(&self.0.allocs);
             Some(rec.dispatch(
                 kernel.pipeline.clone(),
-                size(grid),
-                size(block),
+                mtl_size(grid),
+                mtl_size(block),
                 shared_bytes,
                 args,
                 |ptr| match ptr {
@@ -722,25 +710,7 @@ impl Launch for Context {
             allocs.use_host(&enc);
             RESIDENT.with(|r| r.set((enc_ptr, allocs.host_gen)));
         }
-        for (index, arg) in args.bound().enumerate() {
-            match arg {
-                Bound::Pointer(0) => {
-                    unsafe { enc.setBuffer_offset_atIndex(None, 0, index) };
-                }
-                Bound::Pointer(ptr) => {
-                    let (buffer, at) = allocs.find(ptr)?;
-                    unsafe { enc.setBuffer_offset_atIndex(Some(buffer), at, index) };
-                }
-                Bound::Bytes(bytes) => {
-                    let at = NonNull::from(bytes).cast();
-                    unsafe { enc.setBytes_length_atIndex(at, bytes.len(), index) };
-                }
-            }
-        }
-        if shared_bytes > 0 {
-            unsafe { enc.setThreadgroupMemoryLength_atIndex(shared_bytes as usize, 0) };
-        }
-        enc.dispatchThreadgroups_threadsPerThreadgroup(size(grid), size(block));
+        encode_eager(&enc, &allocs, grid, block, shared_bytes, args)?;
         PENDING.with(|p| {
             if let Some(pending) = p.borrow_mut().as_mut()
                 && pending.owner == self.id()
@@ -755,31 +725,22 @@ impl Launch for Context {
 impl Device for Context {
     type Kernel = ComputePipeline;
     type Graph = Graph;
-
     const BACKEND: Backend = Backend::Metal;
-
     fn open() -> Result<Self, Error> {
         Self::new()
     }
-
     fn error(msg: String) -> Error {
         Error::Metal(msg)
     }
-
     fn caches() -> &'static Caches<Self> {
         static CACHES: Caches<Context> = Caches::new();
         &CACHES
     }
-
-    /// The device's marketing name.
     fn name(&self) -> String {
         self.0.device.name().to_string()
     }
-
     fn platform(&self) -> Platform {
-        let device = &self.0.device;
-        let arch = self.0.arch.clone();
-        let name = self.name();
+        let (device, arch, name) = (&self.0.device, self.0.arch.clone(), self.name());
         let (units, bandwidth) = super::apple_specs(&arch, &name);
         Platform::new(Asked {
             backend: crate::backend::Backend::Metal.name(),
@@ -793,39 +754,31 @@ impl Device for Context {
             memory: device.recommendedMaxWorkingSetSize(),
         })
     }
-
     /// Shared storage, zeroed, at least four bytes long.
     fn alloc(&self, size: usize) -> Result<u64, Error> {
         let buffer = self.make_buffer(size)?;
         lock(&self.0.allocs).add(buffer)
     }
-
     fn free(&self, ptr: u64) {
         lock(&self.0.allocs).remove(ptr);
     }
-
     fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
         let buffer = self.make_buffer(size)?;
         let host = buffer.contents().as_ptr() as u64;
-        let base = lock(&self.0.allocs).add_host(buffer, host)?;
-        Ok((host, base))
+        Ok((host, lock(&self.0.allocs).add_host(buffer, host)?))
     }
-
     fn unpin(&self, host: u64) {
         lock(&self.0.allocs).remove_host(host);
     }
-
     fn unified(&self) -> bool {
         self.0.device.hasUnifiedMemory()
     }
-
     /// Maps existing host memory through covering OS pages.
     fn register(&self, host: *mut u8, size: usize) -> Result<u64, Error> {
         if host.is_null() || size == 0 {
             return Err(Error::Metal("cannot register empty host memory".into()));
         }
-        let page = page_size();
-        let raw = host as usize;
+        let (page, raw) = (page_size(), host as usize);
         let start = raw & !(page - 1);
         let end = raw
             .checked_add(size)
@@ -833,27 +786,29 @@ impl Device for Context {
             .next_multiple_of(page);
         let ptr = NonNull::new(start as *mut c_void)
             .ok_or_else(|| Error::Metal("null host page".into()))?;
-        let shared = MTLResourceOptions::StorageModeShared;
         let buffer = unsafe {
             self.0
                 .device
-                .newBufferWithBytesNoCopy_length_options_deallocator(ptr, end - start, shared, None)
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    ptr,
+                    end - start,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
         }
         .ok_or(Error::Gpu("host memory registration"))?;
-        let base = lock(&self.0.allocs).add_host(buffer, raw as u64)?;
-        Ok(base + (raw - start) as u64)
+        Ok(lock(&self.0.allocs).add_host(buffer, raw as u64)? + (raw - start) as u64)
     }
-
     fn unregister(&self, host: *mut u8) {
         lock(&self.0.allocs).remove_host(host as u64);
     }
-
     fn free_memory(&self) -> Option<u64> {
-        let device = &self.0.device;
-        let used = device.currentAllocatedSize() as u64;
-        Some(device.recommendedMaxWorkingSetSize().saturating_sub(used))
+        let d = &self.0.device;
+        Some(
+            d.recommendedMaxWorkingSetSize()
+                .saturating_sub(d.currentAllocatedSize() as u64),
+        )
     }
-
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
         self.reject_capture("upload")?;
         self.finish()?;
@@ -861,7 +816,6 @@ impl Device for Context {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.as_ptr(), bytes.len()) };
         Ok(())
     }
-
     fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
         self.reject_capture("download")?;
         self.finish()?;
@@ -869,7 +823,6 @@ impl Device for Context {
         unsafe { std::ptr::copy_nonoverlapping(at.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
         Ok(())
     }
-
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
         self.reject_capture("copy_d2d")?;
         if size == 0 || dst == src || self.blit_pending(dst, Some(src), size)? {
@@ -880,7 +833,6 @@ impl Device for Context {
         unsafe { std::ptr::copy(from.as_ptr(), to.as_ptr(), size) };
         Ok(())
     }
-
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
         self.reject_capture("zero")?;
         if size == 0 || self.blit_pending(ptr, None, size)? {
@@ -891,17 +843,15 @@ impl Device for Context {
         unsafe { std::ptr::write_bytes(at.as_ptr(), 0, size) };
         Ok(())
     }
-
     fn compile(&self, source: &str, entry: &str) -> Result<ComputePipeline, Error> {
         self.compile_kernel(source, entry)
     }
-
     fn image_cached(&self, source: &str, entry: &str) -> bool {
-        let expanded = expand(source, &[]);
-        let key = disk::key(&self.0.arch, &expanded, entry);
-        cache::current().has(key, "metallib")
+        cache::current().has(
+            disk::key(&self.0.arch, &expand(source, &[]), entry),
+            "metallib",
+        )
     }
-
     /// Shared storage, once this thread's launches finish.
     fn mapped(&self, ptr: u64, size: usize) -> Option<NonNull<u8>> {
         if self.capturing() {
@@ -910,7 +860,6 @@ impl Device for Context {
         self.finish().ok()?;
         self.span(ptr, size).ok()
     }
-
     /// Commits this thread's command buffer. Returns its GPU seconds.
     fn finish(&self) -> Result<Option<f64>, Error> {
         self.reject_capture("finish")?;
@@ -923,27 +872,21 @@ impl Device for Context {
             }
         }
     }
-
     fn drain_failures(&self) -> u64 {
         self.0.drain_failures.load(Ordering::Relaxed)
     }
-
     fn note_queued(&self) -> u64 {
         super::note_ticket(self.id())
     }
-
     fn finished_ticket(&self) -> u64 {
         super::read_ticket(self.id())
     }
-
     fn thread_local_queue(&self) -> bool {
         true
     }
-
     fn has_barriers(&self) -> bool {
         true
     }
-
     fn set_concurrent(&self, on: bool) {
         if !self.with_recording(|rec| rec.set_concurrent(on)) {
             if !on {
@@ -952,47 +895,38 @@ impl Device for Context {
             CONCURRENT.with(|c| c.set(on));
         }
     }
-
     fn barrier(&self) -> Result<(), Error> {
         if !self.with_recording(Recording::barrier) {
             self.fence_concurrent();
         }
         Ok(())
     }
-
     fn graphs(&self) -> bool {
         true
     }
-
     fn capturing(&self) -> bool {
         CAPTURING.with(|s| s.borrow().as_ref().is_some_and(|r| r.owner() == self.id()))
     }
-
     fn capture<E: From<Error>>(
         &self,
         record: impl FnOnce() -> Result<(), E>,
     ) -> Result<Self::Graph, E> {
-        let already = CAPTURING.with(|slot| slot.borrow().is_some());
-        if already {
+        if CAPTURING.with(|slot| slot.borrow().is_some()) {
             return Err(Error::Metal("nested Metal graph capture".into()).into());
         }
-        let initial = CONCURRENT.with(Cell::get);
-        CAPTURING.with(|slot| {
-            *slot.borrow_mut() = Some(Recording::new(self.id(), initial));
+        CAPTURING.with(|s| {
+            *s.borrow_mut() = Some(Recording::new(self.id(), CONCURRENT.with(Cell::get)))
         });
         let _guard = CaptureGuard;
         record()?;
         let rec = CAPTURING
             .with(|slot| slot.borrow_mut().take())
             .ok_or_else(|| Error::Metal("Metal graph capture lost".into()))?;
-        let host_bufs = lock(&self.0.allocs).host_buffers();
-        Ok(rec.finish(host_bufs))
+        Ok(rec.finish(lock(&self.0.allocs).host_buffers()))
     }
-
     fn replay(&self, graph: &Self::Graph) -> Result<(), Error> {
         self.replay_graph(graph, (FIRST_CHUNK, NEXT_CHUNK))
     }
-
     fn replay_chunks(&self, graph: &Self::Graph, chunks: (usize, usize)) -> Result<(), Error> {
         self.replay_graph(graph, chunks)
     }

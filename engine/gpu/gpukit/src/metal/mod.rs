@@ -34,7 +34,6 @@ unsafe extern "C" {
     ) -> *const c_void;
     fn IOObjectRelease(object: u32) -> i32;
 }
-
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFStringCreateWithCString(
@@ -47,7 +46,6 @@ unsafe extern "C" {
     fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
     fn CFRelease(cf: *const c_void);
 }
-
 /// GPU core count from IOKit `AGXAccelerator`, when exposed.
 fn gpu_cores() -> Option<usize> {
     unsafe {
@@ -75,7 +73,6 @@ fn gpu_cores() -> Option<usize> {
         count
     }
 }
-
 /// The chip's GPU, as `applegpu_g15p`, or its newest family.
 pub(super) fn gpu_arch(device: &ProtocolObject<dyn MTLDevice>) -> String {
     let families = [
@@ -83,13 +80,16 @@ pub(super) fn gpu_arch(device: &ProtocolObject<dyn MTLDevice>) -> String {
         (MTLGPUFamily::Apple8, "apple8"),
         (MTLGPUFamily::Apple7, "apple7"),
     ];
-    let newest = families.iter().find(|(f, _)| device.supportsFamily(*f));
-    match device.architecture().name().to_string() {
-        name if name.starts_with("applegpu_") => name,
-        _ => newest.map_or("apple", |(_, n)| n).into(),
+    let name = device.architecture().name().to_string();
+    if name.starts_with("applegpu_") {
+        return name;
     }
+    families
+        .iter()
+        .find(|(f, _)| device.supportsFamily(*f))
+        .map_or("apple", |(_, n)| n)
+        .into()
 }
-
 /// Core count and bandwidth for Apple Silicon, zero when unknown.
 pub(super) fn apple_specs(arch: &str, name: &str) -> (usize, f64) {
     let cores = gpu_cores();
@@ -101,24 +101,20 @@ pub(super) fn apple_specs(arch: &str, name: &str) -> (usize, f64) {
         None => (cores.unwrap_or_default(), 0.0),
     }
 }
-
 thread_local! {
     static TICKETS: RefCell<BTreeMap<u64, (u64, u64, u64)>> = const { RefCell::new(BTreeMap::new()) };
 }
-
 pub(crate) fn note_ticket(id: u64) -> u64 {
     TICKETS.with(|t| {
         let mut m = t.borrow_mut();
-        let e = m.entry(id).or_insert((0, 0, 0));
+        let e = m.entry(id).or_default();
         e.0 = e.0.saturating_add(1);
         e.0
     })
 }
-
 pub(crate) fn target_ticket(id: u64) -> u64 {
     TICKETS.with(|t| t.borrow().get(&id).map_or(0, |v| v.0.min(u64::MAX - 1)))
 }
-
 pub(crate) fn finish_ticket(id: u64, target: u64) {
     TICKETS.with(|t| {
         if let Some(v) = t.borrow_mut().get_mut(&id)
@@ -128,40 +124,32 @@ pub(crate) fn finish_ticket(id: u64, target: u64) {
         }
     });
 }
-
 pub(crate) fn fail_ticket(id: u64, target: u64) {
     TICKETS.with(|t| {
         let mut m = t.borrow_mut();
-        let e = m.entry(id).or_insert((0, 0, 0));
+        let e = m.entry(id).or_default();
         e.2 = e.2.max(target);
     });
 }
-
 pub(crate) fn read_ticket(id: u64) -> u64 {
     TICKETS.with(|t| t.borrow().get(&id).map_or(0, |v| v.1))
 }
-
 static DRAIN_FAILURES: LazyLock<Mutex<BTreeMap<u64, Weak<AtomicU64>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
-
 pub(crate) fn register_drain_failures(owner: u64, counter: Weak<AtomicU64>) {
     lock(&DRAIN_FAILURES).insert(owner, counter);
 }
-
 pub(crate) fn forget_drain_failures(owner: u64) {
     lock(&DRAIN_FAILURES).remove(&owner);
 }
-
 pub(crate) fn note_drain_failure(owner: u64) {
     if let Some(c) = lock(&DRAIN_FAILURES).get(&owner).and_then(Weak::upgrade) {
         c.fetch_add(1, Ordering::Relaxed);
     }
 }
-
 pub(super) fn check_cmd(cmd: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), Error> {
     let status = cmd.status();
     if status != MTLCommandBufferStatus::Completed {

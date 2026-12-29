@@ -1,118 +1,42 @@
 use super::Context;
 use super::context::ComputePipeline;
-use crate::device::{Device, DeviceBuffer};
+use crate::device::{Device, DeviceBuffer, QueueFence};
 use crate::launch::{KernelArgs, Launch};
 
-const SRC: &str = "\
-#include <metal_stdlib>
-using namespace metal;
+const SRC: &str = "#include <metal_stdlib>\nusing namespace metal;
 kernel void pc_k0(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = 0.0f; }
 kernel void pc_k1(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = 1.0f; }
 kernel void pc_k2(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = 2.0f; }
-kernel void pc_k3(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = 3.0f; }
-";
+kernel void pc_k3(device float* o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = 3.0f; }\n";
+const CHAIN_SRC: &str = "#include <metal_stdlib>\nusing namespace metal;
+kernel void add_one(device float* x [[buffer(0)]], constant float& step [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) { if (i == 0u) x[0] += step; }
+kernel void inc(constant ulong& d [[buffer(0)]], device const float* a [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) { reinterpret_cast<device float*>(d)[i] += a[i]; }\n";
 
 fn with_metal(f: impl FnOnce(Context)) {
     if let Ok(ctx) = Context::new() {
         f(ctx);
     }
 }
-
-/// Pinned and registered host memory work via GPU addresses.
-#[test]
-fn pin_round_trip() {
-    with_metal(|ctx| {
-        let mut buf = DeviceBuffer::pinned(&ctx, 16).expect("pin");
-        assert_ne!(buf.device_ptr(), 0);
-        let mapped = buf.mapped_mut().expect("host view");
-        for (i, chunk) in mapped.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *chunk = (i as f32).to_le_bytes();
-        }
-        let mut host = [1.0f32, 2.0, 3.0, 4.0];
-        let reg = ctx
-            .register(host.as_mut_ptr().cast(), size_of_val(&host))
-            .expect("register");
-        let src = "\
-#include <metal_stdlib>
-using namespace metal;
-kernel void inc(constant ulong& dst_addr [[buffer(0)]],
-                device const float* add [[buffer(1)]],
-                uint i [[thread_position_in_grid]]) {
-    device float* dst = reinterpret_cast<device float*>(dst_addr);
-    dst[i] += add[i];
-}
-";
-        let kernel = ctx.compile_kernel(src, "inc").expect("compile");
-        let mut args = KernelArgs::new();
-        args.u64(buf.device_ptr()).device_ptr(reg);
-        ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut args)
-            .expect("launch");
-        let graph = ctx
-            .capture(|| ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut args))
-            .expect("capture");
-        ctx.replay(&graph).expect("replay");
-        ctx.finish().expect("finish");
-        let mut bytes = [0u8; 16];
-        buf.read_bytes(&mut bytes).expect("read");
-        let (out, _) = bytes.as_chunks::<4>();
-        assert_eq!(out, [2.0f32, 5.0, 8.0, 11.0].map(f32::to_le_bytes));
-        ctx.unregister(host.as_mut_ptr().cast());
-    });
-}
-
-/// Concurrent compiles share one set of pipelines.
-#[test]
-fn compile_race_free() {
-    use objc2::rc::Retained;
-
-    with_metal(|ctx| {
-        let a = ctx.compile_library(SRC).expect("first library compile");
-        let b = ctx.compile_library(SRC).expect("cached library compile");
-        assert!(std::ptr::eq(Retained::as_ptr(&a), Retained::as_ptr(&b)));
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                std::thread::spawn(|| {
-                    let ctx = Context::new().expect("device");
-                    for _ in 0..4 {
-                        for e in ["pc_k0", "pc_k1", "pc_k2", "pc_k3"] {
-                            ctx.compile_kernel(SRC, e).expect("pipeline compile");
-                        }
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("worker panicked: a pipeline race?");
-        }
-    });
-}
-
-const CHAIN_SRC: &str = "\
-#include <metal_stdlib>
-using namespace metal;
-kernel void add_one(
-    device float* x [[buffer(0)]],
-    constant float& step [[buffer(1)]],
-    uint i [[thread_position_in_grid]]) {
-    if (i == 0u) x[0] += step;
-}
-";
-
-/// One `add_one` launch that adds `step` to `x[0]`.
 fn add_step(ctx: &Context, k: &ComputePipeline, ptr: u64, step: f32) -> Result<(), crate::Error> {
     let mut args = KernelArgs::new();
     args.device_ptr(ptr).bytes(&step.to_le_bytes());
     ctx.launch(k, (1, 1, 1), (1, 1, 1), 0, &mut args)
 }
-
+fn put_f32(ctx: &Context, ptr: u64, val: f32) {
+    ctx.upload(ptr, &val.to_le_bytes()).unwrap();
+}
 fn read_f32(ctx: &Context, ptr: u64) -> f32 {
     let mut raw = [0u8; 4];
-    ctx.download(ptr, &mut raw).expect("download");
+    ctx.download(ptr, &mut raw).unwrap();
     f32::from_le_bytes(raw)
 }
-
+fn f32x4(v: [f32; 4]) -> [[u8; 4]; 4] {
+    v.map(f32::to_le_bytes)
+}
 fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
-    let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").expect("compile");
+    let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").unwrap();
     let graph = ctx
         .capture(|| -> Result<(), crate::Error> {
             assert!(ctx.capturing());
@@ -124,35 +48,87 @@ fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
             ctx.set_concurrent(false);
             Ok(())
         })
-        .expect("capture");
+        .unwrap();
     assert!(!ctx.capturing());
     graph
 }
 
+/// Pinned and registered host memory work via GPU addresses.
+#[test]
+fn pin_round_trip() {
+    with_metal(|ctx| {
+        let mut buf = DeviceBuffer::pinned(&ctx, 16).unwrap();
+        assert_ne!(buf.device_ptr(), 0);
+        let init = f32x4([0.0, 1.0, 2.0, 3.0]);
+        buf.mapped_mut()
+            .unwrap()
+            .copy_from_slice(init.as_flattened());
+        let mut host = [1.0f32, 2.0, 3.0, 4.0];
+        let reg = ctx.register(host.as_mut_ptr().cast(), 16).unwrap();
+        let k = ctx.compile_kernel(CHAIN_SRC, "inc").unwrap();
+        let run = || {
+            let mut a = KernelArgs::new();
+            a.u64(buf.device_ptr()).device_ptr(reg);
+            ctx.launch(&k, (1, 1, 1), (4, 1, 1), 0, &mut a)
+        };
+        run().unwrap();
+        let g = ctx.capture(run).unwrap();
+        ctx.replay(&g).unwrap();
+        ctx.finish().unwrap();
+        let mut bytes = [0u8; 16];
+        buf.read_bytes(&mut bytes).unwrap();
+        assert_eq!(bytes.as_chunks::<4>().0, f32x4([2.0, 5.0, 8.0, 11.0]));
+        ctx.unregister(host.as_mut_ptr().cast());
+    });
+}
+/// Concurrent compiles share one set of pipelines.
+#[test]
+fn compile_race_free() {
+    with_metal(|ctx| {
+        let a = ctx.compile_library(SRC).unwrap();
+        let b = ctx.compile_library(SRC).unwrap();
+        assert!(std::ptr::eq(
+            objc2::rc::Retained::as_ptr(&a),
+            objc2::rc::Retained::as_ptr(&b)
+        ));
+        let hs: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let ctx = Context::new().unwrap();
+                    for _ in 0..4 {
+                        for e in ["pc_k0", "pc_k1", "pc_k2", "pc_k3"] {
+                            ctx.compile_kernel(SRC, e).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().expect("worker panicked: a pipeline race?");
+        }
+    });
+}
 /// Captured graphs replay across chunked buffers with barriers.
 #[test]
 fn graph_replay_chunked() {
     with_metal(|ctx| {
-        let ptr = ctx.alloc(16).expect("alloc");
-        let steps = 700usize;
+        let (ptr, steps) = (ctx.alloc(16).unwrap(), 700usize);
         let graph = capture_chain(&ctx, ptr, steps);
         for round in 1..=3 {
             let init = (round as f32) * 10.0;
-            ctx.upload(ptr, &init.to_le_bytes()).expect("upload");
-            ctx.replay(&graph).expect("replay");
-            ctx.finish().expect("finish");
+            put_f32(&ctx, ptr, init);
+            ctx.replay(&graph).unwrap();
+            ctx.finish().unwrap();
             assert_eq!(read_f32(&ctx, ptr), init + steps as f32);
         }
-        // Worker teardown without explicit finish still commits the tail.
-        ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("reset");
-        let (w_ctx, w_graph) = (ctx.clone(), graph.clone());
-        std::thread::spawn(move || w_ctx.replay(&w_graph).expect("worker replay"))
+        put_f32(&ctx, ptr, 0.0);
+        let (wc, wg) = (ctx.clone(), graph.clone());
+        std::thread::spawn(move || wc.replay(&wg).unwrap())
             .join()
-            .expect("worker join");
+            .unwrap();
         assert_eq!(read_f32(&ctx, ptr), steps as f32);
-        // Unretained blit retains buffers freed before finish.
         let (src, dst) = (ctx.alloc(16).unwrap(), ctx.alloc(16).unwrap());
-        ctx.upload(src, &42.5f32.to_le_bytes()).unwrap();
+        put_f32(&ctx, src, 42.5);
         ctx.replay(&graph).unwrap();
         ctx.copy_d2d(dst, src, 4).unwrap();
         ctx.free(src);
@@ -162,19 +138,17 @@ fn graph_replay_chunked() {
         ctx.free(ptr);
     });
 }
-
 /// Capture guards, mode flips, and mixed replay paths work.
 #[test]
 fn graph_capture_guards() {
     let Ok(ctx) = Context::new() else { return };
-    let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").expect("compile");
-    let ptr = ctx.alloc(16).expect("alloc");
-    let mut pinned = DeviceBuffer::pinned(&ctx, 16).expect("pin");
-    pinned.upload(0, &[7u8; 4]).expect("init pinned");
-    let empty = ctx.capture(|| Ok::<_, crate::Error>(())).expect("empty");
-    ctx.replay(&empty).expect("replay empty");
-    ctx.finish().expect("finish empty");
-
+    let k = ctx.compile_kernel(CHAIN_SRC, "add_one").unwrap();
+    let ptr = ctx.alloc(16).unwrap();
+    let mut pinned = DeviceBuffer::pinned(&ctx, 16).unwrap();
+    pinned.upload(0, &[7u8; 4]).unwrap();
+    let empty = ctx.capture(|| Ok::<_, crate::Error>(())).unwrap();
+    ctx.replay(&empty).unwrap();
+    ctx.finish().unwrap();
     let g1 = ctx
         .capture(|| -> Result<(), crate::Error> {
             let mut raw = [0u8; 4];
@@ -182,105 +156,85 @@ fn graph_capture_guards() {
                 ctx.capture(|| Ok::<_, crate::Error>(())).is_err()
                     && ctx.replay(&empty).is_err()
                     && ctx.finish().is_err()
-                    && ctx.upload(ptr, &[0u8; 4]).is_err()
+                    && ctx.upload(ptr, &[0; 4]).is_err()
                     && ctx.download(ptr, &mut raw).is_err()
                     && ctx.zero(ptr, 4).is_err()
                     && ctx.copy_d2d(ptr, ptr, 4).is_err()
                     && ctx.mapped(ptr, 4).is_none()
                     && pinned.mapped().is_none()
                     && pinned.mapped_mut().is_none()
-                    && pinned.upload(0, &[9u8; 4]).is_err()
+                    && pinned.upload(0, &[9; 4]).is_err()
                     && pinned.download(0, &mut raw).is_err()
             );
-
-            ctx.set_concurrent(true);
-            add_step(&ctx, &kernel, ptr, 2.0)?;
-            // Mode flip preserves the fence between launches.
-            ctx.set_concurrent(false);
-            ctx.set_concurrent(true);
-            add_step(&ctx, &kernel, ptr, 3.0)?;
-            ctx.set_concurrent(false);
+            for step in [2.0, 3.0] {
+                ctx.set_concurrent(true);
+                add_step(&ctx, &k, ptr, step)?;
+                ctx.set_concurrent(false);
+            }
             Ok(())
         })
-        .expect("capture g1");
+        .unwrap();
     let mut check = [0u8; 4];
-    pinned.download(0, &mut check).expect("read pinned");
+    pinned.download(0, &mut check).unwrap();
     assert_eq!(check, [7u8; 4]);
-
-    // Mixed direct launch and back-to-back graph replays.
-    ctx.upload(ptr, &10.0f32.to_le_bytes()).expect("upload");
-    add_step(&ctx, &kernel, ptr, 1.0).expect("direct 1");
-    ctx.replay(&g1).expect("replay 1");
-    ctx.replay(&g1).expect("replay 2");
-    add_step(&ctx, &kernel, ptr, 1.0).expect("direct 2");
-    ctx.finish().expect("finish mixed");
+    put_f32(&ctx, ptr, 10.0);
+    add_step(&ctx, &k, ptr, 1.0).unwrap();
+    ctx.replay(&g1).unwrap();
+    ctx.replay(&g1).unwrap();
+    add_step(&ctx, &k, ptr, 1.0).unwrap();
+    ctx.finish().unwrap();
     assert_eq!(read_f32(&ctx, ptr), 22.0);
     ctx.free(ptr);
-    drop(pinned);
-    drop(ctx);
-
-    // Dropped context IDs never match fresh contexts.
+    drop((pinned, ctx));
     for _ in 0..8 {
-        let fresh = Context::new().expect("fresh context");
-        assert!(fresh.replay(&g1).is_err());
+        assert!(Context::new().unwrap().replay(&g1).is_err());
     }
 }
-
 /// A stored kernel loads and runs without its source.
 #[test]
 fn disk_cache_round_trip() {
-    use crate::cache::DiskCache;
-
-    with_metal(|ctx| {
-        let dir = tessera_testkit::Scratch::new("metal-disk");
-        let disk = DiskCache::new(Some(dir.to_path_buf()), Vec::new());
-        let src = CHAIN_SRC.replace("add_one", "disk_add_one");
-        ctx.compile_cached(&disk, &src, "disk_add_one")
-            .expect("compile");
-        let stored: Vec<_> = std::fs::read_dir(&*dir)
-            .into_iter()
-            .flatten()
-            .map(|e| e.expect("entry").path())
-            .collect();
-        if stored.is_empty() && ctx.name().contains("Paravirtual") {
-            return;
-        }
-        assert_eq!(stored.len(), 1);
-        let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("device");
-        let library = super::pipeline_cache::load(&device, &stored[0]).expect("stored library");
-        let kernel = ctx
-            .pipeline(&library, "disk_add_one", "disk_add_one#stored")
-            .expect("stored pipeline");
-        let ptr = ctx.alloc(16).expect("alloc");
-        add_step(&ctx, &kernel, ptr, 2.0).expect("launch");
-        ctx.finish().expect("finish");
-        assert_eq!(read_f32(&ctx, ptr), 2.0);
-        ctx.free(ptr);
-    });
+    let Ok(ctx) = Context::new() else { return };
+    let dir = tessera_testkit::Scratch::new("metal-disk");
+    let disk = crate::cache::DiskCache::new(Some(dir.to_path_buf()), Vec::new());
+    let src = CHAIN_SRC.replace("add_one", "disk_add_one");
+    ctx.compile_cached(&disk, &src, "disk_add_one").unwrap();
+    let stored: Vec<_> = std::fs::read_dir(&*dir)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().path())
+        .collect();
+    if stored.is_empty() && ctx.name().contains("Paravirtual") {
+        return;
+    }
+    assert_eq!(stored.len(), 1);
+    let dev = objc2_metal::MTLCreateSystemDefaultDevice().unwrap();
+    let lib = super::pipeline_cache::load(&dev, &stored[0]).unwrap();
+    let k = ctx.pipeline(&lib, "disk_add_one", "disk#s").unwrap();
+    let ptr = ctx.alloc(16).unwrap();
+    add_step(&ctx, &k, ptr, 2.0).unwrap();
+    ctx.finish().unwrap();
+    assert_eq!(read_f32(&ctx, ptr), 2.0);
+    ctx.free(ptr);
 }
-
 /// Tuned chunks honor barriers without exhausting the command queue.
 #[test]
 fn graph_replay_tuned_chunks() {
     with_metal(|ctx| {
-        let ptr = ctx.alloc(16).expect("alloc");
+        let ptr = ctx.alloc(16).unwrap();
         for (steps, chunks) in [(700, (8, 32)), (700, (256, 2048)), (9000, (8, 32))] {
-            let graph = capture_chain(&ctx, ptr, steps);
-            ctx.upload(ptr, &0.0f32.to_le_bytes()).expect("upload");
-            ctx.replay_chunks(&graph, chunks).expect("replay_chunks");
-            ctx.finish().expect("finish");
+            let g = capture_chain(&ctx, ptr, steps);
+            put_f32(&ctx, ptr, 0.0);
+            ctx.replay_chunks(&g, chunks).unwrap();
+            ctx.finish().unwrap();
             assert_eq!(read_f32(&ctx, ptr), steps as f32);
         }
         ctx.free(ptr);
     });
 }
-
 #[test]
 fn metal_queue_fence() {
-    use crate::device::QueueFence;
     use objc2_metal::{MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
     use std::sync::Arc;
-
     let Ok(ctx) = Context::new() else { return };
     let f = Arc::new(QueueFence::new());
     let pin = DeviceBuffer::pinned(&ctx, 16)
@@ -297,14 +251,12 @@ fn metal_queue_fence() {
     assert!(err.join().unwrap());
     ctx.finish().unwrap();
     assert!(ctx.finished_ticket() >= t && f.sync(&ctx).is_ok());
-    // Cross-thread mark poisons instead of overwriting the owner.
     f.mark(&ctx, ctx.note_queued());
     let (f2, c2) = (f.clone(), ctx.clone());
     std::thread::spawn(move || f2.mark(&c2, c2.note_queued()))
         .join()
         .unwrap();
     assert!(f.is_poisoned() && f.check_access(&ctx).is_err() && f.sync(&ctx).is_err());
-    // Failed command status and failed tickets block sync.
     let d = MTLCreateSystemDefaultDevice().unwrap();
     let cmd = d.newCommandQueue().unwrap().commandBuffer().unwrap();
     assert!(super::check_cmd(&cmd).is_err());
@@ -316,33 +268,41 @@ fn metal_queue_fence() {
     ctx.finish().unwrap();
     assert!(ctx.finished_ticket() < tf && dev.read_bytes(&mut [0; 4]).is_err() && f.is_poisoned());
 }
-
 #[test]
 fn max_buffer_error() {
     let err = super::context::alloc_error(41_887_454_464, 41_750_000_000);
     let msg = err.to_string();
     assert!(msg.contains("41887454464") && msg.contains("41750000000") && err.is_oom());
+    with_metal(|ctx| assert!(ctx.limits().max_buffer_bytes.is_some_and(|n| n > 0)));
+}
+/// Owned buffers stay wired from allocation until they are freed.
+#[test]
+fn buffers_wire_until_free() {
     with_metal(|ctx| {
-        assert!(ctx.limits().max_buffer_bytes.is_some_and(|n| n > 0));
+        let Some(before) = ctx.wired_count() else {
+            return;
+        };
+        let ptr = ctx.alloc(1 << 20).unwrap();
+        assert_eq!(ctx.wired_count(), Some(before + 1));
+        let (host, _) = ctx.pin(1 << 20).unwrap();
+        assert_eq!(ctx.wired_count(), Some(before + 2));
+        ctx.free(ptr);
+        ctx.unpin(host);
+        assert_eq!(ctx.wired_count(), Some(before));
     });
 }
-
 /// In-stream blit zero preserves ordering without draining.
 #[test]
 fn async_zero_ordering() {
     with_metal(|ctx| {
-        let (k, p, mut out) = (
-            ctx.compile_kernel(CHAIN_SRC, "add_one").unwrap(),
-            ctx.alloc(32).unwrap(),
-            [0u8; 32],
-        );
-        // Idle, serial, tail, concurrent, and unretained zero.
+        let k = ctx.compile_kernel(CHAIN_SRC, "add_one").unwrap();
+        let (p, mut out) = (ctx.alloc(32).unwrap(), [0u8; 32]);
         ctx.upload(p, &[0xABu8; 32]).unwrap();
         ctx.zero(p + 3, 7).unwrap();
         assert!(ctx.finish().unwrap().is_none());
         ctx.download(p, &mut out).unwrap();
         assert!(out[..3] == [0xAB; 3] && out[3..10] == [0; 7] && out[10..] == [0xAB; 22]);
-        ctx.upload(p, &10.0f32.to_le_bytes()).unwrap();
+        put_f32(&ctx, p, 10.0);
         add_step(&ctx, &k, p, 5.0).unwrap();
         assert!(ctx.zero(p, 4).is_ok() && ctx.zero(p, 0).is_ok() && ctx.zero(p, 64).is_err());
         add_step(&ctx, &k, p, 3.0).unwrap();
@@ -369,7 +329,6 @@ fn async_zero_ordering() {
         assert!(ctx.replay(&g).is_ok() && ctx.zero(tmp, 16).is_ok());
         ctx.free(tmp);
         assert!(ctx.finish().unwrap().is_some());
-        // A pinned zero ends before a direct host write.
         let (mut pin, mut got) = (DeviceBuffer::pinned(&ctx, 4).unwrap(), [0u8; 4]);
         add_step(&ctx, &k, p, 1.0).unwrap();
         pin.zero().unwrap();
