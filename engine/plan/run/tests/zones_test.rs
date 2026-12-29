@@ -12,7 +12,7 @@ use tessera_run::open;
 use tessera_run::testing::host;
 use tessera_sim::Tag;
 use tessera_testkit::graphs::floats;
-use tessera_testkit::scratch;
+use tessera_testkit::{Scratch, scratch};
 use tessera_trace::{EntryKind, Model, Role};
 
 /// A kernel picking each row's largest entry, and its rule.
@@ -163,4 +163,25 @@ fn stored_runs_alone() {
     std::fs::remove_file(&file).unwrap();
     assert_eq!(stored.zones(), 1);
     assert!(!step(&stored).zoned());
+}
+
+#[test]
+fn saves_replace_whole() {
+    let dir = Scratch::new("tessera-lower-saves");
+    let settings = Settings {
+        costs: Some(dir.to_path_buf()),
+        ..host()
+    };
+    let device = Device::guess(&settings);
+    let file = Device::path(&settings, &device.platform).unwrap();
+    std::fs::write(&file, "[1,{").unwrap();
+    let err = Device::stored(device.platform.clone(), &settings).unwrap_err();
+    assert!(err.to_string().contains(&*file.to_string_lossy()), "{err}");
+    // A handle opened earlier still reads the old file.
+    let mut held = std::fs::File::open(&file).unwrap();
+    device.save(&file).unwrap();
+    let mut old = String::new();
+    std::io::Read::read_to_string(&mut held, &mut old).unwrap();
+    assert_eq!(old, "[1,{");
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
 }

@@ -9,7 +9,7 @@ use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{Error, ErrorKind};
+use std::io::{Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
@@ -234,11 +234,13 @@ impl Device {
     /// The samples stored for `platform`, or a guess.
     pub fn stored(platform: impl Into<LowerPlatform>, settings: &Settings) -> Result<Self, Error> {
         let platform = platform.into();
-        let loaded = Self::path(settings, &platform).map(|p| Self::load(&p));
-        let mut device = match loaded {
-            Some(Err(e)) if e.kind() == ErrorKind::NotFound => Self::guess(settings),
-            Some(loaded) => loaded?,
+        let mut device = match Self::path(settings, &platform) {
             None => Self::guess(settings),
+            Some(path) => match Self::load(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Self::guess(settings),
+                Err(e) => return Err(Error::new(e.kind(), format!("{}: {e}", path.display()))),
+                Ok(device) => device,
+            },
         };
         // A runner runs one zone.
         device.cluster.zones.truncate(1);
@@ -741,11 +743,23 @@ impl Device {
         self.timed.noisy(above)
     }
 
+    /// Writes a temporary file, then renames it over `path`.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_string(&(VERSION, self))?)
+        let text = serde_json::to_string(&(VERSION, self))?;
+        let tmp = path.with_added_extension(format!("{}.{}.tmp", std::process::id(), fresh()));
+        let saved = std::fs::File::create(&tmp)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        saved
     }
 
     /// A stored device. Another version's file is invalid data.
