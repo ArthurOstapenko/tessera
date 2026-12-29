@@ -172,6 +172,7 @@ using pf_tma::tma_inval2;
 using pf_tma::tma_issue;
 using pf_tma::tma_pair_loop;
 using pf_tma::tma_pipe;
+using pf_tma::tma_single_b1_loop;
 using pf_tma::tma_single_loop;
 #endif
 
@@ -536,6 +537,13 @@ static __device__ __forceinline__ void blk_mma_smem(
                 (void)ek;
                 dec_p_dyn<K2, BOOK>(p0, w0, w1, w2, sh, fa[0]);
                 dec_p_dyn<K2, BOOK>(p0 + 1u, w0, w1, w2, sh, fa[1]);
+                if constexpr (NT <= 8u) {
+                    if (active_ti == NT) {
+                        mma_ti2_full<NT, BSB, SSB, 0u>(fa, bt_a, sc_a, acc);
+                        bt_a += 512u;
+                        continue;
+                    }
+                }
             }
             mma_ti_run<NT, BSB, SSB, 2u, 0u>(fa, bt_a, sc_a, active_ti, acc);
             bt_a += 512u;
@@ -774,11 +782,11 @@ static __device__ __forceinline__ void fc1_loop(
         btab, wt0, wt1, ag, au, ld_g, ld_u, cp_btab, g_ek, u_ek);
 }
 
-template <u32 K2, u32 BOOK, bool DUAL, u32 NT, u32 STRIDE, bool PAIR, bool WT_DB, class LdW, class Cp>
+template <u32 K2, u32 BOOK, bool DUAL, u32 NT, u32 STRIDE, bool PAIR, bool WT_DB, u32 BTAB_N = 2u, class LdW, class Cp>
 static __device__ __forceinline__ void down_loop_ld(
     const u8* base0, u64 stride, u64 ob_step, const u32* dslot, u32 chunks, bool two,
     u32 tid, u32 j, u32 lane, u32 active_ti, u32 wm_pk,
-    u32 btab[2][STRIDE], u32* wt0, u32* wt1, float acc0[NT][4], float acc1[NT][4],
+    u32 btab[BTAB_N][STRIDE], u32* wt0, u32* wt1, float acc0[NT][4], float acc1[NT][4],
     LdW ld_w, Cp cp_btab, u32 ek = K2) {
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : K2;
     u32 pref[trellis::blk_regs_b<MAX_K2, BOOK>];
@@ -794,52 +802,73 @@ static __device__ __forceinline__ void down_loop_ld(
     } else {
         (void)wt1;
     }
-    for (u32 c = 0u; c < chunks; c++) {
-        u32 cur = c & 1u, nxt = cur ^ 1u;
-        bool more = c + 1u < chunks;
-        if constexpr (!WT_DB) st_w(wt0);
-        if (more) cp_btab(btab[nxt], dslot + u64(c + 1u) * STRIDE, tid, active_ti);
-        if constexpr (!WT_DB) {
-            if (more) matmul::cp_wait1();
-            else matmul::cp_wait0();
-            prim::block_sync();
+    if constexpr (BTAB_N == 1u) {
+        (void)ob_step;
+        (void)two;
+        (void)acc1;
+        (void)wt1;
+        for (u32 c = 0u; c < chunks; c++) {
+            blk_mma_smem<K2, BOOK, NT, PAIR>(wt0, btab[0], j, lane, active_ti, wm_pk, acc0, ek);
+            if (c + 1u < chunks) {
+                base0 += stride;
+                ld_w(base0, pref);
+                prim::block_sync();
+                st_w(wt0);
+                dslot += STRIDE;
+                cp_btab(btab[0], dslot, tid, active_ti);
+                matmul::cp_wait0();
+                prim::block_sync();
+            }
         }
-        u32* w_cur = (WT_DB && !two && cur) ? wt1 : wt0;
-        if (two) ld_w(base0 + ob_step, pref);
-        else if (more) {
-            base0 += stride;
-            ld_w(base0, pref);
-        }
-        blk_mma_smem<K2, BOOK, NT, PAIR>(w_cur, btab[cur], j, lane, active_ti, wm_pk, acc0, ek);
-        if (two) {
-            if constexpr (!WT_DB) prim::block_sync();
-            u32* w_second = WT_DB ? wt1 : wt0;
-            st_w(w_second);
-            prim::block_sync();
-            if (more) {
+        return;
+    } else {
+        for (u32 c = 0u; c < chunks; c++) {
+            u32 cur = c & 1u, nxt = cur ^ 1u;
+            bool more = c + 1u < chunks;
+            if constexpr (!WT_DB) st_w(wt0);
+            if (more) cp_btab(btab[nxt], dslot + u64(c + 1u) * STRIDE, tid, active_ti);
+            if constexpr (!WT_DB) {
+                if (more) matmul::cp_wait1();
+                else matmul::cp_wait0();
+                prim::block_sync();
+            }
+            u32* w_cur = (WT_DB && !two && cur) ? wt1 : wt0;
+            if (two) ld_w(base0 + ob_step, pref);
+            else if (more) {
                 base0 += stride;
                 ld_w(base0, pref);
             }
-            blk_mma_smem<K2, BOOK, NT, PAIR>(w_second, btab[cur], j, lane, active_ti, wm_pk, acc1, ek);
-        } else {
-            (void)ob_step;
-            (void)acc1;
-        }
-        if (more) {
-            if constexpr (WT_DB) {
-                st_w((!two && nxt) ? wt1 : wt0);
-                matmul::cp_wait0();
+            blk_mma_smem<K2, BOOK, NT, PAIR>(w_cur, btab[cur], j, lane, active_ti, wm_pk, acc0, ek);
+            if (two) {
+                if constexpr (!WT_DB) prim::block_sync();
+                u32* w_second = WT_DB ? wt1 : wt0;
+                st_w(w_second);
+                prim::block_sync();
+                if (more) {
+                    base0 += stride;
+                    ld_w(base0, pref);
+                }
+                blk_mma_smem<K2, BOOK, NT, PAIR>(w_second, btab[cur], j, lane, active_ti, wm_pk, acc1, ek);
+            } else {
+                (void)ob_step;
+                (void)acc1;
             }
-            prim::block_sync();
+            if (more) {
+                if constexpr (WT_DB) {
+                    st_w((!two && nxt) ? wt1 : wt0);
+                    matmul::cp_wait0();
+                }
+                prim::block_sync();
+            }
         }
     }
 }
 
-template <u32 K2, u32 BOOK, bool DUAL, u32 NT, u32 STRIDE, bool PAIR, bool WT_DB, class LdW, class Cp>
+template <u32 K2, u32 BOOK, bool DUAL, u32 NT, u32 STRIDE, bool PAIR, bool WT_DB, u32 BTAB_N = 2u, class GetPol, class LdW, class Cp>
 static __device__ __forceinline__ void down_loop(
     const u8* base0, u64 stride, u64 ob_step, const u32* dslot, u32 chunks, bool two,
-    u32 tid, u32 j, u32 lane, u32 active_ti, u64 wpol, u64* mbar,
-    u32 btab[2][STRIDE], u32* wt0, u32* wt1, float acc0[NT][4], float acc1[NT][4],
+    u32 tid, u32 j, u32 lane, u32 active_ti, GetPol get_pol, u64* mbar,
+    u32 btab[BTAB_N][STRIDE], u32* wt0, u32* wt1, float acc0[NT][4], float acc1[NT][4],
     LdW ld_w, Cp cp_btab, u32 ek = K2) {
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : K2;
     u32 wm_pk = 0u;
@@ -850,37 +879,52 @@ static __device__ __forceinline__ void down_loop(
         u32 w_bytes = (K2 == 0u) ? (ek << 10u) : (64u * trellis::tile_bytes_b<K2, BOOK>);
         bool aln = ((reinterpret_cast<u64>(base0) | stride | (two ? ob_step : 0ull)) & 15ull) == 0ull;
         if (aln && chunks > 0u) {
-            tma_pipe pipe;
-            const u8* s1 = two ? (base0 + ob_step) : (chunks > 1u ? (base0 + stride) : nullptr);
-            pipe.start(wt0, wt1, mbar, wpol, tid == 0u, base0, w_bytes, s1, w_bytes);
-            matmul::cp_wait0();
-            prim::block_sync();
-            auto stage_nxt = [&](u32 nxt, u32 idx) {
-                cp_btab(btab[nxt], dslot + u64(idx) * STRIDE, tid, active_ti);
-            };
-            auto mma0 = [&](const u32* w, u32 cur) {
-                blk_mma_smem<K2, BOOK, NT, PAIR>(w, btab[cur], j, lane, active_ti, wm_pk, acc0, ek);
-            };
-            if (two) {
-                tma_pair_loop(
-                    pipe, base0, base0 + ob_step, stride, stride, w_bytes, w_bytes, chunks,
-                    tid == 0u, stage_nxt, mma0,
-                    [&](const u32* w, u32 cur) {
-                        blk_mma_smem<K2, BOOK, NT, PAIR>(w, btab[cur], j, lane, active_ti, wm_pk, acc1, ek);
+            if constexpr (BTAB_N == 1u) {
+                (void)ob_step;
+                (void)two;
+                (void)acc1;
+                tma_single_b1_loop(
+                    wt0, wt1, mbar, get_pol, base0, stride, w_bytes, chunks,
+                    [&]() {
+                        dslot += STRIDE;
+                        cp_btab(btab[0], dslot, tid, active_ti);
+                    },
+                    [&](const u32* w) {
+                        blk_mma_smem<K2, BOOK, NT, PAIR>(w, btab[0], j, lane, active_ti, wm_pk, acc0, ek);
                     });
             } else {
-                tma_single_loop(
-                    pipe, base0, stride, w_bytes, chunks, true, tid == 0u, stage_nxt, mma0,
-                    []() { prim::block_sync(); });
+                tma_pipe pipe;
+                const u8* s1 = two ? (base0 + ob_step) : (chunks > 1u ? (base0 + stride) : nullptr);
+                pipe.start(wt0, wt1, mbar, get_pol(), tid == 0u, base0, w_bytes, s1, w_bytes);
+                matmul::cp_wait0();
+                prim::block_sync();
+                auto stage_nxt = [&](u32 nxt, u32 idx) {
+                    cp_btab(btab[nxt], dslot + u64(idx) * STRIDE, tid, active_ti);
+                };
+                auto mma0 = [&](const u32* w, u32 cur) {
+                    blk_mma_smem<K2, BOOK, NT, PAIR>(w, btab[cur], j, lane, active_ti, wm_pk, acc0, ek);
+                };
+                if (two) {
+                    tma_pair_loop(
+                        pipe, base0, base0 + ob_step, stride, stride, w_bytes, w_bytes, chunks,
+                        tid == 0u, stage_nxt, mma0,
+                        [&](const u32* w, u32 cur) {
+                            blk_mma_smem<K2, BOOK, NT, PAIR>(w, btab[cur], j, lane, active_ti, wm_pk, acc1, ek);
+                        });
+                } else {
+                    tma_single_loop(
+                        pipe, base0, stride, w_bytes, chunks, true, tid == 0u, stage_nxt, mma0,
+                        []() { prim::block_sync(); });
+                }
             }
             return;
         }
     }
 #else
-    (void)wpol;
+    (void)get_pol;
     (void)mbar;
 #endif
-    down_loop_ld<K2, BOOK, DUAL, NT, STRIDE, PAIR, WT_DB>(
+    down_loop_ld<K2, BOOK, DUAL, NT, STRIDE, PAIR, WT_DB, BTAB_N>(
         base0, stride, ob_step, dslot, chunks, two, tid, j, lane, active_ti, wm_pk,
         btab, wt0, wt1, acc0, acc1, ld_w, cp_btab, ek);
 }
