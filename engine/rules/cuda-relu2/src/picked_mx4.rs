@@ -2,10 +2,10 @@
 
 mod zskip;
 
-use crate::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
 use tessera_cuda_mx4::{match_mix, match_mx4_pick_any, match_swiglu_pair};
 use tessera_device::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
+use tessera_device_linear::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{

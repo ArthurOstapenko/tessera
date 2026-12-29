@@ -151,17 +151,12 @@ fn edge_mx4(ex: usize, n: usize, k: usize, mode: u8, seed: u64) -> Weight {
 
 fn assert_zero_ulp(a: &[f32], b: &[f32], allow_nan: bool, label: &str) {
     assert_eq!(a.len(), b.len(), "{label}");
-    let (mut max_abs, mut ss, mut finite, mut inf, mut nan) = (0.0f32, 0.0f64, 0, 0, 0);
+    let (mut ss, mut finite, mut inf, mut nan) = (0.0f64, 0, 0, 0);
     for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
-        let ok = x.to_bits() == y.to_bits() || (allow_nan && x.is_nan() && y.is_nan());
-        assert!(
-            ok,
-            "{label}[{i}] ref={:#x} got={:#x}",
-            x.to_bits(),
-            y.to_bits()
-        );
+        let (xb, yb) = (x.to_bits(), y.to_bits());
+        let ok = xb == yb || (allow_nan && x.is_nan() && y.is_nan());
+        assert!(ok, "{label}[{i}] ref={xb:#x} got={yb:#x}");
         if x.is_finite() {
-            max_abs = max_abs.max((x - y).abs());
             ss += f64::from(x) * f64::from(x);
             finite += 1;
         } else if x.is_infinite() {
@@ -170,11 +165,7 @@ fn assert_zero_ulp(a: &[f32], b: &[f32], allow_nan: bool, label: &str) {
             nan += 1;
         }
     }
-    let rms = if finite > 0 {
-        (ss / finite as f64).sqrt()
-    } else {
-        0.0
-    };
+    let rms = (ss / finite.max(1) as f64).sqrt();
     let ok_counts = if allow_nan {
         inf > 0 && nan > 0
     } else {
@@ -183,10 +174,6 @@ fn assert_zero_ulp(a: &[f32], b: &[f32], allow_nan: bool, label: &str) {
     assert!(
         finite > 0 && rms > 0.0 && ok_counts,
         "{label} finite={finite} inf={inf} nan={nan} rms={rms}"
-    );
-    eprintln!(
-        "0-ULP PASS {label}: n={} finite={finite} inf={inf} nan={nan} max_abs={max_abs:.3e} rms={rms:.6e}",
-        a.len()
     );
 }
 

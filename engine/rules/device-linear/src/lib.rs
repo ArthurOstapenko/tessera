@@ -5,6 +5,7 @@ mod device_test;
 mod epi;
 pub mod gemv;
 pub(crate) mod mm;
+pub mod picked_group;
 
 pub(crate) use epi::io_defs;
 pub use epi::{one_launch, trip};

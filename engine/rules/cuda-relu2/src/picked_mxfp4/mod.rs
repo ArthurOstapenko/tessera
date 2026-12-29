@@ -1,9 +1,9 @@
 //! CUDA warp-cooperative direct and expert-grouped MXFP4 picked matmul rules.
 
-use crate::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
 use tessera_cuda_linear::{LINEAR_UTIL, match_clamped_relu2};
 use tessera_device::io::x_accepts;
 use tessera_device::{Backend, cuda_rule, form_bf16 as plain_bf16, io_defs, needs};
+use tessera_device_linear::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
