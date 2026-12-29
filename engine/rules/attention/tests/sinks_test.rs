@@ -1,9 +1,10 @@
 use tessera_attention as _;
-use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, Size, TensorType};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::host;
+use tessera_testkit::max_abs_diff;
 use tessera_trace::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_trace::Model;
 
@@ -21,10 +22,7 @@ fn port(dims: impl Into<tessera_graph::Shape>, dtype: DType) -> Port {
 }
 
 fn fixed(name: DimName, n: usize) -> Dim {
-    Dim {
-        name,
-        size: Size::Fixed(n as u64),
-    }
+    Dim::fixed(name, n as u64)
 }
 
 fn check_parity(g: &Graph, inputs: &[Tensor], tag: &str) -> Vec<f32> {
@@ -33,21 +31,15 @@ fn check_parity(g: &Graph, inputs: &[Tensor], tag: &str) -> Vec<f32> {
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
     let device = Device::guess(&host());
     let settings = Settings::default();
-    for force_passes in [false, true] {
-        let dev = if force_passes {
-            device.clone().without("listed_fused")
-        } else {
-            device.clone()
-        };
-        let plan = lower(g, 0, &[], &dev).unwrap();
+    for (passes, dev) in [device.clone(), device.without("listed_fused")]
+        .iter()
+        .enumerate()
+    {
+        let plan = lower(g, 0, &[], dev).unwrap();
         let mut runner = open(plan, &settings).unwrap();
         let got = runner.run(&views).unwrap().remove(0);
-        for (a, b) in got.floats().unwrap().iter().zip(&want_f) {
-            assert!(
-                (a - b).abs() < 1e-5,
-                "{tag} passes={force_passes}: {a} vs {b}"
-            );
-        }
+        let off = max_abs_diff(got.floats().unwrap(), &want_f);
+        assert!(off < 1e-5, "{tag} passes={passes}: off by {off:e}");
     }
     want_f
 }
@@ -109,14 +101,11 @@ fn attend_sinks_parity() {
         let gp = mp.finish([(Role::Tokens, &pout)]);
         let plain =
             tessera_interp::run(&gp, &[], 0, &[qt_whole.clone(), kt.clone(), vt.clone()]).unwrap();
-        let plain_f = plain[0].floats().unwrap();
-        for s in 0..seqs {
-            for t in 0..ctx {
-                let h3 = ((s * ctx + t) * heads + 3) * dim;
-                for d in 0..dim {
-                    assert!((want_f[h3 + d] - plain_f[h3 + d]).abs() < 1e-6);
-                }
-            }
+        let rows = want_f
+            .chunks(dim)
+            .zip(plain[0].floats().unwrap().chunks(dim));
+        for (want_h, plain_h) in rows.skip(3).step_by(heads) {
+            assert!(max_abs_diff(want_h, plain_h) < 1e-6);
         }
     }
 

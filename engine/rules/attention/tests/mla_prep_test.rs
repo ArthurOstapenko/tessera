@@ -23,6 +23,14 @@ use tessera_run_device::testing::{host, lockstep, runs};
 use tessera_testkit::{Noise, graphs};
 use tessera_trace::{EntryKind, Mask, Model, Norm, Pairs, PathSeg, Port, Role, Weights};
 
+/// Launches of (slot, first position, count).
+const LAUNCHES: [&[(u32, u32, u32)]; 4] = [
+    &[(0, 0, 1)],
+    &[(0, 1, 8), (1, 0, 5), (2, 0, 7)],
+    &[(0, 9, 1), (1, 5, 1), (3, 0, 3)],
+    &[(0, 10, 4)],
+];
+
 /// Single MLA KV-prep + scatter followed by ragged attention readback.
 fn kv_graph(latent: u64, rope: u64, pairs: Option<Pairs>) -> Graph {
     let m = graphs::MlaKv {
@@ -51,12 +59,6 @@ fn kv_scatter_matches() {
         kept::named("paged").unwrap(),
         &kept::PAGED16,
     ];
-    let launches: [&[(u32, u32, u32)]; 4] = [
-        &[(0, 0, 1)],
-        &[(0, 1, 8), (1, 0, 5), (2, 0, 7)],
-        &[(0, 9, 1), (1, 5, 1), (3, 0, 3)],
-        &[(0, 10, 4)],
-    ];
     let cases = [
         (32u64, 16u64, Some(Adjacent), F32_FORM, 1e-4f32, false),
         (32, 16, Some(Halves), F32_FORM, 1e-4, true),
@@ -81,10 +83,8 @@ fn kv_scatter_matches() {
             _ => Pins::default().activations(BF16_FORM).kept(form),
         };
         for &layout in &layouts {
-            let (nm, dp) = (
-                layout.name(),
-                layout.name() != "dense" && layout.name() != "paged",
-            );
+            let nm = layout.name();
+            let dp = nm != "dense" && nm != "paged";
             let wide_skip = if form.name() == "int4" {
                 dp
             } else if pairs.is_none() {
@@ -97,17 +97,15 @@ fn kv_scatter_matches() {
             }
             for settings in runs() {
                 let (mut store, mut runner) = (Store::default(), None);
-                for spec in launches {
+                for spec in LAUNCHES {
                     let width = (lat + rope) as usize;
                     let (mut inputs, sizes) =
                         kept_feeds(spec, &[&[2, width], &[width]], &mut draws);
-                    if spec == launches[3] {
+                    if spec == LAUNCHES[3] {
                         // Filler rows repeat the last row with other values.
-                        let last = inputs.len() - 1;
-                        inputs[last] = Tensor::u32(vec![4], vec![10, 11, 11, 11]);
+                        *inputs.last_mut().unwrap() = Tensor::u32(vec![4], vec![10, 11, 11, 11]);
                     }
-                    let want =
-                        run_kept(&g, std::slice::from_ref(&w), &mut store, 0, &inputs).unwrap();
+                    let want = run_kept(&g, from_ref(&w), &mut store, 0, &inputs).unwrap();
                     let mut device = Device::guess(&settings).pinned(pins.clone());
                     device.kept = layout;
                     if force_plain {
@@ -129,20 +127,13 @@ fn kv_scatter_matches() {
                         );
                     }
                     if pairs.is_none() {
-                        let s = plan
-                            .steps
-                            .iter()
-                            .find(|s| s.kernel.name() == expect)
-                            .unwrap();
-                        let tessera_lower::Source::Made(b) = s.kernel.source() else {
-                            panic!()
-                        };
                         let tag = if form.name() == "int4" {
                             "_n_wht_"
                         } else {
                             "_n_"
                         };
-                        assert!(b.entry.contains(tag), "{}", b.entry);
+                        let entry = made_body(&plan, expect).0;
+                        assert!(entry.contains(tag), "{entry}");
                     }
                     assert!(plan.kept.iter().all(|k| k.1.form == form));
                     let got = run_step_w(&mut runner, plan, &settings, Some(&w), &inputs);
@@ -158,20 +149,6 @@ fn kv_scatter_matches() {
     }
 }
 
-/// Whole-sequence partial RoPE, either trailing or leading rotary slice.
-fn partial_q(heads: u64, nope: u64, rope: u64, rope_first: bool, pairs: Pairs) -> Graph {
-    let (seqs, context) = (4, 32);
-    graphs::partial_q(&graphs::PartialQ {
-        seqs,
-        context,
-        heads,
-        nope,
-        rope,
-        rope_first,
-        pairs,
-    })
-}
-
 #[test]
 fn join_rope_matches() {
     let mut draws = Noise(83);
@@ -180,7 +157,15 @@ fn join_rope_matches() {
         (true, Pairs::Halves, 16),
         (true, Pairs::Adjacent, 6),
     ] {
-        let g = partial_q(4, 24, rope, rope_first, pairs);
+        let g = graphs::partial_q(&graphs::PartialQ {
+            seqs: 4,
+            context: 32,
+            heads: 4,
+            nope: 24,
+            rope,
+            rope_first,
+            pairs,
+        });
         let (seqs, ctx) = (2usize, 5usize);
         let inputs = [
             noise(vec![seqs, ctx, 4, (24 + rope) as usize], &mut draws),
@@ -449,20 +434,14 @@ fn int4_512_scatter_matches() {
     let (g, w) = (kv_nope_graph(512, false), noise(vec![512], &mut draws));
     let layouts: [&'static dyn Layout; 3] =
         [kept::DENSE, kept::named("paged").unwrap(), &kept::PAGED16];
-    let launches: [&[(u32, u32, u32)]; 4] = [
-        &[(0, 0, 1)],
-        &[(0, 1, 8), (1, 0, 5), (2, 0, 7)],
-        &[(0, 9, 1), (1, 5, 1), (3, 0, 3)],
-        &[(0, 10, 4)],
-    ];
     for act in [BF16_FORM, F32_FORM] {
         let pins = Pins::default().activations(act).kept(INT4_FORM);
         for &layout in &layouts {
             for settings in runs() {
                 let (mut store, mut fused_r, mut base_r) = (Store::default(), None, None);
-                for spec in launches {
+                for spec in LAUNCHES {
                     let (mut inputs, sizes) = kept_feeds(spec, &[&[2, 512], &[512]], &mut draws);
-                    if spec == launches[3] {
+                    if spec == LAUNCHES[3] {
                         *inputs.last_mut().unwrap() = Tensor::u32(vec![4], vec![10, 11, 11, 11]);
                     }
                     let want = run_kept(&g, from_ref(&w), &mut store, 0, &inputs).unwrap();
@@ -533,27 +512,20 @@ fn int4_512_bf16_thresholds() {
         v[..4].fill(1.0);
         mk_in(v)
     };
-    let (ones, w_wht, w_nowht, w_one) = (
-        mk_in(vec![1.0; 512]),
-        mk_w(2.125, 1.875),
-        mk_w(2.0, 0.1251),
-        Tensor::f32(vec![512], vec![1.0; 512]),
-    );
+    let ones = mk_in(vec![1.0; 512]);
+    let w_one = Tensor::f32(vec![512], vec![1.0; 512]);
+    let (w_wht, w_nowht) = (mk_w(2.125, 1.875), mk_w(2.0, 0.1251));
     let (nu_wht, nu_no) = (mk_nu(103.0 / 8192.0), mk_nu(247.0 / 65536.0));
     let (w_nu_wht, w_nu_no) = (mk_w(1.203125, 1.0625), mk_w(1.6875, 217.0 / 2048.0));
-    let (w_pnan, w_nnan) = (
-        mk_w(f32::from_bits(0x7fff_ffff), 1.0),
-        mk_w(f32::from_bits(0xffff_ffff), 1.0),
-    );
+    let w_pnan = mk_w(f32::from_bits(0x7fff_ffff), 1.0);
+    let w_nnan = mk_w(f32::from_bits(0xffff_ffff), 1.0);
     let (t0, t1) = (f32::from_bits(0x3f80_8000), f32::from_bits(0x3f81_8000));
     let (mut kv_spec, mut kv_nan) = (vec![0.0f32; 512], vec![1.0f32; 512]);
     kv_spec[..6].copy_from_slice(&[0.0, -0.0, t0, t1, -t0, -t1]);
     kv_nan[0] = f32::NAN;
     let (spec_in, nan_in) = (mk_in(kv_spec), mk_in(kv_nan));
-    let (bf16, bf16_all) = (
-        Pins::default().activations(BF16_FORM),
-        Pins::all(BF16_FORM).activations(BF16_FORM),
-    );
+    let bf16 = Pins::default().activations(BF16_FORM);
+    let bf16_all = Pins::all(BF16_FORM).activations(BF16_FORM);
     let (all_runs, host_only) = (runs(), [host()]);
     let check = |g: &Graph, w: &Tensor, feed: &[Tensor], pins: &Pins, sfx: &str, finite: bool| {
         let want = format!("plan_mla_kv_i4_512_{sfx}");
@@ -614,10 +586,8 @@ fn int4_512_bf16_thresholds() {
 fn int4_512_scatter_guards() {
     let mut draws = Noise(109);
     let (g, g_bf16) = (kv_nope_graph(512, false), kv_nope_graph(512, true));
-    let (w, pins) = (
-        noise(vec![512], &mut draws),
-        Pins::default().kept(INT4_512_FORM),
-    );
+    let w = noise(vec![512], &mut draws);
+    let pins = Pins::default().kept(INT4_512_FORM);
     let (inputs, sizes) = kept_feeds(&[(0, 0, 5), (1, 0, 3)], &[&[2, 512], &[512]], &mut draws);
     let want = run_kept(&g, from_ref(&w), &mut Store::default(), 0, &inputs).unwrap();
     for settings in runs() {
@@ -627,12 +597,12 @@ fn int4_512_scatter_guards() {
         assert!(names.contains(&"mla_kv_scatter"), "{names:?}");
         let bad = |n: &&str| matches!(*n, "scatter" | "hadamard" | "lane_norm" | "block_norm");
         assert!(!names.iter().any(bad), "{names:?}");
-        let ord = |s: &tessera_lower::Step| s.kernel.name() == "mla_kv_scatter";
-        assert_eq!(
-            plan.steps.iter().find(|s| ord(s)).unwrap().kernel.order(),
-            Order::PerConfig
-        );
-        assert_eq!(plan.order(), Order::PerConfig);
+        let fused = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "mla_kv_scatter");
+        let orders = (fused.unwrap().kernel.order(), plan.order());
+        assert_eq!(orders, (Order::PerConfig, Order::PerConfig));
         let entry = made_body(&plan, "mla_kv_scatter").0;
         assert!(
             entry.starts_with("plan_mla_kv_i4_512_") && !entry.contains("_wht_"),

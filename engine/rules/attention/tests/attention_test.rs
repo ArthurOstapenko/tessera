@@ -6,30 +6,31 @@ mod common;
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use common::{close, kept_feeds, noise, ragged_kept, ragged_scaled, rows, run_step as step_plan};
+use common::{
+    close, delta_feeds, delta_spec, kept_feeds, native, noise, only_kernels, ragged_kept,
+    ragged_scaled, rows, run_step as step_plan, with_native,
+};
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{Dim, Graph};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::kept;
-use tessera_lower::{Cache, Device, Pick, Settings, View, lower, rules};
+use tessera_lower::{Cache, Device, View, lower, rules};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
-use tessera_testkit::{Noise, fill, graphs, max_abs_diff, unit_keys};
+use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
 use tessera_trace::Mask;
 
 /// Attention under `mask` over `heads` query heads of `width`.
 fn attention(mask: Mask, heads: u64, width: u64) -> Graph {
-    let (seqs, max_rows, context, scale) = (4, 128, 256, 0.125);
-    let head_dim = width;
     graphs::attend(&graphs::Attend {
-        seqs,
-        max_rows,
-        context,
+        seqs: 4,
+        max_rows: 128,
+        context: 256,
         heads,
-        head_dim,
+        head_dim: width,
         mask,
-        scale,
+        scale: 0.125,
     })
 }
 
@@ -57,10 +58,7 @@ fn flash_matches_cpu() {
         let g = attention(mask, heads, width);
         for (settings, (seqs, rows, keys)) in runs().iter().flat_map(|s| cases.map(|c| (s, c))) {
             let (h, w) = (heads as usize, width as usize);
-            let q = noise(vec![seqs, rows, h, w], &mut draws);
-            let k = noise(vec![seqs, keys, h, w], &mut draws);
-            let v = noise(vec![seqs, keys, h, w], &mut draws);
-            let inputs = [q, k, v];
+            let inputs = [rows, keys, keys].map(|n| noise(vec![seqs, n, h, w], &mut draws));
             let want = run(&g, &[], 0, &inputs).unwrap();
             let sizes = [
                 (Seqs, seqs as u64),
@@ -93,36 +91,6 @@ fn flash_matches_cpu() {
     }
 }
 
-/// Ragged rows over kept keys: `heads` query heads over `kv_heads`.
-fn ragged(mask: Mask, heads: u64, kv_heads: u64, width: u64) -> Graph {
-    ragged_kept([4, 128, 256], mask, [heads, kv_heads, width], false)
-}
-
-#[test]
-fn attention_streams() {
-    let bounded = [
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, 8),
-        Dim::bounded(Context, 16),
-    ];
-    let g = graphs::attention(&bounded, [2, 2, 16]);
-    let sizes = [(Seqs, 2), (Rows, 3), (Context, 5)];
-    let plan = lower(&g, 0, &sizes, &Device::guess(&host())).unwrap();
-    let streams = |s: &&tessera_lower::Step| matches!(s.kernel.name(), "attend" | "flash");
-    assert_eq!(plan.steps.iter().filter(streams).count(), 1);
-}
-
-/// Largest gap between the interpreter and rule `name`.
-fn gap(g: &Graph, inputs: &[Tensor], name: &str, settings: &Settings) -> f32 {
-    let sizes = [(Seqs, 2), (Rows, 3), (Context, 5)];
-    let want = run(g, &[], 0, inputs).unwrap();
-    let device = Device::guess(settings).favoring(name);
-    let mut runner = open(lower(g, 0, &sizes, &device).unwrap(), settings).unwrap();
-    let feeds: Vec<View> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&feeds).unwrap().remove(0);
-    max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap())
-}
-
 #[test]
 fn gpu_rules_match() {
     let dims = [
@@ -131,19 +99,27 @@ fn gpu_rules_match() {
         Dim::bounded(Context, 16),
     ];
     let g = graphs::attention(&dims, [2, 2, 16]);
+    let sizes = [(Seqs, 2), (Rows, 3), (Context, 5)];
+    let plan = lower(&g, 0, &sizes, &Device::guess(&host())).unwrap();
+    let streams = |s: &&tessera_lower::Step| matches!(s.kernel.name(), "attend" | "flash");
+    assert_eq!(plan.steps.iter().filter(streams).count(), 1);
     let mut noise = Noise(7);
     let inputs: Vec<Tensor> = g.entries[0]
         .inputs
         .iter()
-        .map(|p| fill(&g, &p.ty, &[(Seqs, 2), (Rows, 3), (Context, 5)], &mut noise).unwrap())
+        .map(|p| fill(&g, &p.ty, &sizes, &mut noise).unwrap())
         .collect();
+    let want = run(&g, &[], 0, &inputs).unwrap();
+    let feeds: Vec<View> = inputs.iter().map(Tensor::view).collect();
     // The CPU rules need a CPU zone.
     let gpu =
         |m: &str| m.starts_with("tessera_attention::") && !m.starts_with("tessera_attention::cpu");
     for rule in rules().into_iter().filter(|r| gpu(r.module)) {
         for settings in runs() {
-            let off = gap(&g, &inputs, rule.name, &settings);
-            assert!(off < 1e-4, "{} is off by {off:e}", rule.name);
+            let device = Device::guess(&settings).favoring(rule.name);
+            let mut runner = open(lower(&g, 0, &sizes, &device).unwrap(), &settings).unwrap();
+            let got = runner.run(&feeds).unwrap().remove(0);
+            close(&got, &want[0], 1e-4, rule.name);
         }
     }
 }
@@ -151,31 +127,16 @@ fn gpu_rules_match() {
 /// Filtered values, then six value heads over two key heads.
 #[test]
 fn delta_matches_interp() {
-    let g = graphs::delta_rule(&graphs::DeltaRule {
-        seqs: 2,
-        context: 64,
-        max_rows: None,
-        heads: 6,
-        kv_heads: 2,
-        dk: 16,
-        dv: 8,
-        decay: graphs::Decay::Scalar,
-        taps: 4,
-    });
+    let g = graphs::delta_rule(&delta_spec(64, 6, graphs::Decay::Scalar, 4));
     let mut draws = Noise(7);
     let taps = noise(vec![48, 4], &mut draws);
-    let native = Settings {
-        backend: Pick::Cpu,
-        ..host()
-    };
-    for settings in runs().into_iter().chain([native]) {
+    let ours = |n: &str| n.ends_with("delta") || n.ends_with("conv");
+    for settings in with_native() {
         let device = Device::guess(&settings);
-        let inputs = delta_inputs(50, &mut draws);
+        let inputs = delta_feeds(&[2, 50], DELTA, &mut draws);
         let want = run(&g, std::slice::from_ref(&taps), 0, &inputs).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 2), (Context, 50)], &device).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let ours = |n: &&str| n.ends_with("delta") || n.ends_with("conv");
-        assert!(names.iter().all(ours), "{names:?}");
+        only_kernels(&plan, ours);
         let mut runner = open(plan, &settings).unwrap();
         runner.load(0, taps.view()).unwrap();
         let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
@@ -184,12 +145,11 @@ fn delta_matches_interp() {
         // One 64-row plan. A cache launch binds the bucket.
         let mut plans = Cache::default();
         for len in [50, 33] {
-            let inputs = delta_inputs(len, &mut draws);
+            let inputs = delta_feeds(&[2, len], DELTA, &mut draws);
             let want = run(&g, std::slice::from_ref(&taps), 0, &inputs).unwrap();
             let sizes = [(Seqs, 2), (Context, len as u64)];
             let (plan, bound) = plans.upto(&g, 0, &sizes, &[Context], &device).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(names.iter().all(ours), "{names:?}");
+            only_kernels(plan, ours);
             let slot = plan.outputs[0].slot;
             runner.replan(plan).unwrap();
             runner.bind_all(&bound);
@@ -197,23 +157,26 @@ fn delta_matches_interp() {
             let rows = if len == 33 { len } else { bound[0].1 as usize };
             runner.bind(Context, rows as u32);
             let fed: Vec<Tensor> = (inputs.iter().zip(&runner.plan().inputs))
-                .map(|(t, s)| flat(&padded(t, rows), s.len))
+                .map(|(t, s)| {
+                    let mut x = padded(t, rows).floats().unwrap().to_vec();
+                    x.resize(s.len, 0.0);
+                    Tensor::f32(vec![s.len], x)
+                })
                 .collect();
             let views: Vec<_> = fed.iter().map(|t| t.view()).collect();
             runner.feed(&views).unwrap();
             runner.submit(0..runner.plan().steps.len()).unwrap();
             let out = runner.read(slot).unwrap().floats().unwrap()[..2 * rows * 48].to_vec();
             let got = padded(&Tensor::f32(vec![2, rows, 48], out), len);
-            close(
-                &got,
-                &want[0],
-                1e-4,
-                &format!("{len} rows {:?}", settings.backend),
-            );
+            let tag = format!("{len} rows {:?}", settings.backend);
+            close(&got, &want[0], 1e-4, &tag);
         }
         assert_eq!(plans.len(), 1);
     }
 }
+
+/// Delta feed shapes: two key heads and six value heads.
+const DELTA: [&[usize]; 4] = [&[2, 16], &[48], &[6], &[6]];
 
 /// `t`, `[seqs, len, ..]`, cut or zero filled to `rows`.
 fn padded(t: &Tensor, rows: usize) -> Tensor {
@@ -228,31 +191,6 @@ fn padded(t: &Tensor, rows: usize) -> Tensor {
     let mut shape = t.shape.clone();
     shape[1] = rows;
     Tensor::f32(shape, out)
-}
-
-/// `t`'s values, zero filled to `len`.
-fn flat(t: &Tensor, len: usize) -> Tensor {
-    let mut x = t.floats().unwrap().to_vec();
-    x.resize(len, 0.0);
-    Tensor::f32(vec![len], x)
-}
-
-/// Two sequences of `len` rows: unit keys, decays and rates.
-fn delta_inputs(len: usize, draws: &mut Noise) -> [Tensor; 5] {
-    let seqs = 2;
-    // Unit keys and rates below one keep the state bounded.
-    let unit = |draws: &mut Noise| unit_keys(vec![seqs, len, 2, 16], 16, draws);
-    let gate = |draws: &mut Noise, f: fn(f32) -> f32| {
-        let x = (0..seqs * len * 6).map(|_| f(draws.draw())).collect();
-        Tensor::f32(vec![seqs, len, 6], x)
-    };
-    [
-        unit(draws),
-        unit(draws),
-        noise(vec![seqs, len, 48], draws),
-        gate(draws, |x| -x.abs()),
-        gate(draws, |x| (x + 1.0) / 2.0),
-    ]
 }
 
 /// Lightning Indexer scores over `max_rows` ragged rows or whole sequences.
@@ -273,7 +211,7 @@ fn register_slot_caps() {
     for (name, g, shape, rule) in [
         (
             "listed_fused",
-            ragged(Mask::Causal, 2, 1, 160),
+            ragged_kept([4, 128, 256], Mask::Causal, [2, 1, 160], false),
             vec![(Seqs, 1), (Context, 3), (Rows, 3)],
             "listed_attend",
         ),
@@ -339,12 +277,8 @@ fn sliding_ring_wraps() {
                 assert_eq!(plan.kept_info[0].context, 8);
                 assert!(plan.table.is_none());
                 let got = step_plan(&mut runner, plan, &settings, feeds);
-                close(
-                    &got,
-                    want,
-                    1e-4,
-                    &format!("{:?} {layout:?}", settings.backend),
-                );
+                let tag = format!("{:?} {layout:?}", settings.backend);
+                close(&got, want, 1e-4, &tag);
             }
         }
     }
@@ -380,24 +314,20 @@ fn sliding_ring_chunk() {
 fn attend_flash_knobs() {
     let g = attention(Mask::Bidirectional, 4, 64);
     let mut dev = Device::guess(&host()).favoring("attend");
-    let base = lower(&g, 0, &[(Seqs, 1), (Rows, 2), (Context, 16)], &dev).unwrap();
-    dev.knobs.parse("attend:threads=128").unwrap();
-    let tuned = lower(&g, 0, &[(Seqs, 1), (Rows, 2), (Context, 16)], &dev).unwrap();
-    let attend_id = |p: &tessera_lower::Plan| {
-        p.steps
-            .iter()
-            .find(|s| s.kernel.name() == "attend")
-            .unwrap()
-            .kernel
-            .identity()
+    let attend_id = |d: &Device| {
+        let p = lower(&g, 0, &[(Seqs, 1), (Rows, 2), (Context, 16)], d).unwrap();
+        let s = p.steps.iter().find(|s| s.kernel.name() == "attend");
+        s.unwrap().kernel.identity()
     };
-    assert_ne!(attend_id(&base), attend_id(&tuned));
+    let base = attend_id(&dev);
+    dev.knobs.parse("attend:threads=128").unwrap();
+    assert_ne!(base, attend_id(&dev));
 
     let mut fdev = Device::guess(&host()).favoring("flash");
-    let full =
-        tessera_lower::select(&g, 0, &[(Seqs, 1), (Rows, 64), (Context, 64)], &fdev).unwrap();
+    let sz = [(Seqs, 1), (Rows, 64), (Context, 64)];
+    let full = tessera_lower::select(&g, 0, &sz, &fdev).unwrap();
     fdev.knobs.parse("flash:bk=16").unwrap();
-    let sub = tessera_lower::select(&g, 0, &[(Seqs, 1), (Rows, 64), (Context, 64)], &fdev).unwrap();
+    let sub = tessera_lower::select(&g, 0, &sz, &fdev).unwrap();
     assert!(sub.ways["flash"].len() < full.ways["flash"].len());
 }
 
@@ -434,10 +364,8 @@ fn conv_rows_match_whole() {
     for launch in launches {
         let (slots, positions) = rows(launch);
         let n = slots.len();
-        let (x, w) = (
-            noise(vec![n, 6], &mut draws),
-            noise(vec![n, 6, 3], &mut draws),
-        );
+        let x = noise(vec![n, 6], &mut draws);
+        let w = noise(vec![n, 6, 3], &mut draws);
         let (first, count) = (launch[0].1 as usize, launch[0].2 as usize);
         let feeds = [
             Tensor::f32(vec![n, 6], splice(&x, &xs[first * 6..][..count * 6])),
@@ -462,7 +390,7 @@ fn splice(t: &Tensor, head: &[f32]) -> Vec<f32> {
 /// CPU `ssm` and `ssm_rows` match the reference interpreter.
 #[test]
 fn cpu_ssm_matches_interp() {
-    let whole = graphs::ssm_scan(&graphs::SsmScan {
+    let spec = graphs::SsmScan {
         seqs: 2,
         context: 12,
         max_rows: None,
@@ -470,21 +398,15 @@ fn cpu_ssm_matches_interp() {
         groups: 2,
         state_dim: 8,
         head_dim: 4,
-    });
+    };
+    let whole = graphs::ssm_scan(&spec);
     let ragged = graphs::ssm_scan(&graphs::SsmScan {
-        seqs: 2,
         context: 0,
         max_rows: Some(8),
-        heads: 4,
-        groups: 2,
-        state_dim: 8,
-        head_dim: 4,
+        ..spec
     });
     let mut draws = Noise(19);
-    let native = Settings {
-        backend: Pick::Cpu,
-        ..host()
-    };
+    let native = native();
     let device = Device::guess(&native);
     let ins = [
         noise(vec![2, 6, 4, 4], &mut draws),

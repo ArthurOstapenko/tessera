@@ -26,18 +26,7 @@ const WIDTH: usize = 6;
 
 /// Ragged conv graph: plain, skip, residual, or self.
 fn graph(taps: u64, dilation: u32, dynamic: bool, post: u8) -> Graph {
-    graph_with(WIDTH as u64, taps, dilation, dynamic, post, false)
-}
-
-fn graph_with(
-    width: u64,
-    taps: u64,
-    dilation: u32,
-    dynamic: bool,
-    post: u8,
-    weight_w: bool,
-) -> Graph {
-    conv_graph(width, 512, taps, dilation, dynamic, post, weight_w)
+    conv_graph(WIDTH as u64, 512, taps, dilation, dynamic, post, false)
 }
 
 /// Feeds for rows of (slot, position).
@@ -110,14 +99,9 @@ fn fused_sconv_matches() {
     let mut draws = Noise(41);
     let settings = host();
     let rocm_dev = dev("rocm", "gfx1151", 0, 0.0);
-    for (dynamic, post, rule) in [
-        (false, 1, "conv"),
-        (true, 1, "conv"),
-        (false, 2, "conv"),
-        (false, 1, RULE),
-        (true, 1, RULE),
-        (false, 2, RULE),
-    ] {
+    let posts = [(false, 1), (true, 1), (false, 2)];
+    let cases = ["conv", RULE].map(|r| posts.map(|p| (r, p))).concat();
+    for (rule, (dynamic, post)) in cases {
         let g = graph(4, 1, dynamic, post);
         let rows = if rule == RULE { 64 } else { 8 };
         let rocm_plan = lower(&g, 0, &sizes(rows), &rocm_dev).unwrap();
@@ -141,12 +125,8 @@ fn fused_sconv_matches() {
             let plan = lower(&g, 0, &sizes(at.len()), &device).unwrap();
             assert_eq!(plan.steps.len(), 1, "fused step for {rule} post={post}");
             let got = run_step(&mut runner, plan, &settings, &inputs);
-            close(
-                &got,
-                &want[0],
-                1e-5,
-                &format!("{rule} dyn={dynamic} post={post}"),
-            );
+            let tag = format!("{rule} dyn={dynamic} post={post}");
+            close(&got, &want[0], 1e-5, &tag);
         }
     }
     // Self-residual must not run stateful conv twice.
@@ -222,21 +202,16 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn check(&mut self, ins: &[Tensor], rows: usize, tag: &str) {
+    fn check(&mut self, ins: &[Tensor], tag: &str) {
         let want = run_kept(self.g, &[], &mut self.store, 0, ins).unwrap();
-        let plan = lower(self.g, 0, &sizes(rows), self.dev).unwrap();
+        let plan = lower(self.g, 0, &sizes(ins[0].shape[0]), self.dev).unwrap();
         let got = run_step(&mut self.runner, plan, self.settings, ins);
         close(&got, &want[0], 1e-4, tag);
     }
 
-    fn peek(&mut self, ins: &[Tensor], rows: usize) -> &mut dyn Run {
-        let plan = lower(
-            self.g,
-            0,
-            &[(Seqs, 4), (Rows, rows as u64), (PEEK, 1)],
-            self.dev,
-        )
-        .unwrap();
+    fn peek(&mut self, ins: &[Tensor]) -> &mut dyn Run {
+        let rows = ins[0].shape[0] as u64;
+        let plan = lower(self.g, 0, &[(Seqs, 4), (Rows, rows), (PEEK, 1)], self.dev).unwrap();
         let r = self.runner.as_mut().unwrap();
         r.replan(&plan).unwrap();
         let views: Vec<_> = ins.iter().map(Tensor::view).collect();
@@ -261,13 +236,11 @@ fn cuda_conv_parity() {
         (5, 3, false, 2, true),
     ];
     for (taps, dilation, dynamic, post, w_bf16) in cases {
-        let g = graph_with(width as u64, taps, dilation, dynamic, post, w_bf16);
-        let base_dev = Device::guess(&settings);
-        let dev = if w_bf16 {
-            base_dev.pinned(Pins::all(BF16_FORM))
-        } else {
-            base_dev
-        };
+        let g = conv_graph(width as u64, 512, taps, dilation, dynamic, post, w_bf16);
+        let mut dev = Device::guess(&settings);
+        if w_bf16 {
+            dev = dev.pinned(Pins::all(BF16_FORM));
+        }
         let mut draws = Noise(0xC001_0000 ^ (taps << 8) ^ u64::from(post));
         let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
         let static_w = w_bf16.then(|| {
@@ -323,11 +296,8 @@ fn cuda_conv_parity() {
 #[test]
 fn cuda_conv_commit_sentinel() {
     let dev = cuda_dev("sm_120");
-    let g = graph_with(64, 4, 1, false, 0, false);
-    for (rows, want_name, peek_launches) in [
-        (32u64, "conv_rows_cuda", 1usize),
-        (128, "conv_span_cuda", 1),
-    ] {
+    let g = conv_graph(64, 512, 4, 1, false, 0, false);
+    for (rows, want_name) in [(32u64, "conv_rows_cuda"), (128, "conv_span_cuda")] {
         let peek_sizes = [(Seqs, 4), (Rows, rows), (PEEK, 1)];
         let plan = lower(&g, 0, &peek_sizes, &dev).unwrap();
         assert_eq!(plan.promotes, 0);
@@ -337,7 +307,7 @@ fn cuda_conv_commit_sentinel() {
             .find(|s| s.kernel.name() == want_name)
             .expect("peek cuda conv");
         assert!(peek_step.kernel.no_spare());
-        assert_eq!(peek_step.kernel.launches(peek_step).len(), peek_launches);
+        assert_eq!(peek_step.kernel.launches(peek_step).len(), 1);
         let cmt_steps = &plan.steps[plan.commit()];
         let cmt_step = cmt_steps
             .iter()
@@ -359,17 +329,13 @@ fn cuda_conv_commit_sentinel() {
 
     // Multi-chunk prefill exercises parallel ballot scan.
     let prefill = run_of(0, 0, 300);
-    ctx.check(
-        &feeds_with(&prefill, 64, 4, false, &mut draws),
-        prefill.len(),
-        "prefill",
-    );
+    ctx.check(&feeds_with(&prefill, 64, 4, false, &mut draws), "prefill");
 
     // Peek across slots, then commit with sentinel rejected slots.
     let mut verify = run_of(0, 300, 16);
     verify.extend(run_of(1, 0, 16));
     let verify_in = feeds_with(&verify, 64, 4, false, &mut draws);
-    let r = ctx.peek(&verify_in, 32);
+    let r = ctx.peek(&verify_in);
 
     let keep: Vec<bool> = (0..32).map(|i| i < 5 || (16..22).contains(&i)).collect();
     let masked: Vec<u8> = verify
@@ -384,9 +350,7 @@ fn cuda_conv_commit_sentinel() {
     r.submit(cmt_range).unwrap();
 
     // Advance reference interpreter by only the kept rows.
-    let mut kept_x = Vec::new();
-    let mut kept_s = Vec::new();
-    let mut kept_p = Vec::new();
+    let (mut kept_x, mut kept_s, mut kept_p) = (Vec::new(), Vec::new(), Vec::new());
     let vx = verify_in[0].floats().unwrap();
     for (i, (&(s, p), &k)) in verify.iter().zip(&keep).enumerate() {
         if k {
@@ -408,12 +372,12 @@ fn cuda_conv_commit_sentinel() {
     let mut next = run_of(0, 305, 16);
     next.extend(run_of(1, 6, 16));
     let next_in = feeds_with(&next, 64, 4, false, &mut draws);
-    ctx.check(&next_in, next.len(), "post-commit sentinel");
+    ctx.check(&next_in, "post-commit sentinel");
 }
 
 #[test]
 fn cuda_conv_rows48_commit() {
-    let g = graph_with(64, 4, 1, false, 2, false);
+    let g = conv_graph(64, 512, 4, 1, false, 2, false);
     let plan = lower(
         &g,
         0,
@@ -421,14 +385,13 @@ fn cuda_conv_rows48_commit() {
         &cuda_dev("sm_120"),
     )
     .unwrap();
-    let cmt_entry = plan.steps[plan.commit()]
+    let cmt = plan.steps[plan.commit()]
         .iter()
-        .find_map(|s| match s.kernel.source() {
-            Source::Fixed { entry, .. } if s.kernel.name() == "conv_rows_cuda" => Some(entry),
-            _ => None,
-        })
-        .expect("cc_commit32 step");
-    assert_eq!(cmt_entry, "cc_commit32");
+        .find(|s| s.kernel.name() == "conv_rows_cuda");
+    assert_eq!(
+        cmt.expect("commit step").kernel.source().entry(),
+        "cc_commit32"
+    );
 
     let Some(settings) = cuda_settings() else {
         return;
@@ -439,18 +402,14 @@ fn cuda_conv_rows48_commit() {
 
     // 48-row post=2 forward parity across four slots.
     let batch: Vec<(u32, u32)> = (0..4).flat_map(|s| run_of(s, 0, 12)).collect();
-    ctx.check(
-        &feeds_res(&batch, &mut draws),
-        batch.len(),
-        "48-row post=2 forward",
-    );
+    ctx.check(&feeds_res(&batch, &mut draws), "48-row post=2 forward");
 
     // Peek and commit duplicate positions and mid-batch reset.
     let mut verify = vec![(0, 12), (0, 12), (0, 13), (1, 12), (1, 0), (1, 0), (1, 1)];
     verify.extend(run_of(2, 12, 8));
     verify.extend(run_of(3, 12, 25));
     let vin = feeds_res(&verify, &mut draws);
-    let r = ctx.peek(&vin, verify.len());
+    let r = ctx.peek(&vin);
     let cmt = r.plan().commit();
     r.bind(COMMIT, verify.len() as u32);
     r.submit(cmt).unwrap();
@@ -461,26 +420,14 @@ fn cuda_conv_rows48_commit() {
         .into_iter()
         .flat_map(|(s, p)| run_of(s, p, 4))
         .collect();
-    ctx.check(
-        &feeds_res(&next, &mut draws),
-        next.len(),
-        "48-row commit edge",
-    );
+    ctx.check(&feeds_res(&next, &mut draws), "48-row commit edge");
 
     // Partial warp width=64 with duplicate and reset past lane 15.
     let mut late = run_of(0, 0, 16);
     late.extend([(0, 15), (0, 16), (0, 0), (0, 1)]);
-    ctx.check(
-        &feeds_res(&late, &mut draws),
-        late.len(),
-        "partial-warp forward",
-    );
+    ctx.check(&feeds_res(&late, &mut draws), "partial-warp forward");
     let tail = run_of(0, 2, 4);
-    ctx.check(
-        &feeds_res(&tail, &mut draws),
-        tail.len(),
-        "partial-warp state",
-    );
+    ctx.check(&feeds_res(&tail, &mut draws), "partial-warp state");
 
     // Single and duplicate u32::MAX positions match across Stores and Peek+Commit.
     for (tag, case) in [
@@ -488,31 +435,22 @@ fn cuda_conv_rows48_commit() {
         ("dup-max", vec![(0, u32::MAX), (0, u32::MAX)]),
     ] {
         let follow = run_of(0, 10, 4);
-        ctx.check(
-            &feeds_res(&case, &mut draws),
-            case.len(),
-            &format!("{tag} stores fwd"),
-        );
+        ctx.check(&feeds_res(&case, &mut draws), &format!("{tag} stores fwd"));
         ctx.check(
             &feeds_res(&follow, &mut draws),
-            follow.len(),
             &format!("{tag} stores state"),
         );
 
         let pin = feeds_res(&case, &mut draws);
         let want_p = run_kept(&g, &[], &mut ctx.store, 0, &pin).unwrap();
-        let r = ctx.peek(&pin, case.len());
+        let r = ctx.peek(&pin);
         let got_p = r.read(r.plan().outputs[0].slot).unwrap();
         close(&got_p, &want_p[0], 1e-4, &format!("{tag} peek forward"));
         let cmt = r.plan().commit();
         r.bind(COMMIT, case.len() as u32);
         r.submit(cmt).unwrap();
 
-        ctx.check(
-            &feeds_res(&follow, &mut draws),
-            follow.len(),
-            &format!("{tag} peek+cmt"),
-        );
+        ctx.check(&feeds_res(&follow, &mut draws), &format!("{tag} peek+cmt"));
     }
 }
 
@@ -569,7 +507,7 @@ fn cuda_conv_legacy_commit() {
         return;
     };
     let live_dev = Device::guess(&settings);
-    let g = graph_with(64, 4, 1, false, 0, false);
+    let g = conv_graph(64, 512, 4, 1, false, 0, false);
     let mut draws = Noise(0xC022_2026);
     let mut store = Store::default();
 
@@ -580,15 +518,7 @@ fn cuda_conv_legacy_commit() {
     let out_slot = plan.outputs[0].slot;
     let fwd = plan.steps[plan.forward()]
         .iter()
-        .find(|s| {
-            matches!(
-                s.kernel.source(),
-                Source::Fixed {
-                    entry: "cc_rows32_f32_s",
-                    ..
-                }
-            )
-        })
+        .find(|s| s.kernel.source().entry() == "cc_rows32_f32_s")
         .expect("cc_rows32_f32_s forward step")
         .kernel
         .clone();
@@ -630,7 +560,7 @@ fn cuda_conv_legacy_commit() {
         store,
         runner: Some(runner),
     };
-    ctx.check(&nin, next.len(), "legacy mode=2 state mismatch");
+    ctx.check(&nin, "legacy mode=2 state mismatch");
 }
 
 #[test]
@@ -645,29 +575,21 @@ fn cuda_conv_legacy_override() {
     for kind in ["span", "rows"] {
         for form in ["f32", "bf16"] {
             for dyn_s in ["s", "d"] {
-                let legacy = format!("cuda_conv_{kind}_{form}_{dyn_s}");
-                std::fs::write(dir.join(format!("{legacy}.cu")), "INVALID LEGACY OVERRIDE;")
-                    .unwrap();
-                std::fs::write(
-                    dir.join(format!("{legacy}.launch.toml")),
-                    "block = [128, 1, 1]\n",
-                )
-                .unwrap();
+                let legacy = dir.join(format!("cuda_conv_{kind}_{form}_{dyn_s}"));
+                let launch = "block = [128, 1, 1]\n";
+                std::fs::write(legacy.with_extension("cu"), "INVALID LEGACY OVERRIDE;").unwrap();
+                std::fs::write(legacy.with_extension("launch.toml"), launch).unwrap();
             }
         }
     }
     settings.kernels = Some(dir.clone());
     let live_dev = Device::guess(&settings);
-    let g = graph_with(256, 4, 1, false, 0, false);
+    let g = conv_graph(256, 512, 4, 1, false, 0, false);
     let mut draws = Noise(0x1E6A_C400);
     for at in [run_of(0, 0, 80), run_of(0, 0, 16)] {
         let mut ctx = Ctx::new(&g, &live_dev, &settings);
         let inputs = feeds_with(&at, 256, 4, false, &mut draws);
-        ctx.check(
-            &inputs,
-            at.len(),
-            &format!("legacy override rows={}", at.len()),
-        );
+        ctx.check(&inputs, &format!("legacy override rows={}", at.len()));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

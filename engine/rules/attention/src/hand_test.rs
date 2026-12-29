@@ -54,21 +54,11 @@ fn hand_conv_prefill_load() {
     assert_ne!(stores.threads, commits.threads);
     let total = |l: &Load, f: fn(&Load) -> f64| l.threads as f64 * l.trips * f(l);
     let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} != {b}");
-    close(
-        total(&stores, |l| l.trip.float),
-        total(&peeks, |l| l.trip.float) + total(&commits, |l| l.trip.float),
-    );
-    close(
-        total(&stores, |l| l.trip.stores),
-        total(&peeks, |l| l.trip.stores) + total(&commits, |l| l.trip.stores),
-    );
-    close(
-        total(&stores, |l| l.trip.loads),
-        total(&peeks, |l| l.trip.loads) + total(&commits, |l| l.trip.loads),
-    );
-    close(total(&stores, |l| l.trip.float), 2_097_152.0);
-    close(total(&stores, |l| l.trip.stores), 65_824.0);
-    close(total(&stores, |l| l.trip.loads), 327_968.0);
+    let parts: [fn(&Load) -> f64; 3] = [|l| l.trip.float, |l| l.trip.stores, |l| l.trip.loads];
+    for (f, want) in parts.into_iter().zip([2_097_152.0, 65_824.0, 327_968.0]) {
+        close(total(&stores, f), total(&peeks, f) + total(&commits, f));
+        close(total(&stores, f), want);
+    }
 }
 
 #[test]

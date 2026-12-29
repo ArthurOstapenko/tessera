@@ -90,16 +90,12 @@ fn flash_attend_scope() {
     assert_eq!(ways("sm_120", 32, f), ways("sm_120", 32, ""));
 
     let a = "attend:threads=128,rows=8..8,chip=sm_120";
-    let (h, m) = (
-        [(Seqs, 2), (Rows, 8), (Context, 16)],
-        [(Seqs, 2), (Rows, 4), (Context, 16)],
-    );
+    let h = [(Seqs, 2), (Rows, 8), (Context, 16)];
+    let m = [(Seqs, 2), (Rows, 4), (Context, 16)];
     Probe(&g, CUDA, "attend").check(&h, &m, a);
     let rg = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 64)], [4, 2, 64], 32, 4);
-    let (h, m) = (
-        [(Seqs, 4), (Context, 32), (Rows, 8)],
-        [(Seqs, 4), (Context, 32), (Rows, 4)],
-    );
+    let h = [(Seqs, 4), (Context, 32), (Rows, 8)];
+    let m = [(Seqs, 4), (Context, 32), (Rows, 4)];
     Probe(&rg, CUDA, "attend/attend_rows").check(&h, &m, a);
 
     let pg = graphs::packed_attention(&[Dim::bounded(Rows, 16)], [2, 1, 768]);

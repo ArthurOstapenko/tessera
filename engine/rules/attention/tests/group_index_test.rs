@@ -42,11 +42,6 @@ fn plan(g: &Graph, rows: u64, context: u64, device: &Device) -> Plan {
     lower(g, 0, &sizes, device).unwrap_or_else(|e| panic!("lower {rows}x{context}: {e:?}"))
 }
 
-/// The estimated milliseconds of one plan.
-fn seconds(device: &Device, plan: &Plan) -> f64 {
-    device.cost(plan).seconds * 1e3
-}
-
 /// The portable rule alone, with the CUDA rule barred.
 fn portable() -> Device {
     gb10().without("fast_group_index")
@@ -73,35 +68,22 @@ fn index_site_context() {
     assert_eq!(site.context, 2048);
 }
 
-/// More rows score more groups, so they must cost more.
+/// More rows and more groups per row must cost more.
 #[test]
-fn fallback_costs_rows() {
-    let g = index_graph(4, 8192);
+fn fallback_costs_scale() {
     let dev = portable();
-    let one = seconds(&dev, &plan(&g, 1, 8192, &dev));
-    let many = seconds(&dev, &plan(&g, 512, 8192, &dev));
-    println!("portable: 1 row {one:.4} ms, 512 rows {many:.4} ms");
+    let cost = |rows, ctx| {
+        dev.cost(&plan(&index_graph(4, ctx), rows, ctx, &dev))
+            .seconds
+    };
+    let (one, many) = (cost(1, 8192), cost(512, 8192));
     assert!(
         many > 4.0 * one,
         "512 rows must cost over 4x one row: {one} vs {many}"
     );
-}
-
-/// More groups per row must cost more too.
-#[test]
-fn fallback_costs_groups() {
-    let dev = portable();
-    let mut costs = Vec::new();
-    for context in [2048u64, 8192, 32768] {
-        let g = index_graph(4, context);
-        let ms = seconds(&dev, &plan(&g, 512, context, &dev));
-        println!("  context {context:>6}: {ms:>9.4} ms");
-        costs.push(ms);
-    }
-    assert!(
-        costs[1] > 2.0 * costs[0] && costs[2] > 2.0 * costs[1],
-        "more groups must cost more: {costs:?}"
-    );
+    let costs = [2048u64, 8192, 32768].map(|ctx| cost(512, ctx));
+    let grows = costs[1] > 2.0 * costs[0] && costs[2] > 2.0 * costs[1];
+    assert!(grows, "more groups must cost more: {costs:?}");
 }
 
 /// Compact KV stores compressed group cache in FP8 or BF16.

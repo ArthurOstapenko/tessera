@@ -11,28 +11,6 @@ use tessera_graph::DimName::{Picks, Rows};
 use tessera_lower::lower;
 use tessera_testkit::graphs;
 
-fn conv_graph(
-    block: u64,
-    groups: u64,
-    group_size: u64,
-    taps: u64,
-    side: u64,
-    silu: bool,
-    with_rows: bool,
-) -> tessera_graph::Graph {
-    let (max_picks, max_rows) = (4, with_rows.then_some(128));
-    graphs::dflash_conv(&graphs::DflashConv {
-        max_picks,
-        block,
-        groups,
-        group_size,
-        taps,
-        side,
-        silu,
-        max_rows,
-    })
-}
-
 #[test]
 fn dflash_conv_scope() {
     let id = |g: &tessera_graph::Graph, arch: &str, sz: &[_], spec: &str| {
@@ -54,14 +32,27 @@ fn dflash_conv_scope() {
         assert_eq!(id(g, "sm_121", hit, ""), id(g, "sm_121", hit, sp));
         assert_eq!(id(g, "sm_120", miss, ""), id(g, "sm_120", miss, sp));
     };
-    let g_fb = conv_graph(8, 6, 4, 2, 0, false, false);
+    let spec = graphs::DflashConv {
+        max_picks: 4,
+        block: 8,
+        groups: 6,
+        group_size: 4,
+        taps: 2,
+        side: 0,
+        silu: false,
+        max_rows: None,
+    };
+    let g_fb = graphs::dflash_conv(&spec);
     check(
         &g_fb,
         &[(Picks, 2)],
         &[(Picks, 1)],
         "dflash_conv:vec=1,rows=16..16,chip=sm_120",
     );
-    let g_rows = conv_graph(8, 6, 4, 2, 0, false, true);
+    let g_rows = graphs::dflash_conv(&graphs::DflashConv {
+        max_rows: Some(128),
+        ..spec
+    });
     check(
         &g_rows,
         &[(Picks, 2), (Rows, 64)],
