@@ -19,6 +19,7 @@ and tokens.
 <tr><td>&emsp;<a href="codecs/qwen35">qwen35/</a></td><td>tessera-codec-qwen35</td><td>The Qwen3-VL vision codec and its embedding input packing</td></tr>
 <tr><td><a href="engine">engine/</a></td><td>tessera-engine</td><td>Runs graphs: a decode loop over a stepper, or one forward launch</td></tr>
 <tr><td colspan="3"><a href="engine"><b>engine/</b></a></td></tr>
+<tr><td>&emsp;<a href="engine/batch">batch/</a></td><td>tessera-engine-batch</td><td>Steps many answers at once over one engine</td></tr>
 <tr><td>&emsp;<a href="engine/cases">cases/</a></td><td>tessera-engine-cases</td><td>Shared check bodies for engine, hooks and core integration tests</td></tr>
 <tr><td>&emsp;<a href="engine/forward">forward/</a></td><td>tessera-engine-forward</td><td>Runs forward graphs and individual graph steps</td></tr>
 <tr><td colspan="3"><a href="gpu"><b>gpu/</b></a></td></tr>

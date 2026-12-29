@@ -575,7 +575,7 @@ impl Hooks for Engine {
     }
     fn slot_visual_cut(&self, slot: u32, len: usize) -> usize {
         let visual = self.slot_visual.get(slot as usize).and_then(Option::as_ref);
-        crate::schedule::visual_cut(visual, len)
+        tessera_engine_batch::visual_cut(visual, len)
     }
     fn take_held(&mut self) -> Option<Profile> {
         self.held.take().map(|(_, p)| p)

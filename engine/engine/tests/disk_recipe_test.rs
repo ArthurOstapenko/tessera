@@ -176,7 +176,7 @@ fn bounded_rejects_int4() {
 }
 
 #[test]
-fn mistral5_unembed_topk_lp() {
+fn mistral5_unembed_lp() {
     use tessera_engine::testing::{host_settings, open_target};
     use tessera_engine_hooks::{Hooks, top1_lp};
     use tessera_interp::{Tensor, run};

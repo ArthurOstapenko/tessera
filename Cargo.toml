@@ -4,6 +4,7 @@ members = [
     "engine/automod",
     "engine/codecs/*",
     "engine/engine",
+    "engine/engine/batch",
     "engine/engine/cases",
     "engine/engine/forward",
     "engine/hooks",
@@ -73,6 +74,7 @@ tessera-codec-nemotron-transcribe = { path = "engine/codecs/nemotron-transcribe"
 tessera-codec-qwen3-asr = { path = "engine/codecs/qwen3-asr" }
 tessera-codec-qwen35 = { path = "engine/codecs/qwen35" }
 tessera-codegen = { path = "engine/plan/codegen" }
+tessera-engine-batch = { path = "engine/engine/batch" }
 tessera-engine-cases = { path = "engine/engine/cases" }
 tessera-engine-comm = { path = "engine/plan/comm" }
 tessera-engine-forward = { path = "engine/engine/forward" }
