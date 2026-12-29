@@ -7,6 +7,18 @@ constant uint FS_NONE = 0xFFFFFFFFu;
 constant float FS_LOG2E = 1.4426950408889634f;
 constant float FS_LN2 = 0.6931471805599453f;
 
+#ifdef X_BF16
+typedef bfloat fs_q_t;
+#else
+typedef float fs_q_t;
+#endif
+
+#ifdef Y_BF16
+typedef bfloat fs_out_t;
+#else
+typedef float fs_out_t;
+#endif
+
 static inline float fs_floor() {
     return as_type<float>(0xff800000u);
 }
@@ -38,11 +50,24 @@ static inline float fs_restore_scalar(float v, int k_exp, int k1, int k2) {
 // Stages scaled bf16 rows across 256 threads.
 static inline void fs_stage_q(
     threadgroup bfloat *dst,
-    device const float *src,
+    device const fs_q_t *src,
     ulong row0,
     uint step,
     uint live,
     uint tid) {
+#ifdef X_BF16
+    uint d = (tid & 15u) << 3u;
+    uint t0 = tid >> 4u;
+    #pragma unroll
+    for (uint k = 0u; k < 2u; k++) {
+        uint t = t0 + (k << 4u);
+        ulong2 v = ulong2(0ul);
+        if (t < live) {
+            v = *(device const ulong2 *)(src + (row0 + ulong(t) * step) * FS_D + d);
+        }
+        *(threadgroup ulong2 *)(dst + t * FS_WIDE + d) = v;
+    }
+#else
     uint d = (tid & 31u) << 2u;
     uint t0 = tid >> 5u;
     #pragma unroll
@@ -55,6 +80,7 @@ static inline void fs_stage_q(
         }
         *(threadgroup bfloat4 *)(dst + t * FS_WIDE + d) = v;
     }
+#endif
 }
 
 // Fast K/V staging, optionally scaling V and checking Inf/NaN.
@@ -129,7 +155,7 @@ static inline bool fs_stage_v(
 
 // Ragged windowed attention, 8 simdgroups, register O, fused Toeplitz.
 kernel void flash_sunk_metal(
-    device const float *q [[buffer(0)]],
+    device const fs_q_t *q [[buffer(0)]],
     device const void *k [[buffer(1)]],
     device const void *values [[buffer(2)]],
     device const uint *slots [[buffer(3)]],
@@ -137,7 +163,7 @@ kernel void flash_sunk_metal(
     device const float *sinks [[buffer(5)]],
     device const float *rel_a [[buffer(6)]],
     device const void *rel_b [[buffer(7)]],
-    device float *out [[buffer(8)]],
+    device fs_out_t *out [[buffer(8)]],
     constant float &scale [[buffer(9)]],
     constant uint &queries [[buffer(10)]],
     constant uint &keys [[buffer(11)]],
@@ -157,7 +183,7 @@ kernel void flash_sunk_metal(
     constant uint &page_mask [[buffer(25)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup bfloat q_s[FS_BQ][FS_WIDE];   // 8192 B
+    alignas(16) threadgroup bfloat q_s[FS_BQ][FS_WIDE];   // 8192 B
     alignas(16) threadgroup bfloat kv_s[FS_BK][FS_WIDE];  // 8192 B (also float[32][64] scratch for odd/epilogue)
     threadgroup bfloat qr_s[FS_BQ][FS_RD];    // 1024 B
     threadgroup float p_s[1280];              // 5120 B (32x32 QK | 4x8x40 Toeplitz | 32x32 f32 odd w)
@@ -601,8 +627,13 @@ kernel void flash_sunk_metal(
                         fs_restore_scalar(v0.y, k_exp, k1, k2),
                         fs_restore_scalar(v0.z, k_exp, k1, k2),
                         fs_restore_scalar(v0.w, k_exp, k1, k2));
+#ifdef Y_BF16
+                    *(device bfloat4 *)(out + (ulong(q0 + r) * heads + head) * FS_D + half_d * 64u + c) =
+                        bfloat4(v0);
+#else
                     *(device float4 *)(out + (ulong(q0 + r) * heads + head) * FS_D + half_d * 64u + c) =
                         v0;
+#endif
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

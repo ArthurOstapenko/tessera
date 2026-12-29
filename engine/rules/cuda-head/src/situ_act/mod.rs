@@ -21,6 +21,7 @@ tessera_lower::knob_table! {
     enable = 1, knob 0..=1;
     fast_tanh = 0, knob 0..=1;
     fast_tanh = 1, rows 1..=256;
+    fast_tanh = 1, chip "sm_120";
 }
 
 fn form_bf16(form: &dyn Stored) -> Option<bool> {

@@ -117,3 +117,24 @@ fn group_cache_forms() {
     assert_eq!(plan(&g, 16, 8192, &bf16_dev).kept[1].1.form.name(), "bf16");
     assert_eq!(plan(&g, 16, 8192, &fp8_dev).kept[1].1.form.name(), "fp8");
 }
+
+#[test]
+fn csa_lowering() {
+    use tessera_interp::{Store, run_kept};
+    use tessera_rule_cases::testing::metal::advance;
+    use tessera_run_device::testing::host;
+    use tessera_testkit::group_index::csa_batches;
+    let settings = host();
+    let device = Device::guess(&settings);
+    for whole in [false, true] {
+        let (g, batches) = csa_batches(whole);
+        let (mut runner, mut store) = (None, Store::default());
+        for inputs in batches {
+            let n = inputs[6].shape[0] as u64;
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap().remove(0);
+            let plan = lower(&g, 0, &[(Rows, n), (Seqs, 1), (Context, 4096)], &device).unwrap();
+            let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
+            assert_eq!(got.indices().unwrap(), want.indices().unwrap());
+        }
+    }
+}

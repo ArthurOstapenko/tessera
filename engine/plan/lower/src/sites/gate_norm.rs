@@ -1,6 +1,6 @@
 //! The grouped norm after a gate, read from nodes.
 
-use crate::form::{F32_FORM, Load as Stored, bf16_flag, writable};
+use crate::form::{F32_FORM, Load as Stored, bf16_flag, plain_bytes, writable};
 use crate::sites::Pattern;
 use crate::{Arg, Launch, Load, Shape, Step, T, Term, Tree, load_key};
 use tessera_graph::{Act, Op, Stage as Row, View};
@@ -354,21 +354,15 @@ impl PostGateNorm {
     pub fn load(self, groups_per_wg: usize) -> Load {
         let dim = self.groups * self.width;
         let elems = self.rows * dim;
-        let eb = |bit: u8| {
-            if (self.io_bf16 & (1 << bit)) != 0 {
-                2
-            } else {
-                4
-            }
-        };
-        let wb = if self.w_bf16 { 2 } else { 4 };
+        let eb = |bit: u8| plain_bytes((self.io_bf16 & (1 << bit)) != 0);
+        let wb = plain_bytes(self.w_bf16);
         let mut reads = vec![
             (eb(0) * elems) as f64,
             (eb(2) * elems) as f64,
             (wb * dim) as f64,
         ];
         if self.has_d {
-            let db = if self.d_bf16 { 2 } else { 4 };
+            let db = plain_bytes(self.d_bf16);
             reads.push((eb(1) * elems) as f64);
             reads.push((db * (dim / self.head_dim)) as f64);
         }

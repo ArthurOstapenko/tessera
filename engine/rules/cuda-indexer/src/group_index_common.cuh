@@ -4,7 +4,25 @@
 #include <tessera/1/mma>
 #include "mla_common.cuh"
 
+#ifndef GI_LAYER_NORM
+#define GI_LAYER_NORM 0
+#endif
+#ifndef GI_ROPE_LEADING
+#define GI_ROPE_LEADING 0
+#endif
+#ifndef GI_INCLUDE_COMPLETE_CUR
+#define GI_INCLUDE_COMPLETE_CUR 0
+#endif
+
 #if defined(TESSERA_CUDA)
+
+static __device__ __forceinline__ u32 gi_complete(u32 pos, u32 ratio, u32 maximum) {
+    return min((pos + GI_INCLUDE_COMPLETE_CUR) / ratio, maximum);
+}
+
+static __device__ __forceinline__ bool gi_sparse(u32 complete, u32 budget) {
+    return GI_INCLUDE_COMPLETE_CUR ? complete > budget : complete >= budget;
+}
 
 static __device__ __forceinline__ u16 gi_bf16_order(float v) {
     u16 b = isnan(v) ? u16(0xFF80u) : mma::f32_to_bf16(v);
@@ -117,18 +135,18 @@ static __device__ __forceinline__ bool gi_qt_init(
     if (r0 >= nm || j_begin >= j_end) return false;
     u32 nr = min(nm - r0, 8u);
     u32 lane8 = tid & 7u;
-    u32 max_cg = (lane8 < nr) ? min(positions[m0 + r0 + lane8] / ratio, max_groups) : 0u;
+    u32 max_cg = (lane8 < nr) ? gi_complete(positions[m0 + r0 + lane8], ratio, max_groups) : 0u;
 #pragma unroll
     for (u32 o = 1u; o < 8u; o <<= 1u) {
         max_cg = max(max_cg, __shfl_xor_sync(0xFFFFFFFFu, max_cg, o));
     }
-    if ((!TREE && max_cg < group_topk) || j_begin >= max_cg) return false;
+    if ((!TREE && !gi_sparse(max_cg, group_topk)) || j_begin >= max_cg) return false;
     if (tid < 8u) {
         u32 ok = tid < nr;
         u32 m = m0 + r0 + tid;
-        u32 cg = ok ? min(positions[m] / ratio, max_groups) : 0u;
+        u32 cg = ok ? gi_complete(positions[m], ratio, max_groups) : 0u;
         u32 comp = 0u;
-        if (ok && cg >= group_topk) {
+        if (ok && gi_sparse(cg, group_topk)) {
             if constexpr (TREE) {
                 u32 root = gi_tree_root(slots, parents, m, seqs);
                 comp = (root != 0xFFFFFFFFu) ? min(positions[root] / ratio, max_groups) : 0u;
@@ -157,7 +175,7 @@ static __device__ __forceinline__ bool gi_qt_init(
     if constexpr (TREE) {
         return sm.j_begin < sm.max_comp;
     } else {
-        return sm.max_comp >= group_topk && sm.j_begin < sm.max_comp;
+        return gi_sparse(sm.max_comp, group_topk) && sm.j_begin < sm.max_comp;
     }
 }
 
@@ -179,7 +197,7 @@ static __device__ __forceinline__ bool gi_qt_active(
         (void)group_topk;
         return (sm.same_slot || warp == pass) && j0 < my_comp;
     } else {
-        return (sm.same_slot || warp == pass) && my_comp >= group_topk && j0 < my_comp;
+        return (sm.same_slot || warp == pass) && gi_sparse(my_comp, group_topk) && j0 < my_comp;
     }
 }
 
@@ -325,7 +343,7 @@ static __device__ __forceinline__ void gi_qt_run(
     u32 rg = lane >> 2u;
     u32 t = lane & 3u;
     u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
-    bool q_active = TREE ? (sm.j_begin < my_comp) : (my_comp >= group_topk && sm.j_begin < my_comp);
+    bool q_active = TREE ? (sm.j_begin < my_comp) : (gi_sparse(my_comp, group_topk) && sm.j_begin < my_comp);
     if (q_active) {
         load_q(m0 + lm, rg, t, lane);
     }
@@ -586,9 +604,8 @@ static __device__ __forceinline__ void gi_score_gen_body(
     u32 lm = blockIdx.y;
     if (lm >= nm) return;
     u32 m = m0 + lm;
-    u32 cur_g = positions[m] / ratio;
-    u32 complete = (cur_g < max_groups) ? cur_g : max_groups;
-    if (complete < group_topk) return;
+    u32 complete = gi_complete(positions[m], ratio, max_groups);
+    if (!gi_sparse(complete, group_topk)) return;
     u32 lim = complete;
     if constexpr (TREE) {
         u32 root = gi_tree_root(slots, parents, m, seqs);

@@ -4,6 +4,7 @@ mod sam;
 #[cfg(test)]
 mod suffix_test;
 
+use crate::adaptive::BatchAdaptive;
 use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
 use sam::SuffixSam;
 use tessera_engine_comm::{Reader, Writer};
@@ -481,19 +482,49 @@ impl SuffixState {
         drafts: &mut Vec<u32>,
         (spec, lp, limit): (&SpecLen, Option<&[f32]>, usize),
     ) -> bool {
+        let base_k = drafts.len();
+        self.stitch_with((history, tail), drafts, limit, |st, max_extra, p| {
+            (st.budget_stitch(spec, base_k, lp, max_extra, p), 0.0)
+        })
+        .is_some()
+    }
+
+    /// Mode B under shared batch EKF cost, returning `(ext_k, add_exp)`.
+    pub fn stitch_batch(
+        &mut self,
+        (history, tail): (&[u32], &[u32]),
+        drafts: &mut Vec<u32>,
+        (spec, lp, limit): (&SpecLen, Option<&[f32]>, usize),
+        (adaptive, batch_rows, batch_exp): (&BatchAdaptive, usize, f64),
+    ) -> Option<(usize, f64)> {
+        let surv = (1..=drafts.len()).fold(1.0f64, |s, j| {
+            s * spec.cond(j, lp.and_then(|a| a.get(j - 1).copied()))
+        });
+        self.stitch_with((history, tail), drafts, limit, |_, max_extra, p| {
+            adaptive.budget_stitch_ext(batch_rows, batch_exp, surv, p, max_extra)
+        })
+    }
+
+    fn stitch_with(
+        &mut self,
+        (history, tail): (&[u32], &[u32]),
+        drafts: &mut Vec<u32>,
+        limit: usize,
+        budget: impl Fn(&Self, usize, f64) -> (usize, f64),
+    ) -> Option<(usize, f64)> {
         self.sync(history);
         self.mtp_k = drafts.len();
         self.suf_k = 0;
         if !self.cfg.on() || drafts.is_empty() {
-            return false;
+            return None;
         }
         if self.cooldown > 0 {
             self.cooldown -= 1;
-            return false;
+            return None;
         }
         let room = limit.saturating_sub(drafts.len());
         if self.k_cap == 0 || room == 0 {
-            return false;
+            return None;
         }
         let p_hi = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
             0.995
@@ -505,13 +536,13 @@ impl SuffixState {
         } else {
             f64::from(self.acc_ema).clamp(0.55, 0.82)
         };
-        let legacy_k = if self.cfg.max_k <= SuffixCfg::DEFAULT_MAX {
+        let legacy = if self.cfg.max_k <= SuffixCfg::DEFAULT_MAX {
             let max_extra = self.k_cap.min(self.cfg.max_k).min(room);
-            let k = self.budget_stitch(spec, drafts.len(), lp, max_extra, p);
+            let (k, add) = budget(self, max_extra, p);
             if k == 0 {
-                return false;
+                return None;
             }
-            Some(k)
+            Some((k, add))
         } else {
             None
         };
@@ -525,24 +556,22 @@ impl SuffixState {
             needle.extend_from_slice(drafts);
             &needle
         };
-        let Some((matched_len, best_pos)) = self.find_pos(history, extra, min_len) else {
-            return false;
-        };
-        let ext_k = match legacy_k {
-            Some(k) => k,
+        let (matched_len, best_pos) = self.find_pos(history, extra, min_len)?;
+        let (ext_k, add_exp) = match legacy {
+            Some(pair) => pair,
             None => {
                 let max_extra = self.high_m_cap(matched_len, room, false);
-                self.budget_stitch(spec, drafts.len(), lp, max_extra, p)
+                budget(self, max_extra, p)
             }
         };
         if ext_k == 0 {
-            return false;
+            return None;
         }
         let ext = Self::take_cont(history, extra, best_pos, ext_k);
         self.pending_offset = Some(history.len() + extra.len() - 1 - best_pos);
         self.suf_k = ext.len();
         drafts.extend_from_slice(&ext);
-        true
+        Some((self.suf_k, add_exp))
     }
 
     /// Mode A for `BatchDFlash`: bypasses GPU draft and stages taps.

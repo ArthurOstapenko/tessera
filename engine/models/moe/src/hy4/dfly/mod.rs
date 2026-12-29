@@ -209,13 +209,21 @@ fn eval_confidence(conf: &ConfidenceWeights, h_s: &Tensor, lc_low: Option<&Tenso
         .act(Act::Sigmoid)
 }
 
-fn concat_cols(mut xs: Vec<Tensor>) -> Option<Tensor> {
-    let mut iter = xs.drain(..);
-    let mut acc = iter.next()?;
+fn join1(a: &Tensor, b: &Tensor) -> Tensor {
+    const SWAP: [u32; 3] = [0, 2, 1];
+    a.permute(&SWAP).concat(&b.permute(&SWAP)).permute(&SWAP)
+}
+
+fn stack_steps(mut xs: Vec<Tensor>, width: DimExpr) -> Tensor {
+    let n = xs.len() as u64;
+    let mut iter = xs
+        .drain(..)
+        .map(|t| t.reshape(vec![Picks.into(), 1u64.into(), width.clone()]));
+    let mut acc = iter.next().expect("at least one draft step");
     for x in iter {
-        acc = acc.concat(&x);
+        acc = join1(&acc, &x);
     }
-    Some(acc)
+    acc.reshape(vec![Picks * n, width])
 }
 
 /// Builds the DFly commit-and-draft step graph.
@@ -411,10 +419,10 @@ pub fn stepper(c: &DflyConfig) -> Graph {
     let offset = c.slot_offset();
     let mut prev_emb = e0_emb;
     let mut drafted: Vec<Tensor> = Vec::with_capacity(c.draft_k as usize);
-    let mut confs: Vec<Tensor> = Vec::with_capacity(c.draft_k as usize);
 
-    match &w.correction {
+    let conf_all = match &w.correction {
         CorrectionWeights::Hidden(hc) => {
+            let mut corr_hs: Vec<Tensor> = Vec::with_capacity(c.draft_k as usize);
             for s in 0..c.draft_k {
                 let h_s = h_draft_3d.slice(1, offset + s, 1u64).reshape(ph());
                 let comb = h_s
@@ -422,8 +430,8 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .concat(&prev_emb.rms_norm(&hc.embed_norm, c.eps));
                 let (g_raw, u_raw) = (comb.matmul(&hc.gate), comb.matmul(&hc.up));
                 let corrected = h_s.add(&g_raw.act(Act::Silu).mul(&u_raw).matmul(&hc.down));
-                if let Some(cf) = &w.confidence {
-                    confs.push(eval_confidence(cf, &corrected, None));
+                if w.confidence.is_some() {
+                    corr_hs.push(corrected.clone());
                 }
                 let tok = corrected
                     .matmul(&w.head)
@@ -434,6 +442,10 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                 }
                 drafted.push(tok);
             }
+            w.confidence.as_ref().map(|cf| {
+                eval_confidence(cf, &stack_steps(corr_hs, Hidden.into()), None)
+                    .reshape(vec![Picks.into(), c.draft_k.into()])
+            })
         }
         CorrectionWeights::Logit(lc) => {
             let step_h = if offset == 0 && c.draft_k == block_w {
@@ -447,11 +459,15 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                 step_h
                     .matmul(&w.head)
                     .reshape(vec![Picks.into(), c.draft_k.into(), Vocab.into()]);
+            let h_lc_norm = step_h.rms_norm(&lc.hidden_norm, c.eps).reshape(vec![
+                Picks.into(),
+                c.draft_k.into(),
+                Hidden.into(),
+            ]);
+            let mut lc_lows: Vec<Tensor> = Vec::with_capacity(c.draft_k as usize);
             for s in 0..c.draft_k {
-                let h_s = h_draft_3d.slice(1, offset + s, 1u64).reshape(ph());
-                let comb = h_s
-                    .rms_norm(&lc.hidden_norm, c.eps)
-                    .concat(&prev_emb.rms_norm(&lc.embed_norm, c.eps));
+                let h_s_norm = h_lc_norm.slice(1, s, 1u64).reshape(ph());
+                let comb = h_s_norm.concat(&prev_emb.rms_norm(&lc.embed_norm, c.eps));
                 let (g_raw, u_raw) = (comb.matmul(&lc.gate), comb.matmul(&lc.up));
                 let mut low = g_raw.act(Act::Silu).mul(&u_raw).matmul(&lc.down);
                 if let Some(slot_scale) = &lc.slot_scale {
@@ -468,14 +484,19 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .slice(1, s, 1u64)
                     .reshape(vec![Picks.into(), Vocab.into()]);
                 let tok = base_s.add(&delta).top_k(1u64).reshape(vec![Picks.into()]);
-                if let Some(cf) = &w.confidence {
-                    confs.push(eval_confidence(cf, &h_s, Some(&low)));
+                if w.confidence.as_ref().is_some_and(|cf| cf.with_lc) {
+                    lc_lows.push(low);
                 }
                 if s + 1 < c.draft_k {
                     prev_emb = m.embed(&tok, &w.embed);
                 }
                 drafted.push(tok);
             }
+            w.confidence.as_ref().map(|cf| {
+                let stacked = cf.with_lc.then(|| stack_steps(lc_lows, LC_RANK.into()));
+                eval_confidence(cf, &step_h, stacked.as_ref())
+                    .reshape(vec![Picks.into(), c.draft_k.into()])
+            })
         }
         CorrectionWeights::None => {
             let step_h = if offset == 0 && c.draft_k == block_w {
@@ -490,10 +511,6 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .matmul(&w.head)
                     .reshape(vec![Picks.into(), c.draft_k.into(), Vocab.into()]);
             for s in 0..c.draft_k {
-                if let Some(cf) = &w.confidence {
-                    let h_s = h_draft_3d.slice(1, offset + s, 1u64).reshape(ph());
-                    confs.push(eval_confidence(cf, &h_s, None));
-                }
                 let tok = base_logits
                     .slice(1, s, 1u64)
                     .reshape(vec![Picks.into(), Vocab.into()])
@@ -501,10 +518,12 @@ pub fn stepper(c: &DflyConfig) -> Graph {
                     .reshape(vec![Picks.into()]);
                 drafted.push(tok);
             }
+            w.confidence.as_ref().map(|cf| {
+                eval_confidence(cf, &step_h, None).reshape(vec![Picks.into(), c.draft_k.into()])
+            })
         }
-    }
+    };
 
-    let conf_all = concat_cols(confs);
     let mut out: Vec<(Role, &Tensor)> = drafted.iter().map(|t| (Role::Tokens, t)).collect();
     if let Some(ref c_t) = conf_all {
         out.push((Role::Taps, c_t));

@@ -112,50 +112,60 @@ static __device__ __forceinline__ uint2 mx4_ld_ev256_2(const void* p, u64 pol) {
     return v;
 }
 
-template <bool X_F32>
-static __device__ __forceinline__ u32 mx4_quant16(const void* x_ptr, u64 off, bool ok, u64 ef, uint4& q) {
-    float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
-    if (ok) {
-        if constexpr (X_F32) {
-            const float* p = static_cast<const float*>(x_ptr) + off;
-            auto ldf = [&](u32 d) { uint4 u = mx4_ld_ev256_4(p + d, ef); return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)); };
-            v0 = ldf(0u); v1 = ldf(4u); v2 = ldf(8u); v3 = ldf(12u);
-        } else {
-            const u16* p = static_cast<const u16*>(x_ptr) + off;
-            auto unp = [](u32 a, u32 b) { return make_float4(__uint_as_float(a << 16u), __uint_as_float(a & 0xFFFF0000u), __uint_as_float(b << 16u), __uint_as_float(b & 0xFFFF0000u)); };
-            uint4 h0 = mx4_ld_ev256_4(p, ef), h1 = mx4_ld_ev256_4(p + 8u, ef);
-            v0 = unp(h0.x, h0.y); v1 = unp(h0.z, h0.w); v2 = unp(h1.x, h1.y); v3 = unp(h1.z, h1.w);
-        }
-    }
-    u32 uam = max(max(mx4_u4(v0), mx4_u4(v1)), max(mx4_u4(v2), mx4_u4(v3)));
-    uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1));
-    if (!ok) { q = make_uint4(0u, 0u, 0u, 0u); return 127u; }
-    float inv = 1.0f;
-    u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-    q = make_uint4(mx4_pack4(v0, inv), mx4_pack4(v1, inv), mx4_pack4(v2, inv), mx4_pack4(v3, inv));
-    return sc;
-}
-
-template <bool X_F32>
+template <bool X_F32, bool OUT_MX4 = false>
 static __device__ __forceinline__ void mx4_quant_body(
     const void* x_ptr, u32* out, u32 x_rows, u32 k) {
     u64 total_blks = u64(x_rows) * u64(k >> 5u);
     u64 blk2 = u64(blockIdx.x) * DS41_MX4_THREADS + threadIdx.x, blk = blk2 >> 1u;
     u32 sub = static_cast<u32>(blk2 & 1ull), lane = threadIdx.x & 31u;
     bool ok = blk < total_blks;
-    u64 off = (blk << 5u) + (u64(sub) << 4u);
-    uint4 q;
-    u32 sc = mx4_quant16<X_F32>(x_ptr, off, ok, mx4_evict_pol(), q);
+    u64 off = (blk << 5u) + (u64(sub) << 4u), ef = mx4_evict_pol();
+    float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
+    if (ok) {
+        if constexpr (X_F32) {
+            const float* p = static_cast<const float*>(x_ptr) + off;
+            auto ldf = [&](u32 d) {
+                uint4 u = mx4_ld_ev256_4(p + d, ef);
+                return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                                   __uint_as_float(u.z), __uint_as_float(u.w));
+            };
+            v0 = ldf(0u); v1 = ldf(4u); v2 = ldf(8u); v3 = ldf(12u);
+        } else {
+            const u16* p = static_cast<const u16*>(x_ptr) + off;
+            auto unp = [](u32 a, u32 b) {
+                return make_float4(__uint_as_float(a << 16u), __uint_as_float(a & 0xFFFF0000u),
+                                   __uint_as_float(b << 16u), __uint_as_float(b & 0xFFFF0000u));
+            };
+            uint4 h0 = mx4_ld_ev256_4(p, ef), h1 = mx4_ld_ev256_4(p + 8u, ef);
+            v0 = unp(h0.x, h0.y); v1 = unp(h0.z, h0.w);
+            v2 = unp(h1.x, h1.y); v3 = unp(h1.z, h1.w);
+        }
+    }
+    u32 uam = max(max(mx4_u4(v0), mx4_u4(v1)), max(mx4_u4(v2), mx4_u4(v3)));
+    uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
+    u32 sc = 127u;
     u8* dst = reinterpret_cast<u8*>(out);
-    if (ok) *reinterpret_cast<uint4*>(dst + off) = q;
+    if (ok) {
+        float inv = 1.0f;
+        if constexpr (OUT_MX4) {
+            sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx4_scale(__uint_as_float(uam), inv);
+            *reinterpret_cast<uint2*>(dst + (off >> 1u)) =
+                make_uint2(mma::e2m1x8(v0, v1, inv), mma::e2m1x8(v2, v3, inv));
+        } else {
+            sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+            *reinterpret_cast<uint4*>(dst + off) = make_uint4(
+                mx4_pack4(v0, inv), mx4_pack4(v1, inv), mx4_pack4(v2, inv), mx4_pack4(v3, inv));
+        }
+    }
+    u64 s_base = u64(x_rows) * u64(OUT_MX4 ? (k >> 1u) : k);
     u64 wblk = (u64(blockIdx.x) * DS41_MX4_THREADS + (threadIdx.x & ~31u)) >> 1u;
     if (wblk + 16ull <= total_blks) {
         u32 s1 = __shfl_down_sync(0xFFFFFFFFu, sc, 2u), s2 = __shfl_down_sync(0xFFFFFFFFu, sc, 4u), s3 = __shfl_down_sync(0xFFFFFFFFu, sc, 6u);
         u32 sc4 = (sc & 0xFFu) | ((s1 & 0xFFu) << 8u) | ((s2 & 0xFFu) << 16u) | ((s3 & 0xFFu) << 24u);
         u32 p1 = __shfl_down_sync(0xFFFFFFFFu, sc4, 8u), p2 = __shfl_down_sync(0xFFFFFFFFu, sc4, 16u), p3 = __shfl_down_sync(0xFFFFFFFFu, sc4, 24u);
-        if (lane == 0u) *reinterpret_cast<uint4*>(dst + u64(x_rows) * u64(k) + wblk) = make_uint4(sc4, p1, p2, p3);
+        if (lane == 0u) *reinterpret_cast<uint4*>(dst + s_base + wblk) = make_uint4(sc4, p1, p2, p3);
     } else if (ok && sub == 0u) {
-        dst[u64(x_rows) * u64(k) + blk] = static_cast<u8>(sc);
+        dst[s_base + blk] = static_cast<u8>(sc);
     }
 }
 

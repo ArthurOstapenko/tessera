@@ -3,11 +3,12 @@
 use tessera_engine::testing::{
     batch_events, collect_ids, float_weights, host_settings, kept_k, open_engine, req, small_band,
 };
-use tessera_engine::{Batch, BoundedKvConfig, Engine, Event, Fair, Graph, Recipe};
+use tessera_engine::{BoundedKvConfig, Engine, Event, Graph, Recipe};
+use tessera_engine_batch::{Batch, Fair};
 use tessera_rules as _;
 use tessera_testkit::{Noise, weights};
 
-fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
+fn answer(batch: &mut Batch<'_, Engine>, tokens: Vec<u32>) -> Vec<Event> {
     batch_events(batch, &tokens, 3)
 }
 
@@ -142,7 +143,7 @@ fn opener(g: Graph, seed: u64, context: usize, shape: &str) -> impl Fn() -> Engi
 }
 
 /// A reusing batch on `engine`, with `budget` mark bytes.
-fn marked(engine: &mut Engine, budget: Option<usize>) -> Batch<'_> {
+fn marked(engine: &mut Engine, budget: Option<usize>) -> Batch<'_, Engine> {
     let mut batch = Batch::new(engine, Box::new(Fair));
     batch.reuse();
     if let Some(budget) = budget {

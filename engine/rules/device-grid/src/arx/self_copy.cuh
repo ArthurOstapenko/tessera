@@ -72,6 +72,9 @@ TESSERA_FN void store_cs4(void* p, uint4 v) {
 TESSERA_FN void store_cs2(void* p, uint2 v) {
     asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
 }
+TESSERA_FN void store_cs_u32(u32* p, u32 v) {
+    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
 TESSERA_FN void store_cs_u16(u16* p, u16 v) {
     asm volatile("st.global.cs.u16 [%0], %1;" :: "l"(p), "h"(v) : "memory");
 }
@@ -95,6 +98,7 @@ TESSERA_FN float rcp_f32(float x) {
 #else
 TESSERA_FN void store_cs4(void* p, uint4 v) { *reinterpret_cast<uint4*>(p) = v; }
 TESSERA_FN void store_cs2(void* p, uint2 v) { *reinterpret_cast<uint2*>(p) = v; }
+TESSERA_FN void store_cs_u32(u32* p, u32 v) { *p = v; }
 TESSERA_FN void store_cs_u16(u16* p, u16 v) { *p = v; }
 TESSERA_FN uint4 load_cv4(const void* p) {
     const u16* q = reinterpret_cast<const u16*>(p);
@@ -108,7 +112,15 @@ TESSERA_FN uint2 load_cv2(const void* p) {
 TESSERA_FN float rcp_f32(float x) { return 1.0f / x; }
 #endif
 
-#if defined(ARX_FP4_WIRE)
+#if defined(ARX_FP4_WIRE) && ARX_FP4_WIRE == 4
+constexpr u64 FP8_CHUNK_BYTES = 896ull;
+constexpr u64 FP8_HI_OFF = 512ull;
+constexpr u64 FP8_SCALE_OFF = 768ull;
+using WireBlk = p2p_fp4::Lm6Blk;
+TESSERA_FN void unpack_fp8_16(WireBlk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
+    p2p_fp4::unpack_lm6(blk, v0, v1, v2, v3);
+}
+#elif defined(ARX_FP4_WIRE)
 constexpr u64 FP8_CHUNK_BYTES = 640ull;
 constexpr u64 FP8_SCALE_OFF = 512ull;
 using WireBlk = p2p_fp4::Blk;

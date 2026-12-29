@@ -194,6 +194,9 @@ fn cached_ops_keep() {
 
     let gi = |raw_state, group_cache| {
         Op::GroupIndex(GroupIndex {
+            layer_norm: false,
+            rope_leading: false,
+            include_complete_cur: false,
             ratio: 4,
             rope: 8,
             theta: 1e4,
@@ -243,6 +246,9 @@ fn group_index_owned() {
     let kn = f(vec![HeadDim.into()], rep);
     let ids = TensorType::new([Rows], DType::U32);
     let op = Op::GroupIndex(GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
         ratio: 4,
         rope: 8,
         theta: 1e4,
@@ -267,6 +273,22 @@ fn group_index_owned() {
     };
     let wide = Op::GroupIndex(GroupIndex { rope: 32, ..gi });
     assert!(infer(&odd, &op, &args).is_err() && infer(&g, &wide, &args).is_err());
+    let encoded = serde_json::to_value(gi).unwrap();
+    for flag in ["layer_norm", "rope_leading", "include_complete_cur"] {
+        assert!(encoded.get(flag).is_none());
+    }
+    assert_eq!(serde_json::from_value::<GroupIndex>(encoded).unwrap(), gi);
+    let csa = Op::GroupIndex(GroupIndex {
+        layer_norm: true,
+        rope_leading: true,
+        include_complete_cur: true,
+        ..gi
+    });
+    assert!(infer(&g, &csa, &args).is_err());
+    let ln = f(vec![2u64.into(), HeadDim.into()], rep);
+    assert!(infer(&g, &csa, &[&q, &hw, &kv, &kv, &ape, &ln, &ids, &ids]).is_ok());
+    let bad = f(vec![3u64.into(), HeadDim.into()], rep);
+    assert!(infer(&g, &csa, &[&q, &hw, &kv, &kv, &ape, &bad, &ids, &ids]).is_err());
 }
 
 #[test]

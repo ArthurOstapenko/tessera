@@ -253,3 +253,16 @@ pub fn guard_fingerprint(g: &Graph) -> [u8; 8] {
     }
     h.to_le_bytes()
 }
+
+/// Counts ranks in `ready` exchange payloads sharing `host`.
+pub fn count_host_peers(parts: &[Vec<u8>], host: u64) -> usize {
+    let mut n = 0usize;
+    for p in parts {
+        if let Some(raw) = p.get(8..16).and_then(|s| s.try_into().ok())
+            && u64::from_le_bytes(raw) == host
+        {
+            n += 1;
+        }
+    }
+    n.max(1)
+}

@@ -84,7 +84,7 @@ fn cuda_epi_selection() {
         .on(gb10.clone())
         .pinned(Pins::default().pin("w", BF16_FORM));
     let (sk, bf) = ("tessera_mm_bf16_sk", "tessera_mm_bf16");
-    for (k, n, m, d, w) in cases![(6144, 128, 4096, &d121, wide); (6144, 256, 4096, &d121, wide); (6144, 512, 4096, &d121, big); (7168, 224, 24, &d121, sk); (7168, 224, 48, &d121, sk); (7168, 224, 48, &dev, "tessera_mm_bf64_sk"); (7168, 512, 32, &d121, sk); (7168, 768, 16, &d121, bf); (7168, 224, 24, &dev, bf); (7168, 4304, 24, &d121, "tessera_mm_bf64_sk"); (7168, 4304, 48, &d121, "tessera_mm_bf64_sk"); (7168, 1040, 24, &d121, "tessera_mm_bf16_ks2")]
+    for (k, n, m, d, w) in cases![(6144, 128, 4096, &d121, wide); (6144, 256, 4096, &d121, wide); (6144, 512, 4096, &d121, big); (7168, 224, 24, &d121, sk); (7168, 224, 48, &d121, sk); (7168, 224, 48, &dev, "tessera_mm_bf64_sk"); (7168, 512, 32, &d121, sk); (7168, 768, 16, &d121, bf); (7168, 224, 24, &dev, sk); (7168, 4304, 24, &d121, "tessera_mm_bf64_sk"); (7168, 4304, 48, &d121, "tessera_mm_bf64_sk"); (7168, 1040, 24, &d121, "tessera_mm_bf16_ks2")]
     {
         check_ent(k, n, m, None, false, true, d, w);
     }
@@ -259,8 +259,8 @@ fn cuda_dense_parity() {
     let tc = ("tessera_mm_int4_g32_r8tc", "tessera_mm_int4_g32_r8tc_sk");
     let w16 = ("tessera_mm_int4_g32_r16", "tessera_mm_int4_g32_r16_sk");
     let (r8tc, r8tcs) = if has_bf16 { tc } else { (g8, g8s) };
-    let is121 = plat.arch.starts_with("sm_121");
-    let (g8b, g8bs) = if is121 { (r8tc, r8tcs) } else { (g8, g8s) };
+    let is12x = plat.arch.starts_with("sm_12");
+    let (g8b, g8bs) = if is12x { (r8tc, r8tcs) } else { (g8, g8s) };
     let (r16, r16s) = if has_bf16 { w16 } else { (g8, g8s) };
     let (r64, r64s) = ("tessera_mm_int4_r64", "tessera_mm_int4_r64_sk");
     let (s1, s4): (&[&str], &[&str]) =

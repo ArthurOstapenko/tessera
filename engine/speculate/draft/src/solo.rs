@@ -415,6 +415,9 @@ fn run_solo_inner<D: SoloDraft>(
                 let picks = plan.picks();
                 let chunk_taps =
                     need_taps && (plan.is_last || drafter.needs_chunk_taps(pos, len, n));
+                if target.has_ple() && !plan.is_last && bcap == usize::MAX {
+                    runners::hint_solo_lp_next(target, &prompt, (pos, len, step, split));
+                }
                 let (mut logits, vocab, taps) =
                     target.logits_local(&rows, &picks, chunk_taps, false)?;
                 if lead && plan.scored() > 0 && !st.stopped {
@@ -505,6 +508,16 @@ fn run_solo_inner<D: SoloDraft>(
                 }
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
+                if target.has_ple() && bcap == usize::MAX {
+                    runners::hint_solo_prefill_next(
+                        target,
+                        drafter,
+                        &prompt,
+                        pos + len,
+                        (start_pos, step, yoco_pad, exact),
+                        (greedy, pad_cut_on, need_taps),
+                    );
+                }
                 let mut early = false;
                 if need_taps && drafter.needs_chunk_taps(pos, len, n) {
                     let taps = target.step_taps_only(&rows)?;
@@ -705,6 +718,9 @@ fn run_solo_inner<D: SoloDraft>(
                 1
             };
             let gkey = st.sampler.gumbel_key(0);
+            if start < pool.max_ctx {
+                crate::warm_solo_ple(target, 0, start, anchor, &[]);
+            }
             let prop = drafter.draft_proposal(target, &mut state, (start, anchor, draft_rem), gkey);
             let proposal = agree_target_prep(target, prop)?;
             match &proposal {

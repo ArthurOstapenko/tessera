@@ -465,9 +465,10 @@ impl DualCfg {
     }
 
     pub(crate) fn apply_spec_len(&mut self, spec_len: SpecLen) {
-        let tokens = self.adaptive.tokens().clone();
+        let (tokens, sunk) = (self.adaptive.tokens().clone(), self.adaptive.sunk_draft());
         self.adaptive = init_adaptive(&spec_len, self.moe);
         self.adaptive.set_tokens(tokens);
+        self.adaptive.set_sunk_draft(sunk);
         self.spec_len = spec_len;
     }
 }
@@ -561,5 +562,38 @@ pub(crate) fn pack_round_timing(
         Some(StepTiming::pack_batch(any_draft, rows, verify_ms, draft_ms))
     } else {
         None
+    }
+}
+
+impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
+    /// Warms PLE entries for live anchor (and draft) rows.
+    pub(crate) fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
+        if !self.core.target.has_ple() {
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.active.len() * if with_drafts { 4 } else { 1 });
+        for (i, it) in self.active.iter().enumerate() {
+            if finished.is_some_and(|f| f[i]) || it.seq.start >= self.core.max_ctx {
+                continue;
+            }
+            let (slot, start) = (it.seq.slot, it.seq.start);
+            let row = |p, token| Row {
+                slot,
+                position: p as u32,
+                token,
+            };
+            rows.push(row(start, it.seq.anchor));
+            if with_drafts {
+                let ds = it.seq.drafts.iter().take(it.seq.room(self.core.max_ctx));
+                rows.extend(ds.enumerate().map(|(k, &t)| row(start + 1 + k, t)));
+            }
+        }
+        if !rows.is_empty() {
+            self.core.target.warm_ple(rows);
+        }
+    }
+
+    pub(crate) fn warm_ple(&mut self, finished: Option<&[bool]>) {
+        self.warm_ple_rows(finished, true);
     }
 }

@@ -277,7 +277,7 @@ fn verify_wins() {
     assert!(!has_def(t_nf, "MV_FMA_M") && !t_nf.contains("MV_K512_CO 1"));
     assert!(!has_def(ml(5120, 5120, 8, &d120).1, "MV_FMA_M"));
     let sk = |d: &Device, n, k, e| meta(&lo(n, k, 6, true, e, d)).1.contains("MV_SHORT_K 1");
-    assert!(!sk(&d120, 5120, 576, 0) && sk(&ds, 5120, 576, 2) && sk(&ds, 64, 32, 0));
+    assert!(sk(&d120, 5120, 576, 0) && sk(&ds, 5120, 576, 2) && sk(&ds, 64, 32, 0));
     assert!(!sk(&ds, 5120, 2048, 0) && !sk(&ds, 512, 5120, 0));
     ps(&mut ds, "cuda_mxfp8_verify:short_k=0");
     assert!(!sk(&ds, 5120, 576, 0));
@@ -302,7 +302,9 @@ fn verify_wins() {
     );
     assert!(
         ml(128, 7168, 7, &d121).1.contains("MV_ONE_HALF 1")
+            && ml(128, 7168, 7, &d120).1.contains("MV_ONE_HALF 1")
             && has(t_k, &["MV_K256 1", "MV_M16_BLK 5"])
+            && has(ml(2048, 1280, 12, &d120).1, &["MV_K256 1", "MV_M16_BLK 5"])
     );
     assert!(
         has(t_px, &["MV_ONE_CHUNK 1", "MV_PRE_X 1"])

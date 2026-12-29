@@ -69,7 +69,13 @@ pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
 }
 
 /// Chooses the K-split factor for picked expert decode.
-pub(crate) fn split_k_picked(tune: PickedTune<'_>, rows: usize, n: usize, k: usize) -> usize {
+pub(crate) fn split_k_picked(
+    tune: PickedTune<'_>,
+    tree: &Tree,
+    rows: usize,
+    n: usize,
+    k: usize,
+) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 {
         return 1;
@@ -80,11 +86,8 @@ pub(crate) fn split_k_picked(tune: PickedTune<'_>, rows: usize, n: usize, k: usi
     if k < tune.dec_split_min_k() {
         return 1;
     }
-    let (base, goal, cap) = (
-        (n / BLOCK) * rows,
-        tune.dec_split_goal(),
-        tune.dec_split_cap(),
-    );
+    let goal = tune.dec_split_goal(|| crate::g17_goal(tree, 4, 128));
+    let (base, cap) = ((n / BLOCK) * rows, tune.dec_split_cap());
     if base >= goal {
         return 1;
     }

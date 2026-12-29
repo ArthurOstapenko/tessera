@@ -1,5 +1,5 @@
 use super::Pattern;
-use crate::form::{Load, kv_read, plain, writable};
+use crate::form::{Load, is_plain, kv_read, plain, plain_bytes, writable};
 use crate::kept::Layout;
 use crate::kernels::Map;
 use crate::rule::{Attn, Draft, Read};
@@ -582,25 +582,21 @@ pub struct TiledIndexer {
 }
 
 impl TiledIndexer {
-    pub fn io_match(bf16: bool, form: &dyn Load) -> bool {
-        form.name() == if bf16 { "bf16" } else { "f32" }
-    }
-
     pub fn work(&self) -> usize {
         self.rows * self.out_keys * self.heads * self.dim
     }
 
     pub fn accepts(&self, input: usize, form: &dyn Load, rest: fn(&dyn Load) -> bool) -> bool {
         match input {
-            0 => Self::io_match(self.q_bf16, form),
+            0 => is_plain(self.q_bf16, form),
             1 => form.name() == self.k_form.name(),
-            2 => Self::io_match(self.w_bf16, form),
+            2 => is_plain(self.w_bf16, form),
             _ => rest(form),
         }
     }
 
     pub fn emits(&self, form: &dyn Load) -> bool {
-        Self::io_match(self.y_bf16, form)
+        is_plain(self.y_bf16, form)
     }
 
     pub fn grid(&self, qt: bool, group: usize) -> Shape {
@@ -614,8 +610,7 @@ impl TiledIndexer {
     pub fn load(&self, qt: bool, group: usize, trips: f64, flight: f64) -> Option<WorkLoad> {
         let across = self.out_keys.div_ceil(self.tile_keys);
         let down = if qt { self.rows.div_ceil(8) } else { self.rows };
-        let q_elem = if self.q_bf16 { 2 } else { 4 };
-        let y_elem = if self.y_bf16 { 2 } else { 4 };
+        let (q_elem, y_elem) = (plain_bytes(self.q_bf16), plain_bytes(self.y_bf16));
         let q_bytes = (q_elem * self.rows * self.heads * self.dim) as f64;
         let k_bytes = self.k_form.bytes(down * self.out_keys * self.dim) as f64;
         let out_bytes = (y_elem * self.rows * self.out_keys) as f64;

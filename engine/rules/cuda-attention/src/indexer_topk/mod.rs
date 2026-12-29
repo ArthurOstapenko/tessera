@@ -21,6 +21,8 @@ tessera_device::device_module!(pub(crate) idxtk_source = Cuda("indexer_topk.cu",
 tessera_lower::knob_table! {
     kernel "fast_indexer_topk" as IdxTopkTune;
     min_rows = 32, knob 1..=65_536;
+    max_keys, knob 0..=1_048_576, unset;
+    max_keys = 512, chip "sm_120";
     min_blocks, knob 1..=8, unset;
 }
 
@@ -207,7 +209,7 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
         return None;
     }
     let tune = IdxTopkTune::at(&tree.knobs, plan_target(tree, rows));
-    if rows < tune.min_rows() {
+    if rows < tune.min_rows() || tune.max_keys().is_some_and(|max| width > max) {
         return None;
     }
     let (_, raw_ctx) = tree.kept_rows(ki)?;
@@ -242,7 +244,13 @@ pub(crate) fn indexer_can_skip_tail(
     keys_runtime: bool,
 ) -> bool {
     let readers = tree.readers_of(at);
-    let min_w = if tree.chip == "sm_121" { 2048 } else { 16_384 };
+    let min_w = if tree.chip.starts_with("sm_121") {
+        2048
+    } else if tree.chip.starts_with("sm_120") {
+        8192
+    } else {
+        16_384
+    };
     keys_runtime
         && !y_bf16
         && !tree.outputs.iter().any(|&(o, _)| o == at)

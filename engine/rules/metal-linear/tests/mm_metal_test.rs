@@ -551,9 +551,12 @@ fn tmm_shared_cast_tiles() {
 
 #[test]
 fn tx_g17d_split_schedule() {
-    let mut non_g17d = m5_max();
-    non_g17d.limits.msl_bfloat = true;
-    let g17d = g17d_plat(&non_g17d);
+    let mut m5s = m5_max();
+    m5s.limits.msl_bfloat = true;
+    let mut pre_g17 = m5s.clone();
+    pre_g17.arch = "applegpu_g16s".into();
+    pre_g17.name = "Apple M4 Max".into();
+    let g17d = g17d_plat(&m5s);
     let ls = |plat: &Platform, m: u64, n: u64, k: u64, specs: &[&str]| {
         let p = lower_v(&tuned(&on_metal(plat, "mxfp8", true), specs), 0, m, n, k);
         let (a, d, th) = grid(&p.steps[0]);
@@ -567,14 +570,42 @@ fn tx_g17d_split_schedule() {
             p.steps.len(),
         )
     };
-    // Non-g17d keeps legacy tx_split_goal=240 and tx_split_min_k=2048 defaults.
+    // Pre-g17 keeps legacy tx_split_goal=240 and tx_split_min_k=2048 defaults.
+    let pre_dev = Device::guess(&host())
+        .on(pre_g17)
+        .with_compute(Compute::Bf16)
+        .favoring("mm_metal")
+        .pinned(pins("mxfp8").activations(named("bf16").unwrap()));
     for (n, k, want_a) in [(7680u64, 5632u64, 240usize), (5632, 1536, 176)] {
-        let (e, a, d, _, smem, steps) = ls(&non_g17d, 16, n, k, &[]);
+        let p = lower(&vocab_in(16, k, n, 0, true), 0, &[(Rows, 16)], &pre_dev).unwrap();
+        let s = p.steps.iter().find(|s| s.rule == "mm_metal").unwrap();
+        let (a, d, _) = grid(s);
         assert_eq!(
-            (e.as_str(), a, d, smem, steps),
-            ("mm_tx16_mxfp8", want_a, 1, 5632, 1)
+            (
+                s.kernel.source().entry(),
+                a,
+                d,
+                s.kernel.needs().group_bytes
+            ),
+            ("mm_tx16_xbf_mxfp8", want_a, 1, 5632)
+        );
+        assert!(
+            p.steps
+                .iter()
+                .all(|s| s.kernel.source().entry() != "bm_reduce")
         );
     }
+    // M5 Max (applegpu_g17s, 40u) scales g17+ split-K by units.
+    for (n, k, want_a, want_s) in [(7680u64, 5632u64, 240usize, 3usize), (5632, 1536, 176, 3)] {
+        let (e, a, d, _, smem, steps) = ls(&m5s, 16, n, k, &[]);
+        assert_eq!(
+            (e.as_str(), a, d, smem, steps),
+            ("mm_tx16_mxfp8", want_a, want_s, 5632, 2)
+        );
+    }
+    // Raised tx_split_max_floats lifts cap on wide M=64 shapes.
+    let (e64, a64, d64, _, _, s64) = ls(&g17d, 64, 10240, 5632, &[]);
+    assert_eq!((e64.as_str(), a64, d64, s64), ("mm_tx64_mxfp8", 80, 7, 2));
     // applegpu_g17d scales split-K for mm_tx16 and single-buffered mm_tx32.
     for (m, n, k, we, wa, ws) in [
         (16u64, 1536u64, 5632u64, "mm_tx16_mxfp8", 48usize, 16usize),
@@ -635,7 +666,7 @@ fn tx_g17d_split_schedule() {
         (9, 2048, 256, 8192, false, "tmm_f32x_64x128"),
         (9, 8192, 256, 8192, false, "tmm_f32x_64x128"),
     ];
-    for plat in [&g17d, &non_g17d] {
+    for plat in [&g17d, &m5s] {
         for (form, deq) in [
             ("q8_0", "mm_dequant_q8_bf16"),
             ("mxfp8", "mm_dequant_mxfp8_bf16"),
@@ -744,5 +775,75 @@ fn tmm_i8_select() {
         // Narrow N below a8_min_n skips int8 and stays on f32x/bf16.
         let narrow = entries(&lower_v(&d_bf, 0, 8192, 16, 2048));
         assert!(!narrow.contains(&"tmm_quant_x_i8"), "{narrow:?}");
+    }
+}
+
+#[test]
+fn mm_tx_bf16_parity() {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    let dev_base = Device::guess(&settings);
+    if !dev_base.platform.limits.tensor_ops || !dev_base.platform.limits.msl_bfloat {
+        return;
+    }
+    let (bf16, mut draws) = (named("bf16").unwrap(), Noise(313));
+    let mut fill = |s: Vec<usize>, sc: f32| {
+        Tensor::f32(
+            s.clone(),
+            (0..s.iter().product()).map(|_| draws.draw() * sc).collect(),
+        )
+    };
+    // io bits: 1=x_bf, 2=y_bf, 4=reduce.
+    type BfCase<'a> = (&'a str, u8, (usize, usize, usize), u8, &'a str, f32);
+    let cases: &[BfCase<'_>] = &[
+        ("mxfp8", 0, (11, 19, 64), 1, "mm_tx16_xbf_mxfp8", 0.4),
+        ("mxfp8", 0, (11, 19, 64), 2, "mm_tx16_mxfp8", 0.4),
+        ("mxfp8", 0, (11, 19, 64), 3, "mm_tx16_xbf_mxfp8", 0.4),
+        ("mxfp4", 6, (37, 131, 96), 3, "mm_tx32_xbf_mxfp4", 0.8),
+        ("mxfp4", 7, (37, 131, 96), 3, "mm_tx32_xbf_mxfp4", 0.8),
+        ("q8_0", 0, (64, 128, 64), 3, "mm_tx32_xbf_q8_0", 0.2),
+        (
+            "int4_g32",
+            0,
+            (131, 1409, 96),
+            3,
+            "mm_tx64_xbf_int4_g32",
+            0.8,
+        ),
+        ("fp8", 0, (32, 64, 64), 3, "mm_tx32_xbf_fp8", 0.4),
+        ("mxfp8", 0, (12, 131, 2048), 7, "mm_tx16_xbf_mxfp8", 0.3),
+        ("mxfp4", 7, (12, 131, 2048), 7, "mm_tx16_xbf_mxfp4", 0.5),
+    ];
+    for &(fname, epi, (m, n, k), io, entry, tol) in cases {
+        let (x_bf, y_bf) = ((io & 1) != 0, (io & 2) != 0);
+        let g = vocab_in(m as u64, k as u64, n as u64, epi, x_bf);
+        let sc = if k > 256 { 0.15 } else { 0.4 };
+        let (x, w) = (fill(vec![m, k], sc), fill(vec![n, k], sc));
+        let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
+        let mut p = pins(fname);
+        if x_bf {
+            p = p.activations(bf16);
+        }
+        if y_bf {
+            p = p.outputs(bf16);
+        }
+        let dev = dev_base
+            .clone()
+            .with_compute(Compute::Bf16)
+            .favoring("mm_metal")
+            .pinned(p);
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let got_e = entries(&plan);
+        assert!(got_e.contains(&entry) && ((io & 4) == 0 || got_e.contains(&"bm_reduce")));
+        let want_steps = usize::from(x_bf) + 1 + usize::from((io & 4) != 0);
+        assert_eq!(plan.steps.len(), want_steps, "{fname}: {:?}", rules(&plan));
+        let got = run_floats(plan, &settings, &[w], &[x]);
+        let gf = got.floats().unwrap();
+        let diff = max_abs_diff(gf, want[0].floats().unwrap());
+        assert!(
+            gf.iter().all(|v| v.is_finite()) && diff < tol,
+            "{fname} {m}x{n}x{k}: {diff}"
+        );
     }
 }

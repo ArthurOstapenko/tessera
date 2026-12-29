@@ -1,5 +1,6 @@
 //! Metal bf16 matrix-unit tiles for wide ragged prefill.
 
+use crate::{io_source, plain_io};
 use tessera_attention::listed::Sizes;
 use tessera_attention::listed::sunk::{
     FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits,
@@ -39,7 +40,7 @@ const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("sunk_metal.
     needs = needs(),
     accepts = accepts(self, input, form),
     emits = sunk_emits(&self.sunk, form),
-    source = source(),
+    source = source(&self.sunk.0),
     launches = launches,
 )]
 struct SunkMetal {
@@ -52,8 +53,13 @@ struct SunkMetal {
     emulated_bf16: bool,
 }
 
-fn source() -> Source {
-    Source::metal(SOURCE, "flash_sunk_metal")
+fn source(s: &Sizes) -> Source {
+    io_source(
+        SOURCE,
+        "flash_sunk_metal",
+        s.q_form.name() == BF16_FORM.name(),
+        s.out_form.name() == BF16_FORM.name(),
+    )
 }
 
 fn needs() -> Needs {
@@ -71,6 +77,7 @@ fn needs() -> Needs {
 
 fn accepts(k: &SunkMetal, input: usize, form: &dyn Stored) -> bool {
     match input {
+        0 => form.name() == k.sunk.0.q_form.name(),
         7 => match k.rel_mode {
             1 => form.name() == BF16_FORM.name(),
             2 => !form.narrow(),
@@ -179,6 +186,9 @@ fn check_metal(s: &Sizes) -> Result<u32, String> {
     if sunk_kept_params(s.kept, s.context).is_none() {
         return Err("needs dense, ring, or power-of-two paged kept layout".into());
     }
+    if !plain_io(s.q_form) || !plain_io(s.out_form) {
+        return Err("needs f32 or bf16 queries and output".into());
+    }
     if s.k_form.name() != s.v_form.name() {
         return Err("needs matching key and value forms".into());
     }
@@ -186,6 +196,8 @@ fn check_metal(s: &Sizes) -> Result<u32, String> {
         return Err("needs f32, bf16, or fp8 keys and values".into());
     };
     let mut plain = *s;
+    plain.q_form = F32_FORM;
+    plain.out_form = F32_FORM;
     plain.k_form = F32_FORM;
     plain.v_form = F32_FORM;
     check_sunk(&plain, BLOCK as u32)?;

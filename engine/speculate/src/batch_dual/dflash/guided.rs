@@ -151,35 +151,6 @@ impl<'a> Round<'a, DFlash<'a>> {
             .any(|(k, j)| k > narrow_k && self.active[j.active_idx].spec.rate(narrow_k) >= thresh)
     }
 
-    pub(super) fn warm_ple(&mut self, finished: Option<&[bool]>) {
-        if !self.core.target.has_ple() {
-            return;
-        }
-        let mut rows = Vec::with_capacity(self.active.len() * 4);
-        for (i, item) in self.active.iter().enumerate() {
-            if finished.is_some_and(|f| f[i]) {
-                continue;
-            }
-            let (slot, start, anchor) = (item.seq.slot, item.seq.start, item.seq.anchor);
-            rows.push(Row {
-                slot,
-                position: start as u32,
-                token: anchor,
-            });
-            let room = item.seq.room(self.core.max_ctx);
-            for (k, &token) in item.seq.drafts.iter().take(room).enumerate() {
-                rows.push(Row {
-                    slot,
-                    position: (start + 1 + k) as u32,
-                    token,
-                });
-            }
-        }
-        if !rows.is_empty() {
-            self.core.target.warm_ple(rows);
-        }
-    }
-
     /// Finishes final-row prefills for sampled or guided requests.
     pub(super) fn prefill_sampled_finals(&mut self) -> Result<usize, Error> {
         let (mut ready, rest): (Vec<_>, Vec<_>) =

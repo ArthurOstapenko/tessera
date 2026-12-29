@@ -10,6 +10,7 @@ const GLOBAL_ALPHA: f64 = 0.05;
 const GLOBAL_DRIFT: f64 = 0.01;
 const PRIOR: f64 = 0.8;
 const MARGIN: f64 = 0.03;
+const OUTLIER_RESEED: u8 = 3;
 
 /// Online 4-state EKF latency model for verify + draft steps.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +22,8 @@ pub struct StepCost {
     draft_jump: f64,
     n: u64,
     prev_ms: Option<f64>,
+    outliers: u8,
+    outlier_ms: f64,
 }
 
 impl StepCost {
@@ -38,13 +41,13 @@ impl StepCost {
                     (per_row_ms * 0.16).max(0.5),
                     1.0,
                 ],
-                diag([400.0, 0.04, 0.04, 0.1]),
+                init_p(true),
             ),
             None => (
                 0.0,
                 0.0,
                 [base_ms.max(1.0), 0.0, per_row_ms.max(0.1), 1.0],
-                diag([400.0, 0.0, 4.0, 0.0]),
+                init_p(false),
             ),
         };
         Self {
@@ -55,6 +58,8 @@ impl StepCost {
             draft_jump: draft_ms.max(0.0),
             n: 0,
             prev_ms: None,
+            outliers: 0,
+            outlier_ms: 0.0,
         }
     }
 
@@ -142,9 +147,31 @@ impl StepCost {
                 }
             }
         }
-        let pred = self.cost_for(raw_rows, any_draft);
+        let mut pred = self.cost_for(raw_rows, any_draft);
         if self.n > 0 && (ms <= 0.5 * pred || ms >= 2.0 * pred + 20.0) {
-            return;
+            let steady =
+                self.outliers > 0 && ms >= 0.5 * self.outlier_ms && ms <= 2.0 * self.outlier_ms;
+            self.outliers = if steady {
+                self.outliers.saturating_add(1)
+            } else {
+                1
+            };
+            self.outlier_ms = ms;
+            if self.outliers < OUTLIER_RESEED {
+                return;
+            }
+            let scale = (ms / pred).clamp(0.05, 20.0);
+            self.x[0] = (self.x[0] * scale).max(1.0);
+            self.x[1] *= scale;
+            self.x[2] *= scale;
+            let init = init_p(self.experts > 0.0 && self.top_k > 0.0);
+            for (i, (p_row, init_row)) in self.p.iter_mut().zip(init).enumerate() {
+                p_row[i] = p_row[i].max(init_row[i]);
+            }
+            self.outliers = 0;
+            pred = self.cost_for(raw_rows, any_draft);
+        } else {
+            self.outliers = 0;
         }
         self.n += 1;
         let r = raw_rows as f64;
@@ -200,6 +227,14 @@ impl StepCost {
                 self.p[j][i] = sym;
             }
         }
+    }
+}
+
+fn init_p(moe: bool) -> [[f64; 4]; 4] {
+    if moe {
+        diag([400.0, 0.04, 0.04, 0.1])
+    } else {
+        diag([400.0, 0.0, 4.0, 0.0])
     }
 }
 
@@ -370,6 +405,7 @@ pub struct BatchAdaptive {
     tokens: ModeTokens,
     last_rows: usize,
     rate_obs: u64,
+    sunk_draft: bool,
 }
 
 impl BatchAdaptive {
@@ -384,7 +420,17 @@ impl BatchAdaptive {
             tokens: ModeTokens::default(),
             last_rows: 0,
             rate_obs: 0,
+            sunk_draft: false,
         }
+    }
+
+    /// Treats drafter latency as sunk during batch allocation.
+    pub fn set_sunk_draft(&mut self, sunk: bool) {
+        self.sunk_draft = sunk;
+    }
+
+    pub fn sunk_draft(&self) -> bool {
+        self.sunk_draft
     }
 
     /// Configures tokenizer markers for code and tool mode separation.
@@ -526,7 +572,7 @@ impl BatchAdaptive {
                 next_surv[si] = if cap > 1 { p0 * ps[1] } else { 0.0 };
             }
         }
-        let any_draft = rows > min_rows;
+        let any_draft = self.sunk_draft || rows > min_rows;
         let mut best_ks = ks.clone();
         let mut best_rows = rows;
         let mut best_score = exp_sum / self.cost.cost_for(rows, any_draft);
@@ -535,7 +581,7 @@ impl BatchAdaptive {
         let rem_total: usize = (0..n).map(|i| caps[i].saturating_sub(ks[i])).sum();
         let moe_active = self.cost.marginal_moe_ms(rows) > 0.0;
         for step in 1..=rem_total {
-            let cur_rate = exp_sum / self.cost.cost_for(rows, rows > min_rows);
+            let cur_rate = exp_sum / self.cost.cost_for(rows, self.sunk_draft || rows > min_rows);
             let full_tau = cur_rate * self.cost.marginal_row_ms(rows);
             let moe_floor = cur_rate * self.cost.marginal_moe_ms(rows);
             let mut pick_pos: Option<(usize, f64, f64)> = None;
@@ -566,7 +612,7 @@ impl BatchAdaptive {
             };
             let Some(si) = chosen else {
                 if !moe_active && !compact_row(rows) {
-                    let any_draft = rows > min_rows;
+                    let any_draft = self.sunk_draft || rows > min_rows;
                     let score = exp_sum / self.cost.cost_for(rows, any_draft);
                     if rows == self.last_rows {
                         cur_ks = Some(ks.clone());
@@ -594,7 +640,7 @@ impl BatchAdaptive {
             if step < rem_total && !moe_active && !compact_row(rows) {
                 continue;
             }
-            let any_draft = rows > min_rows;
+            let any_draft = self.sunk_draft || rows > min_rows;
             let score = exp_sum / self.cost.cost_for(rows, any_draft);
             if rows == self.last_rows {
                 cur_ks = Some(ks.clone());
@@ -625,6 +671,50 @@ impl BatchAdaptive {
             e += s;
         }
         e
+    }
+
+    /// Expected tokens committed by one slot, seeded by logprobs.
+    pub fn expected_slot_seeded(
+        &self,
+        slot: &SlotRates,
+        spec: &crate::spec_len::SpecLen,
+        lps: &[f32],
+        k: usize,
+    ) -> f64 {
+        if lps.is_empty() {
+            return self.expected_slot(slot, k).max(1.0);
+        }
+        let (mut e, mut s) = (1.0f64, 1.0f64);
+        for j in 1..=k {
+            let mr = self.mode_rate(slot, j);
+            s *= spec.cond_seeded(j, lps.get(j - 1).copied(), mr);
+            e += s;
+        }
+        e
+    }
+
+    /// Optimal suffix tail length improving shared batch tok/s.
+    pub fn budget_stitch_ext(
+        &self,
+        batch_rows: usize,
+        batch_exp: f64,
+        mut surv: f64,
+        p: f64,
+        cap: usize,
+    ) -> (usize, f64) {
+        let base_cost = self.step_cost_for(batch_rows, true).max(1e-6);
+        let (mut best_k, mut best_add, mut best_r) = (0usize, 0.0f64, batch_exp / base_cost);
+        let mut add = 0.0f64;
+        for ext in 1..=cap {
+            surv *= p;
+            add += surv;
+            let cost = self.step_cost_for(batch_rows + ext, true).max(1e-6);
+            let r = (batch_exp + add) / cost;
+            if r > best_r * (1.0 + 1e-9) {
+                (best_r, best_k, best_add) = (r, ext, add);
+            }
+        }
+        (best_k, best_add)
     }
 }
 

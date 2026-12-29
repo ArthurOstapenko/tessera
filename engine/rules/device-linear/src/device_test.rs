@@ -266,6 +266,18 @@ fn fast_mm_loads() {
     assert!(mx(32, &[]).is_none());
     assert_eq!(mx(32, &["fast_mm_mxfp8_mx8:min_rows=32"]), Some((mn, en)));
     assert!(mx(128, &["fast_mm_mxfp8_mx8:min_rows=256"]).is_none());
+    // Default min_rows yields r64-eligible M=64 under Bf16, explicit min_rows=64 overrides.
+    let mut t_def = mm_tree(&g_mx, 64, "mxfp8", Knobs::default());
+    t_def.compute = Compute::Bf16;
+    assert!(propose_mm_mx8(&t_def, t_def.outputs[0].0).is_none());
+    let mut t_ov = mm_tree(
+        &g_mx,
+        64,
+        "mxfp8",
+        with_knobs(&["fast_mm_mxfp8_mx8:min_rows=64"]),
+    );
+    t_ov.compute = Compute::Bf16;
+    assert!(propose_mm_mx8(&t_ov, t_ov.outputs[0].0).is_some());
     let sk41 = ["fast_mm_mxfp8_sk:splits=4", "fast_mm_mxfp8_mx8_sk:splits=1"];
     assert_eq!(mx(256, &sk41), Some((mn, en)));
     assert_eq!(mx(256, &["fast_mm_mxfp8_mx8_sk:splits=2"]), Some((ms, es)));

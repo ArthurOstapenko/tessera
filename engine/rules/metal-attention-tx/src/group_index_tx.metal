@@ -82,8 +82,8 @@ static inline void gi_tx_init_hdr(
     uint max_comp = 0u;
     for (uint i = 0u; i < nr; i++) {
         uint m = c.m0 + r0 + i;
-        uint cg = min(positions[m] / c.ratio, c.max_groups);
-        uint comp = (cg >= c.group_topk) ? cg : 0u;
+        uint cg = gi_complete(positions[m], c.ratio, c.max_groups, c.flags);
+        uint comp = (gi_sparse(cg, c.group_topk, c.flags)) ? cg : 0u;
         hdr.q_comp[i] = comp;
         if (comp <= j_begin) continue;
         max_comp = max(max_comp, comp);

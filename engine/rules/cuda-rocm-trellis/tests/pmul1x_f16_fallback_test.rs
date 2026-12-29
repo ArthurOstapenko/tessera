@@ -414,7 +414,7 @@ fn mul1_f16_cuda() {
         let (k2, _) = parse_form_half(fname).unwrap();
         let dev = pinned(&plat, Compute::Bf16, fname);
         let fixed = |g, rows| cuda_texts(&low(g, rows, &dev));
-        for (rows, want) in [(1, "dtr_m1f1"), (8, "dtr_m1f1"), (16, "dtr_m1f2")] {
+        for (rows, want) in [(1, "dtr_m1f1_db"), (8, "dtr_m1f1_db"), (16, "dtr_m1f2_db")] {
             let got = fixed(&g_big, rows);
             assert!(
                 got.iter().any(|(_, e, _)| *e == want),
@@ -828,8 +828,8 @@ fn k6_chain_select() {
     };
     type Ks<'a> = &'a [(&'a str, u64)];
     let (no, s1): (Ks, Ks) = (&[], &[("trellis_turned:splits", 1)]);
-    let (rms1, mx1): (Ks, Ks) = (
-        &[("trellis_turned:prep_rms", 1)],
+    let (rms0, mx1): (Ks, Ks) = (
+        &[("trellis_turned:prep_rms", 0)],
         &[("trellis_turned:mx8_f16", 1)],
     );
     for (m, ks, w0, w1, mx8) in [
@@ -837,8 +837,8 @@ fn k6_chain_select() {
         (128, no, "dtr_reduce_epi", "dtr_pre_m1f_16s", false),
         (192, no, "dtr_pre_m1f_8r", "dtr_pre_m1f_8", false),
         (256, no, "dtr_pre_m1f_12r", "dtr_pre_m1f_16", false),
-        (2048, no, "dtr_pre_m1f_16r", "dtr_prep_fused_f16", false),
-        (2048, rms1, "dtr_pre_m1f_16r", "dtr_prep_rms_f16", false),
+        (2048, no, "dtr_pre_m1f_16r", "dtr_prep_rms_f16", false),
+        (2048, rms0, "dtr_pre_m1f_16r", "dtr_prep_fused_f16", false),
         (2048, mx1, "dtr_pre_m1f_16r", "dtr_pre_m1f_16", true),
     ] {
         let p = low(&g_bf, m, &bf16_dev(&sm121, pins.clone(), ks));

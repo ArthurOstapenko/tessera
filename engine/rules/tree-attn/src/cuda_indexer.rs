@@ -35,6 +35,7 @@ tessera_lower::knob_table! {
     qt_tile_keys, knob 64..=2048, dynamic;
     qt_target_blocks = 64, knob 16..=4096;
     small_tile_blocks = 0, knob 0..=4096;
+    small_tile_blocks = 752, chip "sm_120";
     small_tile_blocks = 192, chip "sm_121";
     min_blocks, knob 1..=5, unset;
     qt_min_blocks, knob 1..=4, unset;

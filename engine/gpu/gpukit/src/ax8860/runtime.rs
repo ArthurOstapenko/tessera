@@ -79,9 +79,10 @@ pub(super) struct AxEngineIo {
 
 type SysInitFn = unsafe extern "C" fn() -> c_int;
 type SysDeinitFn = unsafe extern "C" fn() -> c_int;
-type MemAllocFn =
+pub(super) type MemAllocFn =
     unsafe extern "C" fn(*mut u64, *mut *mut c_void, u64, u32, *const c_char) -> c_int;
 type MemFreeFn = unsafe extern "C" fn(u64, *mut c_void) -> c_int;
+type MemCacheFn = unsafe extern "C" fn(u64, *mut c_void, u64) -> c_int;
 
 type InitFn = unsafe extern "C" fn(*const AxEngineNpuAttr) -> c_int;
 type GetVersionFn = unsafe extern "C" fn() -> *const c_char;
@@ -97,7 +98,10 @@ pub(super) struct Api {
     _engine_lib: Library,
     pub version: String,
     pub mem_alloc: MemAllocFn,
+    pub mem_alloc_cached: Option<MemAllocFn>,
     pub mem_free: MemFreeFn,
+    pub mflush_cache: Option<MemCacheFn>,
+    pub minvalidate_cache: Option<MemCacheFn>,
     pub create_handle: CreateHandleFn,
     pub destroy_handle: DestroyHandleFn,
     pub create_context: CreateContextFn,
@@ -121,7 +125,13 @@ impl Api {
         let sys_init: SysInitFn = unsafe { sys_lib.function("AX_SYS_Init")? };
         let sys_deinit: SysDeinitFn = unsafe { sys_lib.function("AX_SYS_Deinit")? };
         let mem_alloc: MemAllocFn = unsafe { sys_lib.function("AX_SYS_MemAlloc")? };
+        let mem_alloc_cached: Option<MemAllocFn> =
+            unsafe { sys_lib.function("AX_SYS_MemAllocCached").ok() };
         let mem_free: MemFreeFn = unsafe { sys_lib.function("AX_SYS_MemFree")? };
+        let mflush_cache: Option<MemCacheFn> =
+            unsafe { sys_lib.function("AX_SYS_MflushCache").ok() };
+        let minvalidate_cache: Option<MemCacheFn> =
+            unsafe { sys_lib.function("AX_SYS_MinvalidateCache").ok() };
 
         let get_version: GetVersionFn = unsafe { engine_lib.function("AX_ENGINE_GetVersion")? };
         let engine_init: InitFn = unsafe { engine_lib.function("AX_ENGINE_Init")? };
@@ -161,7 +171,10 @@ impl Api {
             _engine_lib: engine_lib,
             version,
             mem_alloc,
+            mem_alloc_cached,
             mem_free,
+            mflush_cache,
+            minvalidate_cache,
             create_handle,
             destroy_handle,
             create_context,

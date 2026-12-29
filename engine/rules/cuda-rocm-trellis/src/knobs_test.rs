@@ -346,8 +346,7 @@ fn k6_decode_schedule() {
         });
         for (plat, splits) in [(&gpu, ks), (&gb10(), ks / 4)] {
             let mut dev = pinned(plat, Compute::Bf16, form);
-            let want = ["dtr_m1f1", entry][usize::from(plat.arch == "sm_121")];
-            assert_entries(form, &low(&graph, 1, &dev), &[want]);
+            assert_entries(form, &low(&graph, 1, &dev), &[entry]);
             for kv in ["dec_tma=0", "m1f_db=1", "min_blocks=4"] {
                 dev.knobs.parse(&format!("trellis_turned:{kv}")).unwrap();
             }
@@ -391,7 +390,7 @@ fn k6_decode_schedule() {
     for (bits, tile, want) in [
         (6, 16, "dtr_m1f2_db"),
         (6, 32, "dtr_m1f4"),
-        (5, 8, "dtr_m1f1"),
+        (5, 8, "dtr_m1f1_db"),
     ] {
         let mut dev = pinned(&gpu, Compute::Bf16, &format!("trellis_k{bits}_mul1_f16"));
         dev.knobs.parse("trellis_mma:m1f_db=1").unwrap();

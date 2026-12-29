@@ -497,3 +497,8 @@ fn low_rank_sum_order() {
     let (p0, p1) = (Placement::split(0), Placement::split(1));
     assert_eq!(placements(&s.graph), [p0, p1, p0, p1], "{:?}", s.whole);
 }
+
+#[test]
+fn per_head_split() {
+    tessera_testkit::group_index::check_shards(|g| shard(g, &Parts::even(4)).unwrap().graph);
+}

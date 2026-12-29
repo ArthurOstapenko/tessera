@@ -320,7 +320,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         } else {
             CostModel::mtp()
         };
-        let (mut core, cfg) = DualCfg::open(
+        let (mut core, mut cfg) = DualCfg::open(
             target,
             drafter.tap_width(),
             drafter.slots(),
@@ -328,6 +328,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             drafter.draft_k(),
             cost,
         )?;
+        cfg.adaptive.set_sunk_draft(true);
         core.cap_slack(slack);
         let slots = drafter.slots();
         let (ring_cap, ring_window) = (drafter.ring_cap(), drafter.ring_window());
@@ -653,8 +654,10 @@ impl<'a> Dfly<'a> {
             }
         }
         if run.is_empty() {
+            r.warm_ple(finished);
             return Ok(0.0);
         }
+        r.warm_ple_rows(finished, false);
         let (wants, cap, mut at) = (r.draft.drafter.draft_wants(), r.draft.drafter.context(), 0);
         let mut raw = Vec::with_capacity(run.len());
         let mut draft_ms = 0.0;
@@ -678,8 +681,10 @@ impl<'a> Dfly<'a> {
                     bonus_tok: job.bonus_tok,
                 })
                 .collect();
+            let any = slice.iter().any(|j| j.avail > 0);
+            let slice_wants = if any { wants } else { Wants::NONE };
             let t0 = Instant::now();
-            let res = r.draft.step(r.core.target, &seqs, wants);
+            let res = r.draft.step(r.core.target, &seqs, slice_wants);
             let batched = sync_adopt(r.core.target, res)?;
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             draft_ms += ms;
@@ -698,6 +703,19 @@ impl<'a> Dfly<'a> {
                 .min(r.draft.drafter.context())
                 .saturating_sub(1),
         );
+        let batch_cost = live > 1 && r.cfg.spec_len.is_adaptive();
+        let (mut batch_rows, mut batch_exp) = (0usize, 0.0f64);
+        for (idx, it) in r.active.iter().enumerate() {
+            if !batch_cost || finished.is_some_and(|f| f[idx]) {
+                continue;
+            }
+            let k = it.seq.drafts.len();
+            batch_rows += 1 + k;
+            batch_exp +=
+                r.cfg
+                    .adaptive
+                    .expected_slot_seeded(&it.rates, &it.spec, &it.d.draft_lps, k);
+        }
         for job in run.iter().filter(|j| j.avail > 0) {
             let slim = r
                 .core
@@ -706,12 +724,25 @@ impl<'a> Dfly<'a> {
             let it = &mut r.active[job.active_idx];
             let lp = (!it.d.draft_lps.is_empty()).then_some(it.d.draft_lps.as_slice());
             let s = &mut it.seq;
-            s.suffix.stitch(
-                (&s.history, &[s.anchor]),
-                &mut s.drafts,
-                (&it.spec, lp, slim),
-            );
+            if batch_cost {
+                if let Some((ext, add_exp)) = s.suffix.stitch_batch(
+                    (&s.history, &[s.anchor]),
+                    &mut s.drafts,
+                    (&it.spec, lp, slim),
+                    (&r.cfg.adaptive, batch_rows, batch_exp),
+                ) {
+                    batch_rows += ext;
+                    batch_exp += add_exp;
+                }
+            } else {
+                s.suffix.stitch(
+                    (&s.history, &[s.anchor]),
+                    &mut s.drafts,
+                    (&it.spec, lp, slim),
+                );
+            }
         }
+        r.warm_ple(finished);
         Ok(draft_ms)
     }
 

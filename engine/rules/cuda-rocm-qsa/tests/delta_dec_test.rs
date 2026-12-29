@@ -294,18 +294,22 @@ fn delta_dec_lowering() {
         ],
     ));
     let (s120, _) = src_of(&cuda_dev("sm_120", Compute::Bf16));
+    let (s90, _) = src_of(&cuda_dev("sm_90", Compute::Bf16));
     assert!(
         s121.contains("DDEC_FAST_EXP 1")
             && s121.contains("DDEC_EVICT 2")
             && s121.contains("DDEC_LDS4 1")
+            && s120.contains("DDEC_FAST_EXP 1")
+            && s120.contains("DDEC_EVICT 2")
+            && s120.contains("DDEC_LDS4 1")
             && k121 != k_off
     );
     assert!(
         !s_off.contains("DDEC_FAST_EXP")
             && !s_off.contains("DDEC_EVICT")
             && !s_off.contains("DDEC_LDS4")
-            && !s120.contains("DDEC_EVICT")
-            && !s120.contains("DDEC_LDS4")
+            && !s90.contains("DDEC_EVICT")
+            && !s90.contains("DDEC_LDS4")
     );
     let (s_bf, _) = {
         let p = low(&g_vbf, &[(Rows, 4)], &d_bf);

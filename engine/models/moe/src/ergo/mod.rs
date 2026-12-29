@@ -5,14 +5,13 @@ mod ergo_test;
 
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{
-    Attend, ROTATION, Stack, Steps, TapSink, cat, sparse_pick, with_head,
-};
+use tessera_models_core::shared::experts::{CodedPair, HiddenIn};
+use tessera_models_core::shared::{Attend, Stack, Steps, TapSink, sparse_pick, with_head};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Linears, Mask, Model,
-    Norm, Pairs, Port, Role, Tensor, TensorType, Vector, Weights, pick, sparse_ports_with,
+    Act, Composite, DType, Dim, DimName, Embed, Graph, Kept, Linear, Linears, Mask, Model, Norm,
+    Pairs, Port, Role, Tensor, TensorType, Vector, Weights, pick, sparse_ports_with,
     step_ports_with, tokens,
 };
 
@@ -278,82 +277,14 @@ impl ErgoExperts for PlainExperts {
 }
 
 /// Coded 2-projection Ergo experts between 128-channel rotations.
-#[derive(Weights)]
-pub struct CodedExperts {
-    #[shape(Hidden)]
-    pub signs_in: Vector,
-    #[shape(Hidden)]
-    pub signs_out: Vector,
-    #[shape(Experts, Hidden, Ffn)]
-    pub up: Linears,
-    #[shape(Experts, Hidden)]
-    pub up_su: Embed,
-    #[shape(Experts, Ffn)]
-    pub up_sv: Embed,
-    #[shape(Experts, Ffn, Hidden)]
-    pub down: Linears,
-    #[shape(Experts, Ffn)]
-    pub down_su: Embed,
-    #[shape(Experts, Hidden)]
-    pub down_sv: Embed,
-}
-
-impl CodedExperts {
-    fn fields(&self) -> CodedFields<'_> {
-        CodedFields {
-            signs_in: &self.signs_in,
-            signs_out: &self.signs_out,
-            up: &self.up,
-            up_su: &self.up_su,
-            up_sv: &self.up_sv,
-            down: &self.down,
-            down_su: &self.down_su,
-            down_sv: &self.down_sv,
-        }
-    }
-}
-
-struct CodedFields<'a> {
-    signs_in: &'a Vector,
-    signs_out: &'a Vector,
-    up: &'a Linears,
-    up_su: &'a Embed,
-    up_sv: &'a Embed,
-    down: &'a Linears,
-    down_su: &'a Embed,
-    down_sv: &'a Embed,
-}
-
-fn apply_coded(
-    m: &Model,
-    h: &Tensor,
-    ids: &Tensor,
-    w: CodedFields<'_>,
-    rotate_down_input: bool,
-) -> Tensor {
-    let picks = h.ty().rank() as u32 - 1;
-    let lead = &h.ty().shape.0[..picks as usize];
-    let slots = h
-        .mul_vector(w.signs_in)
-        .reshape(cat(lead, [DimExpr::Const(1), Hidden.into()]))
-        .expand(picks, TopK);
-    let turn = |x: &Tensor, codes: &Linears, su: &Embed, sv: &Embed, rotate_in: bool| {
-        let x = x.mul(&m.embed(ids, su));
-        let x = if rotate_in { x.hadamard(ROTATION) } else { x };
-        x.matmul_rows(&m.pick(codes, ids))
-            .hadamard(ROTATION)
-            .mul(&m.embed(ids, sv))
-    };
-    let inner = relu2(turn(&slots, w.up, w.up_su, w.up_sv, true));
-    turn(&inner, w.down, w.down_su, w.down_sv, rotate_down_input).mul_vector(w.signs_out)
-}
+pub type CodedExperts = CodedPair<HiddenIn>;
 
 impl ErgoExperts for CodedExperts {
     fn apply(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor {
-        apply_coded(m, h, ids, self.fields(), true)
+        self.apply_pair(m, h, ids, relu2, true)
     }
     fn apply_rows(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor {
-        apply_coded(m, h, ids, self.fields(), false)
+        self.apply_pair(m, h, ids, relu2, false)
     }
 }
 

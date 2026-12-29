@@ -5,7 +5,8 @@ use tessera_graph::{Op, Select};
 use tessera_linear::{plan_target, split_row_extents};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term,
+    Tree, load_key,
 };
 
 const SRC: &str = include_str!("balance.cu");
@@ -49,6 +50,7 @@ enum Mode {
     emits = bal_emits,
     needs = bal_needs(self),
     load = bal_load,
+    load_key = load_key((self.total, self.experts, self.ranks, self.threads, self.mode)),
 )]
 struct CudaBalance {
     total: usize,
@@ -137,6 +139,10 @@ fn bal_load(k: &CudaBalance, _: usize) -> Option<Load> {
         threads: k.threads,
         group: k.threads,
         trips,
+        trip: Ops {
+            fresh: 1.0,
+            ..Ops::default()
+        },
         reads: vec![bytes],
         written: bytes,
         flight: 64.0,
@@ -144,7 +150,6 @@ fn bal_load(k: &CudaBalance, _: usize) -> Option<Load> {
             Mode::Warp | Mode::Bits => 128.0,
             Mode::Hist => ((k.experts + 3 * k.ranks) * 4) as f64,
         },
-        ..Load::default()
     })
 }
 

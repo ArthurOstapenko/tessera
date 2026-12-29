@@ -239,14 +239,26 @@ fn fast_delta_wy_knob() {
         64,
         &with_knob(&dev, "rec_state_stream=0;rec_u_stream=0"),
     );
+    let p_off120 = low(
+        &gs,
+        64,
+        &with_knob(&d120, "prep_stream=0;rec_state_stream=0;rec_u_stream=0"),
+    );
     assert!(
         src_of(step_of(&p0, "fast_delta_prep")).starts_with("#define FAST_DELTA_PREP_STREAM 1\n")
-            && !src_of(step_of(&p_120, "fast_delta_prep"))
+            && src_of(step_of(&p_120, "fast_delta_prep"))
+                .starts_with("#define FAST_DELTA_PREP_STREAM 1\n")
+            && !src_of(step_of(&p_off120, "fast_delta_prep"))
                 .starts_with("#define FAST_DELTA_PREP_STREAM")
             && src_of(&p_st).starts_with("#define FAST_DELTA_PREP_STREAM 1\n")
             && src_of(step_of(&p0, "fast_delta_rec")).contains("#define FAST_DELTA_REC_STATE 1\n")
             && src_of(step_of(&p0, "fast_delta_rec")).contains("#define FAST_DELTA_U_STREAM 1\n")
-            && !src_of(step_of(&p_120, "fast_delta_rec")).contains("#define FAST_DELTA_REC_STATE")
+            && src_of(step_of(&p_120, "fast_delta_rec"))
+                .contains("#define FAST_DELTA_REC_STATE 1\n")
+            && src_of(step_of(&p_120, "fast_delta_rec"))
+                .contains("#define FAST_DELTA_U_STREAM 1\n")
+            && !src_of(step_of(&p_off120, "fast_delta_rec"))
+                .contains("#define FAST_DELTA_REC_STATE")
             && !src_of(step_of(&p_off, "fast_delta_rec")).contains("#define FAST_DELTA_U_STREAM")
     );
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));

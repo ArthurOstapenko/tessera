@@ -195,4 +195,6 @@ dfly_cases!(
     dfly_v21_matches_target,
     dfly_live_knobs,
     dfly_window_skip,
+    dfly_warm_buckets,
+    dfly_v21_sm121_lower,
 );

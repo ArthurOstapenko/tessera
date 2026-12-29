@@ -30,6 +30,7 @@ const MX4_LOCAL: &[(&str, &str)] = &[
         "grouped_mx4_t3_res.cuh",
         include_str!("grouped_mx4_t3_res.cuh"),
     ),
+    ("grouped_mx4_w4a4.cuh", include_str!("grouped_mx4_w4a4.cuh")),
 ];
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const SORT_BLOCKS: usize = 64;
@@ -338,7 +339,7 @@ impl SortPass {
     emits = u32_only,
     needs = sort_needs(self.pass.smem(), self.pass.threads()),
     order = Order::PerConfig,
-    source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), [("DS41_MX4_NO_BN128", 1), ("DS41_MX4_NO_DMR_F32", 1), ("DS41_MX4_NO_TMA", 1)]),
+    source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), [("DS41_MX4_NO_BN128", 1), ("DS41_MX4_NO_DMR_F32", 1), ("DS41_MX4_NO_TMA", 1), ("DS41_MX4_NO_W4A4", 1)]),
     launches = sort_launches,
     load = sort_load,
     load_key = load_key((self.count, self.sort_blocks, self.pass)),
@@ -490,7 +491,7 @@ fn sort_launches(k: &SortStep, step: &Step) -> Vec<Launch> {
     source = quant_source(self),
     launches = quant_launches,
     load = quant_load,
-    load_key = load_key((self.x_rows, self.k, self.x_f32)),
+    load_key = load_key((self.x_rows, self.k, self.x_f32, self.w4a4)),
     shared,
     unproven,
 )]
@@ -498,6 +499,7 @@ pub(crate) struct QuantX {
     pub(crate) x_rows: usize,
     pub(crate) k: usize,
     pub(crate) x_f32: bool,
+    pub(crate) w4a4: bool,
 }
 
 fn quant_accepts(k: &QuantX, input: usize, form: &dyn Stored) -> bool {
@@ -505,20 +507,36 @@ fn quant_accepts(k: &QuantX, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn quant_source(k: &QuantX) -> Source {
-    let entry = if k.x_f32 {
-        "ds41_mx4_quant_f32"
-    } else {
-        "ds41_mx4_quant_bf16"
+    let entry = match (k.w4a4, k.x_f32) {
+        (true, true) => "ds41_mx4_quant4_f32",
+        (true, false) => "ds41_mx4_quant4_bf16",
+        (false, true) => "ds41_mx4_quant_f32",
+        (false, false) => "ds41_mx4_quant_bf16",
     };
-    tessera_device::cuda_source_with(
-        mx4_source(),
-        entry,
-        [
-            ("DS41_MX4_NO_BN128", 1),
-            ("DS41_MX4_NO_DMR_F32", 1),
-            ("DS41_MX4_NO_TMA", 1),
-        ],
-    )
+    if k.w4a4 {
+        tessera_device::cuda_source_with(
+            mx4_source(),
+            entry,
+            [
+                ("DS41_MX4_ONLY_W4A4", 1),
+                ("DS41_MX4_NO_BN128", 1),
+                ("DS41_MX4_NO_DMR_F32", 1),
+                ("DS41_MX4_NO_TMA", 1),
+                ("DS41_MX4_W4A4_KIND", 0),
+            ],
+        )
+    } else {
+        tessera_device::cuda_source_with(
+            mx4_source(),
+            entry,
+            [
+                ("DS41_MX4_NO_BN128", 1),
+                ("DS41_MX4_NO_DMR_F32", 1),
+                ("DS41_MX4_NO_TMA", 1),
+                ("DS41_MX4_NO_W4A4", 1),
+            ],
+        )
+    }
 }
 
 fn quant_launches(k: &QuantX, step: &Step) -> Vec<Launch> {
@@ -536,7 +554,8 @@ fn quant_launches(k: &QuantX, step: &Step) -> Vec<Launch> {
 
 fn quant_load(k: &QuantX, _: usize) -> Option<Load> {
     let in_bytes = if k.x_f32 { 4 } else { 2 } * k.x_rows * k.k;
-    let out_bytes = k.x_rows * (k.k + k.k / BK);
+    let q_bytes = if k.w4a4 { k.k / 2 } else { k.k };
+    let out_bytes = k.x_rows * (q_bytes + k.k / BK);
     Some(Load {
         threads: k.x_rows * (k.k / BK) * 2,
         group: THREADS,
@@ -642,6 +661,7 @@ pub(crate) fn prep_drafts_raw(
                     x_rows: in_rows,
                     k,
                     x_f32,
+                    w4a4: false,
                 },
                 [Read::Node(x)],
                 q_words,

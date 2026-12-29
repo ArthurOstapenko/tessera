@@ -11,6 +11,8 @@ pub mod ds41_dspark;
 #[cfg(test)]
 mod ds41_dspark_test;
 pub mod hy4_dfly;
+#[cfg(test)]
+mod hy4_dfly_test;
 pub mod mtp;
 #[cfg(test)]
 mod mtp_test;
