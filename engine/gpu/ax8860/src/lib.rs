@@ -12,6 +12,8 @@ mod codebooks_test;
 mod lut;
 #[cfg(test)]
 mod lut_test;
+#[allow(dead_code)]
+pub mod native;
 #[cfg(feature = "ax8860")]
 #[allow(dead_code)]
 mod plan;

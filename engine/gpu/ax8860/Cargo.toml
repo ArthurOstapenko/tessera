@@ -11,6 +11,7 @@ default = []
 ax8860 = ["dep:serde_json", "tessera-gpukit/ax8860"]
 
 [dependencies]
+ax_tinyc = { package = "open-ax8860-tinyc", version = "0.1.2" }
 serde_json = { version = "1", optional = true }
 tessera-gpukit = { workspace = true }
 tessera-mem = { workspace = true }

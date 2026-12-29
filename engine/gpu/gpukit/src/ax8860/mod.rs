@@ -18,7 +18,7 @@ use runtime::{Api, AxEngineIo, AxEngineIoBuffer, AxEngineIoInfo, check};
 const CMM_ALIGN: u32 = 128;
 const CMM_TAG: &[u8] = b"tessera_ax8860\0";
 
-/// Blocks SIGTERM and SIGINT during `AX_ENGINE_RunSync`.
+/// Blocks SIGTERM, SIGINT, and SIGHUP during `AX_ENGINE_RunSync`.
 #[cfg(target_os = "linux")]
 struct RunSyncSignalGuard {
     old: libc::sigset_t,
@@ -33,6 +33,7 @@ impl RunSyncSignalGuard {
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, libc::SIGTERM);
             libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGHUP);
             libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
         }
         Self { old }
@@ -224,37 +225,42 @@ impl Context {
         self.alloc_with(size, alloc_fn, "AX_SYS_MemAllocCached")
     }
 
+    fn cache_op(
+        &self,
+        f: Option<unsafe extern "C" fn(u64, *mut c_void, u64) -> i32>,
+        name: &str,
+        vir_ptr: u64,
+        size: usize,
+    ) -> Result<(), Error> {
+        if size == 0 {
+            return Ok(());
+        }
+        let f = f.ok_or_else(|| Error::Ax8860(format!("{name} symbol unavailable")))?;
+        let (phy, _) = self.resolve_span(vir_ptr, size)?;
+        check(unsafe { f(phy, vir_ptr as *mut c_void, size as u64) }, name)
+    }
+
     /// Flush dirty CPU cache lines to CMM.
     pub fn flush_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
-        let flush_fn =
-            self.0.api.mflush_cache.ok_or_else(|| {
-                Error::Ax8860("AX_SYS_MflushCache symbol unavailable".to_string())
-            })?;
-        let phy = self.resolve_span(vir_ptr, size)?;
-        check(
-            unsafe { flush_fn(phy, vir_ptr as *mut c_void, size as u64) },
-            "AX_SYS_MflushCache",
-        )
+        self.cache_op(self.0.api.mflush_cache, "AX_SYS_MflushCache", vir_ptr, size)
     }
 
     /// Invalidate CPU cache lines before reading CMM.
     pub fn invalidate_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
-        let inv_fn = self.0.api.minvalidate_cache.ok_or_else(|| {
-            Error::Ax8860("AX_SYS_MinvalidateCache symbol unavailable".to_string())
-        })?;
-        let phy = self.resolve_span(vir_ptr, size)?;
-        check(
-            unsafe { inv_fn(phy, vir_ptr as *mut c_void, size as u64) },
+        self.cache_op(
+            self.0.api.minvalidate_cache,
             "AX_SYS_MinvalidateCache",
+            vir_ptr,
+            size,
         )
     }
 
-    /// Resolves a base or interior CMM span to physical address.
-    fn resolve_span(&self, vir_ptr: u64, size: usize) -> Result<u64, Error> {
+    /// Resolves a base or interior CMM span to `(phy_addr, available_bytes)`.
+    pub fn resolve_span(&self, vir_ptr: u64, size: usize) -> Result<(u64, usize), Error> {
         let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = allocs.get(&vir_ptr) {
             if size <= b.size {
-                return Ok(b.phy_addr);
+                return Ok((b.phy_addr, b.size));
             }
             return Err(Error::Ax8860(format!(
                 "CMM span out of bounds: {vir_ptr:#x}+{size} > {}",
@@ -267,7 +273,7 @@ impl Context {
                 && let Some(end) = (off as usize).checked_add(size)
                 && end <= b.size
             {
-                return Ok(b.phy_addr + off);
+                return Ok((b.phy_addr + off, b.size - off as usize));
             }
         }
         Err(Error::Ax8860(format!(
@@ -277,11 +283,8 @@ impl Context {
 
     /// Physical address of a buffer from `Device::alloc`.
     pub fn phys_addr(&self, vir_ptr: u64) -> Result<u64, Error> {
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        allocs
-            .get(&vir_ptr)
-            .map(|b| b.phy_addr)
-            .ok_or_else(|| Error::Ax8860(format!("unknown CMM pointer {vir_ptr:#x}")))
+        let (phy, _) = self.resolve_span(vir_ptr, 0)?;
+        Ok(phy)
     }
 
     /// Load a compiled `.axmodel` binary into the NPU engine.
@@ -341,46 +344,21 @@ impl Context {
                 model.outputs.len()
             )));
         }
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut in_bufs = Vec::with_capacity(inputs.len());
-        for (i, &vir) in inputs.iter().enumerate() {
-            let block = allocs
-                .get(&vir)
-                .ok_or_else(|| Error::Ax8860(format!("unknown input[{i}] CMM ptr {vir:#x}")))?;
-            let need = model.inputs[i].bytes as usize;
-            if block.size < need {
-                return Err(Error::Ax8860(format!(
-                    "input[{i}] buffer too small: {} < {need}",
-                    block.size
-                )));
+        let make_bufs = |ptrs: &[u64], specs: &[IoSpec]| -> Result<Vec<AxEngineIoBuffer>, Error> {
+            let mut bufs = Vec::with_capacity(ptrs.len());
+            for (&vir, spec) in ptrs.iter().zip(specs) {
+                let (phy, avail) = self.resolve_span(vir, spec.bytes as usize)?;
+                bufs.push(AxEngineIoBuffer {
+                    phy_addr: phy,
+                    p_vir_addr: vir as *mut c_void,
+                    n_size: avail as u64,
+                    ..Default::default()
+                });
             }
-            in_bufs.push(AxEngineIoBuffer {
-                phy_addr: block.phy_addr,
-                p_vir_addr: vir as *mut c_void,
-                n_size: block.size as u64,
-                ..Default::default()
-            });
-        }
-        let mut out_bufs = Vec::with_capacity(outputs.len());
-        for (i, &vir) in outputs.iter().enumerate() {
-            let block = allocs
-                .get(&vir)
-                .ok_or_else(|| Error::Ax8860(format!("unknown output[{i}] CMM ptr {vir:#x}")))?;
-            let need = model.outputs[i].bytes as usize;
-            if block.size < need {
-                return Err(Error::Ax8860(format!(
-                    "output[{i}] buffer too small: {} < {need}",
-                    block.size
-                )));
-            }
-            out_bufs.push(AxEngineIoBuffer {
-                phy_addr: block.phy_addr,
-                p_vir_addr: vir as *mut c_void,
-                n_size: block.size as u64,
-                ..Default::default()
-            });
-        }
-        drop(allocs);
+            Ok(bufs)
+        };
+        let mut in_bufs = make_bufs(inputs, &model.inputs)?;
+        let mut out_bufs = make_bufs(outputs, &model.outputs)?;
 
         let mut io = AxEngineIo {
             p_inputs: in_bufs.as_mut_ptr(),
