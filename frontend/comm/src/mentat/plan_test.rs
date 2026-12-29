@@ -13,142 +13,18 @@ use super::ring::{
     ring_plan,
 };
 use super::wire::{
-    AgentRow, Daemon, Frame, Gpu, GroupRow, LinkEnd, LinkFact, Machine, Member, Msg, PROTO,
-    PeerRow, ProbeRow, Snapshot, View, WireError, read_frame, write_frame,
+    AgentRow, Gpu, GroupRow, LinkEnd, LinkFact, Machine, Member, Msg, PeerRow, ProbeRow, Snapshot,
+    View, WireError,
 };
-use super::wire_test::bind_pair;
+use super::wire_test::FakeDaemon;
 use crate::shm;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 use tessera_engine::comm::{Fabric, Port};
-
-#[derive(Default)]
-struct MockState {
-    snaps: VecDeque<Value>,
-    local_snap: Value,
-    claims: VecDeque<Msg>,
-    claim_names: Vec<String>,
-}
-
-struct MockDaemon {
-    daemon: Daemon,
-    state: Arc<Mutex<MockState>>,
-    stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
-}
-
-impl MockDaemon {
-    fn start(snaps: Vec<Value>, local_snap: Value, claims: Vec<Msg>) -> Self {
-        let (tcp, http, port) = bind_pair();
-        let state = Arc::new(Mutex::new(MockState {
-            snaps: snaps.into(),
-            local_snap,
-            claims: claims.into(),
-            claim_names: Vec::new(),
-        }));
-        let stop = Arc::new(AtomicBool::new(false));
-        let st1 = Arc::clone(&state);
-        let sp1 = Arc::clone(&stop);
-        let t1 = thread::spawn(move || {
-            for stream in tcp.incoming().flatten() {
-                if sp1.load(Ordering::Acquire) {
-                    break;
-                }
-                let st = Arc::clone(&st1);
-                thread::spawn(move || serve_tcp(stream, st));
-            }
-        });
-        let st2 = Arc::clone(&state);
-        let sp2 = Arc::clone(&stop);
-        let t2 = thread::spawn(move || {
-            for mut stream in http.incoming().flatten() {
-                if sp2.load(Ordering::Acquire) {
-                    break;
-                }
-                let mut buf = [0u8; 256];
-                let _ = stream.read(&mut buf);
-                let body = st2.lock().unwrap().local_snap.to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-        Self {
-            daemon: Daemon::new("127.0.0.1", port).unwrap(),
-            state,
-            stop,
-            threads: vec![t1, t2],
-        }
-    }
-}
-
-impl Drop for MockDaemon {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(("127.0.0.1", self.daemon.port()));
-        let _ = TcpStream::connect(("127.0.0.1", self.daemon.http_port()));
-        for h in self.threads.drain(..) {
-            let _ = h.join();
-        }
-    }
-}
-
-fn serve_tcp(mut stream: TcpStream, state: Arc<Mutex<MockState>>) {
-    let Ok(Some((first, _))) = read_frame(&mut stream) else {
-        return;
-    };
-    if !matches!(first.msg, Msg::Hello { .. }) {
-        return;
-    }
-    let ok = Frame::new(
-        first.req,
-        Msg::HelloOk {
-            proto: PROTO.into(),
-            node_id: "n0".into(),
-            node_ip: "10.0.0.1".into(),
-            control_addr: "10.0.0.1:6379".into(),
-            head_node_id: "n0".into(),
-        },
-    );
-    if write_frame(&mut stream, &ok, &[]).is_err() {
-        return;
-    }
-    while let Ok(Some((frame, _))) = read_frame(&mut stream) {
-        let reply = match frame.msg {
-            Msg::Status { .. } => {
-                let mut st = state.lock().unwrap();
-                let snap = if st.snaps.len() > 1 {
-                    st.snaps.pop_front().unwrap()
-                } else {
-                    st.snaps.front().cloned().unwrap_or_else(|| json!({}))
-                };
-                Msg::StatusOk { snapshot: snap }
-            }
-            Msg::Claim { name, .. } => {
-                let mut st = state.lock().unwrap();
-                st.claim_names.push(name);
-                st.claims.pop_front().unwrap_or(Msg::Err {
-                    error: "no ring".into(),
-                    code: "unsolvable_claim".into(),
-                    head: String::new(),
-                    proto: String::new(),
-                })
-            }
-            _ => break,
-        };
-        if write_frame(&mut stream, &Frame::new(frame.req, reply), &[]).is_err() {
-            break;
-        }
-    }
-}
 
 fn gpu_agent(ip: &str, nid: &str, alive: bool, gpus: usize, meta: &[(&str, &str)]) -> AgentRow {
     AgentRow {
@@ -172,10 +48,13 @@ fn gpu_agent(ip: &str, nid: &str, alive: bool, gpus: usize, meta: &[(&str, &str)
     }
 }
 
-fn snap_agents(group: &str, rows: &[(&str, AgentRow)]) -> Snapshot {
+fn snap_agents<S: Into<String>>(
+    group: &str,
+    rows: impl IntoIterator<Item = (S, AgentRow)>,
+) -> Snapshot {
     let mut g = GroupRow::default();
     for (id, row) in rows {
-        g.agents.insert((*id).into(), row.clone());
+        g.agents.insert(id.into(), row);
     }
     let mut snap = Snapshot {
         node_id: "head".into(),
@@ -245,38 +124,18 @@ fn mk_dual_snap(pair_ready: bool) -> Snapshot {
     for ip in ["10.1.0.2", "10.2.0.2", "10.3.0.2", "10.4.0.2"] {
         peer.addr_tags.insert(ip.into(), vec!["rdma".into()]);
     }
-    let ok = ProbeRow {
-        ok: true,
-        rtt_ms: 1,
-        ..ProbeRow::default()
+    let probes: &[(u8, bool)] = match pair_ready {
+        true => &[(1, true), (2, true), (3, true), (4, true)],
+        false => &[(1, true), (2, false)],
     };
-    let bad = ProbeRow {
-        ok: false,
-        rtt_ms: 0,
-        ..ProbeRow::default()
-    };
-    peer.probes
-        .entry("10.1.0.1".into())
-        .or_default()
-        .insert("10.1.0.2".into(), ok.clone());
-    if pair_ready {
-        peer.probes
-            .entry("10.2.0.1".into())
-            .or_default()
-            .insert("10.2.0.2".into(), ok.clone());
-        peer.probes
-            .entry("10.3.0.1".into())
-            .or_default()
-            .insert("10.3.0.2".into(), ok.clone());
-        peer.probes
-            .entry("10.4.0.1".into())
-            .or_default()
-            .insert("10.4.0.2".into(), ok);
-    } else {
-        peer.probes
-            .entry("10.2.0.1".into())
-            .or_default()
-            .insert("10.2.0.2".into(), bad);
+    for &(net, ok) in probes {
+        let row = ProbeRow {
+            ok,
+            rtt_ms: ok.into(),
+            ..ProbeRow::default()
+        };
+        let (from, to) = (format!("10.{net}.0.1"), format!("10.{net}.0.2"));
+        peer.probes.entry(from).or_default().insert(to, row);
     }
     s.peers.insert("n1".into(), peer);
     s
@@ -286,7 +145,7 @@ fn mk_dual_snap(pair_ready: bool) -> Snapshot {
 fn elect_and_ranks() {
     let snap = snap_agents(
         "g",
-        &[
+        [
             (
                 "a1",
                 gpu_agent("10.0.0.10", "n10", true, 1, &[(OFFERS_META, "any")]),
@@ -323,20 +182,14 @@ fn elect_and_ranks() {
         assign_ranks(&ips, &offers, 3, None),
         Err(PlanError::NoAssignment(_))
     ));
-    let s1 = serde_json::to_value(snap_agents(
-        "g",
-        &[("a1", gpu_agent("10.0.0.1", "n1", true, 1, &[]))],
-    ))
-    .unwrap();
-    let s2 = serde_json::to_value(snap_agents(
-        "g",
-        &[
-            ("a1", gpu_agent("10.0.0.1", "n1", true, 1, &[])),
-            ("a2", gpu_agent("10.0.0.2", "n2", true, 1, &[])),
-        ],
-    ))
-    .unwrap();
-    let mock = MockDaemon::start(vec![s1, s2.clone(), s2], json!({}), vec![]);
+    let plain = |n: u32| {
+        let agents = (1..=n).map(|i| {
+            let row = gpu_agent(&format!("10.0.0.{i}"), &format!("n{i}"), true, 1, &[]);
+            (format!("a{i}"), row)
+        });
+        serde_json::to_value(snap_agents("g", agents)).unwrap()
+    };
+    let mock = FakeDaemon::with(vec![plain(1), plain(2), plain(2)], json!({}), vec![]);
     let mut opts = ElectOpts::new("g", 2);
     opts.hold = Duration::ZERO;
     opts.timeout = Duration::from_secs(2);
@@ -352,16 +205,7 @@ fn elect_and_ranks() {
             .to_string()
             .contains("wire")
     );
-    let over = serde_json::to_value(snap_agents(
-        "g",
-        &[
-            ("a1", gpu_agent("10.0.0.1", "n1", true, 1, &[])),
-            ("a2", gpu_agent("10.0.0.2", "n2", true, 1, &[])),
-            ("a3", gpu_agent("10.0.0.3", "n3", true, 1, &[])),
-        ],
-    ))
-    .unwrap();
-    let mock_over = MockDaemon::start(vec![over], json!({}), vec![]);
+    let mock_over = FakeDaemon::with(vec![plain(3)], json!({}), vec![]);
     assert!(matches!(
         elect(&mock_over.daemon, &opts, None, None, None),
         Err(PlanError::NoAssignment(_))
@@ -371,7 +215,7 @@ fn elect_and_ranks() {
         elect(&mock.daemon, &opts, None, Some(&abort), None).unwrap_err(),
         PlanError::Aborted
     );
-    let mock_empty = MockDaemon::start(vec![json!({})], json!({}), vec![]);
+    let mock_empty = FakeDaemon::with(vec![json!({})], json!({}), vec![]);
     let mut fast_to = ElectOpts::new("g", 2);
     fast_to.hold = Duration::from_millis(5);
     fast_to.timeout = Duration::from_millis(15);
@@ -404,7 +248,7 @@ fn rails_and_probes() {
         node_id: "external-head".into(),
         ..Snapshot::default()
     };
-    let mock = MockDaemon::start(vec![], serde_json::to_value(&ready).unwrap(), vec![]);
+    let mock = FakeDaemon::with(vec![], serde_json::to_value(&ready).unwrap(), vec![]);
     let chosen = rails_view(&mock.daemon, &head, &ids);
     assert_eq!(chosen.node_id, "n0");
     assert_eq!(member_rails(&Snapshot::default(), &ids), RailPlan::TcpOnly);
@@ -484,14 +328,15 @@ fn ring_and_claims() {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-    let roots: BTreeMap<String, BTreeMap<String, usize>> = [
+    let roots_meta = [
         ("10.0.0.1", "10.1.0.1=0,10.2.0.1=1,10.3.0.1=0,10.4.0.1=1"),
         ("10.0.0.2", "10.1.0.2=0,10.2.0.2=1,10.5.0.2=0,10.6.0.2=1"),
         ("10.0.0.3", "10.3.0.3=0,10.4.0.3=1,10.5.0.3=0,10.6.0.3=1"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.into(), parse_roots(v)))
-    .collect();
+    ];
+    let roots: BTreeMap<String, BTreeMap<String, usize>> = roots_meta
+        .into_iter()
+        .map(|(k, v)| (k.into(), parse_roots(v)))
+        .collect();
     let full_links = [
         ("n1", "10.1.0.1", "n2", "10.1.0.2"),
         ("n1", "10.2.0.1", "n2", "10.1.0.2"),
@@ -571,64 +416,24 @@ fn ring_and_claims() {
         ring_plan(&partial_v, &ids, &roots, 3, &BTreeMap::new(), None),
         Err(RingPlanError::Incomplete(_))
     ));
-    let ok_v = serde_json::to_value(ring_view(&["n1", "n2", "n3"], &full_links)).unwrap();
-    let snap = serde_json::to_value(snap_agents(
-        "g",
-        &[
-            (
-                "a1",
-                gpu_agent(
-                    "10.0.0.1",
-                    "n1",
-                    true,
-                    1,
-                    &[(ROOTS_META, "10.1.0.1=0,10.2.0.1=1,10.3.0.1=0,10.4.0.1=1")],
-                ),
-            ),
-            (
-                "a2",
-                gpu_agent(
-                    "10.0.0.2",
-                    "n2",
-                    true,
-                    1,
-                    &[(ROOTS_META, "10.1.0.2=0,10.2.0.2=1,10.5.0.2=0,10.6.0.2=1")],
-                ),
-            ),
-            (
-                "a3",
-                gpu_agent(
-                    "10.0.0.3",
-                    "n3",
-                    true,
-                    1,
-                    &[(ROOTS_META, "10.3.0.3=0,10.4.0.3=1,10.5.0.3=0,10.6.0.3=1")],
-                ),
-            ),
-        ],
-    ))
-    .unwrap();
+    let ok_v = ring_view(&["n1", "n2", "n3"], &full_links);
+    let agents = (1..=3).zip(roots_meta).map(|(n, (ip, meta))| {
+        let row = gpu_agent(ip, &format!("n{n}"), true, 1, &[(ROOTS_META, meta)]);
+        (format!("a{n}"), row)
+    });
+    let snap = serde_json::to_value(snap_agents("g", agents)).unwrap();
+    let granted = |name: &str, generation, view: &View| Msg::ClaimOk {
+        name: name.into(),
+        generation,
+        head_node_id: "h".into(),
+        view: serde_json::to_value(view).unwrap(),
+    };
     let claims = vec![
-        Msg::ClaimOk {
-            name: "g-ring3".into(),
-            generation: 1,
-            head_node_id: "h".into(),
-            view: serde_json::to_value(&stale_v).unwrap(),
-        },
-        Msg::ClaimOk {
-            name: "g-ring3".into(),
-            generation: 2,
-            head_node_id: "h".into(),
-            view: serde_json::to_value(&partial_v).unwrap(),
-        },
-        Msg::ClaimOk {
-            name: "g-ring3-1".into(),
-            generation: 3,
-            head_node_id: "h".into(),
-            view: ok_v,
-        },
+        granted("g-ring3", 1, &stale_v),
+        granted("g-ring3", 2, &partial_v),
+        granted("g-ring3-1", 3, &ok_v),
     ];
-    let mock = MockDaemon::start(vec![snap.clone()], json!({}), claims);
+    let mock = FakeDaemon::with(vec![snap.clone()], json!({}), claims);
     let mut opts = ElectOpts::new("g", 3);
     opts.shape = ShapeMode::Ring;
     opts.hold = Duration::ZERO;
@@ -650,28 +455,18 @@ fn ring_and_claims() {
     assert_eq!(res.claim_tag, "g-ring3-1@h:3");
     assert!(pub_hits.load(Ordering::Relaxed) >= 2);
     assert_eq!(
-        mock.state.lock().unwrap().claim_names,
+        mock.state.0.lock().unwrap().claim_names,
         ["g-ring3", "g-ring3", "g-ring3-1"]
     );
-    let why_view = serde_json::to_value(ring_view(&["n1", "n2", "n3"], &full_links[..3])).unwrap();
-    let mock_why = MockDaemon::start(
-        vec![snap],
-        json!({}),
-        vec![
-            Msg::Err {
-                error: "no cycle".into(),
-                code: "unsolvable_claim".into(),
-                head: String::new(),
-                proto: String::new(),
-            },
-            Msg::ClaimOk {
-                name: "g-ring-why".into(),
-                generation: 1,
-                head_node_id: "h".into(),
-                view: why_view,
-            },
-        ],
-    );
+    let why_view = ring_view(&["n1", "n2", "n3"], &full_links[..3]);
+    let no_cycle = Msg::Err {
+        error: "no cycle".into(),
+        code: "unsolvable_claim".into(),
+        head: String::new(),
+        proto: String::new(),
+    };
+    let replies = vec![no_cycle, granted("g-ring-why", 1, &why_view)];
+    let mock_why = FakeDaemon::with(vec![snap], json!({}), replies);
     opts.ring_settle = Duration::ZERO;
     let mut link2 = ClaimLink::new(mock_why.daemon.clone(), "g", "cid2");
     let Err(PlanError::NoAssignment(diag)) =

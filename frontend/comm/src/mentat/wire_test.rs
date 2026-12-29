@@ -24,7 +24,7 @@ pub(super) struct FakeState {
     http_chunked: bool,
     http_code: u16,
     local_snap: Value,
-    group_snap: Value,
+    group_snaps: VecDeque<Value>,
     pub(super) live_agents: BTreeMap<String, usize>,
     overlap_seen: usize,
     pub(super) meta_seen: Vec<BTreeMap<String, String>>,
@@ -35,6 +35,7 @@ pub(super) struct FakeState {
     send_ping: bool,
     drop_once: bool,
     pub(super) claim_replies: VecDeque<Msg>,
+    pub(super) claim_names: Vec<String>,
     pub(super) live_claims: usize,
 }
 
@@ -47,12 +48,18 @@ pub(super) struct FakeDaemon {
 
 impl FakeDaemon {
     pub(super) fn start(local_snap: Value, group_snap: Value) -> Self {
+        Self::with(vec![group_snap], local_snap, vec![])
+    }
+
+    /// Status replies pop `snaps` and repeat the last one.
+    pub(super) fn with(snaps: Vec<Value>, local_snap: Value, claims: Vec<Msg>) -> Self {
         let (tcp, http, port) = bind_pair();
         let state = Arc::new((
             Mutex::new(FakeState {
                 http_code: 200,
                 local_snap,
-                group_snap,
+                group_snaps: snaps.into(),
+                claim_replies: claims.into(),
                 ..FakeState::default()
             }),
             Condvar::new(),
@@ -89,7 +96,7 @@ impl Drop for FakeDaemon {
     }
 }
 
-pub(super) fn bind_pair() -> (TcpListener, TcpListener, u16) {
+fn bind_pair() -> (TcpListener, TcpListener, u16) {
     for _ in 0..64 {
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
@@ -186,16 +193,23 @@ fn handle_client(stream: &mut TcpStream, req: u64, shared: &Arc<(Mutex<FakeState
     while let Ok(Some((frame, _))) = read_frame(stream) {
         match frame.msg {
             Msg::Status { .. } => {
-                let snap = shared.0.lock().unwrap().group_snap.clone();
+                let mut st = shared.0.lock().unwrap();
+                let snap = if st.group_snaps.len() > 1 {
+                    st.group_snaps.pop_front().unwrap()
+                } else {
+                    st.group_snaps.front().cloned().unwrap_or_else(|| json!({}))
+                };
+                drop(st);
                 let _ = write_frame(
                     stream,
                     &Frame::new(frame.req, Msg::StatusOk { snapshot: snap }),
                     &[],
                 );
             }
-            Msg::Claim { .. } => {
+            Msg::Claim { name, .. } => {
                 let reply = {
                     let mut st = shared.0.lock().unwrap();
+                    st.claim_names.push(name);
                     let msg = st.claim_replies.pop_front().unwrap_or(Msg::Err {
                         error: "no reply".into(),
                         code: "unsolvable_claim".into(),
@@ -573,28 +587,27 @@ fn claim_lifecycle() {
     fake.wait_for(|s| s.live_claims == 0);
 }
 
-fn mk_roce(base: &Path, rows: &[(&str, &str, &str, &str, u32, &str)]) {
-    for &(dev, pci, net, state, gid, low) in rows {
+/// Rows of `device pci netdev state gid low-ipv4-hex`.
+fn mk_roce(base: &Path, rows: &[&str]) {
+    for line in rows {
+        let [dev, pci, net, state, gid, low] = line.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("bad row {line}");
+        };
         let pdir = base.join("pci").join(pci);
         std::fs::create_dir_all(pdir.join("net").join(net)).unwrap();
         let ddir = base.join("ib").join(dev);
-        for sub in [
-            "ports/1/gids",
-            "ports/1/gid_attrs/types",
-            "ports/1/gid_attrs/ndevs",
+        let full = format!("0000:0000:0000:0000:0000:ffff:{low}");
+        for (sub, text) in [
+            ("gids", &*full),
+            ("gid_attrs/types", "RoCE v2"),
+            ("gid_attrs/ndevs", net),
         ] {
-            std::fs::create_dir_all(ddir.join(sub)).unwrap();
+            let path = ddir.join(format!("ports/1/{sub}/{gid}"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
         symlink(&pdir, ddir.join("device")).unwrap();
         std::fs::write(ddir.join("ports/1/state"), state).unwrap();
-        let full = format!("0000:0000:0000:0000:0000:ffff:{low}");
-        std::fs::write(ddir.join(format!("ports/1/gids/{gid}")), full).unwrap();
-        std::fs::write(
-            ddir.join(format!("ports/1/gid_attrs/types/{gid}")),
-            "RoCE v2",
-        )
-        .unwrap();
-        std::fs::write(ddir.join(format!("ports/1/gid_attrs/ndevs/{gid}")), net).unwrap();
     }
 }
 
@@ -605,59 +618,23 @@ fn roce_ipv4_roots() {
     mk_roce(
         &base,
         &[
-            (
-                "roceP2",
-                "0002:01:00.0",
-                "enP2",
-                "4: ACTIVE\n",
-                3,
-                "0a02:0001",
-            ),
-            (
-                "rocep1",
-                "0000:01:00.0",
-                "enp1",
-                "4: ACTIVE\n",
-                2,
-                "0a01:0001",
-            ),
-            ("down0", "0000:02:00.0", "eth2", "1: DOWN\n", 1, "0a03:0001"),
-            (
-                "zero0",
-                "0000:03:00.0",
-                "eth3",
-                "4: ACTIVE\n",
-                1,
-                "0000:0000",
-            ),
+            "roceP2 0002:01:00.0 enP2 4:ACTIVE 3 0a02:0001",
+            "rocep1 0000:01:00.0 enp1 4:ACTIVE 2 0a01:0001",
+            "down0 0000:02:00.0 eth2 1:DOWN 1 0a03:0001",
+            "zero0 0000:03:00.0 eth3 4:ACTIVE 1 0000:0000",
         ],
     );
     let ib = base.join("ib");
     assert_eq!(pci_domain(&ib, "roceP2"), "0002");
     let got = roce_ports_in(&ib);
     assert_eq!(got.len(), 2);
-    assert_eq!(
-        got[&Ipv4Addr::new(10, 1, 0, 1)],
-        (
-            Port {
-                device: "rocep1".into(),
-                gid: 2,
-                tclass: 0
-            },
-            0
-        )
-    );
-    assert_eq!(
-        got[&Ipv4Addr::new(10, 2, 0, 1)],
-        (
-            Port {
-                device: "roceP2".into(),
-                gid: 3,
-                tclass: 0
-            },
-            1
-        )
-    );
+    let port = |device: &str, gid| Port {
+        device: device.into(),
+        gid,
+        tclass: 0,
+    };
+    assert_eq!(got[&Ipv4Addr::new(10, 1, 0, 1)], (port("rocep1", 2), 0));
+    assert_eq!(got[&Ipv4Addr::new(10, 2, 0, 1)], (port("roceP2", 3), 1));
     assert!(roce_ports_in(&base.join("missing")).is_empty());
     let _ = roce_ports();
 }
