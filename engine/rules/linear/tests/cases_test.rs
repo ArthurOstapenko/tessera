@@ -3,8 +3,4 @@
 use tessera_kernels as _;
 use tessera_linear as _;
 
-#[test]
-fn cases_match() {
-    let dir = tessera_rule_cases::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));
-    tessera_rule_cases::testing::check_dir(&dir, &["lanes", "picked", "thin", "tiled"]);
-}
+tessera_rule_cases::cases_test!(cases_match, ["lanes", "picked", "thin", "tiled"]);

@@ -14,6 +14,7 @@ use tessera_graph::F16;
 use tessera_linear::{BF16, PARTS, SCHEDULES, Schedule};
 use tessera_lower::form::{BF16_FORM, LOADS, named};
 use tessera_lower::{Compute, Device, Pins, Settings, Weight, lower, select};
+use tessera_rule_cases::testing::{codes as code_bytes, names};
 use tessera_run::open;
 use tessera_run_device::testing::{emulations, host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -45,11 +46,8 @@ fn terms(plan: &tessera_lower::Plan) -> tessera_lower::Terms {
     let launch = step.kernel.launches(step).remove(0);
     let mut params = std::collections::HashMap::new();
     for (param, arg) in body.params.iter().zip(&launch.args) {
-        let tessera_codegen::ir::Param::Scalar { name, .. } = param else {
+        let tessera_codegen::ir::Param::Scalar { name, ty } = param else {
             continue;
-        };
-        let tessera_codegen::ir::Param::Scalar { ty, .. } = param else {
-            unreachable!()
         };
         let value = match ty {
             tessera_codegen::ir::Ty::F32 => arg.f32().map(f64::from),
@@ -107,9 +105,8 @@ fn tiles_match_cpu() {
                 }
                 let device = only(schedule.name, settings, platform).pinned(Pins::all(form));
                 let plan = lower(&g, 0, &[(Rows, m)], &device).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
                 let name = form.suffixed(schedule.name);
-                assert_eq!(names, [name]);
+                assert_eq!(names(&plan), [name]);
                 let terms = terms(&plan);
                 let mut runner = open(plan, settings).unwrap();
                 runner.load(0, weights[0].view()).unwrap();
@@ -120,15 +117,10 @@ fn tiles_match_cpu() {
                 let label = format!("{m}x{n}x{k} {name} on {}", runner.device());
                 assert!(off <= bound, "{label}: off by {off:e}, allowed {bound:e}");
                 // A bound past the outputs themselves says nothing.
-                let most = want[0]
-                    .floats()
-                    .unwrap()
-                    .iter()
-                    .fold(0.0f32, |m, v| m.max(v.abs()));
-                assert!(
-                    bound < most / 10.0,
-                    "{label}: {bound:e} against outputs of {most:e}"
-                );
+                let outs = want[0].floats().unwrap().iter();
+                let most = outs.fold(0.0f32, |m, v| m.max(v.abs()));
+                let small = bound < most / 10.0;
+                assert!(small, "{label}: {bound:e} against outputs of {most:e}");
                 if host {
                     eprintln!("{label}: off by {off:.2e} of {bound:.2e}");
                     continue;
@@ -147,23 +139,11 @@ fn codes_match_decode() {
     let mut draws = Noise(3);
     let (inp, out) = (512, 256);
     // Rotated files add f16 `suh` and `svh` after the codes.
-    let forms = [
-        (2, false, ""),
-        (3, false, ""),
-        (4, false, ""),
-        (2, true, ""),
-        (4, true, ""),
-        (3, false, "_mul1"),
-        (3, true, "_mul1"),
-        (2, false, "_pmcgx"),
-        (3, true, "_pmcgx"),
-        (4, true, "_pmcgx"),
-    ];
-    for (k, turned, book) in forms {
-        let codes = named(&format!("trellis_k{k}{book}")).unwrap();
-        let entries: Vec<u8> = (0..out * inp * k as usize / 8)
-            .map(|_| (draws.draw() * 256.0) as u8)
-            .collect();
+    let forms = "k2 k3 k4 k2_rot k4_rot k3_mul1 k3_mul1_rot k2_pmcgx k3_pmcgx_rot k4_pmcgx_rot";
+    for name in forms.split(' ') {
+        let (turned, k) = (name.ends_with("_rot"), name[1..2].parse::<usize>().unwrap());
+        let codes = named(&format!("trellis_{}", name.trim_end_matches("_rot"))).unwrap();
+        let entries = code_bytes(out * inp * k / 8, &mut draws);
         let mut bytes = trellis::packed(inp, out, 1, &entries);
         let mut form = codes;
         if turned {
@@ -193,7 +173,7 @@ fn codes_match_decode() {
                 device = device.favoring("turned");
             }
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            let names = names(&plan);
             let reads = |n: &&str| n.contains(codes.name());
             assert!(names.iter().any(reads), "{names:?} read the codes");
             if fused {
@@ -202,9 +182,8 @@ fn codes_match_decode() {
             let mut runner = open(plan, &settings).unwrap();
             let (compiled, made) = runner.compiled();
             assert_eq!(compiled, made, "{}: every tree compiles", form.name());
-            runner
-                .load_weight(0, &Weight::Packed(form, bytes.clone()))
-                .unwrap();
+            let packed = Weight::Packed(form, bytes.clone());
+            runner.load_weight(0, &packed).unwrap();
             let got = runner.run(&[x.view()]).unwrap().remove(0);
             let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
             assert!(cos > 0.99999, "{}, {rows} rows: cos {cos}", form.name());
@@ -220,23 +199,11 @@ fn metal_trellis_matches_cpu() {
     let (inp, out) = (512usize, 256usize);
     let g = linear(inp as u64, out as u64);
     let mut draws = Noise(41);
-    let forms = [
-        (2, ""),
-        (3, ""),
-        (4, ""),
-        (2, "_mul1"),
-        (3, "_mul1"),
-        (4, "_mul1"),
-        (2, "_pmcgx"),
-        (3, "_pmcgx"),
-        (4, "_pmcgx"),
-    ];
-    for (k, book) in forms {
+    let books = ["", "_mul1", "_pmcgx"];
+    for (book, k) in books.iter().flat_map(|b| [2, 3, 4].map(|k| (b, k))) {
         let codes = named(&format!("trellis_k{k}{book}")).unwrap();
         let rot = named(&format!("{}_rot", codes.name())).unwrap();
-        let entries: Vec<u8> = (0..out * inp * k as usize / 8)
-            .map(|_| (draws.draw() * 256.0) as u8)
-            .collect();
+        let entries = code_bytes(out * inp * k / 8, &mut draws);
         let scale: Vec<u8> = (0..inp + out)
             .flat_map(|i| F16::from(0.5 + (i % 7) as f32 / 8.0).0.to_le_bytes())
             .collect();
@@ -252,16 +219,12 @@ fn metal_trellis_matches_cpu() {
                     let device = Device::guess(&settings).pinned(Pins::all(form));
                     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
                     let mut runner = open(plan, &settings).unwrap();
-                    runner
-                        .load_weight(0, &Weight::Packed(form, bytes.clone()))
-                        .unwrap();
+                    let packed = Weight::Packed(form, bytes.clone());
+                    runner.load_weight(0, &packed).unwrap();
                     let got = runner.run(&[x.view()]).unwrap().remove(0);
                     let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-                    assert!(
-                        cos > 0.99999,
-                        "{} side={side} rows={rows}: cos {cos}",
-                        form.name()
-                    );
+                    let label = format!("{} side={side} rows={rows}", form.name());
+                    assert!(cos > 0.99999, "{label}: cos {cos}");
                 }
             }
         }
@@ -285,8 +248,7 @@ fn bf16_one_pass() {
         .pinned(pins)
         .with_compute(Compute::Bf16);
     let plan = lower(&g, 0, &[(Rows, 64)], &device).unwrap();
-    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-    assert_eq!(names, ["bf16_64x64_bf16"]);
+    assert_eq!(names(&plan), ["bf16_64x64_bf16"]);
     let mut runner = open(plan, &cuda).unwrap();
     runner.load(0, w.view()).unwrap();
     let got = runner.run(&[x.view()]).unwrap().remove(0);
@@ -308,39 +270,27 @@ fn near_matches_cpu() {
     ];
     let x = [0, 1].map(|_| noise(vec![2, 12, 32], &mut draws));
     let want = run(&g, &weights, 0, &x).unwrap().remove(1);
+    let views = x.each_ref().map(Tensor::view);
     for settings in runs() {
         let plain = |d: Device, s: &Schedule| d.without(s.name);
         let device = SCHEDULES
             .iter()
             .fold(Device::guess(&settings).favoring("tiled"), plain);
         let plan = lower(&g, 0, &[(Rows, 2)], &device).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name().starts_with("near_"))
-        );
+        assert!(names(&plan).iter().any(|n| n.starts_with("near_")));
         let mut runner = open(plan, &settings).unwrap();
         for (at, w) in weights.iter().enumerate() {
             runner.load(at as u32, w.view()).unwrap();
         }
-        let got = runner
-            .run(&x.each_ref().map(Tensor::view))
-            .unwrap()
-            .remove(1);
+        let got = runner.run(&views).unwrap().remove(1);
         let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
         let most = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let off = max_abs_diff(got, want);
-        assert!(
-            off < most * 1e-4,
-            "{}: off by {off:e} of {most:e}",
-            runner.device()
-        );
+        let (off, on) = (max_abs_diff(got, want), runner.device());
+        assert!(off < most * 1e-4, "{on}: off by {off:e} of {most:e}");
     }
     // One-pass bf16 near path on devices with bf16 tiles.
-    let Some(cuda) = runs()
-        .into_iter()
-        .find(|s| platform(s).bf16_tile().is_some())
-    else {
+    let has_tile = |s: &Settings| platform(s).bf16_tile().is_some();
+    let Some(cuda) = runs().into_iter().find(has_tile) else {
         return;
     };
     let mut device = Device::guess(&cuda)
@@ -356,50 +306,34 @@ fn near_matches_cpu() {
         device = device.without(BF16_FORM.suffixed(s.name));
     }
     let plan = lower(&g, 0, &[(Rows, 2)], &device).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| s.kernel.name().starts_with("near_bf16_"))
-    );
+    assert!(names(&plan).iter().any(|n| n.starts_with("near_bf16_")));
     let mut runner = open(plan, &cuda).unwrap();
     runner.load(0, weights[0].view()).unwrap();
-    let packed = BF16_FORM.pack(weights[1].floats().unwrap());
-    runner
-        .load_weight(1, &Weight::Packed(BF16_FORM, packed))
-        .unwrap();
-    let got = runner
-        .run(&x.each_ref().map(Tensor::view))
-        .unwrap()
-        .remove(1);
+    let packed = Weight::Packed(BF16_FORM, BF16_FORM.pack(weights[1].floats().unwrap()));
+    runner.load_weight(1, &packed).unwrap();
+    let got = runner.run(&views).unwrap().remove(1);
     let cos = cosine_f32(got.floats().unwrap(), want.floats().unwrap());
     assert!(cos > 0.9999, "near bf16 cos {cos}");
 }
 
 #[test]
 fn linear_selection_knobs() {
-    let g = linear(64, 64);
-    let mut dev = Device::guess(&host()).favoring("tiled");
-    let base = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-    dev.knobs.parse("tiled:band=16").unwrap();
-    let tuned = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-    assert_ne!(
-        base.steps[0].kernel.identity(),
-        tuned.steps[0].kernel.identity()
-    );
-    for k in [&base.steps[0].kernel, &tuned.steps[0].kernel] {
+    let plans = |rule: &str, g: &tessera_graph::Graph, rows: u64, knob: &str| {
+        let mut dev = Device::guess(&host()).favoring(rule);
+        let base = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
+        dev.knobs.parse(knob).unwrap();
+        [base, lower(g, 0, &[(Rows, rows)], &dev).unwrap()]
+    };
+    let tiled = plans("tiled", &linear(64, 64), 8, "tiled:band=16");
+    let [base, tuned] = tiled.each_ref().map(|p| &p.steps[0].kernel);
+    assert_ne!(base.identity(), tuned.identity());
+    for k in [base, tuned] {
         assert!(k.source_key().is_some());
         assert_eq!(k.identity(), tessera_lower::kernel_identity(&**k));
     }
-
-    let g_thin = linear(8, 32);
-    let mut dev_lanes = Device::guess(&host()).favoring("lanes");
-    let l_base = lower(&g_thin, 0, &[(Rows, 4)], &dev_lanes).unwrap();
-    dev_lanes.knobs.parse("lanes:ahead=2").unwrap();
-    let l_ahead = lower(&g_thin, 0, &[(Rows, 4)], &dev_lanes).unwrap();
-    assert_ne!(
-        l_base.steps[0].kernel.identity(),
-        l_ahead.steps[0].kernel.identity()
-    );
+    let lanes = plans("lanes", &linear(8, 32), 4, "lanes:ahead=2");
+    let [base, ahead] = lanes.each_ref().map(|p| p.steps[0].kernel.identity());
+    assert_ne!(base, ahead);
 }
 
 #[test]
@@ -410,16 +344,13 @@ fn qualified_linear_knobs() {
     let mut unqual = base_dev.clone();
     unqual.knobs.parse("tiled:band=16").unwrap();
     let mut qual = base_dev.clone();
-    qual.knobs
-        .parse("tiled:band=16,rows=1..4,chip=sm_121")
-        .unwrap();
-
+    let scoped = "tiled:band=16,rows=1..4,chip=sm_121";
+    qual.knobs.parse(scoped).unwrap();
     let id = |dev: &Device, rows: u64, chip: &str| {
         let mut d = dev.clone();
         d.platform.arch = chip.into();
-        lower(&g, 0, &[(Rows, rows)], &d).unwrap().steps[0]
-            .kernel
-            .identity()
+        let plan = lower(&g, 0, &[(Rows, rows)], &d).unwrap();
+        plan.steps[0].kernel.identity()
     };
     let want_on = id(&unqual, 4, "sm_121");
     let want_off_4 = id(&base_dev, 4, "sm_121");

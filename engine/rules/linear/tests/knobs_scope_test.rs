@@ -9,6 +9,8 @@ use tessera_lower::{Device, Shape, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs;
 
+type Sizes = [(DimName, u64)];
+
 fn dev(arch: &str, rule: &str, spec: &str) -> Device {
     let mut d = Device::guess(&host()).favoring(rule);
     d.platform.arch = arch.into();
@@ -18,82 +20,45 @@ fn dev(arch: &str, rule: &str, spec: &str) -> Device {
     d
 }
 
-fn step_sig(
-    g: &Graph,
-    sz: &[(DimName, u64)],
-    arch: &str,
-    rule: &str,
-    prefix: &str,
-    spec: &str,
-) -> Option<(u64, Shape)> {
+fn step_sig(g: &Graph, sz: &Sizes, arch: &str, rule: &str, spec: &str) -> Option<(u64, Shape)> {
     let p = lower(g, 0, sz, &dev(arch, rule, spec)).unwrap();
     p.steps
         .iter()
-        .find(|s| s.kernel.name().starts_with(prefix))
+        .find(|s| s.kernel.name().starts_with(rule))
         .map(|s| (s.kernel.identity().1, s.launches()[0].shape))
+}
+
+/// `knob`, scoped to `hit` on sm_120, acts there only.
+fn scoped(g: &Graph, hit: &Sizes, miss: &Sizes, knob: &str, drops: bool) {
+    let rule = knob.split(':').next().unwrap();
+    let spec = &format!("{knob},rows=4..4,chip=sm_120");
+    let acts = |sz: &Sizes, arch: &str| {
+        let tuned = step_sig(g, sz, arch, rule, spec);
+        // A row cap drops the step.
+        if drops {
+            return tuned.is_none();
+        }
+        step_sig(g, sz, arch, rule, "").unwrap() != tuned.unwrap()
+    };
+    assert!(acts(hit, "sm_120"), "{spec}: in scope");
+    assert!(!acts(hit, "sm_121"), "{spec}: other chip");
+    assert!(!acts(miss, "sm_120"), "{spec}: other rows");
 }
 
 #[test]
 fn linear_rows_scope() {
     // Same m with distinct plan Rows.
     let g = graphs::linear(&[Dim::bounded(Seqs, 4), Dim::bounded(Rows, 64)], 64, 64);
-    let hit = [(Seqs, 2), (Rows, 4)];
-    let miss = [(Seqs, 1), (Rows, 8)];
-
-    let la = "lanes:ahead=2,rows=4..4,chip=sm_120";
-    assert_ne!(
-        step_sig(&g, &hit, "sm_120", "lanes", "lanes", "").unwrap(),
-        step_sig(&g, &hit, "sm_120", "lanes", "lanes", la).unwrap()
-    );
-    assert_eq!(
-        step_sig(&g, &hit, "sm_121", "lanes", "lanes", "").unwrap(),
-        step_sig(&g, &hit, "sm_121", "lanes", "lanes", la).unwrap()
-    );
-    assert_eq!(
-        step_sig(&g, &miss, "sm_120", "lanes", "lanes", "").unwrap(),
-        step_sig(&g, &miss, "sm_120", "lanes", "lanes", la).unwrap()
-    );
-
-    let tg = "thin:max_rows=4,rows=4..4,chip=sm_120";
-    assert!(step_sig(&g, &hit, "sm_120", "thin", "thin", tg).is_none());
-    assert!(step_sig(&g, &hit, "sm_121", "thin", "thin", tg).is_some());
-    assert!(step_sig(&g, &miss, "sm_120", "thin", "thin", tg).is_some());
-
-    let tb = "tiled:band=4,rows=4..4,chip=sm_120";
-    assert_ne!(
-        step_sig(&g, &hit, "sm_120", "tiled", "tiled", "").unwrap(),
-        step_sig(&g, &hit, "sm_120", "tiled", "tiled", tb).unwrap()
-    );
-    assert_eq!(
-        step_sig(&g, &hit, "sm_121", "tiled", "tiled", "").unwrap(),
-        step_sig(&g, &hit, "sm_121", "tiled", "tiled", tb).unwrap()
-    );
-    assert_eq!(
-        step_sig(&g, &miss, "sm_120", "tiled", "tiled", "").unwrap(),
-        step_sig(&g, &miss, "sm_120", "tiled", "tiled", tb).unwrap()
-    );
+    let (hit, miss) = ([(Seqs, 2), (Rows, 4)], [(Seqs, 1), (Rows, 8)]);
+    scoped(&g, &hit, &miss, "lanes:ahead=2", false);
+    scoped(&g, &hit, &miss, "thin:max_rows=4", true);
+    scoped(&g, &hit, &miss, "tiled:band=4", false);
 }
 
 #[test]
 fn stacked_and_turned_scope() {
     let sb = graphs::blocks(&[Dim::bounded(Rows, 32)], [4, 32, 64]);
-    let sp = "stacked:ahead=2,rows=4..4,chip=sm_120";
-    assert_ne!(
-        step_sig(&sb, &[(Rows, 4)], "sm_120", "stacked", "stacked", "").unwrap(),
-        step_sig(&sb, &[(Rows, 4)], "sm_120", "stacked", "stacked", sp).unwrap()
-    );
-    assert_eq!(
-        step_sig(&sb, &[(Rows, 4)], "sm_121", "stacked", "stacked", "").unwrap(),
-        step_sig(&sb, &[(Rows, 4)], "sm_121", "stacked", "stacked", sp).unwrap()
-    );
-    assert_eq!(
-        step_sig(&sb, &[(Rows, 8)], "sm_120", "stacked", "stacked", "").unwrap(),
-        step_sig(&sb, &[(Rows, 8)], "sm_120", "stacked", "stacked", sp).unwrap()
-    );
-
+    scoped(&sb, &[(Rows, 4)], &[(Rows, 8)], "stacked:ahead=2", false);
     let tg = graphs::turned(&[Dim::bounded(Rows, 32)]);
-    let tp = "turned:max_rows=2,rows=4..4,chip=sm_120";
-    assert!(step_sig(&tg, &[(Rows, 4)], "sm_120", "turned", "turned", tp).is_none());
-    assert!(step_sig(&tg, &[(Rows, 4)], "sm_121", "turned", "turned", tp).is_some());
-    assert!(step_sig(&tg, &[(Rows, 3)], "sm_120", "turned", "turned", tp).is_some());
+    scoped(&tg, &[(Rows, 4)], &[(Rows, 3)], "turned:max_rows=2", true);
 }

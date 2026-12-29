@@ -45,27 +45,18 @@ fn trip_cache_separates_chains() {
         stages: vec![MapStage::Scale(2.0)],
         sum: 0,
     });
-    let mut builds = 0;
-    let ops0 = p0.trip(key, || {
-        builds += 1;
-        dummy_body(1)
-    });
-    let ops0_hit = p0.trip(key, || {
-        builds += 1;
-        dummy_body(9)
-    });
-    assert_eq!(builds, 1);
+    let builds = std::cell::Cell::new(0);
+    let trip = |p: &Product, adds| {
+        p.trip(key, || {
+            builds.set(builds.get() + 1);
+            dummy_body(adds)
+        })
+    };
+    let [ops0, ops0_hit] = [1, 9].map(|adds| trip(&p0, adds));
+    assert_eq!(builds.get(), 1);
     assert_eq!(ops0.float, ops0_hit.float);
-
-    let ops1 = p1.trip(key, || {
-        builds += 1;
-        dummy_body(4)
-    });
-    let ops1_hit = p1.trip(key, || {
-        builds += 1;
-        dummy_body(9)
-    });
-    assert_eq!(builds, 2);
+    let [ops1, ops1_hit] = [4, 9].map(|adds| trip(&p1, adds));
+    assert_eq!(builds.get(), 2);
     assert_eq!(ops1.float, ops1_hit.float);
     assert_ne!(ops0.float, ops1.float);
     assert_ne!(p0.load_key(), p1.load_key());

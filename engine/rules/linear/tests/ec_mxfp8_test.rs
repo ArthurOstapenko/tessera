@@ -8,6 +8,7 @@ use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_lower::Settings;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Platform, Shape, lower};
+use tessera_rule_cases::testing::tuned;
 use tessera_trace::{Act, EntryKind, Linear, Model, Port, Role};
 
 fn cuda_platform() -> Platform {
@@ -17,17 +18,17 @@ fn cuda_platform() -> Platform {
         .expect("a cuda preset")
 }
 
-fn ec_device(plat: &Platform, bf16: bool, knobs: &[&str]) -> Device {
+fn ec_pins(bf16: bool) -> Pins {
     let io = if bf16 { BF16_FORM } else { F32_FORM };
-    let pins = Pins::default()
-        .pin("w", named("ec_mxfp8").unwrap())
-        .activations(io)
-        .outputs(io);
-    let mut dev = Device::default().on(plat.clone()).pinned(pins);
-    for kv in knobs {
-        dev.knobs.parse(kv).unwrap();
-    }
-    dev
+    let pins = Pins::default().pin("w", named("ec_mxfp8").unwrap());
+    pins.activations(io).outputs(io)
+}
+
+fn ec_device(plat: &Platform, bf16: bool, knobs: &[&str]) -> Device {
+    tuned(
+        &Device::default().on(plat.clone()).pinned(ec_pins(bf16)),
+        knobs,
+    )
 }
 
 fn pt(role: Role, dims: &[tessera_graph::DimExpr], dt: DType) -> Port {
@@ -80,11 +81,8 @@ fn plans_ec_mxfp8() {
         }
     }
     let base = ec_device(&plat, true, &[]);
-    let tuned = ec_device(
-        &plat,
-        true,
-        &["cuda_ec_mxfp8:evict=0", "cuda_ec_mxfp8:m1_min_blocks=8"],
-    );
+    let knobs = ["cuda_ec_mxfp8:evict=0", "cuda_ec_mxfp8:m1_min_blocks=8"];
+    let tuned = ec_device(&plat, true, &knobs);
     let g = linear_graph(128, 7168, true, false, false);
     let p0 = lower(&g, 0, &[(Rows, 1)], &base).unwrap();
     let p1 = lower(&g, 0, &[(Rows, 1)], &tuned).unwrap();
@@ -95,62 +93,39 @@ fn plans_ec_mxfp8() {
     let w_ty = TensorType::new(vec![4u64.into(), 512u64.into()], DType::F32);
     let m1 = Model::new(vec![Dim::bounded(Rows, 64)]);
     let w1 = m1.weight(&[PathSeg::Field("w".into())], w_ty.clone());
-    let [x1] = m1.entry(
-        EntryKind::Forward,
-        [pt(Role::Logits, &[4u64.into(), 512u64.into()], DType::F32)],
-    );
-    assert!(
-        lower(
-            &m1.finish([(Role::Logits, &x1.add(&w1))]),
-            0,
-            &[(Rows, 4)],
-            &dev
-        )
-        .is_ok()
-    );
+    let p1 = pt(Role::Logits, &[4u64.into(), 512u64.into()], DType::F32);
+    let [x1] = m1.entry(EntryKind::Forward, [p1]);
+    let g1 = m1.finish([(Role::Logits, &x1.add(&w1))]);
+    assert!(lower(&g1, 0, &[(Rows, 4)], &dev).is_ok());
 
     let m2 = Model::new(vec![Dim::bounded(Rows, 64)]);
-    let t2 = m2.weight(
-        &[PathSeg::Field("w".into())],
-        TensorType::new(vec![16u64.into(), 512u64.into()], DType::F32),
-    );
-    let [id] = m2.entry(
-        EntryKind::Forward,
-        [pt(Role::Tokens, &[Rows.into()], DType::U32)],
-    );
+    let t_ty = TensorType::new(vec![16u64.into(), 512u64.into()], DType::F32);
+    let t2 = m2.weight(&[PathSeg::Field("w".into())], t_ty);
+    let p2 = pt(Role::Tokens, &[Rows.into()], DType::U32);
+    let [id] = m2.entry(EntryKind::Forward, [p2]);
     let g2 = m2.finish([(Role::Logits, &t2.gather(&id))]);
     assert!(lower(&g2, 0, &[(Rows, 2)], &dev).is_ok());
 
-    let m3 = Model::new(vec![
-        Dim::bounded(Rows, 16),
-        Dim::bounded(Seqs, 1),
-        Dim::bounded(Context, 16),
-    ]);
+    let sizes = [(Rows, 16), (Seqs, 1), (Context, 16)];
+    let m3 = Model::new(sizes.map(|(d, n)| Dim::bounded(d, n)).to_vec());
     let w3 = m3.weight(&[PathSeg::Field("w".into())], w_ty);
-    let k3 = m3.kept(TensorType::new(
-        vec![Seqs.into(), Context.into(), 512u64.into()],
-        DType::F32,
-    ));
-    let [s3, p3] = m3.entry(
-        EntryKind::Forward,
-        [
-            pt(Role::Slots, &[4u64.into()], DType::U32),
-            pt(Role::Positions, &[4u64.into()], DType::U32),
-        ],
-    );
+    let k_dims = vec![Seqs.into(), Context.into(), 512u64.into()];
+    let k3 = m3.kept(TensorType::new(k_dims, DType::F32));
+    let ports = [Role::Slots, Role::Positions].map(|r| pt(r, &[4u64.into()], DType::U32));
+    let [s3, p3] = m3.entry(EntryKind::Forward, ports);
     let g3 = m3.finish([(Role::Logits, &w3.append(&k3, [&s3, &p3]))]);
     assert!(lower(&g3, 0, &[(Rows, 4), (Seqs, 1), (Context, 16)], &dev).is_ok());
 }
 
 mod gpu {
     use super::*;
-    use tessera_gpukit::backend::{Backend, picked};
     use tessera_interp::Tensor;
     use tessera_mem::block::MXFP8;
     use tessera_mem::ec_mxfp8::pack_matrix;
     use tessera_mem::form::Form;
+    use tessera_rule_cases::testing::cuda::cuda_settings;
+    use tessera_rule_cases::testing::picked::act_in as act;
     use tessera_run::open;
-    use tessera_run_device::testing::runs;
 
     fn gauss(s: &mut u64) -> f32 {
         let mut acc = 0.0f32;
@@ -161,21 +136,6 @@ mod gpu {
             acc += ((*s >> 40) as f32) / ((1u32 << 24) as f32);
         }
         (acc - 3.0) * 0.05
-    }
-
-    fn cuda_settings() -> Option<Settings> {
-        tessera_gpukit::testing::require_gpu();
-        (picked() == Some(Backend::Cuda))
-            .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-            .flatten()
-    }
-
-    fn act(shape: Vec<usize>, vals: &[f32], bf16: bool) -> Tensor {
-        if bf16 {
-            Tensor::from_bytes(shape, DType::Bf16, &BF16_FORM.pack(vals))
-        } else {
-            Tensor::f32(shape, vals.to_vec())
-        }
     }
 
     fn run_parity(s: &Settings, m: usize, n: usize, k: usize, bf16: bool, add: bool, silu: bool) {
@@ -209,21 +169,15 @@ mod gpu {
             want = io.roundtrip(&want);
         }
         let g = linear_graph(n as u64, k as u64, bf16, add, silu);
-        let pins = Pins::default()
-            .pin("w", named("ec_mxfp8").unwrap())
-            .activations(io)
-            .outputs(io);
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &Device::guess(s).pinned(pins)).unwrap();
+        let dev = Device::guess(s).pinned(ec_pins(bf16));
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         assert_eq!(plan.steps[0].kernel.name(), "cuda_ec_mxfp8");
         let mut runner = open(plan, s).unwrap();
         runner.load_packed(0, &pack_matrix(&w, n, k)).unwrap();
         let (xt, rt) = (act(vec![m, k], &x, bf16), act(vec![m, n], &r, bf16));
-        let views = if add {
-            vec![xt.view(), rt.view()]
-        } else {
-            vec![xt.view()]
-        };
-        let got = runner.run(&views).unwrap()[0].view().to_f32().unwrap();
+        let views = [xt.view(), rt.view()];
+        let outs = runner.run(&views[..1 + usize::from(add)]).unwrap();
+        let got = outs[0].view().to_f32().unwrap();
         let tol = if bf16 { 0.02 } else { 1e-4 };
         for (i, (&a, &b)) in want.iter().zip(&got).enumerate() {
             assert!(
