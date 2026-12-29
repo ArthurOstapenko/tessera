@@ -73,7 +73,8 @@ fn plain_moe() {
     assert!(f6.iter().zip(fr).all(|(a, b)| (a - b).abs() < 1e-4));
 }
 
-fn release_ep_rows(all_rows: &[u64]) {
+#[test]
+fn release_ep() {
     let c = Config::kimi_k31(1, 4096);
     let p6 = Parts::even(6);
     let step = stepper::<Moe>(&c);
@@ -98,7 +99,7 @@ fn release_ep_rows(all_rows: &[u64]) {
         .zoned(Cluster::mesh(6, ZoneKind::Gpu))
         .ranked((0..6).collect());
     // Ranks 0 and 5 cover both split widths.
-    for (&rows, r) in all_rows.iter().flat_map(|rows| [(rows, 0), (rows, 5)]) {
+    for (rows, r) in [(1, 0), (1, 5), (8, 0), (8, 5), (32, 0), (32, 5)] {
         let ds = [(Seqs, 1), (Rows, rows), (Context, 32)];
         let p = lower(&rel, 0, &ds, &d6.clone().as_rank(r)).unwrap();
         let n = |k| p.steps.iter().filter(|s| s.kernel.name() == k).count();
@@ -118,11 +119,6 @@ fn release_ep_rows(all_rows: &[u64]) {
         ];
         assert_eq!(ks.map(n), [a * 93, a * 92, a * 69, 69, 186, 147]);
     }
-}
-
-#[test]
-fn release_ep() {
-    release_ep_rows(&[1, 8, 32]);
 }
 
 /// Wide `attn_res` picks 16x2/16x4 defines and clears sm_100 n3 bounds.

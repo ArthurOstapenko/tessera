@@ -3,12 +3,8 @@ use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, NodeId, Op, Order, Parts, Stage, verify};
 use tessera_graph_passes::{MoeShard, coalesce_moe_sums, own_rows, shard_mode};
 use tessera_interp::{Tensor, run_ranks};
-use tessera_lower::form::BF16_FORM;
-use tessera_lower::{
-    Cluster, Compute, Device, Pins, Platform, Recipe, Settings, ZoneKind, explain, lower,
-};
 use tessera_models::ergo::{Config, RMS_GATHER_MIX, program, stepper, stepper_rotated};
-use tessera_parity::fused;
+use tessera_parity::{fused, fused_rank};
 use tessera_testkit::{Noise, fill, weights};
 
 fn fused_ep(
@@ -16,37 +12,16 @@ fn fused_ep(
     sizes: &[(tessera_graph::DimName, u64)],
     ranks: usize,
 ) -> (usize, Vec<String>) {
-    let platform = Platform::preset("cuda", "sm_121").expect("a GB10 preset");
-    let recipe = Recipe {
-        pins: Pins::all(BF16_FORM),
-        compute: Compute::Bf16,
-        favor: Some(RMS_GATHER_MIX.into()),
-        ..Recipe::default()
-    };
-    let dev = Device::guess(&Settings::default())
-        .on(platform)
-        .with(&recipe)
-        .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
-        .ranked((0..ranks as u32).collect())
-        .as_rank(0);
-    let plan = lower(g, 0, sizes, &dev).unwrap();
-    let report = explain(g, 0, sizes, &dev).unwrap();
-    let steps = plan
-        .steps
-        .iter()
-        .filter(|s| s.rule == RMS_GATHER_MIX)
-        .count();
-    (steps, report.declined)
+    let (kernels, declined) = fused_rank(g, sizes, RMS_GATHER_MIX, ranks, 0);
+    (kernels.len(), declined)
 }
 
 /// Each MoE mix fuses, unsharded and sharded.
 #[test]
 fn mix_lowers() {
-    let (sizes, small, parts) = (
-        [(Seqs, 1), (Rows, 8), (Context, 64)],
-        Config::ergo_small(),
-        Parts::even(4),
-    );
+    let sizes = [(Seqs, 1), (Rows, 8), (Context, 64)];
+    let small = Config::ergo_small();
+    let parts = Parts::even(4);
     let allow = |_: u32, _: &[usize], _: usize, _: usize| true;
     for base in [stepper(&small), program(&small)] {
         assert_eq!(fused(&base, &sizes, RMS_GATHER_MIX), (3, vec![]));

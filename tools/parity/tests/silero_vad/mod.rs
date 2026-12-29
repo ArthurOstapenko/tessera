@@ -1,7 +1,5 @@
 //! Silero VAD v5 graph parity specification.
 
-mod runner_test;
-
 use tessera_models::silero_vad::{Config, program};
 use tessera_parity::{Spec, suite};
 use tessera_trace::Graph;

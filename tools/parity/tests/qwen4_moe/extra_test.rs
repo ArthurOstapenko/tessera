@@ -1,7 +1,7 @@
 //! Preset, live config match, PLE, and rotated graph tests.
 
+use crate::all::read_config;
 use tessera_graph::PathSeg;
-use tessera_models::keys::{Keys, Offered};
 use tessera_models::preset;
 use tessera_models::qwen4_exp::{Config, Moe, Ple, RotatedMoe, hidden_program, program, stepper};
 
@@ -52,14 +52,9 @@ fn shape_tuple(c: &Config) -> impl PartialEq + std::fmt::Debug {
 fn preset_and_ple() {
     let p = preset::named("qwen4_moe").unwrap();
     assert!(p.small.is_some() && p.step.is_some() && p.forward.is_some());
-
-    let offered = [Offered::parse("config.json", LIVE_CONFIG).unwrap()];
-    let mut keys = Keys::new(&offered);
-    let parsed = Config::read(&mut keys, 1, 1024);
-    keys.finish().unwrap();
+    let parsed = read_config(LIVE_CONFIG, |k| Config::read(k, 1, 1024));
     let full = Config::qwen4_35b_a3b(1, 1024);
     assert_eq!(shape_tuple(&parsed), shape_tuple(&full));
-
     let mut cfg = Config::moe_tiny();
     cfg.ple = Some(Ple {
         layers: vec![1],
@@ -72,7 +67,6 @@ fn preset_and_ple() {
     });
     cfg.eos_token = 15;
     assert_eq!(program::<Moe>(&cfg).weights, stepper::<Moe>(&cfg).weights);
-
     let rfwd = program::<RotatedMoe>(&full);
     let rstp = stepper::<RotatedMoe>(&full);
     assert_eq!(rfwd.weights, rstp.weights);

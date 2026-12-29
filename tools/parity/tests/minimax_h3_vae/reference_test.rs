@@ -6,7 +6,7 @@ use tessera_graph::{PathSeg, Weight, verify};
 use tessera_interp::{Tensor, run};
 use tessera_models::minimax_h3::vae::{Config, program, rope_tables};
 use tessera_parity::plain::{Rows, Ws, gated, rotate_half, sdpa};
-use tessera_testkit::{Noise, weights_with};
+use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
 const TINY: &str = r#"{
   "out_channels": 2, "latent_channels": 4, "decoder_num_layers": 2,
@@ -66,11 +66,8 @@ fn reference(ws: &Ws, c: &Config, latents: &[f32], size: [usize; 3]) -> Rows {
         x = add(&x, &a, &format!("{p}.scale1"));
         let both = ws.lin(&norm(&x, "norm2"), &format!("{p}.ff.up"));
         let mid = gated(&both, both.len() / (n + 3) / 2);
-        x = add(
-            &x,
-            &ws.lin(&mid, &format!("{p}.ff.down")),
-            &format!("{p}.scale2"),
-        );
+        let down = ws.lin(&mid, &format!("{p}.ff.down"));
+        x = add(&x, &down, &format!("{p}.scale2"));
     }
     let (w, bias) = (ws.floats("norm_weight"), ws.floats("norm_bias"));
     let mut normed = Vec::new();
@@ -101,11 +98,7 @@ fn tiny_matches_reference() {
     let [cos, sin] = rope_tables(&c, size).map(|t| Tensor::f32(vec![1, rows, 12], t));
     let got = run(&g, &ws, 0, &[latents.clone(), cos, sin]).unwrap();
     let want = reference(&Ws::new(&g, &ws), &c, latents.floats().unwrap(), size);
-    let got = got[0].floats().unwrap();
-    assert_eq!(got.len(), want.len());
-    let worst = (got.iter().zip(&want))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max);
+    let worst = max_abs_diff(got[0].floats().unwrap(), &want);
     let scale = want.iter().map(|v| v.abs()).fold(0.0, f32::max);
     assert!(worst <= 1e-3 * scale.max(1.0), "{worst} against {scale}");
 }

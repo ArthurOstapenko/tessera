@@ -137,10 +137,8 @@ fn inputs(pad: Option<[usize; 4]>) -> Vec<Tensor> {
     span_ids.sort_unstable();
     span_ids.dedup();
     let n_spans = span_ids.len();
-    let (fields, options) = (
-        FIELDS.len(),
-        FIELDS.iter().map(|f| f.1.len()).sum::<usize>(),
-    );
+    let fields = FIELDS.len();
+    let options = FIELDS.iter().map(|f| f.1.len()).sum::<usize>();
     let [rows_b, spans_b, fields_b, opts_b] = pad.unwrap_or([ROWS, n_spans, fields, options]);
     // Fill padded hidden rows with non-zero values to prove masking.
     hidden.resize(rows_b * H, 7.5);

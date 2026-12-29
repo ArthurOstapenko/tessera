@@ -5,7 +5,7 @@ use tessera_graph::{PathSeg, Weight, verify};
 use tessera_interp::{Tensor, run};
 use tessera_models::minimax_h3::audio::{Config, program};
 use tessera_parity::plain::Ws;
-use tessera_testkit::{Noise, weights_with};
+use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
 const TINY: &str = r#"{
   "latent_channels": 3, "latent_dim": 6, "decoder_dim": 16,
@@ -18,10 +18,8 @@ type Sig = Vec<Vec<f32>>;
 
 /// `weight_v` rows rescaled to the length `weight_g` gives.
 fn norm(ws: &Ws, name: &str, rows: usize) -> Vec<f32> {
-    let (v, g) = (
-        ws.floats(&format!("{name}.weight_v")),
-        ws.floats(&format!("{name}.weight_g")),
-    );
+    let v = ws.floats(&format!("{name}.weight_v"));
+    let g = ws.floats(&format!("{name}.weight_g"));
     let inner = v.len() / rows;
     let mut w = Vec::new();
     for r in 0..rows {
@@ -96,14 +94,10 @@ fn replicate(row: &[f32], left: usize, right: usize) -> Vec<f32> {
 
 /// `SnakeBeta` between 2x resamplers, written out.
 fn activation(x: &Sig, ws: &Ws, name: &str) -> Sig {
-    let (alpha, beta) = (
-        ws.floats(&format!("{name}.act.alpha")),
-        ws.floats(&format!("{name}.act.beta")),
-    );
-    let (up, down) = (
-        ws.floats(&format!("{name}.upsample.filter")),
-        ws.floats(&format!("{name}.downsample.lowpass.filter")),
-    );
+    let alpha = ws.floats(&format!("{name}.act.alpha"));
+    let beta = ws.floats(&format!("{name}.act.beta"));
+    let up = ws.floats(&format!("{name}.upsample.filter"));
+    let down = ws.floats(&format!("{name}.downsample.lowpass.filter"));
     x.iter()
         .enumerate()
         .map(|(c, row)| {
@@ -158,14 +152,8 @@ fn reference(ws: &Ws, c: &Config, latents: &Sig) -> Vec<f32> {
     let mut x = conv(&x, ws, "decoder.conv_pre", c.channels as usize, 1, 3);
     for (i, (&rate, &kernel)) in c.rates.iter().zip(&c.kernels).enumerate() {
         let out = (c.channels >> (i + 1)) as usize;
-        x = transposed(
-            &x,
-            ws,
-            &format!("decoder.ups.{i}.0"),
-            out,
-            rate as usize,
-            ((kernel - rate) / 2) as usize,
-        );
+        let (up, pad) = (format!("decoder.ups.{i}.0"), ((kernel - rate) / 2) as usize);
+        x = transposed(&x, ws, &up, out, rate as usize, pad);
         let mut sum: Option<Sig> = None;
         for (j, (kernel, dilations)) in c.blocks.iter().enumerate() {
             let name = format!("decoder.resblocks.{}", i * c.blocks.len() + j);
@@ -173,23 +161,12 @@ fn reference(ws: &Ws, c: &Config, latents: &Sig) -> Vec<f32> {
             for (d, &dilation) in dilations.iter().enumerate() {
                 let (dilation, kernel) = (dilation as usize, *kernel as usize);
                 let first = activation(&y, ws, &format!("{name}.activations.{}", 2 * d));
-                let first = conv(
-                    &first,
-                    ws,
-                    &format!("{name}.convs1.{d}"),
-                    out,
-                    dilation,
-                    (kernel * dilation - dilation) / 2,
-                );
+                let at = format!("{name}.convs1.{d}");
+                let pad = (kernel * dilation - dilation) / 2;
+                let first = conv(&first, ws, &at, out, dilation, pad);
                 let second = activation(&first, ws, &format!("{name}.activations.{}", 2 * d + 1));
-                let second = conv(
-                    &second,
-                    ws,
-                    &format!("{name}.convs2.{d}"),
-                    out,
-                    1,
-                    (kernel - 1) / 2,
-                );
+                let pad = (kernel - 1) / 2;
+                let second = conv(&second, ws, &format!("{name}.convs2.{d}"), out, 1, pad);
                 y = add(&second, &y);
             }
             sum = Some(sum.map_or(y.clone(), |s| add(&s, &y)));
@@ -241,11 +218,7 @@ fn tiny_matches_reference() {
         })
         .collect();
     let want = reference(&Ws::new(&g, &weights), &c, &by_channel);
-    let got = got[0].floats().unwrap();
-    assert_eq!(got.len(), want.len());
-    let worst = (got.iter().zip(&want))
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max);
+    let worst = max_abs_diff(got[0].floats().unwrap(), &want);
     let scale = want.iter().map(|v| v.abs()).fold(0.0, f32::max);
     // Some clamped samples and some not, or this says little.
     assert!(

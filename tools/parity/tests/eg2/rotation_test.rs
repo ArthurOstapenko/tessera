@@ -42,10 +42,8 @@ fn rotations_fold_into_weights() {
             let Some(t) = sides.get(&format!("{path}.w")) else {
                 return sides[&path].clone();
             };
-            let (suh, svh) = (
-                &sides[&format!("{path}.suh")],
-                &sides[&format!("{path}.svh")],
-            );
+            let suh = &sides[&format!("{path}.suh")];
+            let svh = &sides[&format!("{path}.svh")];
             let [out, inp] = shape(&plain, w)[..] else {
                 panic!("a matrix");
             };

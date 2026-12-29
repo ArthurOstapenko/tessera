@@ -41,7 +41,6 @@ fn dspark_shard_and_parity() {
         verify(&g).unwrap();
         verify(&stepper_host_embed::<Moe>(&cfg)).unwrap();
         verify(&stepper::<RotatedMoe>(&cfg)).unwrap();
-
         let sh = dflash_shard::shard(&g, &parts, &|_, _, _, _| true).unwrap();
         verify(&sh.graph).unwrap();
         assert_sharded(
@@ -63,7 +62,6 @@ fn dspark_shard_and_parity() {
             &["markov_head.markov_w2"],
             shortlist > 0 && shortlist < cfg.stack.vocab,
         );
-
         let ws = draft_weights(&g, &cfg.plain_rope());
         let (blk, tap_w, ctx_len, picks) =
             (cfg.block_size as usize, cfg.tap_width() as usize, 4, 2);
@@ -87,7 +85,6 @@ fn dspark_shard_and_parity() {
         let want = run_kept(&g, &ws, &mut Store::default(), 0, &ins).unwrap();
         let got4 = run_parts(&sh.graph, &ws, 0, &ins, &parts).unwrap();
         check_draft_out(&want, &got4, 1e-4, "tp4");
-
         if shortlist == 16 {
             let ctx_in = [
                 Tensor::f32(vec![ctx_len, tap_w], taps_data),
@@ -156,26 +153,17 @@ fn dspark_shift_parity() {
     let (g0, g1) = (stepper::<Moe>(&c0), stepper::<Moe>(&cfg));
     verify(&g0).unwrap();
     verify(&g1).unwrap();
-
     let parts = Parts::even(2);
     let sh = dflash_shard::shard_with(&g1, &parts, &|_, _, _, _| true, MoeShard::Tp, 0).unwrap();
     verify(&sh.graph).unwrap();
-    assert_eq!(
-        placement(&sh.graph, "layers.0.ffn.gate"),
-        Placement::split(1)
-    );
-    assert_eq!(
-        placement(&sh.graph, "layers.0.ffn.down"),
-        Placement::split(2)
-    );
-    assert_eq!(
-        placement(&sh.graph, "markov_head.w2_bias"),
-        Placement::split(0)
-    );
-    assert_eq!(
-        placement(&sh.graph, "markov_head.w2_bias_rep"),
-        Placement::Replicated
-    );
+    for (name, want) in [
+        ("layers.0.ffn.gate", Placement::split(1)),
+        ("layers.0.ffn.down", Placement::split(2)),
+        ("markov_head.w2_bias", Placement::split(0)),
+        ("markov_head.w2_bias_rep", Placement::Replicated),
+    ] {
+        assert_eq!(placement(&sh.graph, name), want, "{name}");
+    }
     assert!(sh.graph.nodes.iter().any(
         |n| matches!(&n.op, Op::Row(r) if r.0 == [Stage::AllGather]) && n.ty.shape.0.len() == 3
     ));

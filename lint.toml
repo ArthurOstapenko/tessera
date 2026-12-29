@@ -157,7 +157,7 @@ crate_test_limits = [
     { path = "tools/hessians/", max = 6, reason = "Frozen at measured 6. Target 15." },
     { path = "tools/inspect/", max = 4, reason = "Frozen at measured 4. Target 15." },
     { path = "tools/load/", max = 40, reason = "Measured 40. Target 15." },
-    { path = "tools/parity/", max = 65, reason = "Measured 65. Target 15." },
+    { path = "tools/parity/", max = 64, reason = "Measured 64. Target 15." },
     { path = "tools/parity/cases/", max = 39, reason = "Measured 39. Target 15." },
     { path = "tools/publish/", max = 14, reason = "Frozen at measured 14. Target 15." },
     { path = "tools/ranks/", max = 24, reason = "Measured 24. Target 15." },

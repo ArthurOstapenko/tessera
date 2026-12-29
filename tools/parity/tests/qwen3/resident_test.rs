@@ -1,37 +1,24 @@
 //! The resident-decoder recipe: one grid per step, as the graph.
 
-use std::path::Path;
+use crate::all::{module, recipe};
 use tessera_device_grid::whole;
-use tessera_engine::wasm::Module;
 use tessera_engine::{Backend, Engine};
 use tessera_graph::Graph;
-use tessera_lower::{Rule, Settings, Weight, kept};
+use tessera_lower::{Settings, Weight, kept};
 use tessera_models::decoder::stepper;
 use tessera_models::shared::Swiglu;
 use tessera_parity::{launches, rank_plan, taken};
-use tessera_recipe::Recipe;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
 const NAME: &str = "resident_decoder";
-
-fn recipe() -> Recipe {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/resident-decoder");
-    tessera_recipe::v2::read(&dir).unwrap()
-}
-
-/// The recipe's rule, from its module built to wasm.
-fn rule() -> &'static Rule {
-    let cache = tessera_testkit::scratch("recipes");
-    let bytes = recipe().module_bytes(Some(&cache)).unwrap().unwrap();
-    Module::open(&bytes).unwrap().rules[0]
-}
+const RECIPE: &str = "resident-decoder";
 
 /// The lowering choices, with kept rows in `layout`.
 fn choices(layout: &'static dyn kept::Layout) -> tessera_lower::Recipe {
-    let mut lower = recipe().lower.unwrap();
-    lower.rules.push(rule());
+    let mut lower = recipe(RECIPE).lower.unwrap();
+    lower.rules.push(module(RECIPE).rules[0]);
     lower.kept = layout;
     lower
 }

@@ -1,6 +1,5 @@
 //! The qwen3-graph recipe: a step graph from a wasm module.
 
-use std::path::Path;
 use tessera_bundle::Bundle;
 use tessera_engine::wasm::Module;
 use tessera_engine::{Engine, Event, Pick, Recipe, Request, Settings, Weight};
@@ -15,10 +14,7 @@ pub const SMALL: &str = r#"{"vocab_size": 64, "hidden_size": 64, "num_hidden_lay
 
 /// The recipe's module, built to wasm.
 pub fn module() -> Module {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/qwen3-graph");
-    let cache = tessera_testkit::scratch("recipes");
-    let recipe = tessera_recipe::v2::read(&dir).unwrap();
-    Module::open(&recipe.module_bytes(Some(&cache)).unwrap().unwrap()).unwrap()
+    crate::all::module("qwen3-graph")
 }
 
 /// `want`'s `weights` in `got`'s order, matched by path.

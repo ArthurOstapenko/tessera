@@ -79,10 +79,8 @@ fn decode_matches_diffusers() {
         }
         let idx = case["idx"].as_array().unwrap();
         for (i, v) in idx.iter().zip(case["vals"].as_array().unwrap()) {
-            let (got, want) = (
-                video.data[i.as_u64().unwrap() as usize],
-                v.as_f64().unwrap() as f32,
-            );
+            let got = video.data[i.as_u64().unwrap() as usize];
+            let want = v.as_f64().unwrap() as f32;
             assert!(
                 (got - want).abs() <= 1e-4,
                 "{dims:?} at {i}: {got} vs {want}"

@@ -2,7 +2,7 @@
 
 mod reference_test;
 
-use tessera_engine::keys::{Keys, Offered};
+use crate::all::read_config;
 use tessera_models::minimax_h3::audio::{Config, program};
 use tessera_parity::{Spec, suite};
 use tessera_trace::Graph;
@@ -16,11 +16,7 @@ const CONFIG: &str = r#"{
 
 /// The config for `frames` latent frames.
 fn config(json: &str, frames: u64) -> Config {
-    let offered = Offered::parse("config.json", json).unwrap();
-    let mut keys = Keys::new(std::slice::from_ref(&offered));
-    let c = Config::read(&mut keys, 2, frames);
-    keys.finish().unwrap();
-    c
+    read_config(json, |k| Config::read(k, 2, frames))
 }
 
 fn release() -> Graph {

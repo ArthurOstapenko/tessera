@@ -4,7 +4,7 @@ mod decode_test;
 mod plan_test;
 mod reference_test;
 
-use tessera_engine::keys::{Keys, Offered};
+use crate::all::read_config;
 use tessera_models::minimax_h3::{Config, program};
 use tessera_parity::{Spec, suite};
 use tessera_trace::Composite::Layer;
@@ -20,11 +20,7 @@ const CONFIG: &str = r#"{
 
 /// The config with `text` rows and `[video, audio]` bounds.
 fn config(json: &str, text: u64, rows: [u64; 2]) -> Config {
-    let offered = Offered::parse("config.json", json).unwrap();
-    let mut keys = Keys::new(std::slice::from_ref(&offered));
-    let c = Config::read(&mut keys, 1, text, rows);
-    keys.finish().unwrap();
-    c
+    read_config(json, |k| Config::read(k, 1, text, rows))
 }
 
 fn release() -> Graph {

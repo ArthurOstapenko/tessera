@@ -5,7 +5,7 @@ use tessera_graph::{Graph, PathSeg, Weight, verify};
 use tessera_interp::{Tensor, run};
 use tessera_models::minimax_h3::{Config, program, rope_tables};
 use tessera_parity::plain::{Rows, Ws, gated, rotate_half, sdpa, silu};
-use tessera_testkit::{Noise, weights_with};
+use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
 const TINY: &str = r#"{
   "num_attention_heads": 2, "attention_head_dim": 16, "hidden_size": 8, "num_layers": 2,
@@ -82,13 +82,8 @@ fn reference(ws: &Ws, c: &Config, ins: &[Tensor], pos: &[[f32; 3]]) -> [Rows; 2]
                 .map(|i| x[i] + param(i / h, at + 2, i % h) * y[i])
                 .collect::<Rows>()
         };
-        let a = attend(
-            ws,
-            &modulate(&x, "norm1", 0),
-            &format!("{p}.attn"),
-            Some(pos),
-            c,
-        );
+        let normed = modulate(&x, "norm1", 0);
+        let a = attend(ws, &normed, &format!("{p}.attn"), Some(pos), c);
         x = gate(&x, &a, 0);
         let f = swiglu(ws, &modulate(&x, "norm2", 3), &format!("{p}.ff"), c);
         x = gate(&x, &f, 3);
@@ -147,11 +142,7 @@ fn check(c: &Config, g: &Graph, ws: &[Tensor], noise: &mut Noise, [text, rows, a
     let got = run(g, ws, 0, &inputs).unwrap();
     let want = reference(&Ws::new(g, ws), c, &inputs, &pos);
     for (got, want) in got.iter().zip(&want) {
-        let got = got.floats().unwrap();
-        assert_eq!(got.len(), want.len());
-        let worst = (got.iter().zip(want))
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0, f32::max);
+        let worst = max_abs_diff(got.floats().unwrap(), want);
         let scale = want.iter().map(|v| v.abs()).fold(0.0, f32::max);
         assert!(worst <= 1e-3 * scale.max(1.0), "{worst} against {scale}");
     }

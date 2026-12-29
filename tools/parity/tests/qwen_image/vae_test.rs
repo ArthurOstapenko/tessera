@@ -1,11 +1,11 @@
 //! The VAE against its formulas, then on devices.
 
+use crate::all::read_config;
 use std::collections::HashMap;
 use tessera_graph::{Graph, PathSeg, Weight};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::F32_FORM;
 use tessera_lower::{Device, Pins, View, lower};
-use tessera_models::keys::{Keys, Offered};
 use tessera_models::qwen_image::vae::{Config, program};
 use tessera_parity::loaded;
 use tessera_run_device::testing::runs;
@@ -23,11 +23,8 @@ fn vae(mult: &str, flags: &str) -> String {
 const GRID: [usize; 2] = [2, 3];
 
 fn config(mult: &str, flags: &str) -> Config {
-    let offers = [Offered::parse("config.json", &vae(mult, flags)).unwrap()];
-    let mut k = Keys::new(&offers);
-    let c = Config::read(&mut k, GRID.map(|g| g as u64), 1);
-    k.finish().unwrap();
-    c
+    let grid = GRID.map(|g| g as u64);
+    read_config(&vae(mult, flags), |k| Config::read(k, grid, 1))
 }
 
 /// Each pixel's 3x3 neighbours, the pad row past the edge.
@@ -58,10 +55,8 @@ impl Net<'_> {
 
     /// A `k` wide zero padded convolution, kernels `[out, tap, in]`.
     fn conv(&self, x: &[f32], [h, w]: [usize; 2], at: &str, k: usize) -> Vec<f32> {
-        let (kernel, bias) = (
-            self.get(&format!("{at}.weight")),
-            self.get(&format!("{at}.bias")),
-        );
+        let kernel = self.get(&format!("{at}.weight"));
+        let bias = self.get(&format!("{at}.bias"));
         let (cout, cin) = (bias.len(), x.len() / (h * w));
         let reach = (k / 2) as isize;
         let mut out = Vec::new();
@@ -118,12 +113,8 @@ impl Net<'_> {
 
     fn attention(&self, x: &[f32], at: &str, width: usize) -> Vec<f32> {
         let rows = x.len() / width;
-        let qkv = self.conv(
-            &self.rms(x, &format!("{at}.norm")),
-            [rows, 1],
-            &format!("{at}.to_qkv"),
-            1,
-        );
+        let normed = self.rms(x, &format!("{at}.norm"));
+        let qkv = self.conv(&normed, [rows, 1], &format!("{at}.to_qkv"), 1);
         let part = |i: usize, r: usize| &qkv[r * 3 * width + i * width..][..width];
         let mut out = Vec::new();
         for q in 0..rows {
@@ -199,12 +190,8 @@ fn decode(net: &Net, c: &Config, tokens: &[f32]) -> Vec<f32> {
             let wide = double(&x, side, io[1] as usize);
             side = side.map(|s| 2 * s);
             x = net.conv(&wide, side, &format!("{at}.upsampler.resample.1"), 3);
-            let dup = shortcut(
-                &before,
-                side.map(|s| s / 2),
-                [io[0] as usize, io[1] as usize],
-                c.paired[i],
-            );
+            let (half, widths) = (side.map(|s| s / 2), [io[0] as usize, io[1] as usize]);
+            let dup = shortcut(&before, half, widths, c.paired[i]);
             x = x.iter().zip(dup).map(|(a, b)| a + b).collect();
         }
     }
@@ -227,10 +214,8 @@ fn faux(g: &Graph, noise: &mut Noise) -> Vec<Tensor> {
 fn inputs(c: &Config, noise: &mut Noise) -> Vec<Tensor> {
     let n = GRID[0] * GRID[1] * c.latent as usize;
     let tokens = (0..n).map(|_| noise.draw()).collect();
-    let mut all = vec![Tensor::f32(
-        vec![1, GRID[0] * GRID[1], c.latent as usize],
-        tokens,
-    )];
+    let shape = vec![1, GRID[0] * GRID[1], c.latent as usize];
+    let mut all = vec![Tensor::f32(shape, tokens)];
     all.extend(c.sides().iter().map(|s| neighbours(s.map(|n| n as usize))));
     all
 }

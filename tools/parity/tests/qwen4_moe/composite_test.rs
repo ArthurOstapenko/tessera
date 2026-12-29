@@ -32,37 +32,17 @@ fn wants_declared() {
     let g = traced();
     let real = Want::all().find(|w| w.name == HC_DOWN_INJECT);
     let real = *real.expect("a linked want");
-    let (gate, count): (&[&str], &[&str]) = (&["x", "gate"], &["down_scale"]);
+    let with = |edit: fn(&mut Want)| {
+        let mut want = real;
+        edit(&mut want);
+        want
+    };
+    let count = with(|w| (w.values, w.counts) = (&[], &["down_scale"]));
     let broken = [
-        (
-            Want {
-                inputs: gate,
-                ..real
-            },
-            "input `gate`",
-        ),
-        (
-            Want {
-                values: &[],
-                counts: count,
-                ..real
-            },
-            "as a count, found Float",
-        ),
-        (
-            Want {
-                taps: &["gone"],
-                ..real
-            },
-            "tap `gone`",
-        ),
-        (
-            Want {
-                name: "hc_gone",
-                ..real
-            },
-            "composite `hc_gone`",
-        ),
+        (with(|w| w.inputs = &["x", "gate"]), "input `gate`"),
+        (count, "as a count, found Float"),
+        (with(|w| w.taps = &["gone"]), "tap `gone`"),
+        (with(|w| w.name = "hc_gone"), "composite `hc_gone`"),
     ];
     for (want, why) in broken {
         let lost = want.unmet(&[&g]).expect(why);

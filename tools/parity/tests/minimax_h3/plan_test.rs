@@ -8,11 +8,8 @@ fn gold() -> Value {
 }
 
 fn floats(v: &Value) -> Vec<f32> {
-    v.as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_f64().unwrap() as f32)
-        .collect()
+    let all = v.as_array().unwrap().iter();
+    all.map(|x| x.as_f64().unwrap() as f32).collect()
 }
 
 /// A JSON array of counts.
@@ -22,12 +19,7 @@ pub(super) fn usizes(v: &Value) -> Vec<usize> {
 }
 
 fn near(got: &[f32], want: &[f32], tol: f32) {
-    assert_eq!(got.len(), want.len());
-    let worst = got
-        .iter()
-        .zip(want)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max);
+    let worst = tessera_testkit::max_abs_diff(got, want);
     assert!(worst <= tol, "{worst} past {tol}");
 }
 
@@ -42,11 +34,8 @@ fn canvas_and_clips() {
             .iter()
             .map(|v| v.as_u64().unwrap())
             .collect();
-        assert_eq!(
-            canvas([w, h], 32, 768, 768 * 1344).unwrap().to_vec(),
-            want,
-            "{w}:{h}"
-        );
+        let got = canvas([w, h], 32, 768, 768 * 1344).unwrap();
+        assert_eq!(got.to_vec(), want, "{w}:{h}");
     }
     for c in g["clips"].as_array().unwrap() {
         let n = usizes(c);
@@ -72,12 +61,8 @@ fn positions_match() {
         let got = positions(get("text"), &clip, [1, 2, 2], 2);
         assert_eq!(got.len(), get("rows"));
         if let Some(full) = c["full"].as_array() {
-            let want: Vec<f32> = full[0]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(floats)
-                .collect();
+            let rows = full[0].as_array().unwrap();
+            let want: Vec<f32> = rows.iter().flat_map(floats).collect();
             let flat: Vec<f32> = got.iter().flatten().copied().collect();
             near(&flat, &want, 0.0);
         }
@@ -106,10 +91,8 @@ fn schedules_match() {
         near(&got, &floats(want), 1e-6);
     }
     for run in g["steps"].as_array().unwrap() {
-        let (n, shift) = (
-            run["steps"].as_u64().unwrap() as usize,
-            run["shift"].as_f64().unwrap() as f32,
-        );
+        let n = run["steps"].as_u64().unwrap() as usize;
+        let shift = run["shift"].as_f64().unwrap() as f32;
         let grid = sigmas(n, shift);
         let mut x = floats(&run["xs"][0]);
         for i in 0..grid.len() - 1 {
@@ -118,11 +101,8 @@ fn schedules_match() {
         }
     }
     for s in g["sinusoids"].as_array().unwrap() {
-        near(
-            &sinusoids(s[0].as_f64().unwrap() as f32, 256),
-            &floats(&s[1]),
-            2e-5,
-        );
+        let t = s[0].as_f64().unwrap() as f32;
+        near(&sinusoids(t, 256), &floats(&s[1]), 2e-5);
     }
 }
 

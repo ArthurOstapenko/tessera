@@ -2,7 +2,7 @@
 
 mod reference_test;
 
-use tessera_engine::keys::{Keys, Offered};
+use crate::all::read_config;
 use tessera_models::minimax_h3::vae::{Config, program};
 use tessera_parity::{Spec, suite};
 use tessera_trace::Composite::Layer;
@@ -19,11 +19,7 @@ const CONFIG: &str = r#"{
 
 /// The config with up to `rows` latent voxels.
 fn config(json: &str, rows: u64) -> Config {
-    let offered = Offered::parse("config.json", json).unwrap();
-    let mut keys = Keys::new(std::slice::from_ref(&offered));
-    let c = Config::read(&mut keys, 1, rows);
-    keys.finish().unwrap();
-    c
+    read_config(json, |k| Config::read(k, 1, rows))
 }
 
 fn release() -> Graph {

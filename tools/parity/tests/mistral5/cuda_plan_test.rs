@@ -1,7 +1,7 @@
 //! Verifies `sm_121` CUDA lowering for Nano and Flash step graphs.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Parts};
+use tessera_graph::{DType, Graph, Parts};
 use tessera_graph_passes::{MoeShard, coalesce_moe_sums, own_rows, shard_mode};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
@@ -17,18 +17,36 @@ fn entry_count(plan: &tessera_lower::Plan, want: &str) -> usize {
         .count()
 }
 
-fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize, ranks: usize) {
-    let g = stepper::<Moe>(cfg);
-    let _ = tessera_graph::trim(&g, 0).expect("trim mistral5 stepper");
-    let platform = Platform::preset("cuda", "sm_121").expect("sm_121 preset");
+/// An `sm_121` device with `pins`, computing in BF16.
+fn sm_121(pins: Pins) -> Device {
     let recipe = Recipe {
-        pins: Pins::all(BF16_FORM),
+        pins,
         compute: Compute::Bf16,
         ..Recipe::default()
     };
-    let dev = Device::guess(&Settings::default())
+    let platform = Platform::preset("cuda", "sm_121").expect("sm_121 preset");
+    Device::guess(&Settings::default())
         .on(platform)
-        .with(&recipe);
+        .with(&recipe)
+}
+
+/// `dev` as rank 0 of a mesh of `ranks` GPUs.
+fn meshed(dev: Device, ranks: usize) -> Device {
+    dev.zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
+        .ranked((0..ranks as u32).collect())
+}
+
+/// `g` with every weight shared, split over `ranks` by TP.
+fn tp(g: &Graph, ranks: usize) -> Graph {
+    let all = |_: u32, _: &[usize], _: usize, _: usize| true;
+    let sharded = shard_mode(g, &Parts::even(ranks), &all, MoeShard::Tp);
+    sharded.unwrap().graph.wired(DType::F32)
+}
+
+fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize, ranks: usize) {
+    let g = stepper::<Moe>(cfg);
+    let _ = tessera_graph::trim(&g, 0).expect("trim mistral5 stepper");
+    let dev = sm_121(Pins::all(BF16_FORM));
     // Both fuse a layer's three convolutions, SiLU and norms.
     let (few, many) = ("conv_silu_tri_cuda_bf16", "conv_walk_tri_cuda_bf16");
     for (rows, conv) in [(1u64, few), (16, few), (32, many)] {
@@ -50,15 +68,9 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_prep"), want_gdp);
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_v16_v2"), want_gdp);
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy"), 0);
-    let sh = shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, MoeShard::Tp)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
+    let sh = tp(&g, ranks);
     let coal = coalesce_moe_sums(&sh, ranks);
-    let rdev = dev
-        .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
-        .ranked((0..ranks as u32).collect())
-        .as_rank(0);
+    let rdev = meshed(dev, ranks).as_rank(0);
     let pf_tp = lower(&sh, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &rdev).unwrap();
     assert_eq!(entry_count(&pf_tp, "cuda_delta_hh_wy_v8_v2"), want_gdp);
     let sz = [(Seqs, 1), (Rows, 1), (Context, 4096)];
@@ -78,23 +90,8 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
 
 #[test]
 fn sp_wide_residual_plan() {
-    let g = stepper::<Moe>(&Config::flash(1, 4096));
-    let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
-    let ow = own_rows(&sh).unwrap();
-    let platform = Platform::preset("cuda", "sm_121").expect("sm_121 preset");
-    let recipe = Recipe {
-        pins: Pins::all(BF16_FORM),
-        compute: Compute::Bf16,
-        ..Recipe::default()
-    };
-    let base = Device::guess(&Settings::default())
-        .on(platform)
-        .with(&recipe)
-        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
-        .ranked(vec![0, 1]);
+    let ow = own_rows(&tp(&stepper::<Moe>(&Config::flash(1, 4096)), 2)).unwrap();
+    let base = meshed(sm_121(Pins::all(BF16_FORM)), 2);
     for rank in [0u32, 1] {
         let dev = base.clone().as_rank(rank);
         let plan = lower(&ow, 0, &[(Seqs, 1), (Rows, 2048), (Context, 4096)], &dev).unwrap();
@@ -104,11 +101,8 @@ fn sp_wide_residual_plan() {
         assert_eq!(by_name("cuda_wide_write_read_norm"), 56, "rank={rank}");
         assert_eq!(by_name("cuda_wide_wr2_norm"), 36, "rank={rank}");
         assert_eq!(by_name("cuda_wide_read_norm"), 1, "rank={rank}");
-        assert!(
-            by_rule("view") <= 45,
-            "rank={rank} views={}",
-            by_rule("view")
-        );
+        let views = by_rule("view");
+        assert!(views <= 45, "rank={rank} views={views}");
     }
 }
 
@@ -131,20 +125,14 @@ fn sliced_k_shard() {
 fn k6_wide_plan() {
     use tessera_lower::form::named;
     use tessera_models::mistral5::RotatedMoe;
-
     let g = stepper::<RotatedMoe>(&Config::flash(1, 4096));
     let k6 = named("trellis_k6_mul1_f16_rot").unwrap();
     let k2 = named("trellis_k2_mul1_f16").unwrap();
     let mx8 = named("mxfp8").unwrap();
-    let mut pins = Pins::all(BF16_FORM)
-        .pin("*.wq", mx8)
-        .pin("*.wk", mx8)
-        .pin("*.wv", mx8)
-        .pin("*.wo", mx8)
-        .pin("*.wo_gate", mx8)
-        .pin("*.dense.w*", mx8)
-        .pin("*.down_proj", mx8)
-        .pin("*.up_proj", mx8)
+    let mx = "*.wq *.wk *.wv *.wo *.wo_gate *.dense.w* *.down_proj *.up_proj";
+    let mut pins = mx
+        .split_whitespace()
+        .fold(Pins::all(BF16_FORM), |p, k| p.pin(k, mx8))
         .pin("*shared.w*", k6)
         .pin("*experts.up", k2)
         .pin("*experts.down", k2)
@@ -154,16 +142,7 @@ fn k6_wide_plan() {
         .unwrap()
         .graph
         .wired(DType::Fp8);
-    let dev = Device::guess(&Settings::default())
-        .on(Platform::preset("cuda", "sm_121").expect("sm_121 preset"))
-        .with(&Recipe {
-            pins,
-            compute: Compute::Bf16,
-            ..Recipe::default()
-        })
-        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
-        .ranked(vec![0, 1])
-        .as_rank(0);
+    let dev = meshed(sm_121(pins), 2).as_rank(0);
     let p_pf = lower(&sh, 0, &[(Seqs, 1), (Rows, 2048), (Context, 4096)], &dev).unwrap();
     let by_name =
         |p: &tessera_lower::Plan, n: &str| p.steps.iter().filter(|s| s.kernel.name() == n).count();
@@ -183,11 +162,7 @@ fn k6_wide_plan() {
 
 #[test]
 fn indexer_bf16_scores() {
-    let g = stepper::<Moe>(&Config::flash(1, 131_072));
-    let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
+    let sh = tp(&stepper::<Moe>(&Config::flash(1, 131_072)), 2);
     let ow = own_rows(&sh).unwrap();
     tessera_parity::check_indexer_bf16(&sh, &ow);
 }

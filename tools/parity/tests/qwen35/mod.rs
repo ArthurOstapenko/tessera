@@ -137,20 +137,12 @@ fn weights(g: &Graph, dir: &Path) -> Vec<Tensor> {
         let vals = match file.floats(&name) {
             Ok(v) => v,
             Err(_) => {
-                let fused = if let Some(p) = name
-                    .strip_suffix(".q")
-                    .or_else(|| name.strip_suffix(".k"))
-                    .or_else(|| name.strip_suffix(".v"))
-                {
-                    format!("{p}.qkv")
-                } else if let Some(p) = name
-                    .strip_suffix(".conv_q")
-                    .or_else(|| name.strip_suffix(".conv_k"))
-                    .or_else(|| name.strip_suffix(".conv_v"))
-                {
-                    format!("{p}.conv")
-                } else {
-                    panic!("missing weight {name}");
+                let cut = |tails: [&str; 3]| tails.iter().find_map(|t| name.strip_suffix(*t));
+                let conv = cut([".conv_q", ".conv_k", ".conv_v"]);
+                let fused = match (cut([".q", ".k", ".v"]), conv) {
+                    (Some(p), _) => format!("{p}.qkv"),
+                    (None, Some(p)) => format!("{p}.conv"),
+                    (None, None) => panic!("missing weight {name}"),
                 };
                 let all = file.floats(&fused).unwrap();
                 let len: usize = shape.iter().product();

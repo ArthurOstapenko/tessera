@@ -1,32 +1,19 @@
 //! The glm53-whole recipe: one grid per step, as the graph.
 
 use super::module_test::codes;
-use std::path::Path;
+use crate::all::{module, recipe};
 use tessera_device_grid::whole;
-use tessera_engine::wasm::Module;
 use tessera_engine::{Allowed, Backend, Engine, Steps};
 use tessera_graph::Graph;
 use tessera_lower::form::named;
-use tessera_lower::{Collective, Pins, Rule, Settings, Weight, kept};
+use tessera_lower::{Collective, Pins, Settings, Weight, kept};
 use tessera_models::mla::{RotatedMoe, stepper};
 use tessera_parity::{launches, rank_plan, taken};
-use tessera_recipe::Recipe;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 
 const NAME: &str = "glm53_whole";
-
-fn recipe() -> Recipe {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/glm53-whole");
-    tessera_recipe::v2::read(&dir).unwrap()
-}
-
-/// The recipe's rule, from its module built to wasm.
-fn rule() -> &'static Rule {
-    let cache = tessera_testkit::scratch("recipes");
-    let bytes = recipe().module_bytes(Some(&cache)).unwrap().unwrap();
-    Module::open(&bytes).unwrap().rules[0]
-}
+const RECIPE: &str = "glm53-whole";
 
 /// Every form, three codebooks, forms by layer. Last pins win.
 const PINS: &str = "*q_a=mxfp8 *kv_a=mxfp8 *q_b=int4_g32 *kv_b=bf16 *.o=int4_g32 \
@@ -45,8 +32,8 @@ fn pins() -> Pins {
 
 /// The lowering choices, with kept rows in `layout`.
 fn choices(layout: &'static dyn kept::Layout) -> tessera_lower::Recipe {
-    let mut lower = recipe().lower.unwrap();
-    lower.rules.push(rule());
+    let mut lower = recipe(RECIPE).lower.unwrap();
+    lower.rules.push(module(RECIPE).rules[0]);
     lower.kept = layout;
     lower.pins = pins();
     lower
