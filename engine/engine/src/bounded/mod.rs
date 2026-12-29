@@ -184,6 +184,13 @@ impl Engine {
         }
     }
 
+    /// Drops the bounded frame of a launch that failed.
+    pub(crate) fn clear_bounded_frame(&mut self) {
+        if let Some(b) = &mut self.bounded {
+            b.active_frame_pos.clear();
+        }
+    }
+
     /// Prepares one local bounded chunk, deferring commit on peek.
     pub(crate) fn bounded_local_begin(&mut self, rows: &[Row], peek: bool) -> Result<(), Error> {
         let Some(b) = &mut self.bounded else {
@@ -491,9 +498,7 @@ impl Engine {
                 })
             };
             if let Err(err) = res {
-                if let Some(b) = &mut self.bounded {
-                    b.active_frame_pos.clear();
-                }
+                self.clear_bounded_frame();
                 return Err(err);
             }
             if let Some(b) = &mut self.bounded {

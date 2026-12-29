@@ -73,11 +73,8 @@ fn multi_graph(k: u64, ns: &[(&str, u64)], dtype: DType, reshape: bool) -> Graph
             *y = y.reshape(vec![rows.clone(), 1u64.into(), n.into()]);
         }
     }
-    match outs.as_slice() {
-        [a, b] => m.finish([(Role::Logits, a), (Role::Logits, b)]),
-        [a, b, c] => m.finish([(Role::Logits, a), (Role::Logits, b), (Role::Logits, c)]),
-        _ => panic!("expected 2 or 3 outputs"),
-    }
+    let pairs: Vec<_> = outs.iter().map(|y| (Role::Logits, y)).collect();
+    m.finish_many(&pairs)
 }
 
 fn multi_dev(ws: &[&str], form: &str) -> Device {
@@ -477,7 +474,7 @@ fn mxfp8_multi_lowering() {
 fn run_multi_cuda_case(s: &Settings, bf16: bool, m: usize, ns: &[usize], k: usize, sk: bool) {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let (act, dt) = act_form(bf16);
-    let specs: Vec<_> = ["w0", "w1", "w2"]
+    let specs: Vec<_> = ["w0", "w1", "w2", "w3"]
         .into_iter()
         .zip(ns.iter().map(|&n| n as u64))
         .collect();
@@ -538,6 +535,8 @@ fn mxfp8_multi_cuda_parity() {
         let ns = v[3..3 + v[2]].to_vec();
         run_multi_cuda_case(&s, v[0] != 0, v[1], &ns, v[6], v[7] != 0);
     }
+    run_multi_cuda_case(&s, true, 512, &[16, 128, 1024, 576], 512, false);
+    run_multi_cuda_case(&s, true, 128, &[16, 128, 256, 144], 1024, true);
 }
 
 #[test]

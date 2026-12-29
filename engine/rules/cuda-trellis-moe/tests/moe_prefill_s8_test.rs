@@ -745,7 +745,15 @@ fn prefill_f16_tma_select() {
     check(&p120, mix, &["bm=64"], k2, (true, true), (49_168, 49_168));
     check(&p121, mix, &["bm=64"], k2, (true, true), (49_168, 49_168));
     check(&p120, mix, &["bm=32"], k2, (true, true), (0, 0));
-    check(&p120, wide, &["bm=64"], k45, (false, false), (0, 0));
+    check(&p120, wide, &["bm=64"], k45, (true, true), (0, 0));
+    check(
+        &p120,
+        wide,
+        &["bm=64", "w_tma=0"],
+        k45,
+        (false, false),
+        (0, 0),
+    );
     check(&p120, wide, &["bm=32"], k45, (true, true), (0, 0));
     check(
         &p120,
