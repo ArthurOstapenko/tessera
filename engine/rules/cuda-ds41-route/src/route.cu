@@ -264,6 +264,7 @@ TESSERA_FN void ds41_route_wide(
 
 #define DS41_ROUTE_KERNEL(NAME, THREADS, IMPL, VAL) \
     extern "C" __global__ __launch_bounds__(THREADS) void NAME(DS41_ROUTE_PARAMS) { \
+        TESSERA_PDL(); \
         IMPL<VAL>(DS41_ROUTE_ARGS); \
     }
 

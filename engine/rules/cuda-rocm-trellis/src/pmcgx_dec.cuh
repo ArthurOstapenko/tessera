@@ -3,6 +3,9 @@
 #ifndef DTR_PRE_ROT
 #define DTR_PRE_ROT 0
 #endif
+#ifndef DTR_EARLY_PDL
+#define DTR_EARLY_PDL 0
+#endif
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 namespace pmcgx_dec {
@@ -143,7 +146,12 @@ static __device__ __forceinline__ void mma_tile(
         acc[ti][2] = 0.0f;
         acc[ti][3] = 0.0f;
     }
-    if (blk_per == 0u) return;
+    if (blk_per == 0u) {
+#if DTR_EARLY_PDL
+        TESSERA_PDL_WAIT();
+#endif
+        return;
+    }
     bool input_side = (trellis::word(w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 local = input_side ? (u64(ib0) * (n >> 1u) + u64(ob) * 64u)
                            : (u64(ob) * (k >> 1u) + u64(ib0) * 64u);
@@ -152,6 +160,9 @@ static __device__ __forceinline__ void mma_tile(
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * 128ull;
     u32 nw[8];
     blk_load(gb, tid, aligned, nw);
+#if DTR_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
@@ -270,10 +281,12 @@ static __device__ __forceinline__ void run(
             }
             prim::block_sync();
             if (!sm_last) return;
+            TESSERA_PDL_GO();
             reduce_split(part, svh, other, bias_p, out, ob, r0, nr, m, n, ks, base, mode, j, lane, sm, apply_epi);
             return;
         }
     }
+    TESSERA_PDL_GO();
     stage(acc, nr, (j << 4u) + (lane >> 2u), lane & 3u, sm.out);
     float sc[4];
     trellis::load4(svh + base, sc);

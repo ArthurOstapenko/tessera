@@ -20,6 +20,9 @@ use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
 
+/// Enables pre-wait static weight prefetch in `DecDown`.
+pub(crate) const DEC_EARLY_PDL: u32 = 1 << 25;
+
 fn fc1_pick(k: &DecFc1) -> Pick {
     let codes = [(k.gk2, k.gbook), (k.uk2, k.ubook)];
     if k.fused_gu

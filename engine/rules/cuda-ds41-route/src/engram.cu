@@ -129,10 +129,12 @@ TESSERA_FN void eng_run(
 #define ENG_GEN_MIN_BLK 4
 
 extern "C" __global__ __launch_bounds__(ENG_FAST_THREADS, ENG_FAST_MIN_BLK) void tessera_ds41_engram_bf16_s2(ENG_ARGS) {
+    TESSERA_PDL();
     eng_run<true>(h, kv, qw, kw, mask, out, eps_q, eps_k, scale, rows, hc, hidden, flags);
 }
 
 extern "C" __global__ __launch_bounds__(ENG_GEN_THREADS, ENG_GEN_MIN_BLK) void tessera_ds41_engram_generic(ENG_ARGS) {
+    TESSERA_PDL();
     eng_run<false>(h, kv, qw, kw, mask, out, eps_q, eps_k, scale, rows, hc, hidden, flags);
 }
 

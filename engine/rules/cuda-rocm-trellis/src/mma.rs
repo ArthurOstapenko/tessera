@@ -261,6 +261,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
     defs.extend((!t.dec_evict).then_some(("DTR_DEC_EVICT", 0)));
     defs.extend((t.epi != 0).then_some(("DTR_EPI", (t.epi & 15) as usize)));
     defs.extend(t.pre_rotated.then_some(("DTR_PRE_ROT", 1)));
+    defs.extend(t.early.then_some(("DTR_EARLY_PDL", 1)));
     trellis_source_with(p.entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
 }
 
@@ -330,6 +331,7 @@ macro_rules! dtr_mma_kernel {
                 self.form.name(),
             )),
             unproven,
+            pdl,
         )]
         pub struct $name {
             pub m: usize,
@@ -405,6 +407,7 @@ dtr_mma_kernel! {
             epi: u32,
             o_bf16: bool,
             pre_rotated: bool,
+            early: bool,
         }
     }
 }

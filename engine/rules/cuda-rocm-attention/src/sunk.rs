@@ -268,6 +268,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
             self.0.rot_out,
         ),
     )),
+    pdl,
 )]
 struct FlashSunk(SunkSpec);
 

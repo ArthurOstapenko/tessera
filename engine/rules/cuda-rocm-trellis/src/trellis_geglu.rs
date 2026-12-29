@@ -152,6 +152,7 @@ fn prep_name(p: &TrellisPrepGeglu) -> &'static str {
     )),
     shared,
     unproven,
+    pdl,
 )]
 struct TrellisPrepGeglu {
     m: usize,

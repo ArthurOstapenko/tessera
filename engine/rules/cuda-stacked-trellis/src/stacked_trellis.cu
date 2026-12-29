@@ -27,6 +27,9 @@ constexpr u32 STTR_THREADS = 256u;
 #ifndef STTR_DB
 #define STTR_DB 0
 #endif
+#ifndef STTR_EARLY_PDL
+#define STTR_EARLY_PDL 0
+#endif
 #ifndef STTR_BLK
 #if STTR_NT == 1u
 #define STTR_BLK 3
@@ -103,6 +106,9 @@ static __device__ __forceinline__ void sttr_body(
     if constexpr (K2 == 8u && !sttr_is_db<S>::value && BOOK != trellis::BOOK_Q7X) {
         if (blk_per == 1u) {
             ran_direct = true;
+#if STTR_EARLY_PDL
+            TESSERA_PDL_WAIT();
+#endif
             trellis::blk_direct_k4<BOOK, NT>(
                 gb, j, lane, wm, sm.k.btab,
                 [&]() {
@@ -121,7 +127,10 @@ static __device__ __forceinline__ void sttr_body(
     }
     if (!ran_direct) {
         u32 nw[trellis::blk_regs_b<K2, BOOK>];
-        trellis::blk_load_b<K2, BOOK, true>(gb, tid, aligned, nw);
+        if (blk_per > 0u) trellis::blk_load_b<K2, BOOK, true>(gb, tid, aligned, nw);
+#if STTR_EARLY_PDL
+        TESSERA_PDL_WAIT();
+#endif
         u32 buf = 0u;
         for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
             u32 nb = min(CHUNK, blk_per - c0);
@@ -175,6 +184,7 @@ static __device__ __forceinline__ void sttr_body(
         }
         prim::block_sync();
         if (!is_last) return;
+        TESSERA_PDL_GO();
         u32 base_loc = (ob_loc << 7u) + (lane << 2u);
         u32 base_abs = (ob_abs << 7u) + (lane << 2u);
         float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -197,8 +207,10 @@ static __device__ __forceinline__ void sttr_body(
                               make_float4(v[0], v[1], v[2], v[3]));
         }
     } else if constexpr (!TURNED) {
+        TESSERA_PDL_GO();
         trellis::store_tile<NT>(ob_ptr, r0, rows, o_rs, ob_loc << 7u, col, c << 1u, acc);
     } else {
+        TESSERA_PDL_GO();
         sttr_stage_acc<NT>(acc, nr, col, c, sm.out);
         u32 base_loc = (ob_loc << 7u) + (lane << 2u);
         u32 base_abs = (ob_abs << 7u) + (lane << 2u);
@@ -245,6 +257,9 @@ extern "C" __global__ __launch_bounds__(STTR_THREADS, STTR_BLK) void STTR_ENTRY(
     const trellis::x_t* x, const u8* w, const float* suh, const float* svh, trellis::y_t* out,
     u32 batches, u32 rows, u32 n, u32 k, u32 total_n, u32 block_rows, u32 first_row, u32 x_bs,
     u32 x_rs, u32 o_bs, u32 o_rs, u32 ks, float* part, u32* cnt) {
+#if !STTR_EARLY_PDL
+    TESSERA_PDL_WAIT();
+#endif
     __shared__ sttr_smem sm;
     __shared__ u32 is_last;
     sttr_body<STTR_K2, STTR_BOOK, STTR_NT, STTR_TURNED != 0, STTR_SPLIT != 0>(

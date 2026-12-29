@@ -1,6 +1,6 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
-use super::moe_decode::{DecDown, DecFc1, MoeChain, decode_takes_for};
+use super::moe_decode::{DEC_EARLY_PDL, DecDown, DecFc1, MoeChain, decode_takes_for};
 use super::moe_decode_pick::{
     DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_DSU_SHIFT, DEC_DSV_SHIFT,
     DEC_FIXED_MIX, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_GSU_SHIFT, DEC_GSV_SHIFT,
@@ -58,6 +58,9 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     let atomic = !plain && tune.atomic_mix() != 0;
     let fixed_mix = !plain && !atomic;
     let out_bf16 = matches!(dc.mix, Some((_, true)));
+    let down_early = tree.weighed(c.down_reads[1])
+        && tree.weighed(c.down_reads[4])
+        && (c.down.post != 1 || tree.weighed(c.down_reads[5]));
     let down_flags = bit(plain, DEC_NO_MIX)
         | bit(fixed_mix, DEC_FIXED_MIX)
         | bit(compact_one, DEC_DOWN_COMPACT_ONE)
@@ -70,6 +73,7 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             DEC_OUT_BF16,
         )
         | bit(matches!(dc.mix, Some((true, _))), DEC_W_BF16)
+        | bit(down_early, DEC_EARLY_PDL)
         | sm(c.down_reads[4], DEC_DSV_SHIFT);
     let out_len = if plain {
         c.total_rows * c.out_dim

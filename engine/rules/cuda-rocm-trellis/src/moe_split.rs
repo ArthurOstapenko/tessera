@@ -338,6 +338,7 @@ fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
         (self.site.turned, self.site.x_bf16, self.dk.evict, self.site.form.name()),
     )),
     unproven,
+    pdl,
 )]
 /// Split-K partial producer for ungrouped picked trellis decode.
 pub(super) struct PickedTrellisSplit {
@@ -355,6 +356,7 @@ impl PickedReduceBackend for CudaReduce {
     const NAME: &'static str = "picked_trellis_reduce";
     const FLIGHT: f64 = 64.0;
     const BF16_IO: bool = true;
+    const PDL: bool = true;
 
     fn needs() -> Needs {
         needs(Backend::Cuda, 0, 32)

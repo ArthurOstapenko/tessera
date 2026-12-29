@@ -799,6 +799,7 @@ extern "C" __global__ __launch_bounds__(CS_THREADS, MINB) void NAME(            
     const u8* k_host, const u8* v_host, float scale, u32 rows, u32 keys, u32 heads, u32 kv_heads,\
     u32 before, u32 after, u32 sink_mode, u32 rel_win, u32 rel_mode, u32 kept_mode, u32 kept_param,\
     u32 page_shift, u32 page_mask, const float* slot_bias, u32 bias_stride, u32 extra) {        \
+    TESSERA_PDL();                                                                              \
     cs_sunk_body<DIM, FMT, ALLOW_FP8, QELEM, OUTELEM>(q, k_buf, v_buf, slots, positions, sinks, \
         rel_a, rel_b, page_table, out, k_host, v_host, scale, rows, keys, heads, kv_heads,      \
         before, after, sink_mode, rel_win, rel_mode, kept_mode, kept_param, page_shift,         \

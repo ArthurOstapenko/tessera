@@ -74,6 +74,7 @@ fn source(k: &Fp8, prep: bool) -> tessera_lower::Source {
     launches = launches,
     load = load,
     unproven,
+    pdl,
 )]
 struct Fp8 {
     k: StackedTrellis,

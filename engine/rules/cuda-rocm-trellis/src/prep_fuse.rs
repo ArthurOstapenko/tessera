@@ -114,6 +114,7 @@ fn prep_fused_name(p: &TrellisPrepFused) -> &'static str {
     )),
     shared,
     unproven,
+    pdl,
 )]
 struct TrellisPrepFused {
     m: usize,

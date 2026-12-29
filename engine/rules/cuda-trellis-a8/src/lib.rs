@@ -286,6 +286,7 @@ fn prep_defs(p: &A8Prep) -> Vec<(&'static str, usize)> {
     load_key = tessera_lower::load_key((self.m, self.k, self.mode, self.x_bf16, self.min_blocks, self.single, self.stream_out, self.evict_x)),
     shared,
     unproven,
+    pdl,
 )]
 struct A8Prep {
     m: usize,

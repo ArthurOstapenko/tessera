@@ -81,6 +81,7 @@ pub(crate) fn reduce_load_for(
         self.y_bf16, self.o_bf16, self.clamp_bits, self.a8, self.rocm.is_some(),
     )),
     unproven,
+    pdl,
 )]
 pub(crate) struct TrellisRedEpi {
     pub(crate) m: usize,
@@ -165,6 +166,7 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
     )),
     shared,
     unproven,
+    pdl,
 )]
 pub struct TrellisPrep {
     pub m: usize,
