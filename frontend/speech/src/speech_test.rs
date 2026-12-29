@@ -603,7 +603,8 @@ impl Q3Audio for FakeQ3Audio {
 #[test]
 fn qwen3_tts_flow() {
     let raw_pcm = [8192i16, -8192, 4096, 0].map(i16::to_le_bytes).concat();
-    let wav24 = encode_wav(&raw_pcm, 24_000).unwrap();
+    let mut wav24 = encode_wav(&raw_pcm, 24_000).unwrap();
+    (4..8).chain(40..44).for_each(|i| wav24[i] = 0xFF);
     let dec24 = decode_wav_rate(&wav24, 24_000, &Default::default()).unwrap();
     assert!(dec24.len() == 4 && (dec24[0] - 0.25).abs() < 1e-3);
     let (seen, dropped, calls): (Arc<Mutex<_>>, Arc<Mutex<_>>, Arc<Mutex<_>>) = Default::default();
