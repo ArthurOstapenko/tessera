@@ -739,8 +739,9 @@ impl Started {
             }
             content.push(json!({"type": "text", "text": text}));
         }
+        // Anthropic's `input_tokens` does not count cached tokens.
         let mut usage = json!({
-            "input_tokens": self.input_tokens,
+            "input_tokens": self.input_tokens - cached,
             "output_tokens": tokens,
             "cache_read_input_tokens": cached,
         });
@@ -874,7 +875,11 @@ impl Started {
                     let _ = send("error", Fail::internal(err.message).body());
                     return;
                 }
-                let mut usage = json!({"output_tokens": tokens, "cache_read_input_tokens": cached});
+                let mut usage = json!({
+                    "input_tokens": self.input_tokens - cached,
+                    "output_tokens": tokens,
+                    "cache_read_input_tokens": cached,
+                });
                 crate::answer::insert_spec(&mut usage, spec.as_ref());
                 let reason = stop_reason(finish, blocks.called);
                 let delta = json!({
