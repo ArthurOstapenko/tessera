@@ -1,5 +1,6 @@
 //! Recipe retuning and rank check tests.
 
+use tessera_engine::comm::Sockets;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{
     gen_ids, host_settings, loopback_links, open_engine, open_on, open_ready, req, row, run_reuse,
@@ -7,7 +8,7 @@ use tessera_engine::testing::{
 };
 use tessera_engine::{Batch, Engine, Fair, Knobs, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Dtype, Launching, Pins, Recipe, Settings, Wires, kept};
+use tessera_lower::{Compute, Dtype, Pins, Recipe, Settings, Wires, kept};
 use tessera_models::mla;
 use tessera_run_device::testing::runs;
 
@@ -18,22 +19,10 @@ fn retune_rejects_incompatible() {
         pins: Pins::all(F32_FORM),
         ..Recipe::default()
     };
-    let bad_weights = Recipe {
-        pins: Pins {
-            weights: BF16_FORM,
-            ..Pins::all(F32_FORM)
-        },
-        ..base.clone()
-    };
-    let bad_kept = Recipe {
-        dtype: vec![Dtype::parse("@kept=bf16").unwrap()],
-        ..base.clone()
-    };
-    let bad_layout = Recipe {
-        kept: Engine::paged_layout(),
-        ..base.clone()
-    };
-    let mut bad_mixed = base.clone();
+    let (mut bad_weights, mut bad_kept) = (base.clone(), base.clone());
+    let (mut bad_layout, mut bad_mixed) = (base.clone(), base.clone());
+    (bad_weights.pins.weights, bad_layout.kept) = (BF16_FORM, Engine::paged_layout());
+    bad_kept.dtype = vec![Dtype::parse("@kept=bf16").unwrap()];
     std::sync::Arc::make_mut(&mut bad_mixed.pins.mixed).insert("w0".into(), vec![2, 4]);
     for settings in runs() {
         let mut engine = open_engine(&graph, &w, 16, &base, &settings);
@@ -48,14 +37,8 @@ fn retune_rejects_incompatible() {
 
 #[test]
 fn retune_matches_fresh() {
-    let mut next = Recipe {
-        barred: vec!["lanes".into()],
-        launch: Launching {
-            graphs: false,
-            pdl: false,
-        },
-        ..Recipe::default()
-    };
+    let mut next = Recipe::default();
+    (next.barred, next.launch.graphs, next.launch.pdl) = (vec!["lanes".into()], false, false);
     next.shape.parse("tiled:band=4").unwrap();
     let (graph, w) = toy_decoder(2, 16, 41);
     for settings in runs() {
@@ -175,10 +158,8 @@ fn retune_resets_prefix() {
         kept: &kept::PAGED16,
         ..Recipe::default()
     };
-    let bf16 = Recipe {
-        compute: Compute::Bf16,
-        ..base.clone()
-    };
+    let mut bf16 = base.clone();
+    bf16.compute = Compute::Bf16;
     let prompt: Vec<u32> = (0..35).map(|i| 1 + i % 7).collect();
     let prefix: Vec<u32> = (0..16).map(|i| 1 + i % 7).collect();
     for settings in runs() {
@@ -277,23 +258,13 @@ fn stage_owned_budget() {
     let tight = lo;
     assert_eq!(open(16, Memory::Bytes(tight)).0, skipped);
     let [[s0, s1], [c0, c1]] = loopback_links();
-    let (g1, r1) = (g.clone(), r.clone());
+    let (g1, r1, tight_cfg) = (g.clone(), r.clone(), mem_cfg(Memory::Bytes(tight)));
     let peer = std::thread::spawn(move || {
-        open_ready(
-            g1,
-            [s1, c1],
-            (16, &r1, &mem_cfg(Memory::Bytes(tight))),
-            (5, false),
-        )
-        .follow()
-        .unwrap();
+        let mut e1 = open_ready(g1, [s1, c1], (16, &r1, &tight_cfg), (5, false));
+        e1.follow().unwrap();
     });
-    let mut e0 = open_ready(
-        g.clone(),
-        [s0, c0],
-        (16, &r, &mem_cfg(Memory::Off)),
-        (5, false),
-    );
+    let off_cfg = mem_cfg(Memory::Off);
+    let mut e0 = open_ready(g.clone(), [s0, c0], (16, &r, &off_cfg), (5, false));
     let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
     assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
     e0.dismiss().unwrap();
@@ -322,18 +293,13 @@ fn ready_rejects_guard_mismatch() {
     for (c0_cfg, c1_cfg) in [(&base, &g_e0), (&g_e0, &g_e7)] {
         let (g0, g1) = (shard(c0_cfg).unwrap().graph, shard(c1_cfg).unwrap().graph);
         let [[s0, s1], [c0, c1]] = loopback_links();
-        let r = Recipe::default();
-        let cfg = host_settings();
-        let (r1, cfg1) = (r.clone(), cfg.clone());
-        let peer = std::thread::spawn(move || {
-            let mut e1 =
-                Engine::open_ranked(g1, 16, (&r1, &cfg1), two_place(false), s1, Box::new(c1))
-                    .unwrap();
-            e1.ready().unwrap_err().to_string()
-        });
-        let mut e0 =
-            Engine::open_ranked(g0, 16, (&r, &cfg), two_place(false), s0, Box::new(c0)).unwrap();
-        let err0 = e0.ready().unwrap_err().to_string();
+        let open = |g, s, c: Sockets| {
+            let rs = (&Recipe::default(), &host_settings());
+            let mut e = Engine::open_ranked(g, 16, rs, two_place(false), s, Box::new(c)).unwrap();
+            e.ready().unwrap_err().to_string()
+        };
+        let peer = std::thread::spawn(move || open(g1, s1, c1));
+        let err0 = open(g0, s0, c0);
         for err in [err0, peer.join().unwrap()] {
             assert!(err.contains("router guard configuration differs"), "{err}");
         }

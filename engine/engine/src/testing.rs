@@ -63,6 +63,13 @@ pub fn host_settings() -> Settings {
     }
 }
 
+pub fn cpu_settings() -> Settings {
+    Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    }
+}
+
 pub fn req(tokens: &[u32], max_tokens: usize) -> Request {
     Request {
         tokens: tokens.to_vec(),
@@ -129,6 +136,39 @@ pub fn loopback_links() -> [[Sockets; 2]; 2] {
             Sockets::over(1, vec![Some(b), None]).unwrap(),
         ]
     })
+}
+
+/// A lead rank and the thread of its follower.
+pub struct Ranked {
+    pub lead: Engine,
+    peer: std::thread::JoinHandle<()>,
+}
+
+impl Ranked {
+    /// Dismisses the follower and returns the lead.
+    pub fn dismiss(mut self) -> Engine {
+        self.lead.dismiss().unwrap();
+        self.peer.join().unwrap();
+        self.lead
+    }
+}
+
+/// Two ranks that `open` makes from `arg` over loopback links.
+pub fn lead_follow<A: Clone + Send + 'static>(
+    arg: A,
+    open: fn(A, Option<[Sockets; 2]>) -> Engine,
+) -> Ranked {
+    let ([[s0, s1], [c0, c1]], theirs) = (loopback_links(), arg.clone());
+    let peer = std::thread::spawn(move || open(theirs, Some([s1, c1])).follow().unwrap());
+    let lead = open(arg, Some([s0, c0]));
+    Ranked { lead, peer }
+}
+
+/// The relative L2 error of `got` against `want`.
+pub fn rel_err(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len());
+    let sq = |f: &dyn Fn(usize) -> f32| (0..want.len()).map(|i| f(i).powi(2)).sum::<f32>();
+    (sq(&|i| got[i] - want[i]) / sq(&|i| want[i])).sqrt()
 }
 
 /// A float-weight engine, a rank over `links` if any.

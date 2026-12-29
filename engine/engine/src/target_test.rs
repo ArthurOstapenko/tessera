@@ -179,21 +179,16 @@ fn open_refuses_plans() {
         };
         Engine::open(g(), 16, &Recipe::default(), &settings)
     };
-    let refused = open(crate::Memory::Bytes(1024));
-    assert!(matches!(
-        refused,
-        Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
-    ));
+    use tessera_run::Error::OverBudget;
+    let over = |r: Result<(), crate::Error>| matches!(r, Err(crate::Error::Run(OverBudget { .. })));
+    assert!(over(open(crate::Memory::Bytes(1024)).map(drop)));
     assert!(open(crate::Memory::Off).is_ok());
     // Unified-memory PLE reservation refuses budgets without room.
     let (ple_dir, ple_cfg) = crate::testing::ple_table();
     let ple_bytes = ple_cfg.host_bytes();
     let base_bytes = open(crate::Memory::Off).unwrap().bytes();
     let mut tight = open(crate::Memory::Bytes(base_bytes + ple_bytes / 2)).unwrap();
-    assert!(matches!(
-        tight.reserve_ple(ple_bytes),
-        Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
-    ));
+    assert!(over(tight.reserve_ple(ple_bytes)));
     let mut fit = open(crate::Memory::Bytes(base_bytes + ple_bytes)).unwrap();
     fit.reserve_ple(ple_bytes).unwrap();
     fit.try_set_ple(crate::PleStore::open(ple_cfg).unwrap())
@@ -220,10 +215,7 @@ fn warm_suffix_verify() {
     let g = decoder::stepper::<tessera_trace::Norm, Swiglu>(&cfg);
     let w = float_weights(&g, 29);
     for (suf_max, count, bucket) in [(32, 33, 40), (64, 65, 96)] {
-        let mut r = Recipe::default();
-        r.shape
-            .parse(&format!("spec:suffix_max={suf_max}"))
-            .unwrap();
+        let r = crate::testing::knob_recipe(&[&format!("spec:suffix_max={suf_max}")]);
         let mut e = Engine::open(g.clone(), 128, &r, &tessera_run::testing::host()).unwrap();
         e.load(&w).unwrap();
         assert_eq!(e.launch_bucket(count), bucket);
@@ -269,20 +261,11 @@ fn warm_deep_contexts() {
     }
 
     // Active chunks and non-pow2 contexts expand to self.context.
-    for (ctx, chunk, want) in [
-        (
-            196_608usize,
-            512usize,
-            &[512, 4096, 8192, 16384, 32768, 65536, 131_072, 196_608][..],
-        ),
-        (
-            458_752,
-            256,
-            &[
-                256, 4096, 8192, 16384, 32768, 65536, 131_072, 262_144, 458_752,
-            ][..],
-        ),
-    ] {
+    let a = [512, 4096, 8192, 16384, 32768, 65536, 131_072, 196_608];
+    let b = [
+        256, 4096, 8192, 16384, 32768, 65536, 131_072, 262_144, 458_752,
+    ];
+    for (ctx, chunk, want) in [(196_608, 512, &a[..]), (458_752, 256, &b[..])] {
         let (g, _) = crate::testing::toy_decoder(2, ctx as u64, 0);
         let mut e =
             Engine::open(g, ctx, &Recipe::default(), &tessera_run::testing::host()).unwrap();
@@ -292,19 +275,12 @@ fn warm_deep_contexts() {
     }
 
     // Sizer matches Held stepped scratch rounding past 256 MiB.
-    let a = tessera_lower::Plan {
-        inputs: vec![tessera_lower::Slot::floats(0, 16)],
-        buffers: vec![64, 300 << 20],
+    let plan = |n: u32| tessera_lower::Plan {
+        inputs: (0..n).map(|i| tessera_lower::Slot::floats(i, 16)).collect(),
+        buffers: [vec![64; n as usize], vec![300 << 20]].concat(),
         ..Default::default()
     };
-    let b = tessera_lower::Plan {
-        inputs: vec![
-            tessera_lower::Slot::floats(0, 16),
-            tessera_lower::Slot::floats(1, 16),
-        ],
-        buffers: vec![64, 64, 300 << 20],
-        ..Default::default()
-    };
+    let (a, b) = (plan(1), plan(2));
     let host = tessera_run::testing::host();
     let guard = tessera_run::sizer::sizing();
     let mut sizer_run = tessera_run::open(a.clone(), &host).unwrap();

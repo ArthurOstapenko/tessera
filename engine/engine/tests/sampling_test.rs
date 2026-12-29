@@ -1,8 +1,9 @@
 //! Sampling, guides and logit edits.
 
-use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req, zero_last};
+use tessera_engine::testing::zero_last;
+use tessera_engine::testing::{answer, collect_ids, gen_ids, host_settings, open_target, req};
 use tessera_engine::{
-    Allowed, Batch, Edit, Engine, Event, Fair, Fault, Guide, Penalties, Request, Sampling, Steps,
+    Allowed, Batch, Edit, Engine, Fair, Fault, Guide, Penalties, Request, Sampling, Steps,
 };
 use tessera_engine_settings::Backend;
 use tessera_gpukit::device::Device;
@@ -188,15 +189,11 @@ fn seeded_chunks_agree() {
             ..req(&[3, 9, 4, 11, 2, 5, 1], 8)
         };
         let whole = gen_ids(&mut engine, long());
-        let (tx, rx) = std::sync::mpsc::channel();
         let mut batch = Batch::new(&mut engine, Box::new(Fair));
         // Two-row steps feed the prompt in four launches.
         batch.budget(2);
-        batch.submit(long(), Box::new(move |e| tx.send(e).is_ok()));
-        while batch.step().unwrap() {}
-        drop(batch);
-        let split: Vec<Event> = rx.try_iter().collect();
-        assert_eq!(collect_ids(&split), whole, "seed {seed}");
+        let split = collect_ids(&answer(&mut batch, long()));
+        assert_eq!(split, whole, "seed {seed}");
     }
 }
 

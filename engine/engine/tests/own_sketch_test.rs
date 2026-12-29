@@ -2,7 +2,7 @@
 
 use tessera_engine::Engine;
 use tessera_engine::comm::Sockets;
-use tessera_engine::testing::{float_weights, host_settings, loopback_links, row, two_place};
+use tessera_engine::testing::{float_weights, host_settings, lead_follow, rel_err, row, two_place};
 use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings};
 
@@ -50,7 +50,6 @@ fn ranked(r: &Recipe, [s, c]: [Sockets; 2]) -> Engine {
 
 #[test]
 fn own_sketch_parity() {
-    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
     let phase = std::cell::Cell::new(0u64);
     // Logit error and sum count. `split` takes two halves.
     let run = |block: u64, split: bool| {
@@ -67,22 +66,17 @@ fn own_sketch_parity() {
         if phase.get() > 0 {
             r.shape.set("ranks:phase_heavy", phase.get()).unwrap();
         }
-        let ([[s0, s1], [c0, c1]], theirs) = (loopback_links(), r.clone());
-        let peer = std::thread::spawn(move || ranked(&theirs, [s1, c1]).follow().unwrap());
-        let mut lead = ranked(&r, [s0, c0]);
+        let mut pair = lead_follow(r.clone(), |r, links| ranked(&r, links.unwrap()));
         let g = ergo();
         let w = stored(&g);
         let mut alone = Engine::open(g, 16, &r, &cfg()).unwrap();
         alone.load(&w).unwrap();
         let tokens = [5, 7, 9, 2, 4, 6, 8, 3];
         let rows: Vec<_> = (0..n).map(|i| row(0, tokens[i], i as u32)).collect();
-        let got = lead.last_logits(&rows).unwrap().0;
-        let want = alone.last_logits(&rows).unwrap().0;
-        let diff: Vec<f32> = got.iter().zip(&want).map(|(x, y)| x - y).collect();
-        let off = norm(&diff) / norm(&want);
-        assert!(lead.kernels().contains_key("gather_rows"));
-        lead.dismiss().unwrap();
-        peer.join().unwrap();
+        let got = pair.lead.last_logits(&rows).unwrap().0;
+        let off = rel_err(&got, &alone.last_logits(&rows).unwrap().0);
+        assert!(pair.lead.kernels().contains_key("gather_rows"));
+        let lead = pair.dismiss();
         let ranks = lead.ranks().unwrap();
         let spent = &ranks.profiles[0].as_ref().unwrap().spent;
         let sums = ["reduce_scatter", "all_reduce"]

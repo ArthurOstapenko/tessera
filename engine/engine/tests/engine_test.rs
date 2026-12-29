@@ -2,8 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 use tessera_engine::testing::{
-    collect_ids as ids, gen_events as events, interp_greedy as reference, interp_step as step,
-    open_seeded as open, open_sized, open_target, push_rows, req, row, step_feeds as feeds,
+    collect_ids as ids, cpu_settings, gen_events as events, interp_greedy as reference,
+    interp_step as step, open_seeded as open, open_sized, open_target, push_rows, req, row,
+    step_feeds as feeds,
 };
 use tessera_engine::{
     Allowed, Backend, Compute, DType, DimExpr, DraftProbe, Engine, Event, Fault, Filed, Guide,
@@ -32,22 +33,19 @@ fn engine_matches_interpreter() {
             stop,
             ..req(&prompt, max_tokens)
         };
-        let got = events(&mut engine, request(6, Vec::new()));
-        assert_eq!(
-            (ids(&got), got.last()),
-            (want.clone(), Some(&Event::Done(Reason::Length)))
-        );
+        let mut end = |max_tokens, stop| {
+            let got = events(&mut engine, request(max_tokens, stop));
+            (ids(&got), got.last().cloned())
+        };
+        let done = |r| Some(Event::Done(r));
+        assert_eq!(end(6, vec![]), (want.clone(), done(Reason::Length)));
         // A stop id ends the answer, left out.
-        let got = events(&mut engine, request(6, vec![want[2]]));
         assert_eq!(
-            (ids(&got).len(), got.last()),
-            (2, Some(&Event::Done(Reason::Stop)))
+            end(6, vec![want[2]]),
+            (want[..2].to_vec(), done(Reason::Stop))
         );
         // The context fills before a long answer ends.
-        assert_eq!(
-            events(&mut engine, request(100, Vec::new())).last(),
-            Some(&Event::Done(Reason::Context))
-        );
+        assert_eq!(end(100, vec![]).1, done(Reason::Context));
     }
 }
 
@@ -224,12 +222,8 @@ fn pinned_decoder_matches() {
             };
             let flat: Vec<f32> = scores.iter().flatten().copied().collect();
             let cos = cosine_f32(&flat, want[1].floats().unwrap());
-            assert!(
-                cos > min_cos,
-                "{} on {:?}: {cos}",
-                pins.kept.name(),
-                settings.backend
-            );
+            let (kept, backend) = (pins.kept.name(), settings.backend);
+            assert!(cos > min_cos, "{kept} on {backend:?}: {cos}");
             let decoded = ids(&events(&mut engine, req(&prompt, 4)));
             assert_eq!(decoded.len(), 4, "{decoded:?}");
             let want_ids = reference(&g, &weights, &prompt, 4);
@@ -358,16 +352,12 @@ fn draft_knob_helpers() {
     a.set("spec:suffix_max", 8).unwrap();
     b.set("spec:suffix_max", 8).unwrap();
     let pairs: Vec<(String, u64)> = tessera_engine::layer_knobs(&a, &b).into();
-    assert_eq!(
-        Knobs::try_from(pairs).unwrap().get("spec", "suffix_max"),
-        Some(8)
-    );
+    let layered = Knobs::try_from(pairs).unwrap();
+    assert_eq!(layered.get("spec", "suffix_max"), Some(8));
     let f = tessera_engine::parse_spec_defaults;
     let ok = f(&["spec:skip_min=8".into(), "spec:suffix_max=8".into()]).unwrap();
-    assert_eq!(
-        (ok.get("spec", "skip_min"), ok.get("spec", "suffix_max")),
-        (Some(8), Some(8))
-    );
+    let got = (ok.get("spec", "skip_min"), ok.get("spec", "suffix_max"));
+    assert_eq!(got, (Some(8), Some(8)));
     for bad in [
         "attn_res:warps=4",
         "spec:tree_budget=16",
@@ -378,11 +368,7 @@ fn draft_knob_helpers() {
         assert!(f(&[bad.into()]).is_err(), "{bad}");
     }
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let s = Settings {
-        backend: Pick::Cpu,
-        ..Default::default()
-    };
-    let e = Engine::open(g.clone(), 16, &Recipe::default(), &s).unwrap();
+    let e = Engine::open(g.clone(), 16, &Recipe::default(), &cpu_settings()).unwrap();
     let wants = tessera_lower::Wants::role(&g, 0, Role::Tokens);
     let dp = tessera_engine::Probe::for_draft(DraftProbe {
         graph: &g,
@@ -393,11 +379,10 @@ fn draft_knob_helpers() {
         cost: &e.probe().cost,
         name: e.device(),
     });
-    let dec = dp.explain(&Recipe::default(), Launch::Decode(1)).unwrap();
-    let pre = dp.explain(&Recipe::default(), Launch::Prefill(8)).unwrap();
+    let label = |l| dp.explain(&Recipe::default(), l).unwrap().report.label;
     assert_eq!(
-        (dec.report.label.as_str(), pre.report.label.as_str()),
-        ("rows=4", "prefill rows=8")
+        [label(Launch::Decode(1)), label(Launch::Prefill(8))],
+        ["rows=4", "prefill rows=8"]
     );
 }
 
@@ -407,22 +392,10 @@ fn lazy_open_bounds() {
     use tessera_graph::{Dim, DimName::*, EntryKind, Port, TensorType};
     use tessera_trace::{Linear, PathSeg, Weights};
     let m = tessera_trace::Model::new(vec![Dim::bounded(Rows, 4096), Dim::fixed(Hidden, 256)]);
-    let w = Linear::declare(
-        &m,
-        &mut vec![PathSeg::Field("w".into())],
-        &[Hidden.into(), Hidden.into()],
-    );
-    let ty = TensorType::new(
-        tessera_graph::Shape(vec![Rows.into(), Hidden.into()]),
-        DType::F32,
-    );
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Tokens,
-            ty,
-        }],
-    );
+    let path = &mut vec![PathSeg::Field("w".into())];
+    let w = Linear::declare(&m, path, &[Hidden.into(), Hidden.into()]);
+    let (ty, role) = (TensorType::new([Rows, Hidden], DType::F32), Role::Tokens);
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
     let y = x.matmul(&w).act(tessera_trace::Act::Gelu);
     let g = m.finish([(Role::Logits, &y)]);
     let ws = vec![Weight::Floats(Tensor::zeros(vec![256, 256], DType::F32))];

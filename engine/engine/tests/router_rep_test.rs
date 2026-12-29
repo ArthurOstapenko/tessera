@@ -1,7 +1,6 @@
 //! Multi-rank `ranks:own_router_rows` lowering, switching, and 0-ULP parity.
 
-use tessera_engine::testing::{host_settings, loopback_links, open_on, row};
-use tessera_engine_comm::Sockets;
+use tessera_engine::testing::{host_settings, lead_follow, open_on, rel_err, row};
 use tessera_engine_forward::probe::Launch::{Decode, Prefill};
 use tessera_engine_forward::probe::{Lowered, Picked::Owned};
 use tessera_graph::{DType, DimName, Graph, Op, Parts, PathSeg, Stage, trim};
@@ -12,7 +11,7 @@ use tessera_graph_passes::{
 use tessera_interp::{Tensor, run, run_parts};
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::GatherRows;
-use tessera_lower::{Cluster, Device, Pins, Recipe, Settings, ZoneKind, lower};
+use tessera_lower::{Cluster, Device, Pins, Plan, Recipe, Settings, ZoneKind, lower};
 use tessera_models::ds41::{Config, Moe, NonBosGuard, stepper};
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
@@ -74,12 +73,15 @@ fn tp4_router_rep() {
     }
 }
 
-fn gr_steps(l: &Lowered) -> usize {
-    l.plan
-        .steps
+fn gr_count(p: &Plan) -> usize {
+    p.steps
         .iter()
         .filter(|s| s.kernel.name() == GatherRows::NAME)
         .count()
+}
+
+fn gr_steps(l: &Lowered) -> usize {
+    gr_count(&l.plan)
 }
 
 #[test]
@@ -102,14 +104,7 @@ fn tp4_router_parity() {
         .pinned(Pins::all(F32_FORM))
         .zoned(Cluster::mesh(4, ZoneKind::Cpu))
         .ranked(vec![0, 1, 2, 3]);
-    let gr = |g, r| {
-        lower(g, 0, &sizes, &dev0.clone().as_rank(r))
-            .unwrap()
-            .steps
-            .iter()
-            .filter(|s| s.kernel.name() == GatherRows::NAME)
-            .count()
-    };
+    let gr = |g, r| gr_count(&lower(g, 0, &sizes, &dev0.clone().as_rank(r)).unwrap());
     for r in 0..4u32 {
         assert_eq!(gr(&ow, r) - gr(&rep, r), 2 * sm.stack.layers as usize);
     }
@@ -141,20 +136,14 @@ fn ds41_router_switch() {
     cfg.stack.ffn = 512;
     let layers = cfg.stack.layers as usize;
     let g = stepper::<Moe>(&cfg);
-    let open = |g: tessera_graph::Graph, links: Option<[Sockets; 2]>, on| {
-        let mut recipe = Recipe::default();
-        if on {
-            recipe.shape.parse("ranks:own_rows=4").unwrap();
-            recipe.shape.parse("ranks:own_router_rows=8").unwrap();
-            recipe.shape.parse("ranks:split_rows=0").unwrap();
-        }
-        open_on(g, links, (16, &recipe, &host_settings()), (11, true))
-    };
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let g1 = g.clone();
-    let follower = std::thread::spawn(move || open(g1, Some([s1, c1]), true).follow().unwrap());
-    let (mut lead, mut alone) = (open(g.clone(), Some([s0, c0]), true), open(g, None, false));
-
+    let open =
+        |(g, r): (_, Recipe), links| open_on(g, links, (16, &r, &host_settings()), (11, true));
+    let mut on = Recipe::default();
+    on.shape.parse("ranks:own_rows=4").unwrap();
+    on.shape.parse("ranks:own_router_rows=8").unwrap();
+    on.shape.parse("ranks:split_rows=0").unwrap();
+    let mut ranked = lead_follow((g.clone(), on), open);
+    let (lead, mut alone) = (&mut ranked.lead, open((g, Recipe::default()), None));
     // Trimmed final YOCO layer runs on Picks, not Rows.
     let drop = 2 * (layers - 1);
     let probe = lead.probe();
@@ -185,15 +174,12 @@ fn ds41_router_switch() {
     let rows8: Vec<_> = (0..8u32).map(|p| row(1, (p * 7 + 1) % 32, p)).collect();
     for rows in [&rows4[..], &rows8[..]] {
         let (got, want) = (lead.last_logits(rows), alone.last_logits(rows));
-        let (got, want) = (got.unwrap().0, want.unwrap().0);
-        let sq = |f: &dyn Fn(usize) -> f32| (0..want.len()).map(|i| f(i).powi(2)).sum::<f32>();
-        let rel = (sq(&|i| got[i] - want[i]) / sq(&|i| want[i])).sqrt();
+        let rel = rel_err(&got.unwrap().0, &want.unwrap().0);
         assert!(rel < 1e-4, "rows={} rel diff {rel}", rows.len());
     }
     assert_eq!(
         lead.step(&[row(0, 9, 4)]).unwrap(),
         alone.step(&[row(0, 9, 4)]).unwrap()
     );
-    lead.dismiss().unwrap();
-    follower.join().unwrap();
+    ranked.dismiss();
 }

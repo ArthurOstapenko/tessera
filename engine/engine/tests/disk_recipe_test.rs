@@ -1,10 +1,10 @@
 //! Disk KV prefix isolation, kept plans, bounded guards, unembed picks.
 
 use tessera_engine::kv::{KvConfig, StoreStats};
-use tessera_engine::testing::{open_engine, run_reuse, toy_decoder};
-use tessera_engine::{Batch, Event, Fair, Graph, Pick, Request, Tensor};
+use tessera_engine::testing::{cpu_settings, open_engine, run_reuse, toy_decoder};
+use tessera_engine::{Batch, Event, Fair, Graph, Request, Tensor};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Compute, Pins, Recipe, Settings, kept};
+use tessera_lower::{Compute, Pins, Recipe, kept};
 use tessera_rules as _;
 use tessera_testkit::Scratch;
 
@@ -14,11 +14,7 @@ fn ssd_run(
     recipe: &Recipe,
     store: &KvConfig,
 ) -> (Vec<u32>, Option<usize>, StoreStats) {
-    let cpu = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut e = open_engine(g, w, 64, recipe, &cpu);
+    let mut e = open_engine(g, w, 64, recipe, &cpu_settings());
     e.set_kv_store(store).unwrap();
     let (toks, kept) = run_reuse(&mut e, prompt, 3);
     (toks, kept, e.kv_store_stats().unwrap())
@@ -40,17 +36,8 @@ fn disk_recipe_isolation() {
     let (g, w) = toy_decoder(2, 64, 71);
     let (base, store, _dir) = paged_ssd("disk-recipe", "16M");
     let prompt: Vec<u32> = (0..35).map(|i| 1 + i % 7).collect();
-    let bf16 = Recipe {
-        compute: Compute::Bf16,
-        ..base.clone()
-    };
-    let act = Recipe {
-        pins: Pins {
-            activations: BF16_FORM,
-            ..base.pins.clone()
-        },
-        ..base.clone()
-    };
+    let (mut bf16, mut act) = (base.clone(), base.clone());
+    (bf16.compute, act.pins.activations) = (Compute::Bf16, BF16_FORM);
     let mixed = |split: Vec<u32>| {
         let mut r = base.clone();
         std::sync::Arc::make_mut(&mut r.pins.mixed).insert("w0".into(), split);
@@ -155,24 +142,17 @@ fn split_kept_multi_step() {
 
 #[test]
 fn bounded_rejects_int4() {
+    use tessera_engine::Engine;
     use tessera_engine::form::INT4_FORM;
     use tessera_engine::testing::small_band;
-    use tessera_engine::{Engine, Pick, Settings};
     let (g, _) = tessera_engine::testing::toy_decoder(1, 256, 5);
     let recipe = Recipe {
         pins: Pins::default().kept(INT4_FORM),
         ..Recipe::default()
     };
-    let settings = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let cfg = small_band();
-    let err = Engine::open_bounded(g, 256, &recipe, &settings, cfg)
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("float kept cache"), "{err}");
+    let err = Engine::open_bounded(g, 256, &recipe, &cpu_settings(), small_band());
+    let err = err.err().unwrap();
+    assert!(err.to_string().contains("float kept cache"), "{err}");
 }
 
 #[test]
@@ -201,14 +181,11 @@ fn mistral5_unembed_lp() {
         let want_id = argmax(slice) as u32;
         let k = if limit >= 16 { 16 } else { limit };
         let want_lp = top1_lp(sorted.first().copied(), sorted[..k].iter().copied());
-        let (ids_no, lp_no) = engine
-            .pick_hidden_ext(None, Some(&h_vals), 1, Some(limit), false)
-            .unwrap();
+        let mut pick = |lp| engine.pick_hidden_ext(None, Some(&h_vals), 1, Some(limit), lp);
+        let (ids_no, lp_no) = pick(false).unwrap();
         assert_eq!(ids_no, [want_id], "limit={limit} no_lp");
         assert!(lp_no.is_none());
-        let (ids_lp, lp) = engine
-            .pick_hidden_ext(None, Some(&h_vals), 1, Some(limit), true)
-            .unwrap();
+        let (ids_lp, lp) = pick(true).unwrap();
         assert_eq!(ids_lp, [want_id], "limit={limit} with_lp");
         let got_lp = lp.unwrap()[0];
         assert!(

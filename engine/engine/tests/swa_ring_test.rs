@@ -1,6 +1,8 @@
 //! Decoupled sliding-window ring parity, reuse, rewind, and retune tests.
 
-use tessera_engine::testing::{batch_events, collect_ids, host_settings, kept_k, open_engine, row};
+use tessera_engine::testing::{
+    batch_events, collect_ids, host_settings, kept_k, open_engine, row, step_feeds,
+};
 use tessera_engine::{Batch, Engine, Fair, Recipe};
 use tessera_engine_hooks::Hooks;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
@@ -81,22 +83,15 @@ fn ds41_ring_parity() {
     ];
     let (mut st, mut refs) = (Store::default(), Vec::new());
     for &sp in specs {
-        let (mut tk, mut po, mut sl, mut rs) = (vec![], vec![], vec![], vec![]);
+        let mut rs = Vec::new();
         for &(s, p0, c) in sp {
-            for p in p0..p0 + c {
-                let tok = (s * 31 + p * 17 + 5) % cfg.stack.vocab as u32;
-                tk.push(tok);
-                po.push(p);
-                sl.push(s);
-                rs.push(row(s, tok, p));
-            }
+            let tok = |p| (s * 31 + p * 17 + 5) % cfg.stack.vocab as u32;
+            rs.extend((p0..p0 + c).map(|p| row(s, tok(p), p)));
         }
-        let n = tk.len();
-        let ins = [tk, po, sl].map(|v| Tensor::u32(vec![n], v));
-        let out = run_kept(&stp, &ws, &mut st, 0, &ins).unwrap();
+        let out = run_kept(&stp, &ws, &mut st, 0, &step_feeds(&rs)).unwrap();
         let ids = out[0].indices().unwrap();
         let w: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
-        refs.push((n, rs, w));
+        refs.push((rs.len(), rs, w));
     }
     let rec = rec_for(2048, Some(64));
     for s in runs() {

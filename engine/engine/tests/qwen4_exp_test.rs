@@ -109,10 +109,8 @@ fn commit_rows_multi() {
         assert_eq!(bits(&spec.recurrent_state().unwrap()), before);
         spec.commit_rows(&keep).unwrap();
         plain.step_taps(&plain_rows).unwrap();
-        let diff = max_abs_diff(
-            &spec.recurrent_state().unwrap(),
-            &plain.recurrent_state().unwrap(),
-        );
+        let got = spec.recurrent_state().unwrap();
+        let diff = max_abs_diff(&got, &plain.recurrent_state().unwrap());
         assert!(diff < 1e-5, "recurrent state diff {diff}");
     }
 }
@@ -142,11 +140,8 @@ fn dense_qsa_matches_forward() {
     let w = weights(&fwd, &mut Noise(11));
     let seq0 = [1u32, 17, 5, 22, 7, 41, 9, 6, 33, 2, 58];
     let seq1 = [4u32, 0, 11, 53, 2, 19, 6, 31, 5, 47, 10];
-    let (ctx, hidden, vocab) = (
-        seq0.len(),
-        plain_cfg.stack.hidden as usize,
-        plain_cfg.stack.vocab as usize,
-    );
+    let (ctx, hidden) = (seq0.len(), plain_cfg.stack.hidden as usize);
+    let vocab = plain_cfg.stack.vocab as usize;
     let toks = [seq0, seq1].concat();
     let pos: Vec<u32> = (0..2).flat_map(|_| 0..ctx as u32).collect();
     let logits = |g: &tessera_graph::Graph, ins: &[Tensor]| -> Vec<f32> {
@@ -167,12 +162,8 @@ fn dense_qsa_matches_forward() {
         let mk = Tensor::f32(vec![2, ctx, 1], mk);
         logits(&mm_fwd, &[ids2(tok_in), ids2(pos.clone()), mr, emb, mk])
     };
-    let diag = run_mm(
-        toks.clone(),
-        diag_mr.clone(),
-        vec![0.0; 2 * ctx * hidden],
-        vec![1.0; 2 * ctx],
-    );
+    let (zero_emb, ones) = (vec![0.0; 2 * ctx * hidden], vec![1.0; 2 * ctx]);
+    let diag = run_mm(toks.clone(), diag_mr.clone(), zero_emb, ones);
     let max_diag = max_abs_diff(plain_logits, &diag);
     assert!(max_diag < 1e-5, "diagonal mrope parity diff {max_diag}");
     // Visual span in slot 0 tests 3D M-RoPE and QSA.
@@ -244,10 +235,9 @@ fn visual_cut_clears() {
     let text_q = || req(&[1, 2, 3, 4, 20, 21], 3);
     let ev = answer(&mut b1, text_q());
     assert!(kept_k(&ev).unwrap_or(0) <= 4);
-    let exp = collect_ids(&answer(
-        &mut Batch::new(&mut open(), Box::new(Fair)),
-        text_q(),
-    ));
+    let mut fresh = open();
+    let mut fresh = Batch::new(&mut fresh, Box::new(Fair));
+    let exp = collect_ids(&answer(&mut fresh, text_q()));
     assert_eq!(collect_ids(&ev), exp);
     // Pause and resume isolate visual state from text keys.
     let mut e2 = open();
@@ -314,13 +304,10 @@ fn host_embed_parity() {
         e_host.set_ple(PleStore::open(ple_cfg).unwrap());
         let seq = [1u32, 3, 5, 2, 7, 4, 9, 6];
         let prefill: Vec<_> = (0..5).map(|t| row(0, seq[t], t as u32)).collect();
-        assert_eq!(
-            e_host.step(&prefill).unwrap(),
-            e_dev.step(&prefill).unwrap()
-        );
+        let mut same = |r: &[_]| assert_eq!(e_host.step(r).unwrap(), e_dev.step(r).unwrap());
+        same(&prefill);
         for (pos, &tok) in seq.iter().enumerate().skip(5) {
-            let r = [row(0, tok, pos as u32)];
-            assert_eq!(e_host.step(&r).unwrap(), e_dev.step(&r).unwrap());
+            same(&[row(0, tok, pos as u32)]);
         }
         ple_path.map(std::fs::remove_file);
     }
@@ -421,10 +408,8 @@ fn image_chat_parity() {
     let pixels = (0..4 * c.stack.hidden as usize).map(|i| i as f32 * 0.0001);
     let pic = image(2, [2, 2], pixels.collect());
     let (mut warm, mut cold) = (open(), open());
-    let (mut warm, mut cold) = (
-        Batch::new(&mut warm, Box::new(Fair)),
-        Batch::new(&mut cold, Box::new(Fair)),
-    );
+    let mut warm = Batch::new(&mut warm, Box::new(Fair));
+    let mut cold = Batch::new(&mut cold, Box::new(Fair));
     warm.reuse();
     warm.budget(2);
     cold.budget(2);

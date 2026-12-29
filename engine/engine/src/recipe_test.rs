@@ -1,14 +1,12 @@
 use crate::reserve::{DraftAllowance, check_draft_peak, drafter_allowance};
 use crate::reserve::{open_target_with_reserve, target_settings};
-use crate::testing::{host_settings, open_engine, req};
+use crate::testing::{host_settings, knob_recipe, open_toy, req};
 use crate::{Batch, Engine, Memory, Norm, Recipe, Row, Settings};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use tessera_engine_batch::{Policy, Seq};
-use tessera_lower::Knobs;
 use tessera_models::shared::Swiglu;
 use tessera_models::{decoder::Config, decoder::stepper};
-use tessera_testkit::{Noise, weights};
 
 #[test]
 fn reserve_settings_reconcile() {
@@ -55,19 +53,14 @@ fn draft_peak_skips() {
     assert_eq!(got, tessera_engine_settings::FAST_MAX_ROWS as u64);
     let da = |peak, charge| DraftAllowance { peak, charge };
     let check = |s, a, at, p| check_draft_peak(s, Some(16), a, at, |_| probe(p));
-    calls.set(0);
-    assert_eq!(
-        (check(&off, da(0, 0), 0, 99), calls.get()),
-        (Ok(da(0, 0)), 0)
-    );
-    calls.set(0);
-    assert_eq!(
-        (check(&bytes, da(100, 100), 0, 100), calls.get()),
-        (Ok(da(100, 100)), 1)
-    );
-    calls.set(0);
-    let err = check(&bytes, da(100, 100), 0, 101);
-    assert!(err.is_err_and(|e| e.contains("101") && e.contains("100")) && calls.get() == 1);
+    let counted = |s, a, at, p| {
+        calls.set(0);
+        (check(s, a, at, p), calls.get())
+    };
+    assert_eq!(counted(&off, da(0, 0), 0, 99), (Ok(da(0, 0)), 0));
+    assert_eq!(counted(&bytes, da(100, 100), 0, 100), (Ok(da(100, 100)), 1));
+    let (err, n) = counted(&bytes, da(100, 100), 0, 101);
+    assert!(err.is_err_and(|e| e.contains("101") && e.contains("100")) && n == 1);
     let (g1, g2) = (1u64 << 30, 2u64 << 30);
     let (_, dev_allow) = open_target_with_reserve(&dev, None, |_| g2, 0, g1, |_| Ok(())).unwrap();
     assert_eq!(dev_allow, da(g2, g1));
@@ -222,11 +215,6 @@ fn plain_launches(eng: &mut Engine, n: usize) -> Vec<usize> {
     }
     out
 }
-fn open_toy(recipe: &Recipe) -> Engine {
-    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 8192));
-    let w = weights(&g, &mut Noise(19));
-    open_engine(&g, &w, 8192, recipe, &Settings::default())
-}
 #[test]
 fn fold_pad_cut() {
     let prompts = [2100, 2500, 3000, 3300, 3700, 4096, 4112, 5000, 8187];
@@ -240,17 +228,9 @@ fn fold_pad_cut() {
     for row in table.split('|') {
         let (key, wants) = row.split_once('=').unwrap();
         let (rows, on) = key.split_once(' ').unwrap();
-        let (rows, on) = (rows.parse::<usize>().unwrap(), on == "1");
-        let mut shape = Knobs::default();
-        shape.parse(&format!("batch:rows={rows}")).unwrap();
-        shape
-            .parse(&format!("batch:pad_cut={}", usize::from(on)))
-            .unwrap();
-        let recipe = Recipe {
-            shape,
-            ..Recipe::default()
-        };
-        let mut eng = open_toy(&recipe);
+        let flags = [format!("batch:rows={rows}"), format!("batch:pad_cut={on}")];
+        let recipe = knob_recipe(&flags.each_ref().map(String::as_str));
+        let mut eng = open_toy(1, 8192, false, &recipe);
         for (&n, want) in prompts.iter().zip(wants.split(';')) {
             let want: Vec<usize> = want.split(' ').map(|x| x.parse().unwrap()).collect();
             assert_eq!(

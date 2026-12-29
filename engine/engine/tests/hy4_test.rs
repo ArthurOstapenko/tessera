@@ -2,30 +2,13 @@
 
 use tessera_engine::hy4::{Config, Engram, PlainLatent, program, stepper};
 use tessera_engine::testing::{argmax_rows, engram_tables, host_settings, open_target, row};
-use tessera_engine::{Engine, PleStore, Row, Tensor};
+use tessera_engine::{Engine, Graph, PleConfig, PleStore, Row, Tensor};
 use tessera_testkit::{Noise, Scratch, weights};
 
 #[test]
 fn step_matches_forward_engram() {
     let dir = Scratch::new("hy4-parity");
-    let mut cfg = Config::hy4_small();
-    cfg.engram = Some(Engram {
-        layers: vec![0, 1],
-        heads: 4,
-        head_dim: 4,
-        tables: Default::default(),
-    });
-    let ple_cfg = engram_tables(&dir, 2);
-    let fwd = program::<PlainLatent>(&cfg);
-    let step = stepper::<PlainLatent>(&cfg);
-    let w = weights(&fwd, &mut Noise(17));
-    let seq = [1u32, 4, 2, 7, 5, 3];
-    let ctx = seq.len();
-    let mut ref_ple = PleStore::open(ple_cfg.clone()).unwrap();
-    let all_rows: Vec<Row> = (0..ctx).map(|p| row(0, seq[p], p as u32)).collect();
-    let ple_flat = ref_ple.fill(&all_rows, ctx).unwrap();
-    let ple_fwd = Tensor::f32(vec![1, ctx, 32], ple_flat.floats().unwrap().to_vec());
-    let want = fwd_argmax(&cfg, &w, &seq, Some(ple_fwd));
+    let (step, w, ple_cfg, all_rows, want) = engram_case(&dir);
     let mut eng = open_target(&step, &w, 16, &host_settings());
     eng.set_ple(PleStore::open(ple_cfg).unwrap());
     check_steps(&mut eng, &all_rows, &[4], &want);
@@ -43,6 +26,28 @@ fn step_matches_forward_engram() {
             .retain(|s| s.kernel.source().entry() == "tessera_hy4_engram_bf16");
         assert_eq!(p.steps.len(), 4);
     }
+}
+
+/// An Engram stepper, weights, PLE tables, rows and answers.
+fn engram_case(dir: &Scratch) -> (Graph, Vec<Tensor>, PleConfig, Vec<Row>, Vec<u32>) {
+    let mut cfg = Config::hy4_small();
+    cfg.engram = Some(Engram {
+        layers: vec![0, 1],
+        heads: 4,
+        head_dim: 4,
+        tables: Default::default(),
+    });
+    let ple_cfg = engram_tables(dir, 2);
+    let w = weights(&program::<PlainLatent>(&cfg), &mut Noise(17));
+    let seq = [1u32, 4, 2, 7, 5, 3];
+    let rows: Vec<Row> = (0..seq.len()).map(|p| row(0, seq[p], p as u32)).collect();
+    let ple = PleStore::open(ple_cfg.clone())
+        .unwrap()
+        .fill(&rows, seq.len())
+        .unwrap();
+    let ple = Tensor::f32(vec![1, seq.len(), 32], ple.floats().unwrap().to_vec());
+    let want = fwd_argmax(&cfg, &w, &seq, Some(ple));
+    (stepper::<PlainLatent>(&cfg), w, ple_cfg, rows, want)
 }
 
 /// Steps `chunks` of `rows`, then single rows, against `want`.
@@ -113,33 +118,14 @@ fn hy4_vision_runs() {
         Tensor::f32(vec![2, 4, 4], vec![0.25f32; 32]),
         Tensor::u32(vec![2, 4, 2], (0..8).flat_map(|_| [0u32, 8]).collect()),
     ];
-    assert_eq!(
-        model.run(&ins).unwrap()[0].floats().unwrap().len(),
-        2 * vc.out_hidden as usize
-    );
+    let out = model.run(&ins).unwrap();
+    assert_eq!(out[0].floats().unwrap().len(), 2 * vc.out_hidden as usize);
 }
 
 #[test]
 fn packed_ple_parity() {
     let dir = Scratch::new("hy4-packed-ple");
-    let mut cfg = Config::hy4_small();
-    cfg.engram = Some(Engram {
-        layers: vec![0, 1],
-        heads: 4,
-        head_dim: 4,
-        tables: Default::default(),
-    });
-    let ple_cfg = engram_tables(&dir, 2);
-    let fwd = program::<PlainLatent>(&cfg);
-    let step = stepper::<PlainLatent>(&cfg);
-    let w = weights(&fwd, &mut Noise(17));
-    let seq = [1u32, 4, 2, 7, 5, 3];
-    let ctx = seq.len();
-    let mut ref_ple = PleStore::open(ple_cfg.clone()).unwrap();
-    let all_rows: Vec<Row> = (0..ctx).map(|p| row(0, seq[p], p as u32)).collect();
-    let ple_flat = ref_ple.fill(&all_rows, ctx).unwrap();
-    let ple_fwd = Tensor::f32(vec![1, ctx, 32], ple_flat.floats().unwrap().to_vec());
-    let want = fwd_argmax(&cfg, &w, &seq, Some(ple_fwd));
+    let (step, w, ple_cfg, all_rows, want) = engram_case(&dir);
     // Forced packed Role::Ple on CPU matches reference step-for-step.
     let mut rec = tessera_engine::Recipe::default();
     rec.shape.set("ple:packed", 2).unwrap();
@@ -169,16 +155,10 @@ fn packed_ple_parity() {
         let ple_slot = p.inputs[3];
         assert_eq!(ple_slot.form.name(), "fp8_row96_bf16");
         assert_eq!(ple_slot.bytes(), d[0].1 as usize * 6272);
-        let rms = p
-            .steps
-            .iter()
-            .filter(|s| s.kernel.source().entry() == "tessera_fp8_row96_rms")
-            .count();
-        let ple_widen = p
-            .steps
-            .iter()
-            .filter(|s| s.rule == "widen" && s.reads.contains(&ple_slot))
-            .count();
+        let count =
+            |f: &dyn Fn(&tessera_lower::Step) -> bool| p.steps.iter().filter(|s| f(s)).count();
+        let rms = count(&|s| s.kernel.source().entry() == "tessera_fp8_row96_rms");
+        let ple_widen = count(&|s| s.rule == "widen" && s.reads.contains(&ple_slot));
         assert_eq!((rms, ple_widen), (4, 0));
     }
 }

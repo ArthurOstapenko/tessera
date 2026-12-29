@@ -1,5 +1,5 @@
 use crate::Engine;
-use crate::testing::{host_settings, loopback_links, open_on, row};
+use crate::testing::{host_settings, lead_follow, loopback_links, open_on, rel_err, row};
 use tessera_engine_comm::Sockets;
 use tessera_engine_forward::probe::{Launch, Picked};
 use tessera_lower::Recipe;
@@ -18,11 +18,8 @@ fn ranks_sync_visual() {
     (cfg.mrope_section, cfg.multimodal) = ([1, 1, 0], true);
     let hidden = cfg.stack.hidden as usize;
     let g = stepper::<PlainLatent>(&cfg);
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let g1 = g.clone();
-    let follower = std::thread::spawn(move || open_vis(g1, Some([s1, c1]), None).follow().unwrap());
-    let mut lead = open_vis(g.clone(), Some([s0, c0]), None);
-    let mut alone = open_vis(g, None, None);
+    let mut ranked = lead_follow(g.clone(), |g, links| open_vis(g, links, None));
+    let (lead, mut alone) = (&mut ranked.lead, open_vis(g, None, None));
     let pixels = (0..2 * hidden).map(|i| if i % 2 == 0 { 2.5 } else { -1.5 });
     let vis = crate::testing::image(1, [1, 2], pixels.collect());
     let rows = vec![row(0, 2, 0), row(0, 9, 1), row(0, 9, 2), row(0, 4, 3)];
@@ -35,8 +32,7 @@ fn ranks_sync_visual() {
     let (got_txt, want_txt) = (lead.step(&rows).unwrap(), alone.step(&rows).unwrap());
     assert_eq!(got_txt, want_txt);
     assert_ne!(got_vis, got_txt);
-    lead.dismiss().unwrap();
-    follower.join().unwrap();
+    ranked.dismiss();
 }
 
 #[test]
@@ -46,18 +42,13 @@ fn multimodal_mla_ranks() {
     (c.stack.ffn, c.stack.max_context, c.multimodal) = (512, 64, true);
     let hidden = c.stack.hidden as usize;
     let g = mla::stepper::<mla::RotatedMoe>(&c);
-    let open = |g: tessera_graph::Graph, links: Option<[Sockets; 2]>, on| {
-        let mut recipe = Recipe::default();
-        if on {
-            recipe.shape.parse("ranks:own_rows=4").unwrap();
-            recipe.shape.parse("ranks:split_rows=8").unwrap();
-        }
-        open_on(g, links, (64, &recipe, &host_settings()), (3, true))
-    };
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let g1 = g.clone();
-    let follower = std::thread::spawn(move || open(g1, Some([s1, c1]), true).follow().unwrap());
-    let (mut lead, mut alone) = (open(g.clone(), Some([s0, c0]), true), open(g, None, false));
+    let open =
+        |(g, r): (_, Recipe), links| open_on(g, links, (64, &r, &host_settings()), (3, true));
+    let mut on = Recipe::default();
+    on.shape.parse("ranks:own_rows=4").unwrap();
+    on.shape.parse("ranks:split_rows=8").unwrap();
+    let mut ranked = lead_follow((g.clone(), on), open);
+    let (lead, mut alone) = (&mut ranked.lead, open((g, Recipe::default()), None));
     let emb = (0..12 * hidden).map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.25);
     let mut vis = crate::testing::image(3, [3, 4], emb.collect());
     // Three columns in a row stride of four.
@@ -69,14 +60,8 @@ fn multimodal_mla_ranks() {
         lead.last_logits(&rows).unwrap().0,
         alone.last_logits(&rows).unwrap().0,
     );
-    let norm = want.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let diff = got
-        .iter()
-        .zip(&want)
-        .map(|(a, b)| (a - b).powi(2))
-        .sum::<f32>()
-        .sqrt();
-    assert!(diff / norm < 1e-4, "rel diff {}", diff / norm);
+    let rel = rel_err(&got, &want);
+    assert!(rel < 1e-4, "rel diff {rel}");
     assert_eq!(
         lead.last(&[row(0, 7, 28)]).unwrap(),
         alone.last(&[row(0, 7, 28)]).unwrap()
@@ -90,18 +75,14 @@ fn multimodal_mla_ranks() {
     assert!(!std::ptr::eq(graph, probe.graph()));
     let covered = lowered.plan.steps.iter().flat_map(|s| &s.covers);
     assert!(covered.clone().all(|c| (c.0 as usize) < graph.nodes.len()));
-    lead.dismiss().unwrap();
-    follower.join().unwrap();
+    ranked.dismiss();
 }
 
 #[test]
 fn ranks_park_profile_carries() {
     let g = stepper::<PlainLatent>(&Config::hy4_small());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let g1 = g.clone();
-    let follower =
-        std::thread::spawn(move || open_vis(g1, Some([s1, c1]), Some(2)).follow().unwrap());
-    let mut lead = open_vis(g.clone(), Some([s0, c0]), Some(2));
+    let mut ranked = lead_follow(g.clone(), |g, links| open_vis(g, links, Some(2)));
+    let lead = &mut ranked.lead;
     // Pure periodic=2 keeps cadence across park and reports 2.
     let p = lead.park_profile().unwrap().unwrap();
     assert!(lead.ranks().is_none());
@@ -161,7 +142,7 @@ fn ranks_park_profile_carries() {
         let got = rx.try_recv().unwrap();
         assert!(ok2(&got, 1) && rx.try_recv().is_err());
     }
-    assert!(lead.dismiss().is_ok() && follower.join().is_ok());
+    ranked.dismiss();
     // Periodic `u64::MAX` never collides with dynamic mode.
     let mut max_eng = open_vis(g, None, Some(u64::MAX));
     let parked = max_eng.park_profile().unwrap().unwrap();
@@ -240,9 +221,7 @@ fn fill_local_zigzag() {
     let path = tessera_testkit::stage("fill-local-zz.f32", &raw);
     let ple = PleConfig::direct(path, 0, PleRowFormat::F32, 64, 128, 16);
     let sp = |lo: u32, n: u32| -> Vec<Row> {
-        (0..n)
-            .map(|i| row(0, ((lo + i) * 3 + 1) % 32, lo + i))
-            .collect()
+        (lo..lo + n).map(|p| row(0, (p * 3 + 1) % 32, p)).collect()
     };
     let ch = [sp(0, 4), sp(4, 4), sp(8, 4), sp(12, 8), sp(20, 4)];
     let run = |e: &mut Engine, ch: &[Vec<Row>; 5], spy: Option<&AtomicUsize>| {
@@ -275,18 +254,16 @@ fn fill_local_zigzag() {
     };
     let ([[s0, s1], [c0, c1]], set, rec) = (loopback_links(), host_settings(), Recipe::default());
     let (g1, p1, ch1) = (g.clone(), ple.clone(), ch.clone());
-    let t = std::thread::spawn(move || {
-        let (rec1, set1) = (Recipe::default(), host_settings());
-        let mut e = open_ready(g1, [s1, c1], (64, &rec1, &set1), (23, true));
+    let open = |g, links, ple| {
+        let (r, s) = (Recipe::default(), host_settings());
+        let mut e = open_ready(g, links, (64, &r, &s), (23, true));
         e.set_own_rows(4);
         e.set_split_rows(8);
-        e.set_ple(PleStore::open(p1).unwrap());
-        run(&mut e, &ch1, None)
-    });
-    let mut e0 = open_ready(g.clone(), [s0, c0], (64, &rec, &set), (23, true));
-    e0.set_own_rows(4);
-    e0.set_split_rows(8);
-    e0.set_ple(PleStore::open(ple.clone()).unwrap());
+        e.set_ple(PleStore::open(ple).unwrap());
+        e
+    };
+    let t = std::thread::spawn(move || run(&mut open(g1, [s1, c1], p1), &ch1, None));
+    let mut e0 = open(g.clone(), [s0, c0], ple.clone());
     let (reads, pos_log) = (Arc::new(AtomicUsize::new(0)), PosLog::default());
     let ins = &e0.graph.entries[e0.full].inputs;
     let pos_port = ins.iter().position(|p| p.role == Role::Positions).unwrap();

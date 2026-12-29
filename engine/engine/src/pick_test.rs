@@ -154,11 +154,8 @@ fn sampled_anchor_last() {
     c.stack.taps = vec![1];
     let g = stepper::<Norm, Swiglu>(&c);
     let w = weights(&g, &mut Noise(41));
-    let rows: Vec<_> = [3, 9, 4, 7, 1, 5]
-        .iter()
-        .enumerate()
-        .map(|(i, &t)| row(0, t, i as u32))
-        .collect();
+    let mut rows = Vec::new();
+    crate::testing::push_rows(&mut rows, 0, &[3, 9, 4, 7, 1, 5], 0..6);
     let last = [rows.len() as u32 - 1];
     let mut same = 0;
     for seed in 0..24 {
@@ -221,8 +218,9 @@ fn sparse_vocab_width_guard() {
 fn bias_sync_guards() {
     use crate::{BoundedKvConfig, BoundedKvMode, Engine, Error, Slot};
     use std::sync::Arc;
+    use tessera_lower::form::{BF16_FORM, U32_FORM};
     use tessera_mem::Buffer;
-    use tessera_run::Error as RunError;
+    use tessera_run::Error::InputShape;
 
     let mut cfg = Config::toy(2, 512);
     (cfg.stack.layers, cfg.stack.heads, cfg.kv_heads) = (1, 4, 2);
@@ -235,15 +233,19 @@ fn bias_sync_guards() {
     let ws = crate::testing::float_weights(&g, 77);
     eng.load(&ws).unwrap();
     eng.step(&[row(0, 1, 0)]).unwrap();
-    let bi = eng.graph.entries[eng.full]
-        .inputs
-        .iter()
-        .position(|p| p.role == Role::SlotBias)
-        .unwrap();
+    let ins = &eng.graph.entries[eng.full].inputs;
+    let bi = ins.iter().position(|p| p.role == Role::SlotBias).unwrap();
     let (pid, orig) = (eng.runner.plan().id, eng.runner.plan().inputs[bi]);
     // Non-SlotBias feed invalidates cache. Generation bump forces full upload.
     let _ = eng.feed_with_ple(&[], &[], pid, &[], 0, None, None, &mut []);
-    assert!(eng.bounded.as_ref().unwrap().bias_upload().is_none());
+    let upload = |e: &Engine| {
+        e.bounded
+            .as_ref()
+            .unwrap()
+            .bias_upload()
+            .map(|u| u.held_gen)
+    };
+    assert!(upload(&eng).is_none());
     eng.sync_slot_bias(pid, &[bi]).unwrap();
     let (cur, g0) = (eng.runner.plan().clone(), eng.runner.held().generation());
     let mut big = cur.clone();
@@ -253,33 +255,19 @@ fn bias_sync_guards() {
     eng.runner.held_mut().bind(&cur, host).unwrap();
     assert_ne!(eng.runner.held().generation(), g0);
     eng.sync_slot_bias(pid, &[bi]).unwrap();
-    assert_eq!(
-        eng.bounded
-            .as_ref()
-            .unwrap()
-            .bias_upload()
-            .unwrap()
-            .held_gen,
-        eng.runner.held().generation()
-    );
+    assert_eq!(upload(&eng), Some(eng.runner.held().generation()));
     // Shape and dtype mismatches reject with InputShape.
-    assert!(matches!(
-        eng.sync_slot_bias(pid, &[999]),
-        Err(Error::Run(RunError::InputShape(999)))
-    ));
+    let refused = |e: &mut Engine, at| {
+        let got = e.sync_slot_bias(pid, &[at]);
+        matches!(got, Err(Error::Run(InputShape(i))) if i == at)
+    };
+    assert!(refused(&mut eng, 999));
     Arc::make_mut(&mut eng.runner.base_mut().plan).inputs[bi].len = orig.len - 1;
-    assert!(
-        matches!(eng.sync_slot_bias(pid, &[bi]), Err(Error::Run(RunError::InputShape(i))) if i == bi)
-    );
-    for form in [
-        tessera_lower::form::BF16_FORM,
-        tessera_lower::form::U32_FORM,
-    ] {
+    assert!(refused(&mut eng, bi));
+    for form in [BF16_FORM, U32_FORM] {
         Arc::make_mut(&mut eng.runner.base_mut().plan).inputs[bi] = Slot { form, ..orig };
         eng.invalidate_bias_upload();
-        assert!(
-            matches!(eng.sync_slot_bias(pid, &[bi]), Err(Error::Run(RunError::InputShape(i))) if i == bi)
-        );
+        assert!(refused(&mut eng, bi));
     }
     Arc::make_mut(&mut eng.runner.base_mut().plan).inputs[bi] = orig;
 }
