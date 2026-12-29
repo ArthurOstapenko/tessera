@@ -69,7 +69,7 @@ static inline void tm_fetch_tile(
     } else {
         a = tiles[at + wm.i0];
         b = tiles[at + wm.i1];
-        if constexpr (K2 > 8u) c = tiles[at + wm.i2];
+        if constexpr (K2 > 8u) c = (K2 == 12u && (lane & 1u) != 0u) ? 0u : tiles[at + wm.i2];
     }
 }
 
@@ -815,8 +815,8 @@ TM_DENSE_SET(m1f, k6, 12u, TM_BOOK_MUL1_F16)
         if constexpr (tm_is_pair(BOOK)) { \
             if ((VAL) == 3u) { CALL(3u, BOOK, __VA_ARGS__); } \
             else if ((VAL) == 5u) { CALL(5u, BOOK, __VA_ARGS__); } \
-            else { if constexpr ((BOOK) == TM_BOOK_PMUL1X_F16) { CALL(9u, BOOK, __VA_ARGS__); } } \
-        } else if constexpr ((BOOK) == TM_BOOK_MUL1_F16) { \
+            else { if constexpr ((BOOK) == TM_BOOK_PMUL1X_F16 || (BOOK) == TM_BOOK_PMUL1X_I8) { CALL(9u, BOOK, __VA_ARGS__); } } \
+        } else if constexpr ((BOOK) == TM_BOOK_MUL1_F16 || (BOOK) == TM_BOOK_MUL1_I8) { \
             if ((VAL) == 10u) { CALL(10u, BOOK, __VA_ARGS__); } \
             else { CALL(12u, BOOK, __VA_ARGS__); } \
         } \

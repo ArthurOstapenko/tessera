@@ -30,6 +30,7 @@ enum TmBook : uint {
     TM_BOOK_MUL1_F16 = 5u,
     TM_BOOK_Q7X = 6u,
     TM_BOOK_PMUL1X_I8 = 7u,
+    TM_BOOK_MUL1_I8 = 8u,
 };
 
 static inline constexpr bool tm_is_pair(uint book) {
@@ -100,17 +101,27 @@ static inline void tm_load_mul1_lut(threadgroup ushort *lut, uint tid) {
     lut[tid] = v.x; lut[tid + 256u] = v.y; lut[tid + 512u] = v.z; lut[tid + 768u] = v.w;
 }
 
+// Packed sum pairs as int8, ties to zero.
+static inline vec<int8_t, 4> tm_sums_to_i8_4(uint2 sums) {
+    uint2 t = sums + 0x00030003u;
+    uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
+    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
+}
+
 template <uint BOOK>
-static inline half4 tm_decode_quad(
+static inline auto tm_decode_quad(
     uint a, uint b, uint c, uint d, threadgroup const ushort *lut = nullptr) {
-    if constexpr (BOOK == TM_BOOK_MUL1 || BOOK == TM_BOOK_MUL1_F16) {
+    if constexpr (BOOK == TM_BOOK_MUL1 || BOOK == TM_BOOK_MUL1_F16 || BOOK == TM_BOOK_MUL1_I8) {
         uint4 z = uint4(a, b, c, d) * TM_MUL1;
         uint4 t = (z & 0x00FF00FFu) + ((z >> 8u) & 0x00FF00FFu);
         uint4 s = (t & 0xFFFFu) + (t >> 16u);
-        if constexpr (BOOK == TM_BOOK_MUL1_F16) {
+        if constexpr (BOOK == TM_BOOK_MUL1_I8) {
+            return tm_sums_to_i8_4(as_type<uint2>(ushort4(s)));
+        } else if constexpr (BOOK == TM_BOOK_MUL1_F16) {
             return as_type<half4>(ushort4(s) | ushort4(0x4800u)) - half4(11.984375h);
+        } else {
+            return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
         }
-        return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
     } else {
         uint4 h = ((uint4(a, b, c, d) * TM_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
         half2 h0 = as_type<half2>(h.x), h1 = as_type<half2>(h.y);
@@ -165,9 +176,7 @@ static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
 
 // Two pairs as int8 `(S - 510) / 4`, ties to zero.
 static inline vec<int8_t, 4> tm_decode_pmul1x_i8_2(uint w0, uint w1) {
-    uint2 t = tm_pmul1x_f16_sums(w0, w1) + 0x00030003u;
-    uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
-    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
+    return tm_sums_to_i8_4(tm_pmul1x_f16_sums(w0, w1));
 }
 
 static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {

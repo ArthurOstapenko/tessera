@@ -243,7 +243,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
     if t.tx > 0 {
         return Needs {
             tensor_ops: true,
-            ..Needs::metal(TX_THREADS, tx_smem(t.book, t.bits, t.a8))
+            ..Needs::metal(TX_THREADS, tx_smem(t.book, t.bits, t.tx, t.a8))
         };
     }
     Needs {
