@@ -181,7 +181,7 @@ impl<H: Host> Batch<'_, H> {
 
     /// Drops each answer's rows past its next boundary.
     fn cut_marks(&self, rows: &mut Vec<Row>) {
-        if self.marks.is_none() {
+        if self.marks.is_none() || self.active.iter().all(|s| s.marks.is_empty()) {
             return;
         }
         rows.retain(|r| {
@@ -206,7 +206,7 @@ impl<H: Host> Batch<'_, H> {
         if seq.fed > b || marks.holds(&seq.history[..b]) {
             return Ok(());
         }
-        let Some(size) = self.engine.mark_size(b) else {
+        let Some(size) = self.engine.mark_size(b).filter(|&s| marks.fits(b, s)) else {
             return Ok(());
         };
         let mut bytes = vec![0u8; size];

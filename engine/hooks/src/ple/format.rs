@@ -58,7 +58,6 @@ pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
 
 /// Minimum decoded floats before fanning out across worker threads.
 pub(super) const PAR_DECODE_ELEMS: usize = 524_288;
-const MAX_DECODE_THREADS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct OutPtr(*mut f32);
@@ -72,10 +71,7 @@ fn decode_threads(items: usize, dim: usize) -> usize {
         return 1;
     }
     let avail = std::thread::available_parallelism().map_or(1, usize::from);
-    avail
-        .min(MAX_DECODE_THREADS)
-        .min(items.div_ceil(256))
-        .max(1)
+    avail.min(items.div_ceil(256)).max(1)
 }
 
 pub(super) fn decode_hits_par(
