@@ -82,8 +82,7 @@ fn exec_syncs_paths() {
     let input = dir.join("in.bin");
     fs::write(src_dir.join("sub/a.txt"), b"nested").unwrap();
     let out = dir.join("out/result.txt");
-    let root = dir.join("root");
-    let bin = dir.join("mock.sh");
+    let (root, bin) = (dir.join("root"), dir.join("mock.sh"));
     fs::write(
         &bin,
         "#!/bin/sh\nset -e\nif [ \"$1\" = fail ]; then exit 7; fi\n\
@@ -92,16 +91,14 @@ fn exec_syncs_paths() {
     )
     .unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let cmd = vec![
+    let mut cmd = vec![
         format!("local:{}:0.8", input.display()),
         format!("local:{}", src_dir.display()),
         format!("local:{}", out.display()),
         "remote:/r/path".into(),
         "hf:org/model".into(),
     ];
-    let rstr = root.to_string_lossy();
-    let bstr = bin.to_string_lossy();
+    let (rstr, bstr) = (root.to_string_lossy(), bin.to_string_lossy());
     // A second run overwrites the existing output file.
     for text in ["hello", "again"] {
         fs::write(&input, text).unwrap();
@@ -109,7 +106,10 @@ fn exec_syncs_paths() {
         let got = fs::read_to_string(&out).unwrap();
         assert_eq!(got, format!("{text}|:0.8|nested|/r/path|hf:org/model"));
     }
-
+    cmd[2] = format!("local:{}/x", input.display());
+    let kept = run_with_bin("local", &rstr, &bstr, &cmd);
+    assert_eq!(root.join("teleport/runs").read_dir().unwrap().count(), 1);
+    assert!(matches!(kept, Err(Stop::Failed(e)) if e.contains("kept in local:")));
     let fail = run_with_bin("local", &rstr, &bstr, &ws("fail"));
     assert!(matches!(fail, Err(Stop::Code(7))));
     let _ = fs::remove_dir_all(&dir);
