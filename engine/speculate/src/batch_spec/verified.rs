@@ -59,11 +59,7 @@ impl Verified {
 pub(crate) type Decoded = (usize, u32, Vec<Option<TokenLogprob>>);
 
 /// Hashes the round and returns the committed tokens.
-pub(crate) fn commit_of(
-    tokens: &[u32],
-    (accepted, bonus): (usize, u32),
-    hash: &mut u32,
-) -> Vec<u32> {
+pub fn commit_of(tokens: &[u32], (accepted, bonus): (usize, u32), hash: &mut u32) -> Vec<u32> {
     for &d in tokens {
         fnv_u32(hash, d);
     }
@@ -120,7 +116,7 @@ impl ActiveSeq {
     }
 
     /// Emits `committed`, then keeps history and rows by `rule`.
-    pub(crate) fn settle(
+    pub fn settle(
         &mut self,
         (off, k): (usize, usize),
         ((accepted, bonus, lps), committed): (Decoded, Vec<u32>),

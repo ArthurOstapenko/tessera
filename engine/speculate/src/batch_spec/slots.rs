@@ -23,7 +23,7 @@ impl BatchCore<'_> {
     }
 
     /// Expands the target paged KV pool when `front_len` needs headroom.
-    pub(crate) fn grow_target_kv(&mut self, front_len: usize) -> Result<(), Error> {
+    pub fn grow_target_kv(&mut self, front_len: usize) -> Result<(), Error> {
         let Some(need) = self
             .kept
             .as_ref()
@@ -194,7 +194,7 @@ impl BatchCore<'_> {
     }
 
     /// Max suffix draft tokens allowed for `seq` across `streams`.
-    pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
+    pub fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
         let per = (self.prefill_chunk.min(self.max_ctx) / streams.max(1)).saturating_sub(1);
         let warm_cap = (streams > 1)
             .then(|| self.target.knob("warm", "per_slot_cap"))

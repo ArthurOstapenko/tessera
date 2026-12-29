@@ -11,7 +11,8 @@ use tessera_engine::testing::{
 use tessera_engine::{Engine, Recipe, Settings, Weight};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
-use tessera_speculate::{BatchDFlash, CostModel, Drafter, SpecLen, Speculate};
+use tessera_speculate::{CostModel, Drafter, SpecLen, Speculate};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 
 fn zero_weights(g: &Graph, seed: u64) -> Vec<Tensor> {

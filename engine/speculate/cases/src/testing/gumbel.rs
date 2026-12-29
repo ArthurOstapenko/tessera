@@ -13,7 +13,8 @@ use tessera_interp::Tensor;
 use tessera_models::decoder::stepper;
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Drafter, SpecLen, SpecStats, Speculate};
+use tessera_speculate::{Drafter, SpecLen, SpecStats, Speculate};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

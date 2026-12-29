@@ -14,7 +14,8 @@ use tessera_engine::{
 use tessera_models::decoder::stepper;
 use tessera_models::shared::Swiglu;
 use tessera_models::{dflash, mla, mtp};
-use tessera_speculate::{BatchDFlash, BatchMtp, MtpSpeculate, Speculate};
+use tessera_speculate::{BatchMtp, MtpSpeculate, Speculate};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

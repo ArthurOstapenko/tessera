@@ -3,15 +3,15 @@
 use super::admit::Headroom;
 use super::mode::Lone;
 use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
-use crate::batch_dual::round::{Round, SlotDraft};
+use crate::batch_dual::round::{Round, RoundDraft, SlotDraft};
 use crate::suffix::{DEFAULT_WIDE_CONF, SuffixCfg};
 use tessera_speculate_core::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
 };
 use tessera_speculate_core::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
-use tessera_speculate_core::spec_len::LoadDepth;
 pub use tessera_speculate_core::spec_len::is_live_spec;
+use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_lower::knob_table! {
@@ -253,5 +253,33 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     core.draft_off = policy.draft_off;
     if core.headroom != policy.headroom {
         core.set_headroom(policy.headroom);
+    }
+}
+
+impl<'a, D: RoundDraft<'a>> Round<'a, D> {
+    /// Takes runtime knobs. `--max-batch-rows` goes after.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.core.tune(&knob);
+        D::take_knobs(&mut self, &knob);
+        self
+    }
+
+    /// Swaps live knobs in place without dropping batch state.
+    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
+        self.core.apply_knobs(knobs, chunk);
+        D::swap_knobs(self);
+    }
+
+    /// Retunes the spec length from boot policy and knobs.
+    pub fn retune_spec_len(&mut self, timing: &StepTiming) {
+        let mut next = self
+            .cfg
+            .boot_spec
+            .tuned(&|k, n| self.core.target.knob(k, n));
+        next.sync_timing(timing);
+        if next != self.cfg.spec_len {
+            self.cfg.apply_spec_len(next);
+            self.cfg.spec_sync = true;
+        }
     }
 }

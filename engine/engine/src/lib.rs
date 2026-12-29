@@ -74,10 +74,11 @@ pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
 };
 pub use tessera_speculate::{
-    BatchDFlash, BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftProbe, Drafter,
-    DualSelector, DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats,
-    Speculate, is_live_spec,
+    BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftProbe, Drafter, DualSelector,
+    DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
+    is_live_spec,
 };
+pub use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 
 // The front end reaches the engine crates only through these.
 pub use tessera_codec as codec;

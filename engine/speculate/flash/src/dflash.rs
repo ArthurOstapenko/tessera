@@ -1,14 +1,4 @@
 //! Multi-slot continuous-batching DFlash decoder.
-use super::live::LiveDraft;
-use super::round::{
-    At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
-};
-use super::{
-    DualCfg, admit_kept_queue, alloc_batch_drafts, apply_round_timing, dual_shrink_pool,
-    dual_with_growth, finish_admit_grow, initial_dflash_base, pack_round_timing,
-    run_dflash_chunks_wide, run_prefill_taps, sync_round_spec, taps_slice,
-};
-use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{
     BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, SpecStats, StepTiming,
 };
@@ -17,18 +7,27 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut, VerifyRows,
-    exact_tail_split,
+    exact_tail_split, notify_kept,
 };
+use tessera_speculate::round::{
+    ActiveSeq, At, DualCfg, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd,
+    Slot, SlotDraft, Verified, admit_kept_queue, apply_round_timing, dual_with_growth,
+    pack_round_timing, run_prefill_taps, sync_round_spec,
+};
+use tessera_speculate::{BatchCore, LiveDraft, dual_shrink_pool, finish_admit_grow};
+use tessera_speculate_core::adaptive::{alloc_batch_drafts, taps_slice};
 use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
-use tessera_speculate_draft::Drafter;
+use tessera_speculate_core::pool::Admitted;
+use tessera_speculate_draft::{Drafter, initial_dflash_base, run_dflash_chunks_wide};
 use tessera_speculate_tree::{SpecTree, TreeConfig};
 mod guided;
 #[cfg(test)]
 mod guided_test;
 mod tree;
-use guided::{DFlashTaps, is_sampled_final, spill_stages};
+use guided::{DFlashTaps, GuidedRound, is_sampled_final, spill_stages};
+use tree::TreeRound;
 /// DFlash state of one prefilling prompt.
 pub struct DFlashPre {
     d_base: usize,
@@ -88,31 +87,46 @@ impl DFlash<'_> {
 }
 /// Multi-slot continuous-batching DFlash decoder.
 pub type BatchDFlash<'a> = Round<'a, DFlash<'a>>;
-impl<'a> Round<'a, DFlash<'a>> {
-    /// Takes runtime knobs. `--max-batch-rows` goes after.
-    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        self.core.tune(&knob);
-        self.cfg.tune_spec_len(&knob);
-        self.draft.tune(|n| knob("spec", n));
-        self.draft.timing = *self.cfg.spec_len.timing();
-        self.draft.tree = TreeConfig::from_knobs(&knob);
-        self
-    }
-    /// Swaps live knobs in place without dropping batch state.
-    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
-        self.core.apply_knobs(knobs, chunk);
-        self.draft.tune(|n| self.core.target.knob("spec", n));
-        let mut next = self
-            .cfg
-            .boot_spec
-            .tuned(&|k, n| self.core.target.knob(k, n));
-        next.sync_timing(&self.draft.timing);
-        if next != self.cfg.spec_len {
-            self.cfg.apply_spec_len(next);
-            self.cfg.spec_sync = true;
-        }
-        self.draft.tree = TreeConfig::from_knobs(|k, n| self.core.target.knob(k, n));
-    }
+/// DFlash steps on the shared round of `tessera-speculate`.
+pub(crate) trait DFlashRound {
+    fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error>;
+    fn yoco_tail_for(&self, s: &Prefill<DFlashPre>) -> usize;
+    fn ingests(&self, s: &Prefill<DFlashPre>, end: usize) -> bool;
+    fn free_slot(&mut self, slot: u32, history: Vec<u32>, peak: usize);
+    fn trim_suffix_drafts(&mut self) -> bool;
+    fn try_bypass(
+        &mut self,
+        idx: usize,
+        slim: (usize, bool),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        rows: (usize, usize),
+    ) -> Result<bool, Error>;
+    fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error>;
+    fn activate_prefill(
+        &mut self,
+        act: ActiveSeq,
+        seq_d_base: usize,
+        taps_at: (usize, usize, usize),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+    ) -> Result<Option<DFlashJob>, Error>;
+    fn run_draft_jobs(
+        &mut self,
+        jobs: Vec<DFlashJob>,
+        raw_taps: &TapsBuf,
+        cached_host: Option<Vec<f32>>,
+        finished: Option<&[bool]>,
+    ) -> Result<f64, Error>;
+    fn assign_drafts(
+        &mut self,
+        jobs: &[DFlashJob],
+        raw: Vec<(Vec<u32>, Option<Vec<f32>>)>,
+        finished: Option<&[bool]>,
+    );
+}
+
+impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
     fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error> {
         if end < self.draft.slot_floor[slot as usize] {
             return Ok(());
@@ -193,13 +207,13 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         Ok(hit)
     }
-    pub(crate) fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
+    fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
         dual_with_growth(&mut self.core, &mut (), |core, _| match &mut core.kept {
             Some(kept) => core.target.grow_kept_local(kept, rows),
             None => Ok(()),
         })
     }
-    pub(crate) fn activate_prefill(
+    fn activate_prefill(
         &mut self,
         mut act: ActiveSeq,
         seq_d_base: usize,
@@ -300,7 +314,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             gumbel,
         }))
     }
-    pub(crate) fn run_draft_jobs(
+    fn run_draft_jobs(
         &mut self,
         jobs: Vec<DFlashJob>,
         raw_taps: &TapsBuf,
@@ -569,7 +583,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             [0; 7],
             tessera_speculate_draft::dflash_sig(drafter),
         );
-        super::check_ranked_pool(target, &(), shape, local)?;
+        tessera_speculate::check_ranked_pool(target, &(), shape, local)?;
         tessera_speculate_draft::check_dflash_d2t(target, drafter)?;
         drafter.ttt.reset_all();
         let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
@@ -581,7 +595,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             drafter.max_draft_k(true),
             CostModel::dflash(),
         )?;
-        crate::spec_loop::drop_all_stages(drafter);
+        tessera_speculate_draft::solo::drop_all_stages(drafter);
         let sl = cfg.spec_len.clone().with_block_draft();
         cfg.set_spec_len(sl);
         let draft = Self {
@@ -600,6 +614,18 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             tree: None,
         };
         Ok((core, cfg, draft))
+    }
+    fn take_knobs(r: &mut Round<'a, Self>, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+        r.cfg.tune_spec_len(knob);
+        r.draft.tune(|n| knob("spec", n));
+        r.draft.timing = *r.cfg.spec_len.timing();
+        r.draft.tree = TreeConfig::from_knobs(knob);
+    }
+    fn swap_knobs(r: &mut Round<'a, Self>) {
+        r.draft.tune(|n| r.core.target.knob("spec", n));
+        let timing = r.draft.timing;
+        r.retune_spec_len(&timing);
+        r.draft.tree = TreeConfig::from_knobs(|k, n| r.core.target.knob(k, n));
     }
     fn tail_split(r: &Round<'a, Self>) -> usize {
         if r.core.target.state_period() > 0 || !r.exact_reuse() {

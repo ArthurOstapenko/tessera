@@ -131,5 +131,6 @@ and tokens.
 <tr><td>&emsp;<a href="speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
 <tr><td>&emsp;<a href="speculate/core">core/</a></td><td>tessera-speculate-core</td><td>Draft length, guided verify and draft policy state shared by speculative decoders</td></tr>
 <tr><td>&emsp;<a href="speculate/draft">draft/</a></td><td>tessera-speculate-draft</td><td>Draft model runners for DFlash, MTP and DFly speculative decoders</td></tr>
+<tr><td>&emsp;<a href="speculate/flash">flash/</a></td><td>tessera-speculate-flash</td><td>Batched DFlash and DFly speculative decoders over the shared batch round</td></tr>
 <tr><td>&emsp;<a href="speculate/tree">tree/</a></td><td>tessera-speculate-tree</td><td>Best-first Markov speculative trees and exact lossless verification</td></tr>
 </table>

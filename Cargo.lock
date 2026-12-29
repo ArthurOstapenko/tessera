@@ -3549,6 +3549,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-speculate",
+ "tessera-speculate-flash",
  "tessera-testkit",
  "tessera-trace",
  "tessera-turns",
@@ -4968,6 +4969,7 @@ dependencies = [
  "tessera-run-device",
  "tessera-speculate",
  "tessera-speculate-core",
+ "tessera-speculate-flash",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -5005,6 +5007,30 @@ dependencies = [
  "tessera-speculate",
  "tessera-speculate-cases",
  "tessera-speculate-core",
+ "tessera-speculate-flash",
+ "tessera-speculate-tree",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-speculate-flash"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine",
+ "tessera-engine-hooks",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kv",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-speculate",
+ "tessera-speculate-cases",
+ "tessera-speculate-core",
+ "tessera-speculate-draft",
  "tessera-speculate-tree",
  "tessera-testkit",
  "tessera-trace",

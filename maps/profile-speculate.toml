@@ -5,7 +5,7 @@ steps = [
   { do = "define", with = "tessera_speculate_core::spec_len::SpecLen", like = "engine/speculate/core/src/spec_len.rs" },
   { do = "define", with = "tessera_speculate_core::spec_len::CostModel", like = "engine/speculate/core/src/spec_len.rs" },
   { do = "define", with = "tessera_speculate::BatchMtp", like = "engine/speculate/src/batch_spec.rs" },
-  { do = "define", with = "tessera_speculate::BatchDFlash", like = "engine/speculate/src/batch_dual/dflash.rs" },
+  { do = "define", with = "tessera_speculate_flash::BatchDFlash", like = "engine/speculate/flash/src/dflash.rs" },
   { do = "define", with = "tessera_speculate_core::spec_len::SpecStats", like = "engine/speculate/core/src/spec_len.rs" },
   { do = "define", with = "tessera_speculate::DualSpeculate", like = "engine/speculate/src/dual.rs" },
   { do = "register", with = "tessera_serve::task::serve_entry!", like = "frontend/serve/src/task/draft.rs" },

@@ -21,6 +21,7 @@ tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-speculate = { workspace = true }
+tessera-speculate-flash = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
 

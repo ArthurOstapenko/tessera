@@ -10,7 +10,8 @@ use common::{
 use tessera_engine::comm::Sockets;
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, ThinkLimit};
 use tessera_models::hy4;
-use tessera_speculate::{BatchDfly, DflyDrafter, DflySpeculate, Drafter, SpecLen};
+use tessera_speculate::{DflyDrafter, DflySpeculate, Drafter, SpecLen};
+use tessera_speculate_flash::BatchDfly;
 
 fn open_loaded(g: Graph, ctx: usize, r: &Recipe, s: &Settings, seed: u64) -> Engine {
     open_on(g, None, (ctx, r, s), (seed, false))

@@ -12,7 +12,8 @@ use tessera_models::dflash;
 use tessera_models::mla;
 use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
-use tessera_speculate::{BatchDFlash, BatchMtp, CostModel, DualSelector, SpecLen};
+use tessera_speculate::{BatchMtp, CostModel, DualSelector, SpecLen};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

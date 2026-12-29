@@ -13,7 +13,8 @@ use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_models::shared::Swiglu;
 use tessera_models::{mla, mtp};
-use tessera_speculate::{BatchDFlash, BatchDfly, BatchMtp, DflyDrafter, Drafter, MtpDrafter};
+use tessera_speculate::{BatchMtp, DflyDrafter, Drafter, MtpDrafter};
+use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 use tessera_trace::Norm;
 pub(super) fn vocab_of(g: &Graph) -> u32 {
     let d = g

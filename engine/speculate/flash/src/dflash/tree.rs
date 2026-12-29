@@ -1,27 +1,48 @@
 //! Single-active-slot tree-mask verification inside `BatchDFlash`.
 
-use super::{DFlash, DFlashJob, DFlashTaps};
-use crate::batch_dual::round::{Round, RoundEnd};
-use crate::batch_dual::{ChunkTaps, observe_verified};
-use crate::batch_spec::{KeepRule, commit_of};
+use super::{DFlash, DFlashJob, DFlashRound, DFlashTaps, GuidedRound};
 use crate::spec_len::{BatchSkip, SpecStats};
-use crate::spec_loop::span;
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Pick, TapsBuf, VerifyOut};
+use tessera_speculate::round::{KeepRule, Round, RoundEnd, commit_of, observe_verified};
+use tessera_speculate_core::follow::span;
+use tessera_speculate_draft::ChunkTaps;
 use tessera_speculate_tree::{
     TreeConfig, align_tree_budget, build_lattice_tree, verify_greedy, verify_sampled,
 };
 
-impl<'a> Round<'a, DFlash<'a>> {
+/// Tree DFlash steps on the shared round.
+pub(crate) trait TreeRound {
+    fn clear_pending_trees(&mut self);
+    fn try_draft_tree(
+        &mut self,
+        jobs: &[DFlashJob],
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        finished: Option<&[bool]>,
+    ) -> Result<Option<f64>, Error>;
+    fn can_tree_draft(&self, jobs: &[DFlashJob], live: usize) -> Option<TreeConfig>;
+    fn draft_tree_solo(
+        &mut self,
+        job: &DFlashJob,
+        tcfg: TreeConfig,
+        raw_taps: &TapsBuf,
+        cached_host: Option<Vec<f32>>,
+        finished: Option<&[bool]>,
+    ) -> Result<f64, Error>;
+    fn verify_tree_solo(&mut self) -> Result<(), Error>;
+}
+
+impl<'a> TreeRound for Round<'a, DFlash<'a>> {
     /// Clears pending speculative trees across active slots.
-    pub(super) fn clear_pending_trees(&mut self) {
+    fn clear_pending_trees(&mut self) {
         for s in &mut self.active {
             s.d.pending_tree = None;
         }
     }
 
     /// Runs solo tree drafting when eligible, else clears pending trees.
-    pub(super) fn try_draft_tree(
+    fn try_draft_tree(
         &mut self,
         jobs: &[DFlashJob],
         raw_taps: &TapsBuf,
@@ -168,7 +189,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     }
 
     /// Runs tree-mask verification for the single active unguided slot.
-    pub(super) fn verify_tree_solo(&mut self) -> Result<(), Error> {
+    fn verify_tree_solo(&mut self) -> Result<(), Error> {
         let Some(tree) = self.active[0].d.pending_tree.take() else {
             return self.verify_round();
         };

@@ -144,7 +144,7 @@ pub fn dual_shrink_pool(core: &mut BatchCore<'_>, peer: &mut impl KeptPeer) -> R
     dual_shrink_pool_raw(&mut *core.target, &mut core.kept, peer, pct, idle)
 }
 
-pub(crate) fn dual_with_growth<P: KeptPeer>(
+pub fn dual_with_growth<P: KeptPeer>(
     core: &mut BatchCore<'_>,
     peer: &mut P,
     grow: impl FnMut(&mut BatchCore<'_>, &mut P) -> Result<(), Error>,
@@ -280,7 +280,7 @@ fn sync_kept_copies(
     res
 }
 
-pub(crate) fn dual_ensure_pages(
+pub fn dual_ensure_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     rows: &[Row],
@@ -295,7 +295,7 @@ pub(crate) fn dual_ensure_pages(
     })
 }
 
-pub(crate) fn dual_ensure_slot_pages(
+pub fn dual_ensure_slot_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     slot: u32,
@@ -315,7 +315,7 @@ pub(crate) fn dual_ensure_slot_pages(
 }
 
 /// Admits waiting requests with their kept adopts.
-pub(crate) fn admit_kept_queue(
+pub fn admit_kept_queue(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     already_busy: bool,
@@ -357,7 +357,7 @@ pub(crate) fn admit_kept_queue(
 }
 
 /// Feeds one verified round to the draft trackers.
-pub(crate) fn observe_verified(
+pub fn observe_verified(
     adaptive: &mut BatchAdaptive,
     (seq, rates, spec): (&mut ActiveSeq, &mut SlotRates, &mut SpecLen),
     (n, acc): (usize, usize),
@@ -434,7 +434,7 @@ impl DualCfg {
     }
 
     /// Re-derives `spec_len` from the boot policy, keeping learned timing.
-    pub(crate) fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+    pub fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
         let timing = *self.spec_len.timing();
         let mut next = self.boot_spec.tuned(knob);
         next.sync_timing(&timing);
@@ -453,7 +453,7 @@ impl DualCfg {
 }
 
 /// Syncs learned step timing across `cfg` and active slots.
-pub(crate) fn sync_round_spec<S>(
+pub fn sync_round_spec<S>(
     cfg: &mut DualCfg,
     active: &mut [super::round::Slot<S>],
     timing: &mut crate::spec_len::StepTiming,
@@ -465,7 +465,7 @@ pub(crate) fn sync_round_spec<S>(
 }
 
 /// Applies one tagged single- or multi-slot timing sample.
-pub(crate) fn apply_round_timing<S>(
+pub fn apply_round_timing<S>(
     cfg: &mut DualCfg,
     active: &mut [super::round::Slot<S>],
     timing: &mut crate::spec_len::StepTiming,
@@ -496,7 +496,7 @@ pub(crate) fn apply_round_timing<S>(
 }
 
 /// Counts fixed rows, slots, and expected tokens outside `in_jobs`.
-pub(crate) fn fixed_batch_stats<S>(
+pub fn fixed_batch_stats<S>(
     cfg: &DualCfg,
     active: &[super::round::Slot<S>],
     max_ctx: usize,
@@ -516,7 +516,7 @@ pub(crate) fn fixed_batch_stats<S>(
 }
 
 /// Packs one single-slot or batched verify/draft timing sample.
-pub(crate) fn pack_round_timing(
+pub fn pack_round_timing(
     (s_count, rows, max_f, block): (usize, usize, usize, usize),
     (adaptive, any_draft, steady_all, verify_cold, draft_cold): (bool, bool, bool, bool, bool),
     (verify_ms, draft_ms): (f64, f64),
@@ -546,7 +546,7 @@ pub(crate) fn pack_round_timing(
 
 impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
     /// Warms PLE entries for live anchor (and draft) rows.
-    pub(crate) fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
+    pub fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
         if !self.core.target.has_ple() {
             return;
         }
@@ -572,7 +572,7 @@ impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
         }
     }
 
-    pub(crate) fn warm_ple(&mut self, finished: Option<&[bool]>) {
+    pub fn warm_ple(&mut self, finished: Option<&[bool]>) {
         self.warm_ple_rows(finished, true);
     }
 }

@@ -9,19 +9,22 @@ use tessera_speculate_core::dfly::DflySeq;
 use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 use tessera_speculate_draft::DraftBatch;
 
-use crate::batch_dual::round::{
-    At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
-};
-use crate::batch_dual::{
-    DualCfg, LiveDraft, admit_kept_queue, alloc_batch_drafts, apply_round_timing,
-    dual_ensure_pages, dual_ensure_slot_pages, dual_shrink_pool, finish_admit_grow,
-    fixed_batch_stats, pack_round_timing, run_prefill_taps, sync_round_spec, taps_slice,
-};
-use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::StepTiming;
 use crate::suffix::SuffixState;
-use crate::{CostModel, DflyDrafter, SpecLen, SpecStats, dfly_ring_slack};
 use std::time::Instant;
+use tessera_engine_hooks::notify_kept;
+use tessera_speculate::round::{
+    ActiveSeq, At, DualCfg, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd,
+    Slot, SlotDraft, Verified, admit_kept_queue, apply_round_timing, dual_ensure_pages,
+    dual_ensure_slot_pages, fixed_batch_stats, pack_round_timing, run_prefill_taps,
+    sync_round_spec,
+};
+use tessera_speculate::{
+    BatchCore, CostModel, DflyDrafter, LiveDraft, SpecLen, SpecStats, dfly_ring_slack,
+    dual_shrink_pool, finish_admit_grow,
+};
+use tessera_speculate_core::adaptive::{alloc_batch_drafts, taps_slice};
+use tessera_speculate_core::pool::Admitted;
 
 tessera_engine_settings::declare_registry!(DFLY_METRICS = "dfly");
 tessera_engine_settings::declare_metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "tessera:dfly_rounds_total", "DFly2 verify rounds.");
@@ -63,30 +66,6 @@ pub struct Dfly<'a> {
 
 /// Batched multi-slot Hy4 DFly2 speculative decoder.
 pub type BatchDfly<'a> = Round<'a, Dfly<'a>>;
-
-impl<'a> Round<'a, Dfly<'a>> {
-    /// Takes runtime knobs. `--max-batch-rows` goes after.
-    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        self.core.tune(&knob);
-        self.cfg.tune_spec_len(&knob);
-        self.draft.timing = *self.cfg.spec_len.timing();
-        self
-    }
-
-    /// Swaps live knobs in place without dropping batch state.
-    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
-        self.core.apply_knobs(knobs, chunk);
-        let mut next = self
-            .cfg
-            .boot_spec
-            .tuned(&|k, n| self.core.target.knob(k, n));
-        next.sync_timing(&self.draft.timing);
-        if next != self.cfg.spec_len {
-            self.cfg.apply_spec_len(next);
-            self.cfg.spec_sync = true;
-        }
-    }
-}
 
 impl Dfly<'_> {
     pub(crate) fn step(
@@ -306,7 +285,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         extra[0] = drafter.block();
         extra[1] = usize::from(drafter.has_conf());
         let shape = tessera_speculate_core::follow::pool_shape(peer, extra);
-        crate::batch_dual::check_ranked_pool(target, drafter, shape, local)?;
+        tessera_speculate::check_ranked_pool(target, drafter, shape, local)?;
         // Exact reuse needs slack for one block past the tail.
         let tail = match target.exact_tail_reusable() {
             true => drafter.draft_k() < slack,
@@ -344,6 +323,16 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             timing: StepTiming::default(),
         };
         Ok((core, cfg, draft))
+    }
+
+    fn take_knobs(r: &mut BatchDfly<'a>, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+        r.cfg.tune_spec_len(knob);
+        r.draft.timing = *r.cfg.spec_len.timing();
+    }
+
+    fn swap_knobs(r: &mut BatchDfly<'a>) {
+        let timing = r.draft.timing;
+        r.retune_spec_len(&timing);
     }
 
     fn tail_split(r: &BatchDfly<'a>) -> usize {

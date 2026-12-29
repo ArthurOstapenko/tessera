@@ -52,7 +52,7 @@ pub(crate) struct PausedActive {
 }
 
 impl ActiveSeq {
-    pub(crate) fn fresh(
+    pub fn fresh(
         slot: u32,
         request: Request,
         sink: Option<Sink>,

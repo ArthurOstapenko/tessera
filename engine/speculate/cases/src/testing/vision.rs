@@ -15,8 +15,9 @@ use tessera_interp::Tensor;
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::{mla, mtp};
 use tessera_speculate::{
-    BatchDFlash, BatchMtp, CostModel, DualSelector, DualSpeculate, MtpSpeculate, SpecLen, Speculate,
+    BatchMtp, CostModel, DualSelector, DualSpeculate, MtpSpeculate, SpecLen, Speculate,
 };
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

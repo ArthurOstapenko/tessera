@@ -1,21 +1,14 @@
 //! Multi-slot DFlash batching, prefix reuse, and sampling tests.
 
 use super::*;
+use tessera_speculate_flash::BatchDFlash;
 
 #[test]
 fn dflash_sampling_seeded() {
     let toy = Toy::new(toy_pair(2, 24, None), 24, (113, 127));
     let prompt = [2u32, 5, 1, 4, 3];
     let greedy = toy.solo(&[(&prompt, 8)]).pop().unwrap();
-    let solo_events = |r| {
-        let (mut te, mut dr) = (toy.target(), toy.drafter());
-        spec_events(|e| {
-            tessera_speculate::Speculate::new(&mut te, &mut dr)
-                .unwrap()
-                .generate(r, e)
-        })
-        .0
-    };
+    let solo_events = |r| toy.spec_once(r).0;
     let ask = |sampling| Request {
         sampling,
         ..req(&prompt, 8)
@@ -41,12 +34,8 @@ fn dflash_sampling_seeded() {
         logprobs: Some(3),
         ..req(&prompt, 4)
     });
-    assert_eq!(
-        evs.iter()
-            .filter(|e| matches!(e, tessera_engine::Event::Logprob(lp) if lp.top.len() == 3))
-            .count(),
-        4
-    );
+    let top3 = |e: &&Event| matches!(e, Event::Logprob(lp) if lp.top.len() == 3);
+    assert_eq!(evs.iter().filter(top3).count(), 4);
     let lead = |batch: &mut BatchDFlash<'_>| ids_of(&run_all(batch, vec![ask(sampled)]));
     assert_eq!(with_tp_batch(&toy, None, lead), [a]);
 }
@@ -86,12 +75,10 @@ fn batch_dflash_packs_prefill() {
     let p_long: Vec<u32> = (0..18).map(|i| (i % 7) + 1).collect();
     let p_short: Vec<u32> = vec![3, 5, 2];
     let p_mid: Vec<u32> = vec![4, 1, 6, 2, 7];
-
     let step_once = |items| {
         toy.with_batch(toy.target(), Some(10), |b| stepped(b, items))
             .0
     };
-
     // Two short prompts pack into one prefill step.
     let pair: &[(&[u32], usize)] = &[(&p_mid, 4), (&p_short, 4)];
     let (steps, first, got) = step_once(pair);
@@ -112,11 +99,11 @@ fn batch_dflash_packs_prefill() {
         ..Default::default()
     };
     let reqs = || {
-        let reqs = asks(pair).into_iter().map(|r| Request {
-            sampling: sampled,
-            ..r
-        });
-        reqs.collect::<Vec<_>>()
+        let mut reqs = asks(pair);
+        for r in &mut reqs {
+            r.sampling = sampled;
+        }
+        reqs
     };
     let want_sampled = toy.run(toy.target(), Some(10), reqs());
     let got_tp = with_tp_batch(&toy, Some(10), |b| ids_of(&run_all(b, reqs())));
@@ -135,7 +122,6 @@ fn batch_dflash2_and_kfly() {
         taps: 2,
         group_size: 4,
     });
-
     let mut d2 = dflash::Config::toy(&spec, 4, 0, 2, 32);
     d2.conv = conv;
     d2.selector = Some(dflash::SelectorConfig {
@@ -151,7 +137,6 @@ fn batch_dflash2_and_kfly() {
         top_k: 3,
         eps: 1e-6,
     });
-
     let mut d4 = dflash::Config::toy(&spec, 4, 0, 2, 32);
     d4.sample_from_anchor = true;
     d4.markov = markov(4);
@@ -164,12 +149,7 @@ fn batch_dflash2_and_kfly() {
             let mut solo_launches = 0u64;
             let mut want = Vec::with_capacity(prompts.len());
             for &(p, max) in prompts {
-                let (mut te, mut dr) = (toy.target(), toy.drafter());
-                let (ev, _) = spec_events(|e| {
-                    Speculate::new(&mut te, &mut dr)
-                        .unwrap()
-                        .generate(req(p, max), e)
-                });
+                let (ev, dr) = toy.spec_once(req(p, max));
                 solo_launches += dr.launches();
                 want.push(collect_ids(&ev));
             }
@@ -205,14 +185,11 @@ fn stateful_pair(seqs: u64, ctx: u64) -> (tessera_graph::Graph, tessera_graph::G
 #[test]
 fn stateful_exact_reuse() {
     use tessera_engine::{Batch, Fair};
-
     let toy = Toy::new(stateful_pair(4, 32), 32, (173, 179));
     let plain_one = |p: &[u32], max: usize| {
         let mut e = toy.target();
-        collect_ids(&answer(
-            &mut Batch::new(&mut e, Box::new(Fair)),
-            req(p, max),
-        ))
+        let mut b = Batch::new(&mut e, Box::new(Fair));
+        collect_ids(&answer(&mut b, req(p, max)))
     };
     let prompts: &[(&[u32], usize)] = &[(&[1, 3, 5, 2], 7), (&[4, 9, 2, 6, 1], 9), (&[7, 2, 8], 6)];
     let want: Vec<Vec<u32>> = prompts.iter().map(|&(p, m)| plain_one(p, m)).collect();
@@ -294,6 +271,7 @@ fn warm_skips_tail_split() {
 /// Followers that pick another slot or start cold fail.
 #[test]
 fn dflash_follower_errs() {
+    use tessera_engine::Error::RowPlace;
     use tessera_speculate::SlotDraft;
     let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
     let (slot_res, _) = toy.with_batch(toy.target(), None, |batch| {
@@ -314,10 +292,7 @@ fn dflash_follower_errs() {
         SlotDraft::admit(&mut follower, admitted, true)
     });
     for res in [slot_res, cold_res] {
-        assert!(
-            matches!(res, Err(tessera_engine::Error::RowPlace)),
-            "{res:?}"
-        );
+        assert!(matches!(res, Err(RowPlace)), "{res:?}");
     }
 }
 
@@ -442,7 +417,6 @@ fn sliding_window_matches_solo() {
 #[test]
 fn dflash_qsa_sampling() {
     use tessera_engine::qwen4_exp::{self, DenseMlp};
-
     let mut cfg = qwen4_exp::Config::dense_tiny();
     (cfg.stack.max_seqs, cfg.stack.max_context) = (2, 24);
     let st = &cfg.stack;
@@ -468,11 +442,7 @@ fn dflash_qsa_sampling() {
         ..req(&prompt, 6)
     };
     assert!(!ask().fast_greedy());
-    let (mut te, mut dr) = (toy.target(), toy.drafter());
-    let solo = collect_ids(
-        &spec_events(|e| Speculate::new(&mut te, &mut dr).unwrap().generate(ask(), e)).0,
-    );
-    assert_eq!(solo, want);
+    assert_eq!(collect_ids(&toy.spec_once(ask()).0), want);
     assert_eq!(toy.run(toy.target(), None, vec![ask()]), vec![want]);
 }
 
@@ -497,14 +467,11 @@ fn adp_spec(k: usize) -> tessera_speculate_core::spec_len::SpecLen {
 #[test]
 fn draft_mode_off() {
     use tessera_speculate_core::spec_len::{SpecLen, SpecStats};
-
     let toy = Toy::new(toy_pair(2, 32, None), 32, (83, 89));
     let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7, 3, 4, 6], 6)];
     let want = toy.solo(prompts);
-    let (off, def) = (
-        parse_knobs("spec:draft_mode=1 spec:suffix_min=0"),
-        tessera_lower::Knobs::default(),
-    );
+    let off = parse_knobs("spec:draft_mode=1 spec:suffix_min=0");
+    let def = tessera_lower::Knobs::default();
     // Fresh batched `draft_mode=1` executes zero drafter taps.
     let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
     let got_off = {
@@ -557,7 +524,6 @@ fn draft_mode_off() {
 fn tuned_spec_len() {
     use tessera_lower::{Reader, Writer};
     use tessera_speculate_core::spec_len::{DraftAction as A, SkipEvent as E, SkipState, SpecLen};
-
     let boot = adp_spec(7);
     let tune = |s: &str| {
         let k = parse_knobs(s);
@@ -638,12 +604,9 @@ fn dflash_prompt_lp_matches() {
         assert_eq!(out.len(), if prompt_lp { 160 } else { 1 });
         out
     };
-    let mut matched = Vec::new();
     for (batch, lp) in [(false, false), (false, true), (true, true)] {
-        let equal = run(batch, lp, 256) == run(batch, lp, 64);
-        matched.push(equal);
+        assert!(run(batch, lp, 256) == run(batch, lp, 64), "{batch} {lp}");
     }
-    assert_eq!(matched, [true; 3]);
 }
 
 /// Reuse keeps only the prompt rows that scoring computed.
@@ -658,22 +621,17 @@ fn dflash_keeps_computed_rows() {
         ..Request::default()
     };
     let longer: Vec<u32> = prompt.iter().copied().chain([3, 4, 5]).collect();
-    let kept = toy.with_batch(toy.target(), Some(64), |batch| {
+    let (kept, _) = toy.with_batch(toy.target(), Some(64), |batch| {
         batch.reuse();
         run_all(batch, vec![score]);
         kept_steps(batch, req(&longer, 1)).0
     });
-    assert!(
-        (1..=64).contains(&kept.0),
-        "kept {} rows, 64 were computed",
-        kept.0
-    );
+    assert!((1..=64).contains(&kept), "kept {kept} of 64 rows");
 }
 
 #[test]
 fn cold_timing_guard() {
     use tessera_speculate_core::spec_len::{StepTiming, is_single_timing_tag};
-
     assert_eq!(StepTiming::pack_draft(0.0), None);
     assert_eq!(StepTiming::pack_draft(f64::NAN), None);
     let (dtag, dms) = StepTiming::pack_draft(3.5).unwrap();
@@ -684,7 +642,6 @@ fn cold_timing_guard() {
     assert_eq!(st.apply_tagged(dtag, dms), (false, None));
     assert_eq!(st.apply_tagged(dtag, dms), (true, None));
     assert_eq!((st.draft_ms(), st.verify_ms(1)), (Some(3.5), None));
-
     let toy = Toy::new(toy_pair(2, 64, None), 64, (83, 89));
     // Single-slot cold verify skips verify timing while warm rounds learn.
     let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
@@ -699,8 +656,7 @@ fn cold_timing_guard() {
         let c0 = b.core.target.runner().cold_events();
         let more = b.step().unwrap();
         if had {
-            let cold = b.core.target.runner().cold_events() != c0;
-            if cold {
+            if b.core.target.runner().cold_events() != c0 {
                 cold_v += 1;
                 let t = b.cfg.pending_timing;
                 assert!(t.is_none_or(|(g, _)| StepTiming::is_draft_tag(g)), "{t:?}");
@@ -712,7 +668,6 @@ fn cold_timing_guard() {
     } {}
     assert!(cold_v > 0 && warm_v > 0, "cold={cold_v} warm={warm_v}");
     assert!(b.cfg.spec_len.timing().has_measurements());
-
     // Multi-slot cold rounds skip StepCost while warm rounds calibrate.
     let (mut te2, mut dr2) = (toy.target(), toy.drafter());
     let mut b2 = BatchDFlash::new(&mut te2, &mut dr2)

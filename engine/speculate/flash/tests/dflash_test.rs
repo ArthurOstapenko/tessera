@@ -17,7 +17,8 @@ use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
 use tessera_run_device::testing::runs;
-use tessera_speculate::{BatchDFlash, Drafter, Speculate};
+use tessera_speculate::{Drafter, Speculate};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -80,6 +81,13 @@ impl Toy {
             .with_prefill_chunk(3);
         let mut one = |p, max| collect_ids(&spec_events(|e| solo.generate(req(p, max), e)).0);
         prompts.iter().map(|&(p, max)| one(p, max)).collect()
+    }
+
+    /// Runs `r` on a solo `Speculate`. Gives the drafter back.
+    fn spec_once(&self, r: Request) -> (Vec<Event>, Drafter) {
+        let (mut te, mut dr) = (self.target(), self.drafter());
+        let ev = spec_events(|e| Speculate::new(&mut te, &mut dr).unwrap().generate(r, e)).0;
+        (ev, dr)
     }
 
     /// Runs `f` on a new batch. Gives the drafter back.

@@ -2,9 +2,10 @@
 use tessera_engine::{Engine, PleStore, Recipe, testing as t};
 use tessera_engine_hooks::{Error, Head, Hooks, Lanes, Row, TapsBuf};
 use tessera_models::hy4::Config;
-use tessera_speculate::{BatchDfly, DflySpeculate};
+use tessera_speculate::DflySpeculate;
 use tessera_speculate_cases::testing::{run_all, tp_dfly_edge as de, tp_kv_grow as kv};
 use tessera_speculate_draft::DflyDrafter;
+use tessera_speculate_flash::BatchDfly;
 struct PleSpy<'a> {
     inner: &'a mut Engine,
     seen: (Vec<usize>, usize),

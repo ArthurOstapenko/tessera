@@ -167,6 +167,10 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         target: &'a mut dyn Hooks,
         drafter: Self::Drafter,
     ) -> Res<(BatchCore<'a>, DualCfg, Self)>;
+    /// Reads drafter knobs after the core knobs.
+    fn take_knobs(r: &mut Round<'a, Self>, knob: &dyn Fn(&str, &str) -> Option<usize>);
+    /// Reads drafter knobs again after a live knob swap.
+    fn swap_knobs(r: &mut Round<'a, Self>);
     /// Starts prefill. `None` ends the answer at once.
     fn admit_one(
         r: &mut Round<'a, Self>,
@@ -278,7 +282,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     }
 
     /// Whether finished slots keep exact recurrent tails.
-    pub(crate) fn exact_reuse(&self) -> bool {
+    pub fn exact_reuse(&self) -> bool {
         self.reuse && self.core.target.exact_tail_reusable()
     }
 
@@ -329,7 +333,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     }
 
     /// Retires a cancelled prompt up to its fed position.
-    pub(crate) fn retire_cancelled(&mut self, p: Prefill<D::Pre>) {
+    pub fn retire_cancelled(&mut self, p: Prefill<D::Pre>) {
         let end = p.pos.min(p.request.tokens.len());
         D::free(self, p.slot, p.request.tokens[..end].to_vec(), end);
     }
@@ -360,7 +364,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     }
 
     /// Retires an unseated prefill slot after a non-retryable error.
-    pub(crate) fn drop_prefill_slot(&mut self, slot: u32) {
+    pub fn drop_prefill_slot(&mut self, slot: u32) {
         D::drop_slot(self, slot);
     }
 

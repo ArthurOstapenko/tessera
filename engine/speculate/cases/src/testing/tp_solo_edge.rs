@@ -16,10 +16,11 @@ use tessera_graph::Role;
 use tessera_models::{decoder, dflash, mla, mtp, shared::Swiglu};
 use tessera_run::Error as RunError;
 use tessera_speculate::{
-    BatchDFlash, BatchDfly, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
-    DualSpeculate, MtpDrafter, MtpSpeculate, SpecLen, Speculate,
+    CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector, DualSpeculate, MtpDrafter,
+    MtpSpeculate, SpecLen, Speculate,
 };
 use tessera_speculate_core::adaptive::ModeTokens;
+use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 use tessera_trace::Norm;
 type Pair = (Engine, Drafter);
 fn open_local_dflash(dg: &Graph, ctx: usize, seed: u64, (r, s): (&Recipe, &Settings)) -> Drafter {

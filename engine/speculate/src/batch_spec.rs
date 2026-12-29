@@ -45,7 +45,7 @@ pub(crate) mod wire;
 use guided::MtpRound;
 use preempt::{PausedActive, PausedPrefill};
 pub(crate) use tessera_engine_hooks::notify_kept;
-pub(crate) use verified::commit_of;
+pub use verified::commit_of;
 pub use verified::{KeepRule, Verified};
 
 /// Boundary checkpoints and peak rows of a kept tail.
@@ -64,22 +64,22 @@ pub struct BatchCore<'a> {
     pub waiting: VecDeque<(Request, Sink)>,
     pub(crate) free: Vec<u32>,
     pub kept: Option<Kept>,
-    pub(crate) live: Vec<Option<tessera_engine_hooks::Live>>,
+    pub live: Vec<Option<tessera_engine_hooks::Live>>,
     pub(crate) headroom: usize,
     pub(crate) admit: Box<dyn admit::Admit>,
     /// KV pool growth, then idle pool size, as percents.
     pub pool: [usize; 2],
-    pub(crate) suffix: SuffixCfg,
-    pub(crate) gumbel_coupled: bool,
+    pub suffix: SuffixCfg,
+    pub gumbel_coupled: bool,
     /// Verify redraws from residual weights, not plain draws.
-    pub(crate) residual_verify: bool,
+    pub residual_verify: bool,
     pub(crate) draft_temp_cap_milli: usize,
-    pub(crate) draft_off: bool,
+    pub draft_off: bool,
     pub hash: u32,
     pub load: LoadGauge,
     visual_reuse: bool,
     /// Max tokens past a boundary before any ring wraps.
-    pub(crate) slack: usize,
+    pub slack: usize,
 }
 
 impl<'a> BatchCore<'a> {
@@ -153,7 +153,7 @@ impl<'a> BatchCore<'a> {
     }
 
     /// Optional proposal temperature cap (`T_draft = min(T_target, cap)`).
-    pub(crate) fn draft_temp_cap(&self) -> Option<f32> {
+    pub fn draft_temp_cap(&self) -> Option<f32> {
         tuned::draft_temp_cap_of(self.draft_temp_cap_milli)
     }
 
@@ -215,15 +215,15 @@ pub struct ActiveSeq {
     pub anchor: u32,
     /// Current round's proposed draft tokens.
     pub drafts: Vec<u32>,
-    pub(crate) suffix: SuffixState,
-    pub(crate) emitted: usize,
+    pub suffix: SuffixState,
+    pub emitted: usize,
     /// Set on rank 0 when client drops the stream.
     pub cancelled: bool,
     /// Prompt plus emitted tokens for prefix reuse.
     pub history: Vec<u32>,
-    pub(crate) sampler: Sampler,
-    pub(crate) guided: Option<GuidedSeq>,
-    pub(crate) live: Option<tessera_engine_hooks::LiveId>,
+    pub sampler: Sampler,
+    pub guided: Option<GuidedSeq>,
+    pub live: Option<tessera_engine_hooks::LiveId>,
 }
 
 impl ActiveSeq {
@@ -264,7 +264,7 @@ impl ActiveSeq {
     }
 
     /// Current draft IDs with their model and suffix split counts.
-    pub(crate) fn draft_spec(&self) -> (&[u32], (usize, usize)) {
+    pub fn draft_spec(&self) -> (&[u32], (usize, usize)) {
         (&self.drafts, self.suffix.draft_split())
     }
 }

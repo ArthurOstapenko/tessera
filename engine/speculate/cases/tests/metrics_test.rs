@@ -7,10 +7,11 @@ use tessera_graph::Graph;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Drafter, Speculate};
+use tessera_speculate::{Drafter, Speculate};
 use tessera_speculate_cases::testing::{
     dflash2_cfg, open_dflash as open_dr, submit_all, target_spec,
 };
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

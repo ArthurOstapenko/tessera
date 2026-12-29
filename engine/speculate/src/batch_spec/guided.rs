@@ -88,7 +88,7 @@ pub(crate) fn guided_slots<'a, T>(
 }
 
 /// Packs guided plans on lead and syncs them across ranks.
-pub(crate) fn sync_batch_plan<T>(
+pub fn sync_batch_plan<T>(
     target: &mut dyn Hooks,
     active: &[T],
     max_ctx: usize,
@@ -114,7 +114,7 @@ pub(crate) fn sync_batch_plan<T>(
 }
 
 /// Settles guided verify slots and syncs outcomes across ranks.
-pub(crate) fn settle_batch<T>(
+pub fn settle_batch<T>(
     target: &mut dyn Hooks,
     batch: &GuidedBatch,
     run: &mut GuidedRun,
@@ -206,7 +206,7 @@ pub(crate) fn settle_batch<T>(
 }
 
 /// Builds bounded target rows to drain an oversized forced queue.
-pub(crate) fn long_queue_rows(seq: &ActiveSeq, q_cap: usize) -> Option<(Vec<Row>, usize)> {
+pub fn long_queue_rows(seq: &ActiveSeq, q_cap: usize) -> Option<(Vec<Row>, usize)> {
     let q = seq.guided.as_ref()?.queue();
     if q.len() <= q_cap {
         return None;
