@@ -4396,6 +4396,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-models-mistral5"
+version = "0.1.0"
+dependencies = [
+ "tessera-graph",
+ "tessera-graph-passes",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models-core",
+ "tessera-models-moe",
+ "tessera-rules",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-models-moe"
 version = "0.1.0"
 dependencies = [
@@ -4407,6 +4422,7 @@ dependencies = [
  "tessera-lower",
  "tessera-models-core",
  "tessera-models-dense",
+ "tessera-models-mistral5",
  "tessera-rules",
  "tessera-run-device",
  "tessera-steps",

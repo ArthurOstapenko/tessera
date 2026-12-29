@@ -1,6 +1,6 @@
 use tessera_graph::{Act, DimName::Rows, Node, NodeId, Op, PathSeg, Row, Stage};
 use tessera_lower::{Device, Pins, Platform, form::BF16_FORM, lower};
-use tessera_models_moe::mistral5::{Config, Moe, stepper};
+use tessera_models_mistral5::mistral5::{Config, Moe, stepper};
 use tessera_rules as _;
 
 #[test]

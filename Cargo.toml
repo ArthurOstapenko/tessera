@@ -176,6 +176,7 @@ tessera-models-dense = { path = "engine/models/dense" }
 tessera-models-diffusion = { path = "engine/models/diffusion" }
 tessera-models-ds41 = { path = "engine/models/ds41" }
 tessera-models-encoders = { path = "engine/models/encoders" }
+tessera-models-mistral5 = { path = "engine/models/mistral5" }
 tessera-models-moe = { path = "engine/models/moe" }
 tessera-platform = { path = "engine/gpu/platform" }
 tessera-realtime = { path = "frontend/realtime" }

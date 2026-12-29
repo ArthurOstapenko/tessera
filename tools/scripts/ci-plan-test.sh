@@ -113,6 +113,7 @@ assert_contains cuda-only test_crates '-p tessera-cuda-linear'
 assert_contains cuda-only test_crates '-p tessera-rules'
 assert_contains cuda-only test_crates '-p tessera-models-dense'
 assert_contains cuda-only test_crates '-p tessera-models-moe'
+assert_contains cuda-only test_crates '-p tessera-models-mistral5'
 assert_contains cuda-only test_crates '-p tessera-parity'
 assert_contains cuda-only test_crates '-p tessera-engine'
 assert_contains cuda-only test_crates '-p tessera-engine-batch'
@@ -149,6 +150,7 @@ assert_eq rocm-kernels features_legs '[]'
 assert_contains rocm-kernels test_crates '-p tessera-rocm-kernels'
 assert_contains rocm-kernels test_crates '-p tessera-models-dense'
 assert_not_contains rocm-kernels test_crates 'tessera-models-moe'
+assert_not_contains rocm-kernels test_crates 'tessera-models-mistral5'
 assert_not_contains rocm-kernels test_crates 'tessera-speculate'
 assert_contains rocm-kernels test_filter 'qwen3::resident_test'
 assert_contains rocm-kernels test_filter "$excl"
@@ -404,6 +406,14 @@ assert_contains model-dense test_crates '-p tessera-models'
 assert_contains model-dense test_crates '-p tessera-parity'
 assert_contains model-dense test_filter 'qwen35'
 assert_contains model-dense test_filter 'engine_matches_interpreter'
+
+run_case "$(printf 'engine/models/mistral5/src/mistral5/parts.rs\n')"
+assert_eq model-mistral5 scope scoped
+assert_eq model-mistral5 platforms_cuda true
+assert_contains model-mistral5 test_crates '-p tessera-models-mistral5'
+assert_contains model-mistral5 test_crates '-p tessera-models'
+assert_contains model-mistral5 test_crates '-p tessera-parity'
+assert_contains model-mistral5 test_filter '^(mistral5)::'
 
 # 17. push and merge_group event behavior.
 run_case "$(printf 'README.md\n')" "" push ""
