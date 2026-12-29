@@ -65,7 +65,7 @@ fn sync_skips_overlap() {
     let ctx = Context::made(api, Own::default(), 0, "mock".into(), None);
     let tk = || (ctx.finished_ticket(), ctx.finished_work_ticket());
     assert_eq!((COPY_LANE, OVERLAP_LANE), (2, 4));
-    ctx.record_lane(OVERLAP_LANE, 0).unwrap();
+    ctx.lanes().unwrap().record(OVERLAP_LANE, 0).unwrap();
     let t1 = ctx.note_queued();
     ctx.own().0.store(true, Ordering::Release);
     ctx.finish_work().unwrap();

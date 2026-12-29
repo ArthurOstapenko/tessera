@@ -129,14 +129,6 @@ impl<D: Device> Drop for PinnedCtl<D> {
     }
 }
 
-/// Restores thread-local active lane on drop.
-struct RestoreLane<'a, D: Device>(&'a D, u8);
-impl<D: Device> Drop for RestoreLane<'_, D> {
-    fn drop(&mut self) {
-        self.0.set_lane(self.1);
-    }
-}
-
 /// Lock-free host abort handle into the pinned control page.
 struct AbortCtl<D: Device>(Arc<PinnedCtl<D>>);
 
@@ -536,14 +528,13 @@ fn queue_lane_fences<D: Device, L>(ctx: &D, res: &GridResources<D, L>, lanes: &[
     if lanes.is_empty() || ctx.capturing() {
         return lanes.is_empty();
     }
-    let _restore = RestoreLane(ctx, ctx.active_lane());
     let src = res.job.device_ptr() + FENCE_ONE as u64;
     for &lane in lanes {
         res.ctl.word(4 + lane as usize).store(0, Ordering::Release);
-        ctx.set_lane(lane);
         // SAFETY: slot `4 + lane` is idle until `queue_download` registers it.
         let dst = unsafe { res.ctl.lane_done_slot(lane) };
-        if ctx.queue_download(src, dst).is_err() {
+        let queued = ctx.on_lane(lane, || ctx.queue_download(src, dst));
+        if queued.is_err() {
             return false;
         }
     }
@@ -567,9 +558,8 @@ where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
     L: Link + 'static,
 {
-    let _restore = RestoreLane(&res.ctl.ctx, res.ctl.ctx.active_lane());
-    res.ctl.ctx.set_lane(lane);
-    let timeout = (limit.as_secs_f64() * res.ctl.ctx.ticks()) as u64;
+    let ctx = &res.ctl.ctx;
+    let timeout = (limit.as_secs_f64() * ctx.ticks()) as u64;
     let mut args = KernelArgs::new();
     args.device_ptr(res.resident.table())
         .device_ptr(res.job.device_ptr())
@@ -582,9 +572,10 @@ where
         .u64(timeout)
         .u64(res.ctl.dev)
         .u64(ack_val);
-    res.ctl.ctx.programmatic(false);
+    ctx.programmatic(false);
     let one = (1, 1, 1);
-    Ok(res.ctl.ctx.launch(&res.hand, one, one, 0, &mut args)?)
+    let launch = || ctx.launch(&res.hand, one, one, 0, &mut args);
+    Ok(ctx.on_lane(lane, launch)?)
 }
 
 impl<D, L> StopTarget for GridResources<D, L>

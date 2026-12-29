@@ -72,28 +72,24 @@ fn overlap_finish_work() {
     let (data, mut back) = (vec![7u8; M], vec![0u8; M]);
     for (l, c) in [(0, (0, 1)), (OVERLAP_LANE, (1, 0))] {
         arm(ctx, 0, 0);
-        ctx.set_lane(l);
         let mut sp = [(big, 0, &mut back[..])];
-        let ok = st.download_spans(&pr.base.held, &mut sp, None).unwrap();
-        ctx.set_lane(0);
-        assert!(ok && cnt() == c);
+        let down = || st.download_spans(&pr.base.held, &mut sp, None).unwrap();
+        assert!(ctx.on_lane(l, down) && cnt() == c);
     }
     assert!(st.upload(dst, &data).unwrap());
     st.note_work_synced();
     assert!(!st.has_pending());
     let up_ov = |io: &mut IoStage<TinyDevice>| {
         arm(ctx, 0, 0);
-        ctx.set_lane(OVERLAP_LANE);
-        assert!(io.upload(dst, &data).unwrap());
-        ctx.set_lane(0);
+        assert!(ctx.on_lane(OVERLAP_LANE, || io.upload(dst, &data).unwrap()));
     };
     up_ov(&mut st);
     st.note_active_synced();
     assert!(st.has_pending() && st.drain().is_ok() && !st.has_pending() && cnt() == (1, 0));
-    ctx.set_lane(OVERLAP_LANE);
-    assert!(st.upload(dst, &data).unwrap() && ctx.finish().is_ok());
-    st.note_active_synced();
-    ctx.set_lane(0);
+    ctx.on_lane(OVERLAP_LANE, || {
+        assert!(st.upload(dst, &data).unwrap() && ctx.finish().is_ok());
+        st.note_active_synced();
+    });
     assert!(!st.has_pending() && cnt() == (2, 0));
     let pend = |r: &Runner<TinyDevice>| r.io_stage.borrow().has_pending();
     let drn = |r: &Runner<TinyDevice>| r.io_stage.borrow_mut().drain().is_ok();
@@ -104,7 +100,9 @@ fn overlap_finish_work() {
         ctx.state().lanes = lanes;
         let _ = (!lanes).then(|| pr.submit(0..1).unwrap());
         let rep = ctx.state().replays;
+        ctx.state().lanes = true;
         up_ov(&mut pr.io_stage.borrow_mut());
+        ctx.state().lanes = lanes;
         assert!(pr.can_record(&(0..1)) == !lanes && pr.submit(0..1).is_ok() && cnt() == (0, 1));
         assert!(pend(&pr) && ctx.state().replays == rep + usize::from(!lanes));
         assert!(drn(&pr) && cnt() == (1, 1) && !pend(&pr));

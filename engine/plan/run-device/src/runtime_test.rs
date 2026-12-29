@@ -711,7 +711,7 @@ fn pager_runner_coherence() {
             hits(ctx, h, &[0, 1000]);
             hits(ctx, h + 32, &[0, 1000]);
             ctx.state().lanes = true;
-            ctx.set_lane(3);
+            ctx.lanes().unwrap().select(3);
         }
         ctx.state().events.clear();
         fail(ctx, qf, 2);
@@ -723,7 +723,7 @@ fn pager_runner_coherence() {
         } else {
             assert!(ctx.active_lane() == 3 && e.last().unwrap() == "lane:3");
             assert!(pos(&e, "queue_upload:").len() == 2);
-            ctx.set_lane(0);
+            ctx.lanes().unwrap().select(0);
         }
         fail(ctx, qf, 0);
         r.pager.as_mut().unwrap().maintain(ctx, 0).unwrap();

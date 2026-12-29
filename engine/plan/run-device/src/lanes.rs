@@ -3,7 +3,7 @@
 use crate::paged::bound;
 use tessera_gpukit::Error as GpuError;
 use tessera_gpukit::device::COPY_LANE;
-use tessera_gpukit::device::{Device, DeviceBuffer};
+use tessera_gpukit::device::{Device, DeviceBuffer, Lanes};
 use tessera_lower::kernels::{Batches, Ring};
 use tessera_mem::Backing;
 use tessera_run::Error;
@@ -13,6 +13,12 @@ use tessera_steps::paging::{Lent, Loan};
 
 // The plan's copy lane is the device's copy stream.
 const _: () = assert!(tessera_steps::hazard::COPY_LANE == tessera_gpukit::device::COPY_LANE);
+
+/// The device's lanes, or an error when it has none.
+pub(crate) fn lanes_of<D: Device>(ctx: &D) -> Result<&dyn Lanes, GpuError> {
+    let none = || D::error("this device has no execution lanes".into());
+    ctx.lanes().ok_or_else(none)
+}
 
 /// Device calls that keep a [`LaneSync`]'s events.
 pub(crate) trait LaneEvents {
@@ -27,9 +33,10 @@ impl LaneEvents for LaneSync {
         if !self.active {
             return Ok(());
         }
+        let lanes = lanes_of(ctx)?;
         for &(lane, ev) in &self.forks {
-            ctx.record_lane(0, ev)?;
-            ctx.wait_lane(lane, ev)?;
+            lanes.record(0, ev)?;
+            lanes.wait(lane, ev)?;
         }
         Ok(())
     }
@@ -38,10 +45,11 @@ impl LaneEvents for LaneSync {
         if !self.active {
             return Ok(());
         }
+        let lanes = lanes_of(ctx)?;
         for &ev in &self.waits[rel] {
-            ctx.wait_lane(lane, ev)?;
+            lanes.wait(lane, ev)?;
         }
-        ctx.set_lane(lane);
+        lanes.select(lane);
         Ok(())
     }
 
@@ -49,7 +57,7 @@ impl LaneEvents for LaneSync {
         if self.active
             && let Some(ev) = self.records[rel]
         {
-            ctx.record_lane(lane, ev)?;
+            lanes_of(ctx)?.record(lane, ev)?;
         }
         Ok(())
     }
@@ -58,11 +66,12 @@ impl LaneEvents for LaneSync {
         if !self.active {
             return Ok(());
         }
+        let lanes = lanes_of(ctx)?;
         for &ev in &self.joins {
-            ctx.wait_lane(0, ev)?;
+            lanes.wait(0, ev)?;
         }
         // Later launches, such as the end stamp, join lane 0.
-        ctx.set_lane(0);
+        lanes.select(0);
         Ok(())
     }
 }
@@ -598,8 +607,6 @@ impl Lending {
         if self.base == 0 {
             return Ok(());
         }
-        let lane = ctx.active_lane();
-        ctx.set_lane(COPY_LANE);
         let mut queued = Ok(());
         for (weight, m) in picks {
             let s = source(weight);
@@ -611,7 +618,8 @@ impl Lending {
             };
             bound("loan tail", at, s.stride, self.lent.bytes());
             bound("loan host", m * s.stride, s.stride, s.host.len());
-            queued = ctx.queue_upload(self.base + at as u64, &s.host[m * s.stride..][..s.stride]);
+            let bytes = &s.host[m * s.stride..][..s.stride];
+            queued = ctx.on_lane(COPY_LANE, || ctx.queue_upload(self.base + at as u64, bytes));
             if queued.is_err() {
                 // The slot holds stale bytes, so drop the loan.
                 self.lent
@@ -619,7 +627,6 @@ impl Lending {
                 break;
             }
         }
-        ctx.set_lane(lane);
         Ok(queued?)
     }
 }

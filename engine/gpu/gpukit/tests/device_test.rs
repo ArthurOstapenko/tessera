@@ -286,13 +286,19 @@ fn alloc_oom_matches() {
 #[test]
 fn fence_lane_split() {
     use std::sync::Mutex;
-    use tessera_gpukit::device::{COPY_LANE, OVERLAP_LANE, QueueFence};
+    use tessera_gpukit::device::{COPY_LANE, Lanes, OVERLAP_LANE, QueueFence};
     #[derive(Default)]
     struct St(u8, u64, u64, u64, usize, usize, bool);
     #[derive(Clone, Default)]
     struct Dev(Arc<Mutex<St>>);
     macro_rules! dev_stubs {
         ($(fn $n:ident($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => { $(fn $n($($a)*) $(-> $r)? { $b })* };
+    }
+    impl Lanes for Dev {
+        dev_stubs! {
+            fn select(&self, lane: u8) = { self.0.lock().unwrap().0 = lane; }; fn active(&self) -> u8 = self.0.lock().unwrap().0;
+            fn record(&self, _: u8, _: usize) -> Result<(), Error> = unimplemented!(); fn wait(&self, _: u8, _: usize) -> Result<(), Error> = unimplemented!();
+        }
     }
     impl Device for Dev {
         type Kernel = ();
@@ -302,7 +308,7 @@ fn fence_lane_split() {
             fn open() -> Result<Self, Error> = Ok(Self::default()); fn error(_: String) -> Error = Error::Gpu("fence"); fn caches() -> &'static Caches<Self> = unimplemented!();
             fn name(&self) -> String = "fence".into(); fn platform(&self) -> Platform = unimplemented!(); fn alloc(&self, _: usize) -> Result<u64, Error> = Ok(0); fn free(&self, _: u64) = ();
             fn upload(&self, _: u64, _: &[u8]) -> Result<(), Error> = Ok(()); fn download(&self, _: u64, _: &mut [u8]) -> Result<(), Error> = Ok(()); fn zero(&self, _: u64, _: usize) -> Result<(), Error> = Ok(());
-            fn compile(&self, _: &str, _: &str) -> Result<(), Error> = Ok(()); fn active_lane(&self) -> u8 = self.0.lock().unwrap().0; fn set_lane(&self, lane: u8) = { self.0.lock().unwrap().0 = lane; };
+            fn compile(&self, _: &str, _: &str) -> Result<(), Error> = Ok(()); fn lanes(&self) -> Option<&dyn Lanes> = Some(self);
             fn note_queued(&self) -> u64 = { let mut s = self.0.lock().unwrap(); s.1 += 1; s.1 }; fn finished_ticket(&self) -> u64 = self.0.lock().unwrap().2; fn finished_work_ticket(&self) -> u64 = self.0.lock().unwrap().3;
             fn finish(&self) -> Result<Option<f64>, Error> = { let mut s = self.0.lock().unwrap(); s.4 += 1; if !s.6 { (s.2, s.3) = (s.1, s.1); } Ok(None) };
             fn finish_work(&self) -> Result<Option<f64>, Error> = { let mut s = self.0.lock().unwrap(); s.5 += 1; if !s.6 { s.3 = s.1; } Ok(None) };
@@ -313,10 +319,7 @@ fn fence_lane_split() {
         let s = d.0.lock().unwrap();
         (s.4, s.5)
     };
-    let mark = |l| {
-        d.set_lane(l);
-        f.mark(&d, d.note_queued());
-    };
+    let mark = |l| d.on_lane(l, || f.mark(&d, d.note_queued()));
     assert!(!f.is_pending());
     for lane in [0, 1, COPY_LANE, OVERLAP_LANE - 1] {
         mark(lane);

@@ -274,14 +274,13 @@ fn pager_swaps_and_rollback() {
     let has = |a| e.contains(&format!("queue_upload:{a:#x}:128"));
     assert!(has(pool) && has(s + 3840) && eq(&d, pool, 128, 3) && eq(&d, s + 3840, 128, 4));
     hits(&d, h, &[0, 0, 0, 0, 0, 10000, 2000, 500]);
-    d.set_lane(3);
     d.state().events.clear();
     fail(&d, true, 2);
-    assert!(p.maintain(&d, 0).is_err() && d.active_lane() == 3);
+    let failed = || p.maintain(&d, 0).is_err() && d.active_lane() == 3;
+    assert!(d.on_lane(3, failed));
     let e = d.state().events.clone();
-    assert!(pos(&e, "queue_upload:").len() == 2 && e.last().unwrap() == "lane:3");
+    assert!(pos(&e, "queue_upload:").len() == 2 && e.last().unwrap() == "lane:0");
     fail(&d, true, 0);
-    d.set_lane(0);
     p.maintain(&d, 0).unwrap();
     host_all(&d, d0, hb(&d, d0));
     let err = p.upload(&d, 0, sl, d0, &[0; 8], &mut held);

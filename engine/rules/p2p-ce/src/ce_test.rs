@@ -169,7 +169,7 @@ fn lossy_rank_parity() {
                 ];
                 ctx.finish().unwrap();
                 for r in 0..2 {
-                    ctx.set_lane(1 + r as u8);
+                    ctx.lanes().unwrap().select(1 + r as u8);
                     let s_ptr = match (bf16, byte_pad) {
                         (false, _) => src[r].device_ptr(),
                         (true, 0) => src_bf16[r].device_ptr(),
@@ -188,7 +188,7 @@ fn lossy_rank_parity() {
                     assert!(hit.unwrap());
                     ce[r].drain_war(ctx, f, timeout).unwrap();
                 }
-                ctx.set_lane(0);
+                ctx.lanes().unwrap().select(0);
                 ctx.synchronize().unwrap();
                 let mut status = [0; 4];
                 fault.read_bytes(&mut status).unwrap();

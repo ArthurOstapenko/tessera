@@ -1,6 +1,6 @@
 //! Replays a plan on any GPU over the device traits.
 
-use crate::lanes::{LaneEvents, LaneSync};
+use crate::lanes::{LaneEvents, LaneSync, lanes_of};
 use crate::paged::{KvMem, Pager};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -584,7 +584,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let wait_of: Vec<Option<usize>> = (0..ordered.len())
             .map(|k| split.wait_for_hazard(k))
             .collect();
-        let sync = match self.ctx.has_lanes() && self.ctx.active_lane() == 0 {
+        let sync = match self.ctx.lanes().is_some_and(|l| l.active() == 0) {
             true => LaneSync::plan_with(&ordered, &eff_lanes, &wait_of, turns),
             false => LaneSync::default(),
         };
@@ -600,7 +600,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let mut direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
-        let run = (|| -> Result<(), Capture> {
+        let launch = || -> Result<(), Capture> {
             let mut exec = split_ar::StepCtx {
                 runner: self,
                 order: &order,
@@ -636,15 +636,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 st.emit(self.ctx, len, marks::END)?;
             }
             Ok(())
-        })();
+        };
+        let run = self.ctx.on_lane(self.ctx.active_lane(), launch);
         let end = waves.active().then(|| {
             let b = self.ctx.barrier();
             self.ctx.set_concurrent(false);
             b
         });
-        if sync.active {
-            self.ctx.set_lane(0);
-        }
         run.and_then(|()| end.transpose().map(|_| ()).map_err(Capture::from))
     }
 }
@@ -687,7 +685,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             precision() -> tessera_lower::Precision { tessera_lower::Precision::of(D::BACKEND) };
             can_sample_rows() -> bool { self.can_sample_draws() };
             has_state_snap(dst: u32, src: u32, snap: u32) -> bool { crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps) };
-            supports_overlap() -> bool { self.ctx.has_lanes() };
+            supports_overlap() -> bool { self.ctx.lanes().is_some() };
         }
         mut(self) {
             base_mut() -> &mut Base { &mut self.base };
@@ -726,9 +724,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             submit(steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, (true, true), false, None).map(|_| ()) };
             settle_forward(m: bool, r: bool, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> { self.settle_forward_impl(m, r, sum) };
             queue(steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, (false, false), false, None).map(|_| ()) };
-            set_lane(lane: u8) -> () { self.ctx.set_lane(lane); };
-            record_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(self.ctx.record_lane(lane, slot)?) };
-            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(self.ctx.wait_lane(lane, slot)?) };
+            set_lane(lane: u8) -> () { self.ctx.lanes().expect("this device has no execution lanes").select(lane); };
+            record_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(lanes_of(self.ctx)?.record(lane, slot)?) };
+            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(lanes_of(self.ctx)?.wait(lane, slot)?) };
             clocked(steps: Range<usize>) -> Result<Option<f64>, Error> { self.run(steps, true, (true, true), false, None).map(|(s, _)| s) };
         }
     }

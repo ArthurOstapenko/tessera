@@ -83,12 +83,6 @@ mod cu {
         args.f32(a).u32(N as u32);
         launch_1d(c, k, N, &mut args)
     }
-    pub fn on_lane(c: &Context, l: u8, f: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
-        c.set_lane(l);
-        let r = f();
-        c.set_lane(0);
-        r
-    }
     pub fn alloc<const M: usize>(c: &Context, p: &mut BufferPool, init: [f32; M]) -> [Buf; M] {
         init.map(|v| {
             let b = p.allocate(c, N * 4).expect("alloc");
@@ -113,19 +107,20 @@ mod cu {
         (dx, da, side): (&Buf, &Buf, &Buf),
         mid: Option<(&Buf, f32)>,
     ) {
+        let lanes = ctx.lanes().expect("lanes");
         let g = ctx
             .capture(|| -> Result<(), Error> {
                 saxpy(ctx, k, da, dx, 2.0)?;
-                ctx.record_lane(0, 0)?;
-                ctx.wait_lane(lane, 0)?;
-                on_lane(ctx, lane, || {
+                lanes.record(0, 0)?;
+                lanes.wait(lane, 0)?;
+                ctx.on_lane(lane, || {
                     saxpy(ctx, k, side, dx, 3.0)?;
-                    ctx.record_lane(lane, 1)
+                    lanes.record(lane, 1)
                 })?;
                 if let Some((b, a)) = mid {
                     saxpy(ctx, k, b, dx, a)?;
                 }
-                ctx.wait_lane(0, 1)?;
+                lanes.wait(0, 1)?;
                 saxpy(ctx, k, da, dx, 4.0)
             })
             .expect("capture graph");
@@ -174,14 +169,16 @@ fn overlap_lane_work_sync() {
     let work = cu::OVERLAP_LANE - 1;
     let [dx, da, db, do_buf] = cu::alloc(&ctx, &mut pool, [1.0, 0.0, 0.0, 0.0]);
     ctx.synchronize().expect("sync init");
-    cu::on_lane(&ctx, cu::OVERLAP_LANE, || {
-        cu::saxpy(&ctx, &k, &do_buf, &dx, 5.0)
-    })
-    .expect("overlap");
+    ctx.on_lane(cu::OVERLAP_LANE, || cu::saxpy(&ctx, &k, &do_buf, &dx, 5.0))
+        .expect("overlap");
     cu::replay_fork(&ctx, &k, work, (&dx, &da, &db), None);
-    ctx.record_lane(0, 2).expect("record 0");
-    ctx.wait_lane(work, 2).expect("wait work");
-    cu::on_lane(&ctx, work, || cu::saxpy(&ctx, &k, &db, &dx, 1.0)).expect("work");
+    ctx.lanes().expect("lanes").record(0, 2).expect("record 0");
+    ctx.lanes()
+        .expect("lanes")
+        .wait(work, 2)
+        .expect("wait work");
+    ctx.on_lane(work, || cu::saxpy(&ctx, &k, &db, &dx, 1.0))
+        .expect("work");
     ctx.synchronize_work().expect("sync work");
     cu::check(&da, 6.0);
     cu::check(&db, 4.0);

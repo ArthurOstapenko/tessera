@@ -237,13 +237,10 @@ impl<D: Device> HostKv<D> {
             }
             Move::Depart => {
                 self.busy = true;
-                let lane = self.ctx.active_lane();
-                self.ctx.set_lane(COPY_LANE);
-                let queued = raw
-                    .iter()
-                    .try_for_each(|s| self.ctx.queue_download(s.0, page(s)));
-                self.ctx.set_lane(lane);
-                queued?;
+                let ctx = self.ctx;
+                let mut copies = raw.iter();
+                let queue = || copies.try_for_each(|s| ctx.queue_download(s.0, page(s)));
+                ctx.on_lane(COPY_LANE, queue)?;
             }
         }
         // Readers hold here until rank 0 wrote its batch.

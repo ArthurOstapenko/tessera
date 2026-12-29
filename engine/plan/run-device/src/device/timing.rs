@@ -408,7 +408,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// True when `steps` or active staged copies use lane > 0.
     pub(super) fn has_extra_lanes(&self, steps: &Range<usize>) -> bool {
-        if !self.ctx.has_lanes() {
+        if self.ctx.lanes().is_none() {
             return false;
         }
         let mut order = marks::slots(&self.base.plan, steps.clone());

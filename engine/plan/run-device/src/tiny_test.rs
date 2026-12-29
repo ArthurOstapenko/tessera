@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_engine_settings::{Backend, Memory, Settings};
-use tessera_gpukit::device::{Caches, Device, KernelStats, OVERLAP_LANE, cached_context};
+use tessera_gpukit::device::{Caches, Device, KernelStats, Lanes, OVERLAP_LANE, cached_context};
 use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KernelRef, Launching, Plan, Resident, Slot, Step};
@@ -276,12 +276,6 @@ impl TinyDevice {
         }
         Ok(None)
     }
-    fn lane_ev(&self, msg: String) {
-        let mut s = self.state();
-        if s.lanes {
-            s.events.push(msg);
-        }
-    }
 }
 impl Launch for TinyDevice {
     type Kernel = TinyKernel;
@@ -354,6 +348,17 @@ macro_rules! tiny_dev {
         $(fn $fn(&$gthis, $($a: $at),*) -> $ret { let $gs = $gthis.state(); $($e)* })*
         $(fn $mfn(&$sthis, $($ma: $mat),*) -> $mret { let mut $ss = $sthis.state(); $($me)* })*
     };
+}
+impl Lanes for TinyDevice {
+    tiny_dev! {
+        assoc {}
+        get(self, s) { active() -> u8 { s.lane }; }
+        set(self, s) {
+            select(l: u8) -> () { s.lane = l; s.events.push(format!("lane:{l}")); };
+            record(l: u8, sl: usize) -> Result<(), GpuError> { s.events.push(format!("record:{l}:{sl}")); Ok(()) };
+            wait(l: u8, sl: usize) -> Result<(), GpuError> { s.events.push(format!("wait:{l}:{sl}")); Ok(()) };
+        }
+    }
 }
 impl Device for TinyDevice {
     type Kernel = TinyKernel;
@@ -487,8 +492,7 @@ impl Device for TinyDevice {
             can_rebind_graph(_g: &TinyGraph, _s: &[(u64, u64)]) -> bool { s.rebind_graphs };
             unified() -> bool { s.unified };
             graphs() -> bool { !s.lanes };
-            has_lanes() -> bool { s.lanes };
-            active_lane() -> u8 { s.lane };
+            lanes() -> Option<&dyn Lanes> { s.lanes.then_some(self) };
             finished_ticket() -> u64 { s.finished };
             finished_work_ticket() -> u64 { s.work_finished };
             drain_failures() -> u64 { s.drain_failures };
@@ -496,8 +500,6 @@ impl Device for TinyDevice {
             register(host: *mut u8, _size: usize) -> Result<u64, GpuError> { drop(s); Ok(host as u64) };
             finish() -> Result<Option<f64>, GpuError> { drop(s); self.sync_lanes(true) };
             finish_work() -> Result<Option<f64>, GpuError> { drop(s); self.sync_lanes(false) };
-            record_lane(l: u8, sl: usize) -> Result<(), GpuError> { drop(s); self.lane_ev(format!("record:{l}:{sl}")); Ok(()) };
-            wait_lane(l: u8, sl: usize) -> Result<(), GpuError> { drop(s); self.lane_ev(format!("wait:{l}:{sl}")); Ok(()) };
             platform() -> Platform { drop(s); Platform::assumed(Limits::assumed()) };
             name() -> String { drop(s); "tiny".into() };
             stats(_k: &TinyKernel) -> Option<KernelStats> { let (regs, shared_bytes) = s.fixed_stats.map_or((32, 1024), |(r, sh, _)| (r, sh)); Some(KernelStats { regs, shared_bytes, local_bytes: 0, max_threads: 512 }) };
@@ -514,7 +516,6 @@ impl Device for TinyDevice {
             stamps() -> Result<Vec<f64>, GpuError> { assert!(!s.gated, "stamps while gated"); Ok(std::mem::take(&mut s.stamps).windows(2).map(|w| w[1] - w[0]).collect()) };
             gate() -> Result<bool, GpuError> { s.gated |= s.use_stamps; Ok(s.use_stamps) };
             release() -> () { s.gated = false; };
-            set_lane(l: u8) -> () { s.lane = l; drop(s); self.lane_ev(format!("lane:{l}")); };
             note_queued() -> u64 { if s.lanes { s.queued += 1; s.queued } else { u64::MAX } };
             launch_l2(l2: (u64, usize, usize, bool)) -> () { s.next_l2 = l2; };
         }
