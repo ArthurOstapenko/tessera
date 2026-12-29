@@ -45,13 +45,7 @@ ptxas info    : Used 10 registers, used 0 barriers
     );
     assert_eq!(parsed["k_spill"].spill_bytes(), Some(256));
     assert_eq!(parsed["k_clean"].spill_bytes(), Some(0));
-
-    let found = vec![
-        "k_header_only".into(),
-        "k_partial".into(),
-        "k_spill".into(),
-        "k_clean".into(),
-    ];
+    let found = ["k_header_only", "k_partial", "k_spill", "k_clean"].map(String::from);
     let ok = Ok(parsed);
     let fails = |name: &str, asm| eval_entry(name, false, &found, asm, Some(0)).1.is_some();
     assert!(fails("k_header_only", Some(&ok)) && fails("k_partial", Some(&ok)));
@@ -62,8 +56,7 @@ ptxas info    : Used 10 registers, used 0 barriers
 
 #[test]
 fn makes_private_dirs() {
-    let root = tessera_testkit::scratch(&format!("check-tmp-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&root);
+    let root = tessera_testkit::Scratch::new("check-tmp");
     let keep = root.join("keep.txt");
     std::fs::write(&keep, b"ok").unwrap();
     let td = TempDir::create(&root).unwrap();
@@ -71,7 +64,6 @@ fn makes_private_dirs() {
     assert!(created.is_dir());
     drop(td);
     assert!(!created.exists() && keep.is_file());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -138,24 +130,15 @@ fn checks_sources_offline() {
         return;
     }
     assert!(report.ok() && report.kernels[0].ptx_bytes > 0);
-
     let no_entry = "__device__ int helper(int x) { return x + 1; }\n";
     let empty_rep = check_source("helper.cu", None, no_entry, &[], &cfg).unwrap();
     assert!(!empty_rep.ok() && empty_rep.failed() == 1);
-
     let bad = "extern \"C\" __global__ void bad_k(float* y) {\n    y[0] = no_such_var;\n}\n";
-    let err = check_source("bad_k.cu", Some("bad_k"), bad, &[], &cfg)
-        .unwrap()
-        .kernels[0]
-        .error
-        .clone()
-        .unwrap_or_default();
+    let bad_rep = check_source("bad_k.cu", Some("bad_k"), bad, &[], &cfg).unwrap();
+    let err = bad_rep.kernels[0].error.clone().unwrap_or_default();
     assert!(err.contains("bad_k.cu") && err.contains("(2)"), "{err}");
-    assert!(
-        !check_source("good_k.cu", Some("wrong_name"), good, &[], &cfg)
-            .unwrap()
-            .ok()
-    );
+    let wrong = check_source("good_k.cu", Some("wrong_name"), good, &[], &cfg).unwrap();
+    assert!(!wrong.ok());
 }
 
 fn collected(entry: &str, source: &str) -> Collected {
@@ -195,25 +178,19 @@ extern \"C\" __global__ void beta(float* y) { y[0] = 2.0f; }
     a.flags = vec!["-DMY_SCALE=4".into()];
     b.flags = vec!["-DMY_SCALE=8".into()];
     assert_eq!(compile_groups(&[a, b]).len(), 2);
-
     if !cfg!(feature = "cuda") {
         return;
     }
     let cfg = offline();
-    let report = verify(
-        vec![collected("alpha", shared), collected("beta", shared)],
-        &cfg,
-    )
-    .unwrap();
+    let pair = vec![collected("alpha", shared), collected("beta", shared)];
+    let report = verify(pair, &cfg).unwrap();
     if report.nvrtc.is_none() {
         return;
     }
     assert_eq!(report.kernels.len(), 2);
     assert!(report.kernels[0].error.is_none(), "{:?}", report.kernels[0]);
     let err = report.kernels[1].error.as_deref().unwrap_or("");
-    assert!(
-        err.contains("beta.cu") && err.contains("unit name mismatch"),
-        "{err}"
-    );
+    let named = err.contains("beta.cu") && err.contains("unit name mismatch");
+    assert!(named, "{err}");
     assert!(!report.ok());
 }

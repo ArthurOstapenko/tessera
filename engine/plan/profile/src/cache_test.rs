@@ -52,11 +52,8 @@ fn graph_budget_memory() {
     let (ug, us) = (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS);
     let (mg, ms) = (MAX_GRAPHS, MAX_GRAPH_STEPS);
     let (lg, ls) = (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS);
-    let (up, mp, pf) = (
-        UNIFIED_PREPARED_STEPS,
-        MAX_UNIFIED_PLAN_STEPS,
-        PRESSURE_FLOOR_MAX,
-    );
+    let (up, mp) = (UNIFIED_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS);
+    let pf = PRESSURE_FLOOR_MAX;
     let (g8, d0) = (8 << 30, MAX_PREPARED_STEPS);
     assert_eq!(graph_budget(0, false), (mg, ms));
     assert_eq!(graph_budget(LARGE_MEM_BYTES - 1, false), (mg, ms));
@@ -116,15 +113,11 @@ fn graph_budget_memory() {
 #[test]
 fn graph_step_eviction() {
     let mut graphs: Lru<GraphKey, GraphSet<u32>> = Lru::bounded(16, 100);
-    let k1: GraphKey = (1, vec![(DimName::Context, 256)]);
-    let k2: GraphKey = (2, vec![(DimName::Context, 256)]);
-    let k3: GraphKey = (3, vec![(DimName::Context, 256)]);
-
+    let [k1, k2, k3]: [GraphKey; 3] = [1, 2, 3].map(|id| (id, vec![(DimName::Context, 256)]));
     assert!(store_graph(&mut graphs, k1.clone(), (0, 60, false, 0, 0), &[10], 101).is_empty());
     // Stale ptrs replace the old graph and reset weight.
     let stale = store_graph(&mut graphs, k1.clone(), (0, 40, false, 0, 0), &[20], 102);
     assert_eq!(stale, vec![101]);
-
     // Total weight is now 40 + 40 = 80 <= 100.
     assert!(store_graph(&mut graphs, k2.clone(), (0, 40, false, 0, 0), &[20], 201).is_empty());
     // Adding k3 (50 steps) exceeds 100 and evicts k1.
@@ -140,7 +133,6 @@ fn graph_step_eviction() {
     assert_eq!(set.steps, 70);
     assert!(set.ranges.contains_key(&(50, 120, false, 0, 0)));
     assert!(!set.ranges.contains_key(&(0, 50, false, 0, 0)));
-
     // Draining all entries returns every key and resets total weight.
     let mut plans: Lru<u64, u64> = Lru::bounded(usize::MAX, 100);
     assert!(plans.insert_weighted(1, 10, 60).is_empty());
@@ -150,7 +142,6 @@ fn graph_step_eviction() {
     assert_eq!(drained, vec![10, 20]);
     assert!(plans.is_empty());
     assert!(plans.insert_weighted(3, 30, 90).is_empty());
-
     // Partial LRU trim preserves hottest keys and exact weight accounting.
     let mut hot: Lru<u64, u64> = Lru::bounded(16, 1000);
     for i in 1..=4 {
@@ -222,25 +213,14 @@ fn range_rebind_and_rekey() {
         pool_pages: 4,
         ..Plan::default()
     };
-    let grown = Plan {
-        id: 2,
-        buffers: vec![4096, 256],
-        pool_pages: 16,
+    let with = |id, buffers, pool_pages| Plan {
+        id,
+        buffers,
+        pool_pages,
         ..base.clone()
     };
-    let shrunk = Plan {
-        id: 3,
-        buffers: vec![512, 256],
-        pool_pages: 2,
-        ..base.clone()
-    };
-    let scratch_grown = Plan {
-        id: 4,
-        buffers: vec![1024, 512],
-        ..base.clone()
-    };
-    assert!(same_kept_layout(&base, &grown));
+    assert!(same_kept_layout(&base, &with(2, vec![4096, 256], 16)));
     assert!(!same_kept_layout(&base, &base));
-    assert!(!same_kept_layout(&base, &shrunk));
-    assert!(!same_kept_layout(&base, &scratch_grown));
+    assert!(!same_kept_layout(&base, &with(3, vec![512, 256], 2)));
+    assert!(!same_kept_layout(&base, &with(4, vec![1024, 512], 4)));
 }

@@ -5,6 +5,10 @@ use tessera_lower::ByBackend;
 use tessera_lower::{Kernel, KernelRef, Launch as Call, Shape, Slot, Source, Step};
 use tessera_testkit::Scratch;
 
+fn put(path: impl AsRef<std::path::Path>, text: &str) {
+    std::fs::write(path, text).unwrap();
+}
+
 fn check(files: &mut Overrides<(String, Vec<String>)>) -> Option<Outcome> {
     let compile = |text: &str, flags: &[&str]| match text.contains("bad") {
         true => Err("bad".to_string()),
@@ -20,23 +24,21 @@ fn check(files: &mut Overrides<(String, Vec<String>)>) -> Option<Outcome> {
 
 #[test]
 fn files_replace_kernels() {
-    let dir = tessera_testkit::scratch(&format!("overrides-basic-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut files = Overrides::new(dir.clone(), Backend::Cuda);
+    let dir = Scratch::new("overrides-basic");
+    let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     assert_eq!(check(&mut files), None);
     assert!(files.write("k", "planned").unwrap().is_some());
     assert_eq!(check(&mut files), None);
     // Each write changes the length, whatever the clock's grain.
-    std::fs::write(files.path("k"), "edited").unwrap();
+    put(files.path("k"), "edited");
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     assert_eq!(files.text("k"), Some("edited"));
-    std::fs::write(files.path("k"), "bad!!").unwrap();
+    put(files.path("k"), "bad!!");
     assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
     assert_eq!(files.text("k"), Some("edited"));
     std::fs::remove_file(files.path("k")).unwrap();
     assert_eq!(check(&mut files), Some(Outcome::Planned));
     assert_eq!(files.kernel("k"), None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -58,43 +60,34 @@ fn headers_expand_watch() {
     let dir = Scratch::new("overrides-hdr");
     let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     // Missing header fails, then creating it reloads automatically.
-    std::fs::write(
-        files.path("k"),
-        "#include \"h.cuh\"\n#include \"h.cuh\"\nbody\n",
-    )
-    .unwrap();
+    let body = "#include \"h.cuh\"\n#include \"h.cuh\"\nbody\n";
+    put(files.path("k"), body);
     assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
-    std::fs::write(dir.join("h.cuh"), "#pragma once\nint x = 1;\n").unwrap();
+    put(dir.join("h.cuh"), "#pragma once\nint x = 1;\n");
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     let txt = files.text("k").unwrap();
     assert_eq!(txt.matches("int x = 1;").count(), 1);
     assert_eq!(check(&mut files), None);
     // Editing only the header reloads the kernel.
-    std::fs::write(dir.join("h.cuh"), "#pragma once\nint x = 22;\n").unwrap();
+    put(dir.join("h.cuh"), "#pragma once\nint x = 22;\n");
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     assert!(files.text("k").unwrap().contains("int x = 22;"));
     // Mutually including #pragma once headers terminate cleanly.
-    std::fs::write(
-        dir.join("m1.cuh"),
-        "#pragma once\n#include \"m2.cuh\"\nint m1 = 1;\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("m2.cuh"),
-        "#pragma once\n#include \"m1.cuh\"\nint m2 = 2;\n",
-    )
-    .unwrap();
-    std::fs::write(files.path("k"), "#include \"m1.cuh\"\nmain_body\n").unwrap();
+    let m1 = "#pragma once\n#include \"m2.cuh\"\nint m1 = 1;\n";
+    put(dir.join("m1.cuh"), m1);
+    let m2 = "#pragma once\n#include \"m1.cuh\"\nint m2 = 2;\n";
+    put(dir.join("m2.cuh"), m2);
+    put(files.path("k"), "#include \"m1.cuh\"\nmain_body\n");
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     let mutual = files.text("k").unwrap();
     assert_eq!(mutual.matches("int m1 = 1;").count(), 1);
     assert_eq!(mutual.matches("int m2 = 2;").count(), 1);
     // Escapes and unguarded cycles fail while keeping the last kernel.
-    std::fs::write(files.path("k"), "#include \"../escape.cuh\"\n").unwrap();
+    put(files.path("k"), "#include \"../escape.cuh\"\n");
     assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
-    std::fs::write(dir.join("a.cuh"), "#include \"b.cuh\"\n").unwrap();
-    std::fs::write(dir.join("b.cuh"), "#include \"a.cuh\"\n").unwrap();
-    std::fs::write(files.path("k"), "#include \"a.cuh\"\n").unwrap();
+    put(dir.join("a.cuh"), "#include \"b.cuh\"\n");
+    put(dir.join("b.cuh"), "#include \"a.cuh\"\n");
+    put(files.path("k"), "#include \"a.cuh\"\n");
     assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
     assert!(files.text("k").unwrap().contains("int m2 = 2;"));
 }
@@ -104,7 +97,7 @@ fn sidecar_flattener_work() {
     let dir = Scratch::new("overrides-cfg");
     let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     let cfg = "threads = 128\ndynamic_shared = 4096\nnvrtc_flags = [\"--maxrregcount=64\"]\n";
-    std::fs::write(files.launch_path("k"), cfg).unwrap();
+    put(files.launch_path("k"), cfg);
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     assert_eq!(files.kernel("k").unwrap().1, vec!["--maxrregcount=64"]);
     let want = LaunchOverride {
@@ -123,41 +116,31 @@ fn sidecar_flattener_work() {
         }
     );
     assert_eq!(sm, 4096);
-    std::fs::write(files.launch_path("k"), "threads = 0\n").unwrap();
+    put(files.launch_path("k"), "threads = 0\n");
     assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
     assert_eq!(files.launch("k"), Some(&want));
     std::fs::remove_file(files.launch_path("k")).unwrap();
     assert_eq!(check(&mut files), Some(Outcome::Planned));
     set_flattener(|_, _, src, load| {
-        Ok(format!(
-            "FLAT:{}:{}",
-            load("p.cuh").unwrap_or_default(),
-            src
-        ))
+        Ok(format!("FLAT:{}:{src}", load("p.cuh").unwrap_or_default()))
     });
-    std::fs::write(dir.join("p.cuh"), "HDR").unwrap();
-    std::fs::write(files.path("k"), "#include <tessera/1/core>\nbody").unwrap();
+    put(dir.join("p.cuh"), "HDR");
+    put(files.path("k"), "#include <tessera/1/core>\nbody");
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     assert!(files.text("k").unwrap().starts_with("FLAT:HDR:"));
     // Transitive <tessera/...> import inside a quoted local header flattens too.
-    std::fs::write(
-        dir.join("wrap.cuh"),
-        "#pragma once\n#include <tessera/1/core>\nint wrap_v = 7;\n",
-    )
-    .unwrap();
-    std::fs::write(files.path("k"), "#include \"wrap.cuh\"\nuse_wrap\n").unwrap();
+    let wrap = "#pragma once\n#include <tessera/1/core>\nint wrap_v = 7;\n";
+    put(dir.join("wrap.cuh"), wrap);
+    put(files.path("k"), "#include \"wrap.cuh\"\nuse_wrap\n");
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     let trans = files.text("k").unwrap();
     assert!(trans.starts_with("FLAT:HDR:"));
-    assert!(trans.contains("#include <tessera/1/core>"));
-    assert!(trans.contains("int wrap_v = 7;"));
-    assert!(trans.contains("use_wrap"));
+    for want in ["#include <tessera/1/core>", "int wrap_v = 7;", "use_wrap"] {
+        assert!(trans.contains(want), "{trans}");
+    }
     // Editing the transitive header reloads and reflattens automatically.
-    std::fs::write(
-        dir.join("wrap.cuh"),
-        "#pragma once\n#include <tessera/1/core>\nint wrap_v = 99;\n",
-    )
-    .unwrap();
+    let wrap_next = "#pragma once\n#include <tessera/1/core>\nint wrap_v = 99;\n";
+    put(dir.join("wrap.cuh"), wrap_next);
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     assert!(files.text("k").unwrap().contains("int wrap_v = 99;"));
 }
@@ -185,19 +168,7 @@ fn cache_key_hash() {
     let mut cache = Kernels::<usize>::default();
     let mut count = 0usize;
     let slot = Slot::floats(0, 16);
-    let step = |body| Step {
-        kernel: KernelRef::new(BodyKernel(body)),
-        rule: "test",
-        site: None,
-        reads: vec![slot],
-        write: slot,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
-    };
+    let step = |body| Step::new(KernelRef::new(BodyKernel(body)), "test", vec![slot], slot);
     let mut compile = |body| {
         cache
             .get::<()>(
@@ -254,14 +225,14 @@ fn edits_wake_watch() {
     let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     assert!(!quiet(&mut files));
     assert!(quiet(&mut files));
-    std::fs::write(files.path("k"), "#include \"sub/h.cuh\"\n").unwrap();
+    put(files.path("k"), "#include \"sub/h.cuh\"\n");
     assert!(!quiet(&mut files));
     assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
     assert!(quiet(&mut files));
     // A header folder made after the scan is watched too.
     std::fs::create_dir(dir.join("sub")).unwrap();
     assert!(!quiet(&mut files));
-    std::fs::write(dir.join("sub/h.cuh"), "int x;\n").unwrap();
+    put(dir.join("sub/h.cuh"), "int x;\n");
     assert!(!quiet(&mut files));
     assert!(quiet(&mut files));
 }
