@@ -1,11 +1,12 @@
 //! Safetensors manifest resolution and metadata extraction for Hugging Face repos.
 
-use crate::hub::{get_range, http, make_parent, part_of, small_spans};
+use crate::hub::{TRIES, get_range, http, make_parent, part_of, small_spans};
 use crate::{Error, io};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
+use std::time::Duration;
 
 const FORMAT: &str = "exlr8-v4-manifest";
 const MAX_HEADER: u64 = 128 << 20;
@@ -133,6 +134,20 @@ fn check_content_range(url: &str, header: Option<&str>, from: u64, last: u64) ->
     Ok(())
 }
 
+/// `range` of `url`, retrying 429 and 5xx answers like downloads.
+fn get_retried(url: &str, token: Option<&str>, range: &str) -> Result<ureq::Response, Error> {
+    let mut tries = 1;
+    loop {
+        match get_range(url, token, Some(range)) {
+            Err(e) if tries < TRIES && matches!(*e, ureq::Error::Status(429 | 500..=599, _)) => {
+                std::thread::sleep(Duration::from_secs(tries.into()));
+                tries += 1;
+            }
+            other => return other.map_err(|e| http(url)(*e)),
+        }
+    }
+}
+
 /// Reads exactly `len` bytes of `url` from byte `from`.
 pub(crate) fn read_range(
     url: &str,
@@ -149,7 +164,7 @@ pub(crate) fn read_range(
         .and_then(|end| end.checked_sub(1))
         .ok_or_else(|| short(url))?;
     let range = format!("bytes={from}-{last}");
-    let response = get_range(url, token, Some(&range)).map_err(|e| http(url)(*e))?;
+    let response = get_retried(url, token, &range)?;
     if response.status() != 206 {
         return Err(Error::Http(
             url.into(),
