@@ -129,7 +129,7 @@ impl BatchMtp<'_> {
             PrefillPhase::Resumed(r) => &r.history,
             PrefillPhase::Fresh | PrefillPhase::SoloDual => &p.request.tokens,
         };
-        let end = pos.min(src.len());
+        let end = (pos + usize::from(self.exact())).min(src.len());
         self.retire_slot(slot, src[..end].to_vec(), valid.min(end));
     }
 

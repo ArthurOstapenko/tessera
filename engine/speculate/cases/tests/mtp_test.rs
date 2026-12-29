@@ -281,15 +281,25 @@ fn mtp_keeps_delivered_tail() {
         let (_, kept) = cut_turn(&mut b, req(&[&p[..], &got, &[5]].concat(), 2), 0);
         assert_eq!(kept, p.len() + got.len() - 1);
     }
-    let (mut t, mut d) = (open_target(&g, &tw, 48, &hs), open_mtp(&mg, &mw, 48, &hs));
-    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
-    let (c, mut r) = (tessera_engine::Cancel::default(), req(&p, 4));
-    (b, r.cancel) = (b.with_prefill_chunk(2), Some(c.clone()));
-    b.reuse();
-    b.submit(r, Box::new(|_| panic!("cancelled")));
-    assert!(b.step().unwrap() && b.busy());
-    c.set();
-    assert!(b.step().unwrap() && !b.busy() && !b.step().unwrap());
+    // Retries after mid-prefill cancels adopt exactly the fed rows.
+    let (tw, mw) = (weights(&g, &mut Noise(211)), weights(&mg, &mut Noise(223)));
+    let mut fresh = None;
+    for fed in [0, 2, 4] {
+        let (mut t, mut d) = (open_target(&g, &tw, 48, &hs), open_mtp(&mg, &mw, 48, &hs));
+        let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+        let (c, mut r) = (tessera_engine::Cancel::default(), req(&p, 4));
+        (b, r.cancel) = (b.with_prefill_chunk(2), Some(c.clone()));
+        assert!(b.reuse());
+        b.submit(r, Box::new(|_| panic!("cancelled")));
+        for _ in 0..fed / 2 {
+            assert!(b.step().unwrap() && b.busy());
+        }
+        c.set();
+        assert!(b.step().unwrap() == (fed > 0) && !b.busy() && !b.step().unwrap());
+        let (ids, kept) = cut_turn(&mut b, req(&p, 4), 0);
+        let want = fresh.get_or_insert_with(|| ids.clone());
+        assert_eq!((kept, &ids), (fed, &*want));
+    }
 }
 
 /// Mixed verify keeps host logits and the device top 1.
