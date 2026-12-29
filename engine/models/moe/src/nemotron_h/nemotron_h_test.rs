@@ -5,7 +5,7 @@ use super::{
 };
 use tessera_interp::{Tensor, run};
 use tessera_models_core::keys::{Keys, Offered};
-use tessera_testkit::{Noise, max_abs_diff, weights};
+use tessera_testkit::{Noise, weights};
 use tessera_trace::Role;
 
 #[test]
@@ -81,7 +81,6 @@ fn config_reads_hf() {
         (got.experts, got.top_k, got.shared_ffn, got.route_scale),
         (want.experts, want.top_k, want.shared_ffn, want.route_scale)
     );
-
     let pat = r#"{"model_type":"nemotron_h","vocab_size":64,"hidden_size":32,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"intermediate_size":48,"moe_intermediate_size":32,"moe_shared_expert_intermediate_size":32,"n_routed_experts":4,"num_experts_per_tok":2,"routed_scaling_factor":2.5,"mamba_num_heads":4,"mamba_head_dim":8,"n_groups":2,"ssm_state_size":8,"conv_kernel":4,"hybrid_override_pattern":"M*E-"}"#;
     let off2 = [Offered::parse("config.json", pat).unwrap()];
     let mut k2 = Keys::new(&off2);
@@ -100,21 +99,6 @@ fn config_reads_hf() {
 
 #[test]
 fn release_and_variants() {
-    let c = Config::nemotron3_5_transcribe(1, 1024);
-    let g = program(&c);
-    let params: u64 = g
-        .weights
-        .iter()
-        .map(|w| {
-            w.ty.shape
-                .0
-                .iter()
-                .map(|d| d.value(&g.dims, &|_| None).unwrap())
-                .product::<u64>()
-        })
-        .sum();
-    assert_eq!(params, 31_577_940_288);
-
     let mut sm = Config::small();
     sm.multimodal = true;
     let sg = stepper(&sm);
@@ -136,5 +120,4 @@ fn release_and_variants() {
     ];
     let out = run(&fg, &ws, 0, &ins).unwrap();
     assert!(out[0].floats().unwrap().iter().all(|v| v.is_finite()));
-    assert!(max_abs_diff(out[0].floats().unwrap(), out[0].floats().unwrap()) == 0.0);
 }

@@ -1,6 +1,6 @@
 //! KFly melding parity and zero-drift tests.
 
-use tessera_graph::{Graph, verify};
+use tessera_graph::{PathSeg, verify};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_models_core::shared::{Stack, Steps};
 use tessera_models_moe::hy4::{Config, KflyMeldConfig, KflyMeldMode, PlainLatent, stepper};
@@ -30,24 +30,9 @@ fn kfly_small_cfg(mode: Option<KflyMeldMode>) -> Config {
 }
 
 fn hadamard_128() -> Vec<f32> {
-    let mut h = vec![1.0f64];
-    let mut n = 1usize;
-    while n < 128 {
-        let mut next = vec![0.0f64; (2 * n) * (2 * n)];
-        for r in 0..n {
-            for c in 0..n {
-                let v = h[r * n + c];
-                next[r * (2 * n) + c] = v;
-                next[r * (2 * n) + (n + c)] = v;
-                next[(n + r) * (2 * n) + c] = v;
-                next[(n + r) * (2 * n) + (n + c)] = -v;
-            }
-        }
-        h = next;
-        n *= 2;
-    }
-    let inv = 1.0 / (128.0f64).sqrt();
-    h.into_iter().map(|v| (v * inv) as f32).collect()
+    let inv = (1.0 / 128.0f64.sqrt()) as f32;
+    let sign = |i: u32| (-1.0f32).powi(((i / 128) & (i % 128)).count_ones() as i32);
+    (0..128 * 128).map(|i| sign(i) * inv).collect()
 }
 
 fn apply_h128_cpu(x: &[f32], h128: &[f32]) -> Vec<f32> {
@@ -65,18 +50,6 @@ fn apply_h128_cpu(x: &[f32], h128: &[f32]) -> Vec<f32> {
         }
     }
     out
-}
-
-fn path_str(g: &Graph, wi: usize) -> String {
-    g.weights[wi]
-        .path
-        .iter()
-        .map(|s| match s {
-            tessera_graph::PathSeg::Field(f) => f.clone(),
-            tessera_graph::PathSeg::Index(i) => i.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 #[test]
@@ -101,16 +74,16 @@ fn kfly_l3_exact_taps() {
     cfg_plain.stack.taps = vec![5, 7, 3];
     let g_plain = stepper::<PlainLatent>(&cfg_plain);
     verify(&g_plain).expect("plain verify");
-
     let cfg_meld = kfly_small_cfg(Some(KflyMeldMode::L3DualK2));
     let g_meld = stepper::<PlainLatent>(&cfg_meld);
     verify(&g_meld).expect("meld verify");
-
     let w_plain = weights(&g_plain, &mut Noise(42));
-    let plain_by_name: std::collections::HashMap<String, &Tensor> = (0..g_plain.weights.len())
-        .map(|i| (path_str(&g_plain, i), &w_plain[i]))
+    let plain_by_name: std::collections::HashMap<String, &Tensor> = g_plain
+        .weights
+        .iter()
+        .map(|w| PathSeg::dotted(&w.path))
+        .zip(&w_plain)
         .collect();
-
     // Deterministic Lock-2 s_head in {-1, +1}^256 and
     let s_head: Vec<f32> = (0..256)
         .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
@@ -138,10 +111,9 @@ fn kfly_l3_exact_taps() {
             }
         }
     }
-
     let mut w_meld: Vec<Tensor> = Vec::with_capacity(g_meld.weights.len());
     for i in 0..g_meld.weights.len() {
-        let name = path_str(&g_meld, i);
+        let name = PathSeg::dotted(&g_meld.weights[i].path);
         let t = match name.as_str() {
             "norm" => {
                 let orig = plain_by_name["norm"];
@@ -181,17 +153,14 @@ fn kfly_l3_exact_taps() {
         };
         w_meld.push(t);
     }
-
     let tokens = Tensor::u32(vec![4], vec![3, 17, 29, 41]);
     let positions = Tensor::u32(vec![4], vec![0, 1, 2, 3]);
     let slots = Tensor::u32(vec![4], vec![0, 0, 0, 0]);
     let ins = [tokens, positions, slots];
-
     let mut st_plain = Store::default();
     let out_plain = run_kept(&g_plain, &w_plain, &mut st_plain, 0, &ins).expect("run plain");
     let mut st_meld = Store::default();
     let out_meld = run_kept(&g_meld, &w_meld, &mut st_meld, 0, &ins).expect("run meld");
-
     // 1) Exact 0.000000 target logit drift!
     let lp = out_plain[1].floats().unwrap();
     let lm = out_meld[1].floats().unwrap();
@@ -201,7 +170,6 @@ fn kfly_l3_exact_taps() {
         max_logit_diff < 1e-5,
         "target logit drift too high: {max_logit_diff}"
     );
-
     // 2) Verify emitted taps match exact Python.
     let tp = out_plain[2].floats().unwrap();
     let tm = out_meld[2].floats().unwrap();
@@ -213,12 +181,10 @@ fn kfly_l3_exact_taps() {
         let rope_p = &p_row[256..272];
         let r1 = p_row[272].round() as usize;
         let hid_p = &p_row[273..529];
-
         // RoPE part must be identical
         for j in 0..16 {
             max_tap_diff = max_tap_diff.max((rope_p[j] - m_row[256 + j]).abs());
         }
-
         // Expected KV latent meld
         let lat_s: Vec<f32> = lat_p.iter().zip(&signs_kv).map(|(a, b)| a * b).collect();
         let lh = apply_h128_cpu(&lat_s, &h128);
@@ -228,7 +194,6 @@ fn kfly_l3_exact_taps() {
             let exp = lh[src] * sign_tbl[r1 * 256 + j];
             max_tap_diff = max_tap_diff.max((exp - m_row[j]).abs());
         }
-
         // Expected target_hid meld
         let hid_s: Vec<f32> = hid_p.iter().zip(&signs_hid).map(|(a, b)| a * b).collect();
         let xh = apply_h128_cpu(&hid_s, &h128);

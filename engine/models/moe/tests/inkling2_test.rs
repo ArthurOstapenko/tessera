@@ -85,23 +85,19 @@ impl Ref {
             .collect();
         Self { c: c.clone(), w }
     }
-
     fn top(&self, name: &str) -> &[f32] {
         self.w
             .get(name)
             .unwrap_or_else(|| panic!("no weight {name}"))
     }
-
     fn at(&self, l: usize, name: &str) -> &[f32] {
         self.top(&format!("layers.{l}.{name}"))
     }
-
     fn static_conv(&self, l: usize, name: &str, x: &Mat) -> Mat {
         let w = self.at(l, name);
         let k = self.c.sconv_kernel as usize;
         sconv(x, 5f32.sqrt().recip(), |_, c| w[c * k..][..k].to_vec())
     }
-
     fn kv_conv(&self, l: usize, side: &str, x: &Mat, input: &Mat) -> Mat {
         if !self.c.global[l] {
             return self.static_conv(l, &format!("attn.{side}_sconv"), x);
@@ -115,7 +111,6 @@ impl Ref {
             (0..k).map(|j| fixed[c * k + j] + head[j]).collect()
         })
     }
-
     /// One blend over depth per query row.
     fn attn_res(&self, states: &[Mat], partial: &Mat, query: &[f32]) -> Vec<Mat> {
         let (eps, h) = (self.c.eps, self.c.stack.hidden as usize);
@@ -131,7 +126,6 @@ impl Ref {
         let each = |q: &[f32]| (0..partial.len()).map(|t| token(t, q)).collect();
         query.chunks(h).map(each).collect()
     }
-
     fn gate(&self, l: usize, name: &str, x: &Mat, msg: &Mat) -> Mat {
         let eps = self.c.eps;
         let part = |tail: &str| self.at(l, &format!("ctrl.{name}.{tail}"));
@@ -145,7 +139,6 @@ impl Ref {
         };
         x.iter().zip(msg).map(|(h, m)| one(h, m)).collect()
     }
-
     fn attention(&self, l: usize, [qi, ki, vi]: [&Mat; 3]) -> Mat {
         let (c, s) = (&self.c, &self.c.stack);
         let [nh, hd, rd] = [s.heads, s.head_dim, c.d_rel].map(|n| n as usize);
@@ -209,7 +202,6 @@ impl Ref {
         };
         (0..qi.len()).map(token).collect()
     }
-
     fn moe(&self, l: usize, x: &[f32]) -> Vec<f32> {
         let c = &self.c;
         let [h, ffn] = [c.stack.hidden, c.stack.ffn].map(|n| n as usize);
@@ -240,7 +232,6 @@ impl Ref {
         }
         out
     }
-
     fn inputs(&self, l: usize, states: &[Mat], h: &Mat, msgs: Option<&[Mat; 4]>) -> [Mat; 3] {
         let (glob, eps) = (self.c.global[l], self.c.eps);
         let x = if l > 0 {
@@ -263,7 +254,6 @@ impl Ref {
             gated.iter().map(|r| rms_norm(r, gain, eps)).collect()
         })
     }
-
     fn layer(&self, l: usize, states: &mut Vec<Mat>, h: &mut Mat, msgs: Option<&[Mat; 4]>) {
         let c = &self.c;
         let add = |a: &Mat, b: &Mat| -> Mat {
@@ -291,12 +281,10 @@ impl Ref {
         let out: Mat = x.iter().map(moe).collect();
         *h = add(&mid, &self.static_conv(l, "mlp_sconv", &out));
     }
-
     /// Logits of one sequence from position zero.
     fn logits(&self, tokens: &[u32]) -> Mat {
         self.logits_taps(tokens, &[]).0
     }
-
     /// Logits and requested 1-based virtual-layer taps of one sequence.
     fn logits_taps(&self, tokens: &[u32], taps: &[u64]) -> (Mat, Vec<Mat>) {
         let c = &self.c;
@@ -520,7 +508,6 @@ fn mixed_experts_fast() {
 fn metal_waves_compact() {
     use tessera_lower::{assign, assign_waves, schedule, schedule_waves, select};
     use tessera_steps::hazard::{hazards, overlaps};
-
     let g = stepper::<Coded>(&Config::mini(1, 4096));
     let mut m4 = metal();
     (m4.name, m4.units, m4.bandwidth, m4.memory) = ("Apple M4 Pro".into(), 20, 273.0, 64 << 30);
@@ -649,7 +636,6 @@ fn dflash_selector() {
     ok.unwrap();
     let (cfg_none, ok) = parse(&[2, 6, 10, 16], 60, None, None);
     ok.unwrap();
-
     let g_after = dflash::stepper::<QkNorm>(&cfg_after);
     let g_before = dflash::stepper::<QkNorm>(&cfg_before);
     let g_none = dflash::stepper::<QkNorm>(&cfg_none);
@@ -671,7 +657,6 @@ fn dflash_selector() {
         w_shape(&["candidate_selector", "successor_codebook"]),
         [60, 8]
     );
-
     let ws = weights_with(&g_after, &mut Noise(11), |w| {
         if w.path
             .last()
@@ -722,16 +707,13 @@ fn inkling2_splice_runs() {
     let text_cfg = Config::small();
     let mut mm_cfg = Config::small();
     mm_cfg.multimodal = true;
-
     let tg = stepper::<Plain>(&text_cfg);
     let mg = stepper::<Plain>(&mm_cfg);
     let pg = program::<Plain>(&mm_cfg);
     assert_eq!(tg.weights.len(), mg.weights.len());
     assert_eq!(pg.weights.len(), mg.weights.len());
-
     let mut rng = Noise(17);
     let ws = weights(&tg, &mut rng);
-
     let toks = Tensor::u32(vec![3], vec![2, 5, 7]);
     let pos = Tensor::u32(vec![3], vec![0, 1, 2]);
     let slots = Tensor::u32(vec![3], vec![0, 0, 0]);
@@ -740,32 +722,14 @@ fn inkling2_splice_runs() {
         vec![0.0; 3 * text_cfg.stack.hidden as usize],
     );
     let mask_all_text = Tensor::f32(vec![3, 1], vec![1.0, 1.0, 1.0]);
-
-    let want = run_kept(
-        &tg,
-        &ws,
-        &mut Store::default(),
-        0,
-        &[toks.clone(), pos.clone(), slots.clone()],
-    )
-    .unwrap();
-    let got = run_kept(
-        &mg,
-        &ws,
-        &mut Store::default(),
-        0,
-        &[
-            toks.clone(),
-            pos.clone(),
-            slots.clone(),
-            vis_zero.clone(),
-            mask_all_text.clone(),
-        ],
-    )
-    .unwrap();
+    let step = |g, extra: &[Tensor]| {
+        let ins = [&[toks.clone(), pos.clone(), slots.clone()][..], extra].concat();
+        run_kept(g, &ws, &mut Store::default(), 0, &ins).unwrap()
+    };
+    let want = step(&tg, &[]);
+    let got = step(&mg, &[vis_zero, mask_all_text]);
     let diff = max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap());
     assert!(diff < 1e-6, "multimodal mask=1 parity diff {diff}");
-
     let vis_inj = Tensor::f32(
         vec![3, text_cfg.stack.hidden as usize],
         (0..3 * text_cfg.stack.hidden as usize)
@@ -773,25 +737,11 @@ fn inkling2_splice_runs() {
             .collect(),
     );
     let mask_inj = Tensor::f32(vec![3, 1], vec![1.0, 0.0, 1.0]);
-    let inj_interp = run_kept(
-        &mg,
-        &ws,
-        &mut Store::default(),
-        0,
-        &[
-            toks.clone(),
-            pos.clone(),
-            slots.clone(),
-            vis_inj.clone(),
-            mask_inj.clone(),
-        ],
-    )
-    .unwrap();
+    let inj_interp = step(&mg, &[vis_inj, mask_inj]);
     assert!(
         max_abs_diff(inj_interp[1].floats().unwrap(), want[1].floats().unwrap()) > 1e-2,
         "visual injection must affect logits"
     );
-
     let whole = [(Seqs, 2), (Context, 16)];
     let ragged = [(Seqs, 2), (Rows, 3), (Context, 16)];
     for settings in runs() {

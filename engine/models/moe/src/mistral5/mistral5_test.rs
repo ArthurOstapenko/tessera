@@ -5,45 +5,33 @@ use super::{
 use tessera_graph::{Composite, DType, Op, Parts, PathSeg, Placement, Row, Stage, verify};
 use tessera_graph_passes::{MoeShard, coalesce_moe_sums, shard_mode};
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_parts};
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 
 #[test]
 fn parses_layer_patterns() {
     let nano = parse_pattern(NANO_PATTERN, None).unwrap();
-    assert_eq!(nano.len(), 40);
-    assert_eq!(
-        nano.iter().filter(|b| b.mixer == MixerKind::Gdp).count(),
-        32
-    );
-    assert_eq!(
-        nano.iter()
-            .filter(|b| b.mixer == MixerKind::SparseMqa)
-            .count(),
-        8
-    );
     let dense: Vec<usize> = nano
         .iter()
         .filter(|b| b.ffn == FfnKind::Dense)
         .map(|b| b.ffn_sub.unwrap())
         .collect();
     assert_eq!(dense, [1, 3, 69, 71]);
-    assert_eq!(nano.iter().filter(|b| b.ffn == FfnKind::Moe).count(), 28);
-
-    let flash = parse_pattern(FLASH_PATTERN, None).unwrap();
-    assert_eq!(flash.len(), 52);
-    assert_eq!(
-        flash.iter().filter(|b| b.mixer == MixerKind::Gdp).count(),
-        40
-    );
-    assert_eq!(
-        flash
-            .iter()
-            .filter(|b| b.mixer == MixerKind::SparseMqa)
-            .count(),
-        12
-    );
-    assert_eq!(flash.iter().filter(|b| b.ffn == FfnKind::Dense).count(), 4);
-    assert_eq!(flash.iter().filter(|b| b.ffn == FfnKind::Moe).count(), 36);
+    for (pattern, want) in [
+        (NANO_PATTERN, [40, 32, 8, 4, 28]),
+        (FLASH_PATTERN, [52, 40, 12, 4, 36]),
+    ] {
+        let p = parse_pattern(pattern, None).unwrap();
+        let mixers = |m: MixerKind| p.iter().filter(|b| b.mixer == m).count();
+        let ffns = |f: FfnKind| p.iter().filter(|b| b.ffn == f).count();
+        let got = [
+            p.len(),
+            mixers(MixerKind::Gdp),
+            mixers(MixerKind::SparseMqa),
+            ffns(FfnKind::Dense),
+            ffns(FfnKind::Moe),
+        ];
+        assert_eq!(got, want);
+    }
 }
 
 fn check_forward_step_parity<R: super::Routed>(c: &Config) {
@@ -74,7 +62,6 @@ fn check_forward_step_parity<R: super::Routed>(c: &Config) {
     .unwrap();
     let f_logits = f_out[0].floats().unwrap();
     let vocab = c.stack.vocab as usize;
-
     let mut store = Store::default();
     let pre = 4usize;
     let mut max_diff = 0.0f32;
@@ -129,7 +116,6 @@ fn forward_step_parity() {
     let mut rows = Config::mistral5_small();
     (rows.blocks.iter_mut()).for_each(|b| b.rows = b.ffn == FfnKind::Moe);
     check_forward_step_parity::<RotatedMoe>(&rows);
-
     let mut flash = Config::mistral5_small();
     flash.bias_space = BiasSpace::Logit;
     flash.gdp.decay_lower = Some(-20.0);
@@ -193,13 +179,7 @@ fn shards_tp2_tp4() {
             assert_eq!(place(&sh.graph, "layers.2.mqa.wo"), Placement::split(1));
             assert_eq!(place(&sh.graph, "layers.0.dense.w1"), Placement::split(0));
             let got = run_parts(&sh.graph, &ws, 0, &[toks.clone(), pos.clone()], &parts).unwrap();
-            let diff = got[0]
-                .floats()
-                .unwrap()
-                .iter()
-                .zip(want[0].floats().unwrap())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
             assert!(diff < 1e-4, "ranks={ranks} mode={mode:?} diff={diff:.3e}");
         }
     }

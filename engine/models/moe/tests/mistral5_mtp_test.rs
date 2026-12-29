@@ -8,7 +8,7 @@ use tessera_models_moe::mistral5::{
     stepper,
 };
 use tessera_models_moe::mtp;
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::{Noise, max_abs_diff, weights};
 
 #[test]
 fn mtp_parity_and_sharding() {
@@ -41,15 +41,8 @@ fn mtp_parity_and_sharding() {
     let sh_t = shard_mode(&target, &parts2, &|_, _, _, _| true, MoeShard::Ep).unwrap();
     verify(&sh_t.graph).unwrap();
     let got_u = run_parts(&sh_t.graph, &tws, 1, &[h_in], &parts2).unwrap();
-    let u_diff = got_u[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(unembed[1].floats().unwrap())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let u_diff = max_abs_diff(got_u[1].floats().unwrap(), unembed[1].floats().unwrap());
     assert!(u_diff < 1e-4, "unembed tp2 diff={u_diff:.3e}");
-
     let u = |v: &[u32]| T::u32(vec![v.len()], v.to_vec());
     for shortcut_moe in [true, false] {
         let mut mc = mtp_config(&base);
@@ -87,7 +80,6 @@ fn mtp_parity_and_sharding() {
         let oh = run_kept(&h, &ws[1..], &mut st2, 0, &ins_h).unwrap();
         assert_eq!(o0[0].bytes(), o1[0].bytes(), "scale must not mask pos=0");
         assert_eq!(o0[0].bytes(), oh[0].bytes(), "host embed must match");
-
         for ranks in [2usize, 4] {
             let parts = Parts::even(ranks);
             for mode in [MoeShard::Ep, MoeShard::Tp] {
@@ -107,13 +99,7 @@ fn mtp_parity_and_sharding() {
                 assert_eq!(place("mqa.wk"), Placement::Replicated);
                 assert_eq!(place("mqa.wo"), Placement::split(1));
                 let got = run_parts(&sh.graph, &ws, 0, &ins0, &parts).unwrap();
-                let diff = got[0]
-                    .floats()
-                    .unwrap()
-                    .iter()
-                    .zip(o0[0].floats().unwrap())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let diff = max_abs_diff(got[0].floats().unwrap(), o0[0].floats().unwrap());
                 assert!(
                     diff < 1e-4,
                     "shortcut={shortcut_moe} ranks={ranks} mode={mode:?} diff={diff:.3e}"
