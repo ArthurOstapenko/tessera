@@ -77,10 +77,7 @@ fn graph_matches_qkv() {
     let ns = cfg.diar.num_speakers as usize;
     let embeds: Vec<f32> = (0..frames * h).map(|_| rng.draw()).collect();
     let pos: Vec<u32> = (0..frames as u32).collect();
-    let mut bounds = Vec::with_capacity(frames * 2);
-    for _ in 0..frames {
-        bounds.extend_from_slice(&[0, 4]);
-    }
+    let bounds: Vec<u32> = (0..frames).flat_map(|_| [0, 4]).collect();
     let (cids, cmask) = subpixel_inputs(frames);
     let inputs = [
         Tensor::f32(vec![frames, h], embeds),

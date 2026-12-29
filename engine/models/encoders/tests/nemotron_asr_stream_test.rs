@@ -14,7 +14,7 @@ use tessera_models_encoders::nemotron_asr_stream::{
     encoder_program, joint_program, subsampling_program,
 };
 use tessera_rules as _;
-use tessera_testkit::{Noise, max_abs_diff, weights};
+use tessera_testkit::{Noise, argmax, max_abs_diff, weights};
 use tessera_trace::{Graph, Linear, PathSeg};
 
 fn sub_tensors(
@@ -34,6 +34,31 @@ fn sub_tensors(
         Tensor::f32(vec![s.frames, f3, 1], s.mask3.clone()),
         Tensor::u32(vec![s.c1_ids.len()], s.c1_ids.clone()),
         Tensor::u32(vec![s.c2_ids.len()], s.c2_ids.clone()),
+    ]
+}
+
+/// Encoder inputs for `n` streams.
+fn enc_tensors(
+    c: &Config,
+    [n, q_len, k_len]: [usize; 3],
+    [emb, mask, prompts]: [Vec<f32>; 3],
+    [k_cache, v_cache, conv_cache]: [Vec<f32>; 3],
+) -> Vec<Tensor> {
+    let e = &c.encoder;
+    let (h, layers, heads) = (e.hidden as usize, e.layers as usize, e.heads as usize);
+    let (hd, conv_pad) = (e.head_dim() as usize, (e.conv_kernel - 1) as usize);
+    let cache_len = k_cache.len() / (layers * n * heads * hd);
+    let ids = rel_shift_ids(heads * n, q_len, k_len);
+    vec![
+        Tensor::f32(vec![n, q_len, h], emb),
+        Tensor::f32(vec![q_len + k_len - 1, h], rel_pos_embed(q_len, k_len, h)),
+        Tensor::u32(vec![heads, n, q_len, k_len], ids),
+        Tensor::f32(vec![n, 1, q_len, k_len], mask),
+        Tensor::f32(vec![n, q_len, 1], vec![1.0; n * q_len]),
+        Tensor::f32(vec![n, 1, c.num_prompts as usize], prompts),
+        Tensor::f32(vec![layers, n, heads, hd, cache_len], k_cache),
+        Tensor::f32(vec![layers, n, heads, hd, cache_len], v_cache),
+        Tensor::f32(vec![layers, n, conv_pad, h], conv_cache),
     ]
 }
 
@@ -133,36 +158,22 @@ fn stream_matches_offline() {
         .collect();
     let off_sub = pack_offline(e, &mel, total_mels, total_mels);
     let dev = Device::guess(&Settings::default());
-    assert!(
-        lower(
-            &sub_g,
-            0,
-            &[
-                (P0_IN, off_sub.p0_in as u64),
-                (N1, off_sub.n1 as u64),
-                (N2, off_sub.n2 as u64),
-                (FRAMES, off_sub.frames as u64),
-                (PAD1, off_sub.pad1_rows as u64),
-                (PAD2, off_sub.pad2_rows as u64),
-            ],
-            &dev,
-        )
-        .is_ok()
-    );
-    assert!(
-        lower(
-            &enc_g,
-            0,
-            &[
-                (BATCH, 1),
-                (FRAMES, chunk_enc as u64),
-                (CACHE_LEN, cache_cap as u64),
-                (POS_LEN, (2 * chunk_enc + cache_cap - 1) as u64),
-            ],
-            &dev,
-        )
-        .is_ok()
-    );
+    let sub_sizes = [
+        (P0_IN, off_sub.p0_in as u64),
+        (N1, off_sub.n1 as u64),
+        (N2, off_sub.n2 as u64),
+        (FRAMES, off_sub.frames as u64),
+        (PAD1, off_sub.pad1_rows as u64),
+        (PAD2, off_sub.pad2_rows as u64),
+    ];
+    assert!(lower(&sub_g, 0, &sub_sizes, &dev).is_ok());
+    let enc_sizes = [
+        (BATCH, 1),
+        (FRAMES, chunk_enc as u64),
+        (CACHE_LEN, cache_cap as u64),
+        (POS_LEN, (2 * chunk_enc + cache_cap - 1) as u64),
+    ];
+    assert!(lower(&enc_g, 0, &enc_sizes, &dev).is_ok());
     assert!(lower(&dec_g, 0, &[(BATCH, 1)], &dev).is_ok());
     assert!(lower(&jnt_g, 0, &[(BATCH, 1)], &dev).is_ok());
 
@@ -174,37 +185,11 @@ fn stream_matches_offline() {
     assert_eq!(off_frames, 3 * chunk_enc);
 
     let oh = prompt_one_hot(0, c.num_prompts as usize);
-    let off_k_len = 1 + off_frames;
-    let off_pos_len = off_frames + off_k_len - 1;
-    let off_enc_in = vec![
-        Tensor::f32(vec![1, off_frames, h], off_embeds.clone()),
-        Tensor::f32(
-            vec![off_pos_len, h],
-            rel_pos_embed(off_frames, off_k_len, h),
-        ),
-        Tensor::u32(
-            vec![heads, 1, off_frames, off_k_len],
-            rel_shift_ids(heads, off_frames, off_k_len),
-        ),
-        Tensor::f32(
-            vec![1, 1, off_frames, off_k_len],
-            offline_mask(off_frames, off_frames, cache_cap, la),
-        ),
-        Tensor::f32(vec![1, off_frames, 1], vec![1.0; off_frames]),
-        Tensor::f32(vec![1, 1, c.num_prompts as usize], oh.clone()),
-        Tensor::f32(
-            vec![layers, 1, heads, hd, 1],
-            vec![0.0; layers * heads * hd],
-        ),
-        Tensor::f32(
-            vec![layers, 1, heads, hd, 1],
-            vec![0.0; layers * heads * hd],
-        ),
-        Tensor::f32(
-            vec![layers, 1, conv_pad, h],
-            vec![0.0; layers * conv_pad * h],
-        ),
-    ];
+    let off_mask = offline_mask(off_frames, off_frames, cache_cap, la);
+    let zero_kv = vec![0.0; layers * heads * hd];
+    let off_caches = [zero_kv.clone(), zero_kv, vec![0.0; layers * conv_pad * h]];
+    let off_in = [off_embeds.clone(), off_mask, oh.clone()];
+    let off_enc_in = enc_tensors(&c, [1, off_frames, 1 + off_frames], off_in, off_caches);
     let off_enc_out = run(&enc_g, &enc_ws, 0, &off_enc_in).unwrap();
     let off_hidden = off_enc_out[0].floats().unwrap().to_vec();
     let off_proj = off_enc_out[1].floats().unwrap().to_vec();
@@ -233,25 +218,10 @@ fn stream_matches_offline() {
         st_embeds.extend_from_slice(&emb);
 
         let q_len = sub_in.frames;
-        let k_len = cache_cap + q_len;
-        let pos_len = q_len + k_len - 1;
-        let ein = vec![
-            Tensor::f32(vec![1, q_len, h], emb),
-            Tensor::f32(vec![pos_len, h], rel_pos_embed(q_len, k_len, h)),
-            Tensor::u32(
-                vec![heads, 1, q_len, k_len],
-                rel_shift_ids(heads, q_len, k_len),
-            ),
-            Tensor::f32(
-                vec![1, 1, q_len, k_len],
-                stream_mask(q_len, cache_cap, valid_cache),
-            ),
-            Tensor::f32(vec![1, q_len, 1], vec![1.0; q_len]),
-            Tensor::f32(vec![1, 1, c.num_prompts as usize], oh.clone()),
-            Tensor::f32(vec![layers, 1, heads, hd, cache_cap], k_cache),
-            Tensor::f32(vec![layers, 1, heads, hd, cache_cap], v_cache),
-            Tensor::f32(vec![layers, 1, conv_pad, h], conv_cache),
-        ];
+        let mask = stream_mask(q_len, cache_cap, valid_cache);
+        let caches = [k_cache, v_cache, conv_cache];
+        let dims = [1, q_len, cache_cap + q_len];
+        let ein = enc_tensors(&c, dims, [emb, mask, oh.clone()], caches);
         let eout = run(&enc_g, &enc_ws, 0, &ein).unwrap();
         st_hidden.extend_from_slice(eout[0].floats().unwrap());
         st_proj.extend_from_slice(eout[1].floats().unwrap());
@@ -351,13 +321,7 @@ fn stream_matches_offline() {
         .map(|(a, b)| (a + b).max(0.0))
         .collect();
     let logits = dot_rows(&jm["head"], Some(&jm["head_bias"]), &act);
-    let want = logits
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .unwrap()
-        .0;
-    assert_eq!(jout[0].indices().unwrap(), vec![want]);
+    assert_eq!(jout[0].indices().unwrap(), vec![argmax(&logits)]);
 }
 
 /// Stacks per-stream `[layers, per]` blocks into `[layers, streams, per]`.
@@ -388,22 +352,14 @@ fn batched_streams_match() {
     let enc_g = encoder_program::<Linear>(&c);
     let dec_g = decoder_program(&c);
     let jnt_g = joint_program(&c);
-    let (h, layers, heads, hd) = (
-        e.hidden as usize,
-        e.layers as usize,
-        e.heads as usize,
-        e.head_dim() as usize,
-    );
+    let (h, layers) = (e.hidden as usize, e.layers as usize);
     let cache_cap = e.cache_cap();
+    let kv_len = layers * e.heads as usize * e.head_dim() as usize * cache_cap;
     let conv_pad = (e.conv_kernel - 1) as usize;
-    let (dh, dl, np) = (
-        c.decoder_hidden as usize,
-        c.decoder_layers as usize,
-        c.num_prompts as usize,
-    );
+    let (dh, dl) = (c.decoder_hidden as usize, c.decoder_layers as usize);
+    let np = c.num_prompts as usize;
     let q_len = e.chunk_enc_frames(e.default_lookahead);
     let k_len = cache_cap + q_len;
-    let pos = Tensor::f32(vec![q_len + k_len - 1, h], rel_pos_embed(q_len, k_len, h));
     let n = 3usize;
     let valid = [0, 3, cache_cap];
     let prompts = [0, 1, 2];
@@ -412,39 +368,17 @@ fn batched_streams_match() {
     let mut draw =
         |len: usize, scale: f32| -> Vec<f32> { (0..len).map(|_| rng.draw() * scale).collect() };
     let emb: Vec<_> = (0..n).map(|_| draw(q_len * h, 0.5)).collect();
-    let kc: Vec<_> = (0..n)
-        .map(|_| draw(layers * heads * hd * cache_cap, 0.3))
-        .collect();
-    let vc: Vec<_> = (0..n)
-        .map(|_| draw(layers * heads * hd * cache_cap, 0.3))
-        .collect();
+    let kc: Vec<_> = (0..n).map(|_| draw(kv_len, 0.3)).collect();
+    let vc: Vec<_> = (0..n).map(|_| draw(kv_len, 0.3)).collect();
     let cc: Vec<_> = (0..n).map(|_| draw(layers * conv_pad * h, 0.3)).collect();
 
     let enc_ws = weights(&enc_g, &mut Noise(13));
     let single = |s: usize| {
-        run(
-            &enc_g,
-            &enc_ws,
-            0,
-            &[
-                Tensor::f32(vec![1, q_len, h], emb[s].clone()),
-                pos.clone(),
-                Tensor::u32(
-                    vec![heads, 1, q_len, k_len],
-                    rel_shift_ids(heads, q_len, k_len),
-                ),
-                Tensor::f32(
-                    vec![1, 1, q_len, k_len],
-                    stream_mask(q_len, cache_cap, valid[s]),
-                ),
-                Tensor::f32(vec![1, q_len, 1], vec![1.0; q_len]),
-                Tensor::f32(vec![1, 1, np], prompt_one_hot(prompts[s], np)),
-                Tensor::f32(vec![layers, 1, heads, hd, cache_cap], kc[s].clone()),
-                Tensor::f32(vec![layers, 1, heads, hd, cache_cap], vc[s].clone()),
-                Tensor::f32(vec![layers, 1, conv_pad, h], cc[s].clone()),
-            ],
-        )
-        .unwrap()
+        let mask = stream_mask(q_len, cache_cap, valid[s]);
+        let feeds = [emb[s].clone(), mask, prompt_one_hot(prompts[s], np)];
+        let caches = [kc[s].clone(), vc[s].clone(), cc[s].clone()];
+        let ein = enc_tensors(&c, [1, q_len, k_len], feeds, caches);
+        run(&enc_g, &enc_ws, 0, &ein).unwrap()
     };
     let masks: Vec<f32> = (0..n)
         .flat_map(|s| stream_mask(q_len, cache_cap, valid[s]))
@@ -453,32 +387,9 @@ fn batched_streams_match() {
         .iter()
         .flat_map(|&p| prompt_one_hot(p, np))
         .collect();
-    let batched = run(
-        &enc_g,
-        &enc_ws,
-        0,
-        &[
-            Tensor::f32(vec![n, q_len, h], emb.concat()),
-            pos.clone(),
-            Tensor::u32(
-                vec![heads, n, q_len, k_len],
-                rel_shift_ids(heads * n, q_len, k_len),
-            ),
-            Tensor::f32(vec![n, 1, q_len, k_len], masks),
-            Tensor::f32(vec![n, q_len, 1], vec![1.0; n * q_len]),
-            Tensor::f32(vec![n, 1, np], ones),
-            Tensor::f32(
-                vec![layers, n, heads, hd, cache_cap],
-                stack_layers(&kc, layers),
-            ),
-            Tensor::f32(
-                vec![layers, n, heads, hd, cache_cap],
-                stack_layers(&vc, layers),
-            ),
-            Tensor::f32(vec![layers, n, conv_pad, h], stack_layers(&cc, layers)),
-        ],
-    )
-    .unwrap();
+    let caches = [&kc, &vc, &cc].map(|parts| stack_layers(parts, layers));
+    let ein = enc_tensors(&c, [n, q_len, k_len], [emb.concat(), masks, ones], caches);
+    let batched = run(&enc_g, &enc_ws, 0, &ein).unwrap();
     let f = |t: &Tensor| t.floats().unwrap().to_vec();
     let (bh, bp) = (f(&batched[0]), f(&batched[1]));
     for s in 0..n {

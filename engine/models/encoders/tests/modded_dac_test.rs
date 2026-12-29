@@ -41,16 +41,41 @@ fn axis_tensors(slots: &[usize], pos: &[u32], stride: usize, scale: usize) -> (T
     (Tensor::u32(vec![rows], s), Tensor::u32(vec![rows], p))
 }
 
+/// Decoder inputs for `slots` at `pos`.
+fn decode_inputs(
+    cfg: &Config,
+    slots: &[usize],
+    pos: &[u32],
+    state: Vec<f32>,
+    codes: &[i32],
+) -> [Tensor; 13] {
+    let (m, nq) = (slots.len(), cfg.codebooks as usize);
+    let stride = codes.len() / (m * nq);
+    let codes_t = Tensor::u32(vec![m, stride, nq], offset_codes(cfg, codes));
+    let (s1, p1) = axis_tensors(slots, pos, stride, 1);
+    let (s2, p2) = axis_tensors(slots, pos, stride, 2);
+    let (s4, p4) = axis_tensors(slots, pos, stride, 4);
+    let st_t = Tensor::f32(vec![m, cfg.state_floats()], state);
+    let [ids0, ids1, ids2] = dil_tensors(cfg, stride * cfg.frame_samples());
+    let up_len = stride * (cfg.frame_samples() / cfg.dec_strides[3] as usize);
+    let ids_k2 = Tensor::u32(vec![up_len, 2], causal_conv_ids(up_len, 2, 1));
+    let tail_len = m * cfg.tail_ids_per_batch();
+    let tail_ids = Tensor::u32(vec![tail_len], tail_conv_ids(cfg, m, stride));
+    [
+        codes_t, s1, p1, s2, p2, s4, p4, st_t, ids0, ids1, ids2, ids_k2, tail_ids,
+    ]
+}
+
+fn vocab(cfg: &Config, q: usize) -> usize {
+    [cfg.semantic_vocab, cfg.acoustic_vocab][q.min(1)] as usize
+}
+
 fn make_codes(cfg: &Config, frames: usize, seed: u32) -> Vec<i32> {
     let nq = cfg.codebooks as usize;
     let mut out = Vec::with_capacity(frames * nq);
     for f in 0..frames {
         for q in 0..nq {
-            let vocab = if q == 0 {
-                cfg.semantic_vocab
-            } else {
-                cfg.acoustic_vocab
-            };
+            let vocab = vocab(cfg, q);
             let v = ((f as u32 * 31 + q as u32 * 17 + seed * 13) % vocab as u32) as i32;
             out.push(v);
         }
@@ -102,7 +127,6 @@ impl TestDecoder {
 
     fn decode(&mut self, slots: &[usize], codes: &[i32], stride: usize) -> Vec<f32> {
         let m = slots.len();
-        let nq = self.cfg.codebooks as usize;
         let state_len = self.cfg.state_floats();
         let sizes = [
             (tessera_graph::DimName::Context, self.cfg.context_bound),
@@ -115,23 +139,11 @@ impl TestDecoder {
             .unwrap();
         self.runner.replan_shared(plan).unwrap();
 
-        let codes_t = Tensor::u32(vec![m, stride, nq], offset_codes(&self.cfg, codes));
-        let (s1, p1) = axis_tensors(slots, &self.slot_pos, stride, 1);
-        let (s2, p2) = axis_tensors(slots, &self.slot_pos, stride, 2);
-        let (s4, p4) = axis_tensors(slots, &self.slot_pos, stride, 4);
         let mut st_buf = Vec::with_capacity(m * state_len);
         for &s in slots {
             st_buf.extend_from_slice(&self.slot_state[s]);
         }
-        let st_t = Tensor::f32(vec![m, state_len], st_buf);
-        let [ids0, ids1, ids2] = dil_tensors(&self.cfg, stride * self.cfg.frame_samples());
-        let up_len = stride * (self.cfg.frame_samples() / self.cfg.dec_strides[3] as usize);
-        let ids_k2 = Tensor::u32(vec![up_len, 2], causal_conv_ids(up_len, 2, 1));
-        let tail_len = m * self.cfg.tail_ids_per_batch();
-        let tail_ids = Tensor::u32(vec![tail_len], tail_conv_ids(&self.cfg, m, stride));
-        let inputs = [
-            codes_t, s1, p1, s2, p2, s4, p4, st_t, ids0, ids1, ids2, ids_k2, tail_ids,
-        ];
+        let inputs = decode_inputs(&self.cfg, slots, &self.slot_pos, st_buf, codes);
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let outs = self.runner.run(&views).unwrap();
         let next = outs[1].floats().unwrap();
@@ -158,30 +170,8 @@ fn decode_streaming_parity() {
 
     // Whole-sequence decode on interpreter vs lowered CPU runner.
     let mut store = Store::default();
-    let state0 = Tensor::f32(vec![1, cfg.state_floats()], vec![0.0; cfg.state_floats()]);
-    let (s1, p1) = axis_tensors(&[0], &[0], 8, 1);
-    let (s2, p2) = axis_tensors(&[0], &[0], 8, 2);
-    let (s4, p4) = axis_tensors(&[0], &[0], 8, 4);
-    let [ids0, ids1, ids2] = dil_tensors(&cfg, 8 * hop);
-    let up_len = 8 * (hop / cfg.dec_strides[3] as usize);
-    let ids_k2 = Tensor::u32(vec![up_len, 2], causal_conv_ids(up_len, 2, 1));
-    let tail_len = cfg.tail_ids_per_batch();
-    let tail_ids = Tensor::u32(vec![tail_len], tail_conv_ids(&cfg, 1, 8));
-    let interp_in = [
-        Tensor::u32(vec![1, 8, nq], offset_codes(&cfg, &codes_a)),
-        s1,
-        p1,
-        s2,
-        p2,
-        s4,
-        p4,
-        state0,
-        ids0,
-        ids1,
-        ids2,
-        ids_k2,
-        tail_ids,
-    ];
+    let state0 = vec![0.0; cfg.state_floats()];
+    let interp_in = decode_inputs(&cfg, &[0], &[0], state0, &codes_a);
     let want_whole = run_kept(&graph, &stored, &mut store, 0, &interp_in).unwrap();
 
     let mut dec = TestDecoder::open(cfg.clone(), 3, 8, &stored);
@@ -277,11 +267,7 @@ fn encode_and_rvq_parity() {
     let dim = cfg.codebook_dim as usize;
     let mut stages = Vec::new();
     for q in 0..cfg.codebooks as usize {
-        let vocab = if q == 0 {
-            cfg.semantic_vocab as usize
-        } else {
-            cfg.acoustic_vocab as usize
-        };
+        let vocab = vocab(&cfg, q);
         let offset = if q == 0 {
             0
         } else {
@@ -306,11 +292,7 @@ fn encode_and_rvq_parity() {
     let codes = rvq_encode(&rvq, got[0].floats().unwrap(), frames);
     assert_eq!(codes.len(), frames * cfg.codebooks as usize);
     for (i, &c) in codes.iter().enumerate() {
-        let hi = if i % cfg.codebooks as usize == 0 {
-            cfg.semantic_vocab as i32
-        } else {
-            cfg.acoustic_vocab as i32
-        };
+        let hi = vocab(&cfg, i % cfg.codebooks as usize) as i32;
         assert!((0..hi).contains(&c), "code {c} out of 0..{hi}");
     }
 }

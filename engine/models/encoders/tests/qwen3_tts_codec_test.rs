@@ -8,6 +8,7 @@ use tessera_models_encoders::qwen3_tts_codec::{
     causal_ids, decode_program, down_ids, encode_program, f32_to_s16, mel_24k, offset_codes,
     reflect_ids, rvq_encode, slot_axes, speaker_program, tail_conv_ids,
 };
+use tessera_testkit::max_abs_diff;
 
 fn synth_weights(g: &Graph, seed: u64) -> Vec<Tensor> {
     let state = Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -56,37 +57,25 @@ fn decode_streams_invariantly() {
         .collect();
 
     let run_dec = |store: &mut Store, state: Vec<f32>, pos: u32, codes: &[i32], stride: usize| {
-        let (s1, p1) = slot_axes(&[0], &[pos], stride, 1);
-        let (s2, p2) = slot_axes(&[0], &[pos], stride, 2);
-        let (s4, p4) = slot_axes(&[0], &[pos], stride, 4);
         let id_len = stride * hop;
         let up_len = stride * (hop / cfg.dec_rates[3] as usize);
         let tail_len = cfg.tail_ids_per_batch();
-        let inputs = [
-            Tensor::u32(vec![1, stride, nq], offset_codes(&cfg, codes)),
-            Tensor::u32(vec![s1.len()], s1),
-            Tensor::u32(vec![p1.len()], p1),
-            Tensor::u32(vec![s2.len()], s2),
-            Tensor::u32(vec![p2.len()], p2),
-            Tensor::u32(vec![s4.len()], s4),
-            Tensor::u32(vec![p4.len()], p4),
+        let ids = |len, k, dil| Tensor::u32(vec![len, k], causal_ids(len, k, dil));
+        let dil = |r: usize| ids(id_len, 7, cfg.dilations[r] as usize);
+        let mut inputs = vec![Tensor::u32(vec![1, stride, nq], offset_codes(&cfg, codes))];
+        for scale in [1, 2, 4] {
+            let (s, p) = slot_axes(&[0], &[pos], stride, scale);
+            inputs.extend([Tensor::u32(vec![s.len()], s), Tensor::u32(vec![p.len()], p)]);
+        }
+        inputs.extend([
             Tensor::f32(vec![1, cfg.state_floats()], state),
-            Tensor::u32(vec![stride, 3], causal_ids(stride, 3, 1)),
-            Tensor::u32(
-                vec![id_len, 7],
-                causal_ids(id_len, 7, cfg.dilations[0] as usize),
-            ),
-            Tensor::u32(
-                vec![id_len, 7],
-                causal_ids(id_len, 7, cfg.dilations[1] as usize),
-            ),
-            Tensor::u32(
-                vec![id_len, 7],
-                causal_ids(id_len, 7, cfg.dilations[2] as usize),
-            ),
-            Tensor::u32(vec![up_len, 2], causal_ids(up_len, 2, 1)),
+            ids(stride, 3, 1),
+            dil(0),
+            dil(1),
+            dil(2),
+            ids(up_len, 2, 1),
             Tensor::u32(vec![tail_len], tail_conv_ids(&cfg, 1, stride)),
-        ];
+        ]);
         let outs = run_kept(&g, &weights, store, 0, &inputs).expect("run decode");
         (
             outs[0].floats().expect("pcm").to_vec(),
@@ -95,37 +84,22 @@ fn decode_streams_invariantly() {
     };
 
     let mut full_store = Store::default();
-    let (full_pcm, _) = run_dec(
-        &mut full_store,
-        vec![0.0; cfg.state_floats()],
-        0,
-        &codes_all,
-        4,
-    );
+    let mut st = vec![0.0; cfg.state_floats()];
+    let (full_pcm, _) = run_dec(&mut full_store, st.clone(), 0, &codes_all, 4);
 
     let mut stream_store = Store::default();
-    let mut st = vec![0.0; cfg.state_floats()];
     let mut stream_pcm = Vec::new();
     let mut at = 0usize;
     for stride in [1usize, 1, 2] {
-        let (chunk, next) = run_dec(
-            &mut stream_store,
-            st,
-            at as u32,
-            &codes_all[at * nq..(at + stride) * nq],
-            stride,
-        );
+        let codes = &codes_all[at * nq..(at + stride) * nq];
+        let (chunk, next) = run_dec(&mut stream_store, st, at as u32, codes, stride);
         stream_pcm.extend_from_slice(&chunk);
         st = next;
         at += stride;
     }
 
     assert_eq!(full_pcm.len(), 4 * hop);
-    let max_diff = full_pcm
-        .iter()
-        .zip(&stream_pcm)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = max_abs_diff(&full_pcm, &stream_pcm);
     assert!(max_diff < 1e-5, "streaming drift {max_diff}");
     assert_eq!(f32_to_s16(&full_pcm).len(), 4 * hop);
 }
@@ -157,19 +131,10 @@ fn encode_and_rvq() {
     let latent = outs[0].floats().expect("latent");
     assert_eq!(latent.len(), frames * cfg.enc_hidden as usize);
 
-    let (h, d, v) = (
-        cfg.enc_hidden as usize,
-        cfg.vq_dim as usize,
-        cfg.codebook_size as usize,
-    );
-    let cb = CodebookTable::from_ema(
-        &(0..v * d)
-            .map(|i| (i as f32 * 0.01).sin())
-            .collect::<Vec<_>>(),
-        &vec![1.0; v],
-        v,
-        d,
-    );
+    let (h, d) = (cfg.enc_hidden as usize, cfg.vq_dim as usize);
+    let v = cfg.codebook_size as usize;
+    let ema: Vec<f32> = (0..v * d).map(|i| (i as f32 * 0.01).sin()).collect();
+    let cb = CodebookTable::from_ema(&ema, &vec![1.0; v], v, d);
     let rvq = SplitRvq {
         hidden: h,
         vq_dim: d,

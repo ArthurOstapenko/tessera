@@ -148,29 +148,20 @@ fn graph_matches_ref() {
     .unwrap();
 
     let stft_w = &by_name["stft"];
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(u, v)| u * v).sum::<f32>();
     let mut mag = vec![0.0f32; STFT_FRAMES * 129];
     for t in 0..STFT_FRAMES {
         let fr = &frames[t * STFT_FILTER..(t + 1) * STFT_FILTER];
         let mut raw = vec![0.0f32; 258];
         for r in 0..258 {
-            raw[r] = stft_w[r * STFT_FILTER..(r + 1) * STFT_FILTER]
-                .iter()
-                .zip(fr)
-                .fold(0.0, |acc, (a, b)| acc + a * b);
+            raw[r] = dot(&stft_w[r * STFT_FILTER..][..STFT_FILTER], fr);
         }
         for f in 0..129 {
             mag[t * 129 + f] = (raw[f] * raw[f] + raw[129 + f] * raw[129 + f]).sqrt();
         }
     }
-    let (h0, t0) = conv1d_relu(
-        &mag,
-        4,
-        129,
-        &by_name["enc0"],
-        &by_name["enc0_bias"],
-        128,
-        1,
-    );
+    let (w0, b0) = (&by_name["enc0"], &by_name["enc0_bias"]);
+    let (h0, t0) = conv1d_relu(&mag, 4, 129, w0, b0, 128, 1);
     let (h1, t1) = conv1d_relu(&h0, t0, 128, &by_name["enc1"], &by_name["enc1_bias"], 64, 2);
     let (h2, t2) = conv1d_relu(&h1, t1, 64, &by_name["enc2"], &by_name["enc2_bias"], 64, 2);
     let (h3, _) = conv1d_relu(&h2, t2, 64, &by_name["enc3"], &by_name["enc3_bias"], 128, 1);
@@ -179,16 +170,8 @@ fn graph_matches_ref() {
     let (bi, bh) = (&by_name["rnn_bias_ih"], &by_name["rnn_bias_hh"]);
     let mut gates = vec![0.0f32; 4 * HIDDEN_SIZE];
     for r in 0..4 * HIDDEN_SIZE {
-        let a: f32 = ih[r * 128..(r + 1) * 128]
-            .iter()
-            .zip(&h3)
-            .map(|(u, v)| u * v)
-            .sum();
-        let b: f32 = hh[r * 128..(r + 1) * 128]
-            .iter()
-            .zip(&h_in)
-            .map(|(u, v)| u * v)
-            .sum();
+        let a = dot(&ih[r * 128..][..128], &h3);
+        let b = dot(&hh[r * 128..][..128], &h_in);
         gates[r] = a + b + bi[r] + bh[r];
     }
     let sig = |x: f32| 1.0 / (1.0 + (-x).exp());

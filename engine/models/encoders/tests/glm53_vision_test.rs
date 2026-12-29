@@ -1,4 +1,4 @@
-use tessera_graph::{PathSeg, TensorType};
+use tessera_graph::{DimExpr, PathSeg};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Device, Dtype, Pins, Recipe, Settings, Site, View, lower};
@@ -8,12 +8,10 @@ use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
 use tessera_trace::Linear;
 
-fn shape_of(ty: &TensorType, dims: &[tessera_graph::Dim]) -> Vec<u64> {
-    ty.shape
-        .0
-        .iter()
-        .map(|e| e.value(dims, &|_| None).unwrap())
-        .collect()
+fn weight_shape(g: &tessera_graph::Graph, name: &str) -> Vec<u64> {
+    let w = g.weights.iter().find(|w| PathSeg::dotted(&w.path) == name);
+    let dim = |e: &DimExpr| e.value(&g.dims, &|_| None).unwrap();
+    w.unwrap().ty.shape.0.iter().map(dim).collect()
 }
 
 /// Released GLM-5.3 vision graph has 347 weights and expected shapes.
@@ -21,38 +19,21 @@ fn shape_of(ty: &TensorType, dims: &[tessera_graph::Dim]) -> Vec<u64> {
 fn released_weight_inventory() {
     let g = vision_program::<Linear>(&Config::glm53(8000));
     assert_eq!(g.weights.len(), 347);
-    let shape = |name: &str| {
-        let w = g
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == name)
-            .unwrap();
-        shape_of(&w.ty, &g.dims)
-    };
-    assert_eq!(shape("patch_proj"), [1024, 1176]);
-    assert_eq!(shape("blocks.0.qkv"), [3072, 1024]);
-    assert_eq!(shape("blocks.23.q_norm"), [64]);
-    assert_eq!(shape("downsample"), [4096, 4096]);
-    assert_eq!(shape("merger.down"), [6144, 10_240]);
+    assert_eq!(weight_shape(&g, "patch_proj"), [1024, 1176]);
+    assert_eq!(weight_shape(&g, "blocks.0.qkv"), [3072, 1024]);
+    assert_eq!(weight_shape(&g, "blocks.23.q_norm"), [64]);
+    assert_eq!(weight_shape(&g, "downsample"), [4096, 4096]);
+    assert_eq!(weight_shape(&g, "merger.down"), [6144, 10_240]);
 
     let gf = vision_program::<Linear>(&Config::glm53f(8000));
     assert_eq!(gf.weights.len(), 347);
-    let down = gf
-        .weights
-        .iter()
-        .find(|w| PathSeg::dotted(&w.path) == "merger.down")
-        .unwrap();
-    assert_eq!(shape_of(&down.ty, &gf.dims), [4096, 10_240]);
+    assert_eq!(weight_shape(&gf, "merger.down"), [4096, 10_240]);
 
     let g4 = vision_program::<Linear>(&Config::glm54(8000));
     assert_eq!(g4.weights.len(), 347);
-    let shape4 = |name: &str| {
-        let w = g4.weights.iter().find(|w| PathSeg::dotted(&w.path) == name);
-        shape_of(&w.unwrap().ty, &g4.dims)
-    };
-    assert_eq!(shape4("downsample"), [6144, 4096]);
-    assert_eq!(shape4("merger.proj"), [6144, 6144]);
-    assert_eq!(shape4("merger.gate"), [10_240, 6144]);
+    assert_eq!(weight_shape(&g4, "downsample"), [6144, 4096]);
+    assert_eq!(weight_shape(&g4, "merger.proj"), [6144, 6144]);
+    assert_eq!(weight_shape(&g4, "merger.gate"), [10_240, 6144]);
 }
 
 /// Lowered host execution matches interpreter and isolates packed images.
@@ -80,8 +61,8 @@ fn small_vision_matches_interp() {
     }
     let inputs = [
         Tensor::f32(vec![merged, 4, pdim], patches.clone()),
-        Tensor::u32(vec![merged, 4, 3], rot.clone()),
-        Tensor::u32(vec![merged, 4, 2], bounds.clone()),
+        Tensor::u32(vec![merged, 4, 3], rot),
+        Tensor::u32(vec![merged, 4, 2], bounds),
     ];
     let want = run(&g, &ws, 0, &inputs).unwrap();
     let want_f = want[0].floats().unwrap();
@@ -92,17 +73,9 @@ fn small_vision_matches_interp() {
     for x in &mut patches2[8 * pdim..] {
         *x = -*x + 5.0;
     }
-    let alt = run(
-        &g,
-        &ws,
-        0,
-        &[
-            Tensor::f32(vec![merged, 4, pdim], patches2),
-            Tensor::u32(vec![merged, 4, 3], rot),
-            Tensor::u32(vec![merged, 4, 2], bounds),
-        ],
-    )
-    .unwrap();
+    let mut alt_in = inputs.clone();
+    alt_in[0] = Tensor::f32(vec![merged, 4, pdim], patches2);
+    let alt = run(&g, &ws, 0, &alt_in).unwrap();
     let half = 2 * cfg.out_hidden as usize;
     assert_eq!(&alt[0].floats().unwrap()[..half], &want_f[..half]);
     assert_ne!(&alt[0].floats().unwrap()[half..], &want_f[half..]);
@@ -117,10 +90,8 @@ fn small_vision_matches_interp() {
     let views: Vec<View<'_>> = inputs.iter().map(Tensor::view).collect();
     let got_f = runner.run(&views).unwrap()[0].floats().unwrap().to_vec();
     let scale = want_f.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
-    let (rel, cos) = (
-        max_abs_diff(&got_f, want_f) / scale,
-        cosine_f32(&got_f, want_f),
-    );
+    let rel = max_abs_diff(&got_f, want_f) / scale;
+    let cos = cosine_f32(&got_f, want_f);
     assert!(rel < 1e-4 && cos > 0.99999, "rel {rel:e} cos {cos}");
 }
 
@@ -186,11 +157,8 @@ fn ref_forward(
             })
             .collect()
     };
-    let (vd, vi, vh) = (
-        cfg.hidden as usize,
-        cfg.intermediate as usize,
-        cfg.heads as usize,
-    );
+    let (vd, vi) = (cfg.hidden as usize, cfg.intermediate as usize);
+    let vh = cfg.heads as usize;
     let (vhd, pdim) = (cfg.head_dim() as usize, cfg.patch_dim() as usize);
     let (md, mi) = (cfg.merger_hidden as usize, cfg.merger_intermediate as usize);
     let (n, rf) = (patches.len() / pdim, vhd / 4);
@@ -266,10 +234,8 @@ fn ref_forward(
             (0..md).map(move |c| ref_gelu((row[c] - mean) * rs * ln_w[c] + ln_b[c]))
         })
         .collect();
-    let msw = swiglu(
-        &lin(&lg, md, "merger.gate", None),
-        &lin(&lg, md, "merger.up", None),
-    );
+    let mg = lin(&lg, md, "merger.gate", None);
+    let msw = swiglu(&mg, &lin(&lg, md, "merger.up", None));
     lin(&msw, mi, "merger.down", None)
 }
 

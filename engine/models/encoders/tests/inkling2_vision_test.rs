@@ -36,30 +36,23 @@ fn layernorm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
 
 fn gelu(x: f32) -> f32 {
     let s = (x * std::f32::consts::FRAC_1_SQRT_2) as f64;
-    let e = tessera_interp_erf(s);
-    (0.5 * f64::from(x) * (1.0 + e)) as f32
-}
-
-fn tessera_interp_erf(x: f64) -> f64 {
-    let a = x.abs();
+    let a = s.abs();
     let t = 1.0 / (1.0 + 0.3275911 * a);
     let p = t
         * (0.254829592
             + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
     let y = 1.0 - p * (-a * a).exp();
-    if x >= 0.0 { y } else { -y }
+    let erf = if s >= 0.0 { y } else { -y };
+    (0.5 * f64::from(x) * (1.0 + erf)) as f32
 }
 
 fn axial_rope_adj(head: &mut [f32], w_pos: u32, h_pos: u32, theta: f32) {
     let pairs = head.len() / 2;
     let half = pairs / 2;
     for p in 0..pairs {
-        let (pos, sp, denom) = if p < half {
-            (w_pos as f32, p, 2 * half)
-        } else {
-            (h_pos as f32, p - half, 2 * half)
-        };
-        let angle = pos * theta.powf(-((2 * sp) as f32) / denom as f32);
+        let pos = if p < half { w_pos } else { h_pos };
+        let sp = if p < half { p } else { p - half };
+        let angle = pos as f32 * theta.powf(-((2 * sp) as f32) / (2 * half) as f32);
         let (c, s) = (angle.cos(), angle.sin());
         let (x0, x1) = (head[2 * p], head[2 * p + 1]);
         head[2 * p] = x0 * c - x1 * s;
@@ -70,21 +63,9 @@ fn axial_rope_adj(head: &mut [f32], w_pos: u32, h_pos: u32, theta: f32) {
 fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], inputs: &[Tensor]) -> Vec<f32> {
     let mut wmap: HashMap<String, Vec<f32>> = HashMap::new();
     for (w, t) in g.weights.iter().zip(ws) {
-        let name: Vec<String> = w
-            .path
-            .iter()
-            .map(|p| match p {
-                PathSeg::Field(f) => f.to_string(),
-                PathSeg::Index(i) => i.to_string(),
-            })
-            .collect();
-        wmap.insert(name.join("."), t.floats().unwrap().to_vec());
+        wmap.insert(PathSeg::dotted(&w.path), t.floats().unwrap().to_vec());
     }
-    let wt = |k: &str| {
-        wmap.get(k)
-            .unwrap_or_else(|| panic!("missing {k}"))
-            .as_slice()
-    };
+    let wt = |k: &str| wmap[k].as_slice();
     let patches = inputs[0].floats().unwrap();
     let pos_ids = inputs[1].indices().unwrap();
     let pos_w = inputs[2].floats().unwrap();
@@ -137,19 +118,11 @@ fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], inputs: &[Tensor]) -> 
             let mut q = lin_bias(pfx("q"), Some(pfx("q_bias")), &h_ln1[i]);
             let mut k = lin_bias(pfx("k"), Some(pfx("k_bias")), &h_ln1[i]);
             let v = lin_bias(pfx("v"), Some(pfx("v_bias")), &h_ln1[i]);
+            let (w_pos, h_pos) = (rot[i * 3] as u32, rot[i * 3 + 1] as u32);
             for head in 0..nh {
-                axial_rope_adj(
-                    &mut q[head * hd..(head + 1) * hd],
-                    rot[i * 3] as u32,
-                    rot[i * 3 + 1] as u32,
-                    c.rope_theta,
-                );
-                axial_rope_adj(
-                    &mut k[head * hd..(head + 1) * hd],
-                    rot[i * 3] as u32,
-                    rot[i * 3 + 1] as u32,
-                    c.rope_theta,
-                );
+                for buf in [&mut q, &mut k] {
+                    axial_rope_adj(&mut buf[head * hd..][..hd], w_pos, h_pos, c.rope_theta);
+                }
             }
             qs.push(q);
             ks.push(k);
@@ -160,13 +133,9 @@ fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], inputs: &[Tensor]) -> 
             let (b0, b1) = (bounds[i * 2], bounds[i * 2 + 1]);
             let mut o = vec![0.0f32; h];
             for head in 0..nh {
+                let qh = &qs[i][head * hd..][..hd];
                 let scores: Vec<f32> = (b0..b1)
-                    .map(|j| {
-                        dot(
-                            &qs[i][head * hd..(head + 1) * hd],
-                            &ks[j][head * hd..(head + 1) * hd],
-                        ) * scale
-                    })
+                    .map(|j| dot(qh, &ks[j][head * hd..][..hd]) * scale)
                     .collect();
                 let top = scores.iter().copied().fold(f32::MIN, f32::max);
                 let exps: Vec<f32> = scores.iter().map(|v| (v - top).exp()).collect();
@@ -287,12 +256,9 @@ fn inkling2_vision_runs() {
     let interp = run(&g, &ws, 0, &inputs).unwrap();
     let got_interp = interp[0].floats().unwrap();
     assert_eq!(interp[0].shape, vec![m_tot, cfg.out_hidden as usize]);
-    let ref_cos = cosine_f32(got_interp, &want);
-    let ref_diff = max_abs_diff(got_interp, &want);
-    assert!(
-        ref_cos > 0.99999 && ref_diff < 5e-3,
-        "cos={ref_cos} diff={ref_diff}"
-    );
+    let cos = cosine_f32(got_interp, &want);
+    let diff = max_abs_diff(got_interp, &want);
+    assert!(cos > 0.99999 && diff < 5e-3, "cos={cos} diff={diff}");
 
     let sizes: Vec<(DimName, u64)> = vec![(MERGED, m_tot as u64), (TOKENS, s_tot as u64)];
     let views: Vec<View<'_>> = inputs.iter().map(Tensor::view).collect();
@@ -305,10 +271,7 @@ fn inkling2_vision_runs() {
         let out = runner.run(&views).unwrap();
         let got_f = out[0].floats().unwrap();
         let cos = cosine_f32(got_f, got_interp);
-        let gpu_diff = max_abs_diff(got_f, got_interp);
-        assert!(
-            cos > 0.99999 && gpu_diff < 2e-3,
-            "cos={cos} diff={gpu_diff}"
-        );
+        let diff = max_abs_diff(got_f, got_interp);
+        assert!(cos > 0.99999 && diff < 2e-3, "cos={cos} diff={diff}");
     }
 }

@@ -240,11 +240,8 @@ fn encoders_match_reference() {
     let mut dproj = Vec::with_capacity(frames);
     for r in &dx {
         let n = ln(r, &dm["final_norm"], &dm["final_norm_bias"], de.eps);
-        dproj.push(matvec(
-            &dm["encoder_proj"],
-            Some(&dm["encoder_proj_bias"]),
-            &n,
-        ));
+        let bias = Some(dm["encoder_proj_bias"].as_slice());
+        dproj.push(matvec(&dm["encoder_proj"], bias, &n));
     }
     let mut dref = Vec::new();
     for t in 0..frames {
@@ -252,11 +249,7 @@ fn encoders_match_reference() {
         for ic in 0..hh {
             win[ic * 3] = if t > 0 { dproj[t - 1][ic] } else { 0.0 };
             win[ic * 3 + 1] = dproj[t][ic];
-            win[ic * 3 + 2] = if t + 1 < frames {
-                dproj[t + 1][ic]
-            } else {
-                0.0
-            };
+            win[ic * 3 + 2] = dproj.get(t + 1).map_or(0.0, |r| r[ic]);
         }
         let upv = matvec(&dm["subpixel"], Some(&dm["subpixel_bias"]), &win);
         for sub in upv.chunks(hh) {
@@ -286,18 +279,9 @@ fn encoders_match_reference() {
     let pm = wmap(&pg, &pws);
     let mut pref = Vec::new();
     for t in 0..frames {
-        let sp = ln(
-            &act[t * ns..(t + 1) * ns],
-            &pm["diar_norm"],
-            &pm["diar_norm_bias"],
-            pc.eps,
-        );
-        let mut fused = ln(
-            &aref[t * hd..(t + 1) * hd],
-            &pm["asr_norm"],
-            &pm["asr_norm_bias"],
-            pc.eps,
-        );
+        let (spk, asr) = (&act[t * ns..][..ns], &aref[t * hd..][..hd]);
+        let sp = ln(spk, &pm["diar_norm"], &pm["diar_norm_bias"], pc.eps);
+        let mut fused = ln(asr, &pm["asr_norm"], &pm["asr_norm_bias"], pc.eps);
         for s in 0..ns {
             for d in 0..hd {
                 fused[d] += sp[s] * tab[s * hd + d];
@@ -308,11 +292,8 @@ fn encoders_match_reference() {
     assert!(max_abs_diff(pout[0].floats().unwrap(), &pref) < 1e-4);
 
     // CTC word timestamp head parity.
-    let (cws, up, ch) = (
-        weights(&cg, &mut Noise(4)),
-        frames * cc.upsample as usize,
-        cc.hidden as usize,
-    );
+    let cws = weights(&cg, &mut Noise(4));
+    let (up, ch) = (frames * cc.upsample as usize, cc.hidden as usize);
     let cpos: Vec<u32> = (0..up as u32).collect();
     let cbounds: Vec<u32> = (0..up).flat_map(|_| [0, up as u32]).collect();
     let cin = [

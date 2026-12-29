@@ -28,21 +28,14 @@ fn lowers_native_gpu_attention() {
                 .with_compute(Compute::Bf16)
                 .pinned(pins.clone());
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert!(
-                !plan
-                    .steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "listed_attend"),
+                !names.contains(&"listed_attend"),
                 "{be}/{arch} [{rows},{spans},{fields},{opts}] fell back to listed_attend"
             );
-            let native = plan
-                .steps
-                .iter()
-                .filter(|s| {
-                    let n = s.kernel.name();
-                    n.contains("flash_sunk") || n.contains("decode") || n.contains("attn_metal")
-                })
-                .count();
+            let attn = ["flash_sunk", "decode", "attn_metal"];
+            let is_native = |n: &str| attn.iter().any(|a| n.contains(a));
+            let native = names.iter().filter(|n| is_native(n)).count();
             assert!(
                 native >= 10,
                 "{be}/{arch} [{rows},{spans},{fields},{opts}] native attn steps={native}"

@@ -49,18 +49,10 @@ fn vision_inputs(c: &VisionConfig, images: &[(usize, usize)], seed: u64) -> (usi
                 let (r0, c0) = (rh.floor() as usize, rw.floor() as usize);
                 let (r1, c1) = ((r0 + 1).min(grid - 1), (c0 + 1).min(grid - 1));
                 let (dr, dc) = (rh - r0 as f32, rw - c0 as f32);
-                pos_ids.extend_from_slice(&[
-                    (r0 * grid + c0) as u32,
-                    (r0 * grid + c1) as u32,
-                    (r1 * grid + c0) as u32,
-                    (r1 * grid + c1) as u32,
-                ]);
-                pos_w.extend_from_slice(&[
-                    (1.0 - dr) * (1.0 - dc),
-                    (1.0 - dr) * dc,
-                    dr * (1.0 - dc),
-                    dr * dc,
-                ]);
+                let (er, ec) = (1.0 - dr, 1.0 - dc);
+                let at = |r: usize, c: usize| (r * grid + c) as u32;
+                pos_ids.extend_from_slice(&[at(r0, c0), at(r0, c1), at(r1, c0), at(r1, c1)]);
+                pos_w.extend_from_slice(&[er * ec, er * dc, dr * ec, dr * dc]);
                 rot_pos.extend_from_slice(&[pr as u32, pc as u32]);
                 bounds.extend_from_slice(&[offset, offset + n]);
             }
@@ -94,10 +86,8 @@ fn vision_parity() {
     alt[0] = Tensor::f32(alt[0].shape.clone(), p);
     let want_alt = run(&g, &ws, 0, &alt).unwrap();
     let n = 4 * c.out_hidden as usize;
-    assert_eq!(
-        &want[0].floats().unwrap()[..n],
-        &want_alt[0].floats().unwrap()[..n]
-    );
+    let (first, first_alt) = (want[0].floats().unwrap(), want_alt[0].floats().unwrap());
+    assert_eq!(&first[..n], &first_alt[..n]);
     check_backends(&g, &ws, &inputs, &[(MERGED, merged as u64)], "vision");
 }
 
@@ -115,10 +105,8 @@ fn check_backends(
             let mut kept = Vec::with_capacity(weights.len());
             for (t, w) in weights.iter().zip(&g.weights) {
                 let f = pins.form(&w.path);
-                kept.push(Tensor::f32(
-                    t.shape.clone(),
-                    f.roundtrip(t.floats().unwrap()),
-                ));
+                let data = f.roundtrip(t.floats().unwrap());
+                kept.push(Tensor::f32(t.shape.clone(), data));
             }
             let want_f = run(g, &kept, 0, inputs).unwrap();
             let device = Device::guess(&settings).pinned(pins);
@@ -151,10 +139,8 @@ fn text_parity() {
     // Two packed sequences: multimodal len 5, text-only len 6.
     let rows = 11usize;
     let vis = 2usize;
-    let tokens = Tensor::u32(
-        vec![rows],
-        vec![1, u32::MAX, u32::MAX, 4, 5, 7, 8, 9, 10, 11, 12],
-    );
+    let ids = |tail: [u32; 6]| [&[1, u32::MAX, u32::MAX, 4, 5][..], &tail[..]].concat();
+    let tokens = Tensor::u32(vec![rows], ids([7, 8, 9, 10, 11, 12]));
     let positions = Tensor::u32(
         vec![rows, 3],
         vec![
@@ -186,23 +172,13 @@ fn text_parity() {
     }
     let want = run(&g, &ws, 0, &inputs).unwrap();
     let mut alt = inputs.clone();
-    alt[0] = Tensor::u32(
-        vec![rows],
-        vec![1, u32::MAX, u32::MAX, 4, 5, 20, 21, 22, 23, 24, 25],
-    );
+    alt[0] = Tensor::u32(vec![rows], ids([20, 21, 22, 23, 24, 25]));
     let want_alt = run(&g, &ws, 0, &alt).unwrap();
     let h = c.hidden as usize;
-    assert_eq!(
-        &want[0].floats().unwrap()[..h],
-        &want_alt[0].floats().unwrap()[..h]
-    );
-    check_backends(
-        &g,
-        &ws,
-        &inputs,
-        &[(Rows, rows as u64), (Picks, 2), (VIS, vis as u64)],
-        "text",
-    );
+    let (first, first_alt) = (want[0].floats().unwrap(), want_alt[0].floats().unwrap());
+    assert_eq!(&first[..h], &first_alt[..h]);
+    let sizes = [(Rows, rows as u64), (Picks, 2), (VIS, vis as u64)];
+    check_backends(&g, &ws, &inputs, &sizes, "text");
 }
 
 /// Checks 8B vision and text lower on CPU, CUDA, ROCm.
@@ -217,23 +193,8 @@ fn eight_b_lowers() {
     assert_eq!(Graph::from_json(&tg.to_json()).unwrap(), tg);
     let target = |backend: &'static str, arch: &str| {
         let mut p = Platform::assumed(Limits::assumed());
-        (
-            p.backend,
-            p.arch,
-            p.name,
-            p.units,
-            p.bandwidth,
-            p.integrated,
-            p.memory,
-        ) = (
-            backend.into(),
-            arch.into(),
-            arch.into(),
-            48,
-            256e9,
-            true,
-            64 << 30,
-        );
+        (p.backend, p.arch, p.name) = (backend.into(), arch.into(), arch.into());
+        (p.units, p.bandwidth, p.integrated, p.memory) = (48, 256e9, true, 64 << 30);
         Device::default().on(p)
     };
     for (name, base) in [
@@ -244,13 +205,8 @@ fn eight_b_lowers() {
         let dev = base.pinned(Pins::all(named("bf16").unwrap()));
         let vp = lower(&vg, 0, &[(MERGED, 16)], &dev).unwrap();
         let tp = lower(&tg, 0, &[(Rows, 32), (Picks, 2), (VIS, 16)], &dev).unwrap();
-        if name != "cpu" {
-            assert!(
-                vp.steps
-                    .iter()
-                    .any(|s| s.kernel.name().starts_with("flash_packed"))
-            );
-        }
+        let mut kernels = vp.steps.iter().map(|s| s.kernel.name());
+        assert!(name == "cpu" || kernels.any(|k| k.starts_with("flash_packed")));
         assert!(!tp.steps.is_empty());
     }
 }
