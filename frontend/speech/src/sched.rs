@@ -224,12 +224,16 @@ impl Queue {
             .pop_front()
     }
 
-    fn wait_work(&self) -> bool {
+    /// Waits for work. Queued speech counts only if `free`.
+    fn wait_work(&self, free: bool) -> bool {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while g.speech.is_empty() && g.encode.is_empty() && g.cmds.is_empty() && !g.closed {
+        let busy = |g: &QueueState| {
+            (free && !g.speech.is_empty()) || !g.encode.is_empty() || !g.cmds.is_empty()
+        };
+        while !busy(&g) && !g.closed {
             g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        !(g.speech.is_empty() && g.encode.is_empty() && g.cmds.is_empty() && g.closed)
+        busy(&g) || !g.closed
     }
 
     fn close(&self) {
@@ -288,7 +292,7 @@ impl<R: Runner, C: Codec> Engine<R, C> {
                 }
             }
             let idle = !self.slots.iter().any(Option::is_some) && !self.has_queued();
-            if idle && !queue.wait_work() {
+            if idle && !queue.wait_work(self.streams.iter().any(Option::is_none)) {
                 break;
             }
         }

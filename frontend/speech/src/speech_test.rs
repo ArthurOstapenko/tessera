@@ -454,18 +454,24 @@ fn clauses_free_slots() {
     let open = || sc.open_clauses(None, params).unwrap();
     let mut first = open();
     let (tx, rx) = mpsc::channel();
-    first
-        .say("one", Box::new(move |s| tx.send(s).is_err()))
-        .unwrap();
+    first.say("one", sink_once(tx)).unwrap();
     rx.recv().unwrap();
     let mut held: Vec<_> = (0..4).map(|_| open()).collect();
     assert!(sc.open_clauses(None, params).is_err());
+    static STEPS: AtomicUsize = AtomicUsize::new(0);
+    sc.before_step(Box::new(|| _ = STEPS.fetch_add(1, Relaxed)))
+        .unwrap();
+    let (sink, job) = sink_all();
+    sc.synthesize(vec![7], 1, clause_params(0), sink).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(STEPS.load(Relaxed), 0);
     held.pop();
     let mut last = open();
     let (ok, long) = (say(&mut *last, "a"), say(&mut *last, &"b".repeat(500)));
     assert_eq!(drain_steps(ok).1, Some((Finish::Length, 8)));
     let end = long.into_iter().last();
     assert!(matches!(end, Some(SpeechStep::Error { message, .. }) if message.contains("full")));
+    assert_eq!(drain_steps(job).1, Some((Finish::Length, 0)));
 }
 
 #[test]
@@ -732,12 +738,10 @@ fn qwen3_tts_flow() {
     assert!(has_a && has_b, "{log:?}");
     drop(log);
     // Priority hook, voices, clause streaming, and slot release.
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
     let hc = hits.clone();
-    sc.before_step(Box::new(move || {
-        hc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }))
-    .unwrap();
+    sc.before_step(Box::new(move || _ = hc.fetch_add(1, Relaxed)))
+        .unwrap();
     assert!(sc.before_step(Box::new(|| {})).is_err());
     assert!(
         sc.tokens().is_some()
@@ -750,7 +754,7 @@ fn qwen3_tts_flow() {
     assert_eq!(drain(r_s).1, Some((Finish::Stop, 3)));
     assert_eq!(drain(r_a).1, Some((Finish::Stop, 15)));
     assert_eq!(drain(r_b).1, Some((Finish::Stop, 2)));
-    assert!(hits.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(hits.load(Relaxed) > 0);
     let log_seen = seen.lock().unwrap();
     let last = log_seen.last().unwrap();
     assert!(last.non_streaming_mode && last.speaker_embed.as_deref() == Some(&[60.0; 3][..]));
@@ -766,7 +770,11 @@ fn qwen3_tts_flow() {
         .map(|_| sc.open_clauses(None, clause_params(4)).unwrap())
         .collect();
     assert!(sc.open_clauses(None, clause_params(4)).is_err());
+    let (h0, rx_q) = (hits.load(Relaxed), send(mk("5", 9)));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(hits.load(Relaxed), h0);
     drop((cl, cl_v, held.pop()));
+    assert_eq!(drain(rx_q).1, Some((Finish::Stop, 5)));
     assert!(sc.open_clauses(None, clause_params(4)).is_ok());
     drop((m, sc));
     assert!(dropped.lock().unwrap().contains(&0));
