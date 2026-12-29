@@ -392,6 +392,13 @@ fn bad_modules_fail() {
         tessera_wasm::load(&imports),
         Err(tessera_wasm::Error::Wasm(_))
     ));
+    // A deep constant is refused before wasmi evaluates it.
+    let deep = "i32.const 1 i32.add ".repeat(300_000);
+    let deep = wat::parse_str(format!("(module (global i32 i32.const 1 {deep}))")).unwrap();
+    assert!(matches!(
+        tessera_wasm::load(&deep),
+        Err(tessera_wasm::Error::Wasm(_))
+    ));
 }
 
 /// An attention region appends K and V and sums them.

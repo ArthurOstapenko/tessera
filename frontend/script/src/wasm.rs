@@ -36,6 +36,8 @@ impl Guest {
     pub fn new(bytes: &[u8]) -> Result<Self, Error> {
         let mut config = Config::default();
         config.consume_fuel(true);
+        // wasmi evaluates extended constants recursively: a deep one overflows.
+        config.wasm_extended_const(false);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, bytes).map_err(|e| guest("guest", e))?;
         Ok(Self(Arc::new(Inner { engine, module })))
