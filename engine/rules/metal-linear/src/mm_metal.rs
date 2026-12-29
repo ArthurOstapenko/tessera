@@ -36,6 +36,7 @@ const EPI_BIAS_BF16: u32 = 32;
 const EPI_RELU2: u32 = 64;
 const EPI_CLAMPED_RELU2: u32 = 128;
 const EPI_O_F16: u32 = 256;
+const EPI_Y_BF16: u32 = 512;
 
 /// `(form, bk, min_m, e16_if_block, e32, e64)`.
 type Entry = (
@@ -67,13 +68,16 @@ const ENTRIES: &[Entry] = mm_entries![
     ("rocmfp2", 32, 9, Some("mm16_rocmfp2")),
 ];
 
-fn tx_entry(form: &str, tier: usize) -> Option<&'static str> {
+fn tx_entry(form: &str, tier: usize, x_bf16: bool) -> Option<&'static str> {
     macro_rules! tx {
         ($($f:literal),+) => {
-            [$(($f, [concat!("mm_tx16_", $f), concat!("mm_tx32_", $f), concat!("mm_tx64_", $f)])),+]
+            [$(($f, [
+                [concat!("mm_tx16_", $f), concat!("mm_tx32_", $f), concat!("mm_tx64_", $f)],
+                [concat!("mm_tx16_xbf_", $f), concat!("mm_tx32_xbf_", $f), concat!("mm_tx64_xbf_", $f)],
+            ])),+]
         };
     }
-    const TX: &[(&str, [&str; 3])] = &tx!(
+    const TX: &[(&str, [[&str; 3]; 2])] = &tx!(
         "f16",
         "fp8",
         "mxfp8",
@@ -85,8 +89,8 @@ fn tx_entry(form: &str, tier: usize) -> Option<&'static str> {
         "rocmfp4_fast",
         "rocmfp2"
     );
-    let (_, triple) = TX.iter().find(|(f, _)| *f == form)?;
-    Some(triple[tier])
+    let (_, pair) = TX.iter().find(|(f, _)| *f == form)?;
+    Some(pair[usize::from(x_bf16)][tier])
 }
 
 fn tail_entry(form: &str, m32: bool) -> &'static str {
@@ -216,7 +220,7 @@ fn mm_needs(k: &MetalMm) -> Needs {
     }
 }
 
-fn g17d_split_priced(form: &str) -> bool {
+fn g17_split_priced(form: &str) -> bool {
     matches!(form, "mxfp8" | "fp8" | "mxfp4")
 }
 
@@ -247,8 +251,8 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     if k.priced {
         let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
         if k.tensor {
-            // Mixed F32×BF16 matmul2d runs below native BF16×BF16 tensor rate.
-            load.trip.tensor_flops = 1.44 * flops;
+            // Native BF16×BF16 matmul2d avoids the 1.44× mixed F32×BF16 rate penalty.
+            load.trip.tensor_flops = if k.x_fmt == 2 { flops } else { 1.44 * flops };
             load.trip.shared = (k.bn * k.bk / threads) as f64;
         } else {
             load.trip.tile_flops = flops;
@@ -269,7 +273,8 @@ fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
     let mut args = vec![step.read(0), step.read(1), step.out()];
     args.extend([k.m, k.n, k.k].map(Arg::count));
     if k.tensor {
-        args.extend([Arg::count(k.splits), Arg::value(&k.epi), Arg::value(&cap)]);
+        let epi = k.epi | if k.y_fmt == 2 { EPI_Y_BF16 } else { 0 };
+        args.extend([Arg::count(k.splits), Arg::value(&epi), Arg::value(&cap)]);
     } else {
         let other = 2 * usize::from((k.epi & (EPI_BIAS | EPI_ADD)) != 0);
         args.extend([Arg::value(&k.epi), step.read(other), Arg::value(&cap)]);
@@ -363,16 +368,14 @@ tessera_lower::knob_table! {
     tx_split_goal, knob 1..=2048, dynamic;
     tx_split_min_steps = 8, knob 1..=64;
     tx_split_max = 16, knob 1..=32;
-    tx_split_max_floats = 2_097_152, knob 65_536..=33_554_432;
+    tx_split_max_floats = 16_777_216, knob 65_536..=134_217_728;
 }
 
 fn tx_splits(
     site: &sites::Matmul,
-    bm: usize,
-    bn: usize,
-    bk: usize,
-    threads: usize,
-    g17d_priced: bool,
+    [bm, bn, bk, threads]: [usize; 4],
+    g17_priced: bool,
+    units: usize,
     cfg: MmKnobs<'_>,
 ) -> usize {
     // A forced split holds even past the step count.
@@ -380,15 +383,16 @@ fn tx_splits(
         return forced;
     }
     let steps = (site.k / bk).max(1);
-    let min_k = cfg.tx_split_min_k(|| if g17d_priced { 1024 } else { 2048 });
+    let min_k = cfg.tx_split_min_k(|| if g17_priced { 1024 } else { 2048 });
     if site.m > cfg.tx_split_max_rows() || site.k < min_k {
         return 1;
     }
     let tiles = site.m.div_ceil(bm) * site.n.div_ceil(bn);
-    let goal = cfg.tx_split_goal(|| if g17d_priced { 1024 } else { 240 }) * 128 / threads;
+    let g17_goal = (crate::g17_units(units) * 128 / 10).clamp(128, 2048);
+    let goal = cfg.tx_split_goal(|| if g17_priced { g17_goal } else { 240 }) * 128 / threads;
     // Skip split when tiles and reduce outweigh K work.
     let cap = if site.m <= 16 { 3 } else { 6 };
-    if tiles >= goal || (g17d_priced && tiles * (threads / 128) * site.m >= cap * site.k) {
+    if tiles >= goal || (g17_priced && tiles * (threads / 128) * site.m >= cap * site.k) {
         return 1;
     }
     let max_buf = (cfg.tx_split_max_floats() / (site.m * site.n).max(1)).max(1);
@@ -403,7 +407,8 @@ fn tx_splits(
 fn tx_kernel(
     site: &sites::Matmul,
     base: MetalMm,
-    g17d_priced: bool,
+    g17_priced: bool,
+    units: usize,
     cfg: MmKnobs<'_>,
 ) -> Option<MetalMm> {
     let wide = site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32;
@@ -412,19 +417,20 @@ fn tx_kernel(
         (false, true) => (2, 64, 128, 256),
         (false, false) => (1, 32, 64, 128),
     };
-    let entry = tx_entry(site.form.name(), tier)?;
+    let entry = tx_entry(site.form.name(), tier, base.x_fmt == 2)?;
     if i32::try_from(bm.saturating_mul(site.k)).is_err()
         || i32::try_from(site.m.min(bm).saturating_mul(site.n)).is_err()
     {
         return None;
     }
-    let splits = tx_splits(site, bm, bn, base.bk, threads, g17d_priced, cfg);
+    let splits = tx_splits(site, [bm, bn, base.bk, threads], g17_priced, units, cfg);
     Some(MetalMm {
         bm,
         bn,
         epi: if splits > 1 { 0 } else { base.epi },
         splits,
         tensor: true,
+        y_fmt: if splits > 1 { 0 } else { base.y_fmt },
         h16: false,
         entry,
         ..base
@@ -456,7 +462,15 @@ fn base_site(
         || y_fmt == 2
         || mid_fmt == 2
         || (epi & (EPI_ADD | EPI_BIAS_BF16)) == (EPI_ADD | EPI_BIAS_BF16);
-    if (f16_io && fname != "f16") || (bf16_io && !bf16_h16) || (f16_io && bf16_io) {
+    let tx_epi = epi == 0 || epi == EPI_RELU2 || epi == EPI_CLAMPED_RELU2;
+    let tx_bf16_ok = bf16_io
+        && !f16_io
+        && tx_epi
+        && compute == Compute::Bf16
+        && tree.tensor_ops
+        && tree.msl_bfloat
+        && tx_entry(fname, 0, x_fmt == 2).is_some();
+    if (f16_io && fname != "f16") || (bf16_io && !bf16_h16 && !tx_bf16_ok) || (f16_io && bf16_io) {
         return None;
     }
     let bk = if bf16_h16 { 32 } else { base_bk };
@@ -501,7 +515,7 @@ fn base_site(
         x_fmt,
         y_fmt,
         h16: bf16_h16 || x_fmt == 1 || y_fmt == 1,
-        priced: g17d_split_priced(fname)
+        priced: g17_split_priced(fname)
             || (fname == "q8_0" && tree.tensor_ops && compute == Compute::Bf16),
         form,
         entry,
@@ -513,11 +527,10 @@ fn base_site(
         .collect();
     let mut drafts = Vec::with_capacity(3);
     let mut choice = 0usize;
-    let tx_epi = epi == 0 || epi == EPI_RELU2 || epi == EPI_CLAMPED_RELU2;
-    if tx_epi && !f16_io && !bf16_io && compute == Compute::Bf16 && aligned {
-        let g17d_priced = g17d_split_priced(fname) && tree.chip == "applegpu_g17d";
+    if tx_epi && !f16_io && (!bf16_io || tx_bf16_ok) && compute == Compute::Bf16 && aligned {
+        let g17_priced = g17_split_priced(fname) && crate::is_g17_plus(&tree.chip);
         let cfg = MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
-        if let Some(tx_k) = tx_kernel(&site, kernel, g17d_priced, cfg) {
+        if let Some(tx_k) = tx_kernel(&site, kernel, g17_priced, tree.units, cfg) {
             let splits = tx_k.splits;
             drafts.push(Draft::new(tx_k, reads.clone(), splits * m * n).choice(choice));
             if splits > 1 {
@@ -527,15 +540,25 @@ fn base_site(
                     _ => 0,
                 };
                 drafts.push(
-                    crate::block_metal::reduce_post_draft(m, n, splits, Read::Draft(0), post, cap)
-                        .choice(choice),
+                    crate::block_metal::reduce_post_draft(
+                        m,
+                        n,
+                        splits,
+                        Read::Draft(0),
+                        post,
+                        cap,
+                        y_fmt == 2,
+                    )
+                    .choice(choice),
                 );
             }
             choice += 1;
         }
     }
-    drafts.push(Draft::new(kernel, reads, m * n).choice(choice));
-    Some(drafts)
+    if !bf16_io || bf16_h16 {
+        drafts.push(Draft::new(kernel, reads, m * n).choice(choice));
+    }
+    (!drafts.is_empty()).then_some(drafts)
 }
 
 fn match_add(tree: &Tree, add: T, act: u32, cap: f32, y_fmt: u8) -> Option<Vec<Draft>> {

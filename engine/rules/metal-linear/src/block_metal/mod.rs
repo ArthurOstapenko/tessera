@@ -32,23 +32,16 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     split_min_k = SPLIT_K_MIN_K, knob 256..=16384;
     min_kblocks = SPLIT_K_MIN_BLOCKS, knob 1..=64;
-    max_ntiles = SPLIT_K_MAX_TILES, knob 1..=2048;
-    max_ntiles = 512, chip "applegpu_g17d";
-    lo_max_ntiles = 16, knob 1..=2048;
-    lo_max_ntiles = 512, chip "applegpu_g17d";
-    goal_tgs = SPLIT_K_GOAL_TGS, knob 1..=4096;
-    goal_tgs = 1024, chip "applegpu_g17d";
+    max_ntiles, knob 1..=2048, dynamic;
+    lo_max_ntiles, knob 1..=2048, dynamic;
+    goal_tgs, knob 1..=4096, dynamic;
     max_splits = SPLIT_K_MAX, knob 1..=32;
     mx_small_n = 16384, knob 128..=65536;
-    mx_cols = 4, knob 0..=4;
-    mx_cols = 0, chip "applegpu_g17d";
-    q8_mx = 0, knob 0..=1;
-    q8_mx = 1, chip "applegpu_g17d";
+    mx_cols, knob 0..=4, dynamic;
+    q8_mx, knob 0..=1, dynamic;
     q8_splits = 4, knob 1..=32;
-    q8_min_rows = 1, knob 1..=64;
-    q8_min_rows = 2, chip "applegpu_g17d";
-    int4_mx = 0, knob 0..=1;
-    int4_mx = 1, chip "applegpu_g17d";
+    q8_min_rows, knob 1..=64, dynamic;
+    int4_mx, knob 0..=1, dynamic;
     int4_splits = 4, knob 1..=32;
 }
 
@@ -104,12 +97,12 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     ("fp8_g128", bm_entries!("bm_fp8_g128"), None),
 ];
 
-fn mx_entries(form: &str, cfg: BlockKnobs<'_>) -> Option<&'static MxEntries> {
+fn mx_entries(form: &str, cfg: BlockKnobs<'_>, g17: bool) -> Option<&'static MxEntries> {
     match form {
         "mxfp8" => Some(&MXFP8),
         "mxint8" => Some(&MXINT8),
-        "q8_0" if cfg.q8_mx() == 1 => Some(&Q8_MX),
-        "int4_g32" if cfg.int4_mx() == 1 => Some(&INT4_MX),
+        "q8_0" if cfg.q8_mx(|| usize::from(g17)) == 1 => Some(&Q8_MX),
+        "int4_g32" if cfg.int4_mx(|| usize::from(g17)) == 1 => Some(&INT4_MX),
         _ => None,
     }
 }
@@ -126,8 +119,8 @@ fn uses_split_k(m: usize) -> bool {
     (5..=8).contains(&m)
 }
 
-fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>) -> Option<usize> {
-    let forced = cfg.mx_cols();
+fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>, g17: bool) -> Option<usize> {
+    let forced = cfg.mx_cols(|| if g17 { 0 } else { 4 });
     if !matches!(forced, 0 | 1 | 2 | 4) {
         return None;
     }
@@ -152,7 +145,14 @@ fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>) -> Option<usize> {
 }
 
 /// Splits along `k`. `cols` is set for MX.
-fn split_k(form: &str, [m, n, k]: [usize; 3], cols: Option<usize>, cfg: BlockKnobs<'_>) -> usize {
+fn split_k(
+    form: &str,
+    [m, n, k]: [usize; 3],
+    cols: Option<usize>,
+    cfg: BlockKnobs<'_>,
+    g17: bool,
+    units: usize,
+) -> usize {
     let mx_lo = cols.is_some() && (1..=4).contains(&m);
     if !uses_split_k(m) && !mx_lo {
         return 1;
@@ -163,10 +163,23 @@ fn split_k(form: &str, [m, n, k]: [usize; 3], cols: Option<usize>, cfg: BlockKno
     }
     let blocks = (k / block_elems(form)).max(1);
     let n_tiles = n.div_ceil(cols.unwrap_or(32));
+    let g17_u = crate::g17_units(units);
     let max_ntiles = if mx_lo {
-        cfg.lo_max_ntiles()
+        cfg.lo_max_ntiles(|| {
+            if g17 {
+                (g17_u * 64 / 10).clamp(64, 2048)
+            } else {
+                16
+            }
+        })
     } else {
-        cfg.max_ntiles()
+        cfg.max_ntiles(|| {
+            if g17 {
+                (g17_u * 64 / 10).clamp(64, 2048)
+            } else {
+                SPLIT_K_MAX_TILES
+            }
+        })
     };
     if k < cfg.split_min_k() {
         return 1;
@@ -182,8 +195,14 @@ fn split_k(form: &str, [m, n, k]: [usize; 3], cols: Option<usize>, cfg: BlockKno
     if n_tiles > max_ntiles {
         return 1;
     }
-    cfg.goal_tgs()
-        .div_ceil(n_tiles)
+    let goal = cfg.goal_tgs(|| {
+        if g17 {
+            (g17_u * 128 / 10).clamp(128, 4096)
+        } else {
+            SPLIT_K_GOAL_TGS
+        }
+    });
+    goal.div_ceil(n_tiles)
         .min(cfg.max_splits())
         .min(max_by_k)
         .max(1)
@@ -275,13 +294,15 @@ struct BlockMetal {
     work = self.m * self.n * self.splits,
     guess = GUESS,
     accepts = form.name() == "f32",
-    emits = tessera_linear::f32_only,
+    emits = form.name() == if self.y_bf16 { "bf16" } else { "f32" },
     needs = metal_needs(false, 0),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, "bm_reduce"),
     launches = reduce_launches,
     load = reduce_load,
-    load_key = tessera_lower::load_key((self.m, self.n, self.splits, self.post, self.cap_bits)),
+    load_key = tessera_lower::load_key((
+        self.m, self.n, self.splits, self.post, self.cap_bits, self.y_bf16,
+    )),
 )]
 struct BlockMetalReduce {
     m: usize,
@@ -289,10 +310,11 @@ struct BlockMetalReduce {
     splits: usize,
     post: u32,
     cap_bits: u32,
+    y_bf16: bool,
 }
 
 pub(crate) fn reduce_draft(m: usize, n: usize, splits: usize, read: Read) -> Draft {
-    reduce_post_draft(m, n, splits, read, 0, 0.0)
+    reduce_post_draft(m, n, splits, read, 0, 0.0, false)
 }
 
 pub(crate) fn reduce_post_draft(
@@ -302,6 +324,7 @@ pub(crate) fn reduce_post_draft(
     read: Read,
     post: u32,
     cap: f32,
+    y_bf16: bool,
 ) -> Draft {
     Draft::new(
         BlockMetalReduce {
@@ -310,6 +333,7 @@ pub(crate) fn reduce_post_draft(
             splits,
             post,
             cap_bits: cap.to_bits(),
+            y_bf16,
         },
         [read],
         m * n,
@@ -318,12 +342,13 @@ pub(crate) fn reduce_post_draft(
 
 fn reduce_load(r: &BlockMetalReduce, _: usize) -> Option<Load> {
     let total = r.m * r.n;
+    let out_bytes = if r.y_bf16 { 2 } else { 4 };
     Some(Load {
         threads: total.div_ceil(4).div_ceil(THREADS) * THREADS,
         group: THREADS,
         trips: r.splits as f64,
         reads: vec![(4 * r.splits * total) as f64],
-        written: (4 * total) as f64,
+        written: (out_bytes * total) as f64,
         flight: 512.0,
         ..Load::default()
     })
@@ -332,9 +357,10 @@ fn reduce_load(r: &BlockMetalReduce, _: usize) -> Option<Load> {
 fn reduce_launches(r: &BlockMetalReduce, step: &Step) -> Vec<Launch> {
     let total = r.m * r.n;
     let cap = f32::from_bits(r.cap_bits);
+    let post = r.post | (u32::from(r.y_bf16) << 2);
     let mut args = vec![step.read(0), step.out()];
     args.extend([total, r.splits].map(Arg::count));
-    args.extend([Arg::value(&r.post), Arg::value(&cap)]);
+    args.extend([Arg::value(&post), Arg::value(&cap)]);
     let shape = Shape::grid((total.div_ceil(4).div_ceil(THREADS), 1), THREADS);
     vec![Launch { args, shape }]
 }
@@ -421,20 +447,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if m == 0 {
         return None;
     }
+    let g17 = crate::is_g17_plus(&tree.chip);
     let cfg = BlockKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     let name = form.name();
     // `lanes` is faster below this row count.
-    if name == "q8_0" && m < cfg.q8_min_rows() {
+    if name == "q8_0" && m < cfg.q8_min_rows(|| if g17 { 2 } else { 1 }) {
         return None;
     }
-    let mx = mx_entries(name, cfg);
+    let mx = mx_entries(name, cfg, g17);
     let (cols, splits, ent) = if let Some(tbl) = mx {
-        let nc = mx_nc(m, n, cfg)?;
-        let splits = split_k(name, [m, n, k], Some(4 * nc), cfg);
+        let nc = mx_nc(m, n, cfg, g17)?;
+        let splits = split_k(name, [m, n, k], Some(4 * nc), cfg, g17, tree.units);
         (4 * nc, splits, mx_entry(tbl, m, nc, splits))
     } else {
         let cols = cols_per_tg(name, m, n, cfg.small_n());
-        let splits = split_k(name, [m, n, k], None, cfg);
+        let splits = split_k(name, [m, n, k], None, cfg, g17, tree.units);
         (cols, splits, entry(name, m, n, cfg.small_n())?)
     };
     let priced = m > 8

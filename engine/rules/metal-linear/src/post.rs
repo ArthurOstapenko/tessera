@@ -84,6 +84,7 @@ impl Post {
 
 /// Peels `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` at `at`.
 pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, u32, f32)> {
+    let ok = |n: T| matches!(tree.node(n).form.name(), "f32" | "bf16");
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.args.len() != 2 || node.args[0] != node.args[1]
     {
@@ -91,23 +92,16 @@ pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, u32, f32)> {
     }
     let relu = node.args[0];
     let rnode = tree.node(relu);
-    if !tree.joins_square(relu)
-        || rnode.term != Term::Stage(Stage::Act(Act::Relu))
-        || rnode.form.name() != F32_FORM.name()
-    {
+    if !tree.joins_square(relu) || rnode.term != Term::Stage(Stage::Act(Act::Relu)) || !ok(relu) {
         return None;
     }
     let &src = rnode.args.first()?;
     if let Some((inner, cap)) = Coded::softcap(tree, src) {
         let t = tree.node(src).args[0];
         let s = tree.node(t).args[0];
-        if [src, t, s]
-            .into_iter()
-            .all(|n| tree.node(n).form.name() == F32_FORM.name())
-            && !tree.root(inner)
-        {
+        if [src, t, s].into_iter().all(ok) && !tree.root(inner) {
             return Some((inner, 2, cap));
         }
     }
-    (!tree.root(src) && tree.node(src).form.name() == F32_FORM.name()).then_some((src, 1, 0.0))
+    (!tree.root(src) && ok(src)).then_some((src, 1, 0.0))
 }

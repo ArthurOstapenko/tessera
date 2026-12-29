@@ -187,24 +187,33 @@ fn knobs_override_dense_schedule() {
     let dev = metal_dev("apple9", RULE, &[]);
     let plan = lower(&g_res, 0, &[(Rows, 1)], &dev).unwrap();
     assert!(plan.steps.iter().any(|s| s.rule == "map"));
-    // Dense tx split-K activates on g17d, not g17s.
+    // Dense tx split-K activates on Metal 4 g17+ GPUs.
     let g_tx = dense_graph_shape(1, 2048, 4096);
-    let pins = Pins::default().pin("w", named("trellis_k4_pmcgx").unwrap());
-    for (arch, want_sk) in [("applegpu_g17d", true), ("applegpu_g17s", false)] {
+    let form = named("trellis_k4_pmcgx").unwrap();
+    let pins = Pins::default().pin("w", form);
+    for (arch, units, want_sk) in [
+        ("applegpu_g17d", 80, true),
+        ("applegpu_g17s", 40, true),
+        ("applegpu_g17g", 10, true),
+        ("applegpu_g18d", 80, true),
+        ("applegpu_g16g", 40, false),
+    ] {
         let mut p = mock_platform("metal", arch, arch);
+        p.units = units;
         p.limits.tensor_ops = true;
-        let plan = lower(
-            &g_tx,
-            0,
-            &[(Rows, 16)],
-            &Device::guess(&host())
-                .on(p)
-                .favoring(RULE)
-                .pinned(pins.clone()),
-        )
-        .unwrap();
-        assert_eq!(entries(&plan, |r| r == RULE)[1], "tm_densetx16_pmcgx_k4");
-        assert_eq!(dense_splits(&plan) > 1, want_sk);
+        let dev = Device::guess(&host())
+            .on(p)
+            .favoring(RULE)
+            .without(form.suffixed("trellis_turned"))
+            .without(form.suffixed("trellis_metal"))
+            .pinned(pins.clone());
+        let plan = lower(&g_tx, 0, &[(Rows, 16)], &dev).unwrap();
+        assert_eq!(
+            entries(&plan, |r| r == RULE)[1],
+            "tm_densetx16_pmcgx_k4",
+            "{arch} ({units}u)"
+        );
+        assert_eq!(dense_splits(&plan) > 1, want_sk, "{arch} ({units}u)");
     }
 }
 

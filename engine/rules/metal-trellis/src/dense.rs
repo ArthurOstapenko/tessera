@@ -15,9 +15,7 @@ tessera_lower::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
-    split_goal = 320, knob 1..=1024;
-    split_goal = 936, chip "applegpu_g14s";
-    split_goal = 480, chip "applegpu_g17d";
+    split_goal, knob 1..=1024, dynamic;
     split_cap = 12, knob 1..=16;
     split_min_blocks = 3, knob 1..=16;
     inline_in = 1, knob 0..=1;
@@ -29,8 +27,7 @@ tessera_lower::knob_table! {
     pf_split_min_k = 512, knob 256..=8192;
     tx_min_rows = 9, knob 9..=65536;
     tx_tile_goal = 64, knob 1..=512;
-    tx_split_goal = 1, knob 1..=1024;
-    tx_split_goal = 320, chip "applegpu_g17d";
+    tx_split_goal, knob 1..=1024, dynamic;
     tx_split_max_rows = 32, knob 1..=256;
     tx_split_min_blocks = 2, knob 1..=16;
     tx_bm128 = 128, knob 0..=4096;
@@ -46,7 +43,20 @@ fn trim_splits(ibs: usize, mut s: usize) -> usize {
     s
 }
 
-fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
+fn dense_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
+    let base = if tree.chip == "applegpu_g14s" {
+        936
+    } else {
+        320
+    };
+    tune.split_goal(|| crate::g17_goal(tree, 6, base))
+}
+
+fn dense_tx_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
+    tune.tx_split_goal(|| crate::g17_goal(tree, 4, 1))
+}
+
+fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 {
         return 1;
@@ -55,7 +65,7 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
         if let Some(s) = tune.splits() {
             return s.min(ibs);
         }
-        let goal = tune.split_goal();
+        let goal = dense_split_goal(tune, tree);
         let cap = tune.split_cap().min((ibs / tune.split_min_blocks()).max(1));
         let s = goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
         return trim_splits(ibs, s);
@@ -79,13 +89,19 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
     1
 }
 
-fn tx_split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize, bm: usize) -> usize {
+fn tx_split_k(
+    tune: TrellisTune<'_>,
+    goal: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    bm: usize,
+) -> usize {
     let ibs = k / BLOCK;
     if bm == 0 || ibs <= 1 || m > tune.tx_split_max_rows() || k < tune.pf_split_min_k() {
         return 1;
     }
     let base = (n / BLOCK) * m.div_ceil(bm);
-    let goal = tune.tx_split_goal();
     if base == 0 || base >= goal {
         return 1;
     }
@@ -627,21 +643,22 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     ];
     let a8 = tessera_metal_trellis_a8::mode(on, [s.bits, s.book], turned, k);
     let tx_bm = dense_tx_bm(m, n, tune, a8, s.book, s.bits);
+    let tx_goal = dense_tx_split_goal(tune, tree);
     let tx_splits = if a8 == 0 {
-        tx_split_k(tune, m, n, k, tx_bm)
+        tx_split_k(tune, tx_goal, m, n, k, tx_bm)
     } else {
         1
     };
     let kernel = TrellisMetal {
         a8,
-        ..TrellisMetal::new(&s, tune, split_k(tune, m, n, k))
+        ..TrellisMetal::new(&s, tune, split_k(tune, tree, m, n, k))
     };
     let glu = (tune.geglu() != 0)
         .then(|| find_glu(tree, s.xw[0]))
         .flatten();
     build_drafts(
         kernel,
-        (tx_bm, tx_splits, tune.tx_split_goal()),
+        (tx_bm, tx_splits, tx_goal),
         s.xw,
         s.turn,
         s.bias,
@@ -678,13 +695,13 @@ fn try_chain_metal(tree: &Tree, d: MetalSite) -> Option<Vec<Draft>> {
             .is_some_and(|u| u.xw[0] == p.xw[0]);
         if p.epi != 0
             || p.bias.is_some()
-            || split_k(tune, p.shape[0], p.shape[1], p.shape[2]) > 1
+            || split_k(tune, tree, p.shape[0], p.shape[1], p.shape[2]) > 1
             || (sibling && p_tgs < tune.geglu_chain_tgs())
         {
             return None;
         }
     }
-    let splits = split_k(tune, m, n, k);
+    let splits = split_k(tune, tree, m, n, k);
     let [p_suh, p_svh] = p.turn;
     let first = TrellisMetal::new(&p, tune, 1);
     let d0 = Draft::new(
