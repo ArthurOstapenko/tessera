@@ -84,13 +84,17 @@ pub(crate) fn multi_entry(count: u8, ks: usize, flat: u8) -> &'static str {
     match (ks > 1, flat, count) {
         (true, _, 2) => "cuda_mxfp8p_ws128_m2_sk",
         (true, _, 3) => "cuda_mxfp8p_ws128_m3_sk",
+        (true, _, 4) => "cuda_mxfp8p_ws128_m4_sk",
         (false, 1, 2) => "cuda_mxfp8p_ws128_m2_flat",
         (false, 1, 3) => "cuda_mxfp8p_ws128_m3_flat",
+        (false, 1, 4) => "cuda_mxfp8p_ws128_m4_flat",
         (false, 2, 2) => "cuda_mxfp8p_ws128_m2_flatr",
         (false, 2, 3) => "cuda_mxfp8p_ws128_m3_flatr",
+        (false, 2, 4) => "cuda_mxfp8p_ws128_m4_flatr",
         (false, _, 2) => "cuda_mxfp8p_ws128_m2",
         (false, _, 3) => "cuda_mxfp8p_ws128_m3",
-        _ => unreachable!("multi ws128 supports 2 or 3 outputs"),
+        (false, _, 4) => "cuda_mxfp8p_ws128_m4",
+        _ => unreachable!("multi ws128 supports 2 to 4 outputs"),
     }
 }
 

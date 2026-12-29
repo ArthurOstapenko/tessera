@@ -494,11 +494,12 @@ pub(super) mod tma {
     pub(crate) fn mx4_tma_layout(name: &str) -> bool {
         name == "ds41_mx4_guq_tma"
     }
+    pub(crate) const MAX_TMA_MAPS: usize = 10;
 
     fn encode_mx4_tma(
         driver: &Driver,
         args: &KernelArgs,
-        maps: &mut [TensorMap; 8],
+        maps: &mut [TensorMap],
     ) -> Result<usize, Error> {
         let (xq, wg, wu) = (arg_ptr(args, 0)?, arg_ptr(args, 2)?, arg_ptr(args, 3)?);
         let (n, k, stride) = (
@@ -556,18 +557,18 @@ pub(super) mod tma {
         let Some(sfx) = name.strip_prefix("cuda_mxfp8p_ws128_") else {
             return Ok(None);
         };
-        match sfx {
-            "plain" | "sk" => Ok(Some((1, 5, 4, 0))),
-            "epi" => Ok(Some((1, 7, 6, 0))),
-            "m2" => Ok(Some((2, 8, 6, 0))),
-            "m3" => Ok(Some((3, 11, 8, 0))),
-            "m2_sk" => Ok(Some((2, 7, 5, 0))),
-            "m3_sk" => Ok(Some((3, 9, 6, 0))),
-            "m2_flat" => Ok(Some((2, 8, 6, 1))),
-            "m3_flat" => Ok(Some((3, 11, 8, 1))),
-            "m2_flatr" => Ok(Some((2, 8, 6, 2))),
-            "m3_flatr" => Ok(Some((3, 11, 8, 2))),
-            "stk" | "stk_prep" => Ok(Some((1, 6, 5, 3))),
+        let multi = sfx.strip_prefix('m').and_then(|r| {
+            let c = (*r.as_bytes().first()? as usize).checked_sub(b'0' as usize)?;
+            (2..=4).contains(&c).then_some((c, &r[1..]))
+        });
+        match (multi, sfx) {
+            (Some((c, "")), _) => Ok(Some((c, 3 * c + 2, 2 * c + 2, 0))),
+            (Some((c, "_sk")), _) => Ok(Some((c, 2 * c + 3, c + 3, 0))),
+            (Some((c, "_flat")), _) => Ok(Some((c, 3 * c + 2, 2 * c + 2, 1))),
+            (Some((c, "_flatr")), _) => Ok(Some((c, 3 * c + 2, 2 * c + 2, 2))),
+            (_, "plain" | "sk") => Ok(Some((1, 5, 4, 0))),
+            (_, "epi") => Ok(Some((1, 7, 6, 0))),
+            (_, "stk" | "stk_prep") => Ok(Some((1, 6, 5, 3))),
             _ => Err(Error::Cuda(format!("unknown WS128 TMA kernel {name}"))),
         }
     }
@@ -577,7 +578,7 @@ pub(super) mod tma {
         driver: &Driver,
         name: &str,
         args: &KernelArgs,
-        maps: &mut [TensorMap; 8],
+        maps: &mut [TensorMap; MAX_TMA_MAPS],
     ) -> Result<usize, Error> {
         if mx4_tma_layout(name) {
             return encode_mx4_tma(driver, args, maps);
@@ -609,11 +610,8 @@ pub(super) mod tma {
             return Ok(4);
         }
         for i in 0..count {
-            let w_ptr = arg_ptr(args, 1 + i)?;
-            let n = arg_u32(args, n_base + i)?;
-            let pair = encode_mxfp8p(driver, w_ptr, n, k)?;
-            maps[2 * i] = pair[0];
-            maps[2 * i + 1] = pair[1];
+            let wp = encode_mxfp8p(driver, arg_ptr(args, 1 + i)?, arg_u32(args, n_base + i)?, k)?;
+            maps[2 * i..2 * i + 2].copy_from_slice(&wp);
         }
         let mut out = 2 * count;
         if x_mode > 0 {

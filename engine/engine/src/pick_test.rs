@@ -30,14 +30,18 @@ fn device_needs_argmax() {
 
 #[test]
 fn tight_budget_picks() {
-    let mut c = Config::toy(2, 16);
+    let mut c = Config::toy(4, 16);
     c.stack.steps = Steps::Scored;
     let g = stepper::<Norm, Swiglu>(&c);
     let w = weights(&g, &mut Noise(29));
     let mut engine = open_engine(&g, &w, 16, &Recipe::default(), &host_settings());
-    let rows = [row(0, 3, 0), row(1, 9, 0)];
-    let sets = [0, 0].map(|id| Allowed::Except(vec![id]));
+    let rows = [row(0, 3, 0), row(1, 9, 0), row(2, 5, 0), row(3, 7, 0)];
+    let sets = [0, 0, 0, 0].map(|id| Allowed::Except(vec![id]));
+    let (logits, vocab) = engine.last_logits(&rows).unwrap();
+    let am = |k, a| crate::sample::argmax(&logits[k * vocab..(k + 1) * vocab], Some(a));
+    let expected: Vec<u32> = sets.iter().enumerate().map(|(k, a)| am(k, a)).collect();
     let want = engine.last_guided(&rows, &sets).unwrap();
+    assert_eq!(want, expected);
     assert_eq!(engine.runner.base().plan.outputs.len(), 2);
     // Only the logits plan, now in place, fits the budget.
     engine.last_logits(&rows).unwrap();

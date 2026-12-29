@@ -25,6 +25,12 @@
 #ifndef GEMV_MXFP8_UNROLL
 #define GEMV_MXFP8_UNROLL 4
 #endif
+#ifndef GEMV_MXFP8_DIRECT_X
+#define GEMV_MXFP8_DIRECT_X 0
+#endif
+#ifndef GEMV_MXFP8_L2_PF
+#define GEMV_MXFP8_L2_PF 0
+#endif
 #ifndef GEMV_BF16_BLK
 #define GEMV_BF16_BLK 2
 #endif
@@ -230,6 +236,16 @@ static __device__ __forceinline__ float fg_mxfp8_dot(float acc, const u32* sm_u3
     return fg_mxfp8_dot4(acc, sc, qw, xv);
 }
 
+static __device__ __forceinline__ void fg_l2_pf(const u8* p, u32 bytes, u32 lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u64 base = reinterpret_cast<u64>(p);
+    u64 line = ((base + 127ull) & ~127ull) + u64(lane) * 128ull;
+    if (lane < 9u && line < base + u64(bytes)) asm volatile("prefetch.global.L2 [%0];" :: "l"(line));
+#else
+    (void)p; (void)bytes; (void)lane;
+#endif
+}
+
 template <u32 STEPS, u32 UNROLL = STEPS>
 static __device__ __forceinline__ float fg_mxfp8_accum(float acc, const u32* sm_u32, const u8* sm_u8,
                                                        const u32* x_h, u32 lane) {
@@ -237,6 +253,17 @@ static __device__ __forceinline__ float fg_mxfp8_accum(float acc, const u32* sm_
 #pragma unroll UNROLL
     for (u32 step = 0u; step < STEPS; step++) {
         float4 xv = *reinterpret_cast<const float4*>(x_f + (step << 7) + (lane << 2));
+        acc = fg_mxfp8_dot(acc, sm_u32, sm_u8, xv, step, lane);
+    }
+    return acc;
+}
+
+template <u32 STEPS, u32 UNROLL = STEPS>
+static __device__ __forceinline__ float fg_mxfp8_accum_g(float acc, const u32* sm_u32, const u8* sm_u8,
+                                                         const mma::x_t* x, u32 xb, u32 lane) {
+#pragma unroll UNROLL
+    for (u32 step = 0u; step < STEPS; step++) {
+        float4 xv = mma::load_x4(x + xb + (step << 7) + (lane << 2));
         acc = fg_mxfp8_dot(acc, sm_u32, sm_u8, xv, step, lane);
     }
     return acc;
@@ -286,7 +313,9 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
     constexpr u32 I4_TAIL = (GEMV_I4_FORM == 2) ? 2u : 4u;
 #endif
     constexpr bool USE_PREFETCH = INT4 || (GEMV_MXFP8_PREFETCH != 0);
-    __shared__ __align__(16) u32 x_h[1024];
+    constexpr bool DIRECT_X = !INT4 && (GEMV_MXFP8_DIRECT_X != 0);
+    constexpr u32 TAIL_MASK = INT4 ? 768u : 896u;
+    __shared__ __align__(16) u32 x_h[DIRECT_X ? 1 : 1024];
     __shared__ __align__(16) u32 sm_buf[BLK_WARPS][INT4 ? 296 : 268];
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, chunks = k >> 10;
     u32 row0 = (blockIdx.x * BLK_WARPS + warp) << (INT4 ? 1u : 0u);
@@ -304,6 +333,7 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
     auto prefetch = [&](u32 ch) {
         if constexpr (!INT4) {
             const u8* p = w0_a + u64(ch) * 1056ull;
+            if constexpr (GEMV_MXFP8_L2_PF == 1) fg_l2_pf(p, 1056u, lane);
             cur0 = fg_mxfp8_ld4(p + (lane << 4), pol); cur1 = fg_mxfp8_ld4(p + 512u + (lane << 4), pol);
             if (lane < tail_lanes) cur2 = fg_mxfp8_ld4(p + 1024u + (lane << 4), pol);
         } else {
@@ -315,12 +345,36 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
 #endif
         }
     };
+    auto prefetch_t512 = [&]() {
+        if constexpr (!INT4) {
+            const u8* pt = w0_a + u64(chunks) * 1056ull;
+            if constexpr (GEMV_MXFP8_L2_PF == 1) fg_l2_pf(pt, 528u, lane);
+            cur0 = fg_mxfp8_ld4(pt + (lane << 4), pol);
+            if (lane < (align16 ? 1u : 2u)) cur1 = fg_mxfp8_ld4(pt + 512u + (lane << 4), pol);
+        }
+    };
+    auto pf_init = [&]() {
+        if (!live) return;
+        if (chunks > 0u) {
+            if constexpr (!INT4 && GEMV_MXFP8_L2_PF >= 2) {
+                fg_l2_pf(w0_a, 1056u, lane);
+                if (chunks > 1u) fg_l2_pf(w0_a + 1056ull, 1056u, lane);
+                else if ((k & 512u) != 0u) fg_l2_pf(w0_a + 1056ull, 528u, lane);
+            }
+            if constexpr (USE_PREFETCH) prefetch(0u);
+        } else if constexpr (!INT4) {
+            if ((k & 512u) != 0u) {
+                if constexpr (GEMV_MXFP8_L2_PF >= 2) fg_l2_pf(w0_a, 528u, lane);
+                if constexpr (USE_PREFETCH) prefetch_t512();
+            }
+        }
+    };
     // Constant weights may load before the wait.
-    if (USE_PREFETCH && GEMV_EARLY && live && chunks > 0u) prefetch(0u);
+    if (GEMV_EARLY) pf_init();
     TESSERA_PDL();
-    if (USE_PREFETCH && !GEMV_EARLY && live && chunks > 0u) prefetch(0u);
+    if (!GEMV_EARLY) pf_init();
     for (u32 ch = 0u; ch < chunks; ch++) {
-        fg_stage_chunk<BLK_THREADS>(x_h, x, ch << 10);
+        if constexpr (!DIRECT_X) fg_stage_chunk<BLK_THREADS>(x_h, x, ch << 10);
         if (live) {
             if constexpr (!INT4) {
                 if constexpr (USE_PREFETCH) {
@@ -329,6 +383,7 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
                     if (lane < tail_lanes) *reinterpret_cast<uint4*>(sm_u32 + 256u + (lane << 2)) = cur2;
                 } else {
                     const u8* p = w0_a + u64(ch) * 1056ull;
+                    if constexpr (GEMV_MXFP8_L2_PF == 1) fg_l2_pf(p, 1056u, lane);
                     *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_mxfp8_ld4(p + (lane << 4), pol);
                     *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = fg_mxfp8_ld4(p + 512u + (lane << 4), pol);
                     if (lane < tail_lanes) {
@@ -346,26 +401,48 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
 #endif
             }
             __syncwarp();
-            if constexpr (USE_PREFETCH) { if (ch + 1u < chunks) prefetch(ch + 1u); }
-            if constexpr (!INT4) acc0 = fg_mxfp8_accum<8u, GEMV_MXFP8_UNROLL>(acc0, sm_m_u32, sm_m_u8, x_h, lane);
-            else fg_int4_accum<8u>(acc0, acc1, sm_u8, x_h, lane);
+            if constexpr (!INT4 && GEMV_MXFP8_L2_PF >= 2) {
+                if (ch + 2u < chunks) fg_l2_pf(w0_a + u64(ch + 2u) * 1056ull, 1056u, lane);
+                else if (ch + 2u == chunks && (k & 512u) != 0u) fg_l2_pf(w0_a + u64(chunks) * 1056ull, 528u, lane);
+            }
+            if constexpr (USE_PREFETCH) {
+                if (ch + 1u < chunks) prefetch(ch + 1u);
+                else if constexpr (!INT4) { if ((k & 512u) != 0u) prefetch_t512(); }
+            }
+            if constexpr (!INT4) {
+                if constexpr (DIRECT_X) acc0 = fg_mxfp8_accum_g<8u, GEMV_MXFP8_UNROLL>(acc0, sm_m_u32, sm_m_u8, x, ch << 10, lane);
+                else acc0 = fg_mxfp8_accum<8u, GEMV_MXFP8_UNROLL>(acc0, sm_m_u32, sm_m_u8, x_h, lane);
+            } else fg_int4_accum<8u>(acc0, acc1, sm_u8, x_h, lane);
+            if constexpr (DIRECT_X || BLK_THREADS == 32u) {
+                if (ch + 1u < chunks || (k & TAIL_MASK) != 0u) __syncwarp();
+            }
         }
-        if constexpr (BLK_THREADS > 32u) prim::block_sync();
+        if constexpr (!DIRECT_X && BLK_THREADS > 32u) {
+            if (ch + 1u < chunks || (k & TAIL_MASK) != 0u) prim::block_sync();
+        }
     }
     if constexpr (!INT4) {
         if ((k & 512u) != 0u) {
-            fg_stage_chunk<BLK_THREADS>(x_h, x, chunks << 10, 128u);
+            if constexpr (!DIRECT_X) fg_stage_chunk<BLK_THREADS>(x_h, x, chunks << 10, 128u);
             if (live) {
-                const u8* p = w0_a + u64(chunks) * 1056ull;
-                *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_mxfp8_ld4(p + (lane << 4), pol);
-                if (lane < (align16 ? 1u : 2u)) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = fg_mxfp8_ld4(p + 512u + (lane << 4), pol);
+                if constexpr (USE_PREFETCH) {
+                    *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
+                    if (lane < (align16 ? 1u : 2u)) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = cur1;
+                } else {
+                    const u8* p = w0_a + u64(chunks) * 1056ull;
+                    *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_mxfp8_ld4(p + (lane << 4), pol);
+                    if (lane < (align16 ? 1u : 2u)) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = fg_mxfp8_ld4(p + 512u + (lane << 4), pol);
+                }
                 __syncwarp();
-                acc0 = fg_mxfp8_accum<4u>(acc0, sm_m_u32, sm_m_u8, x_h, lane);
+                if constexpr (DIRECT_X) acc0 = fg_mxfp8_accum_g<4u>(acc0, sm_m_u32, sm_m_u8, x, chunks << 10, lane);
+                else acc0 = fg_mxfp8_accum<4u>(acc0, sm_m_u32, sm_m_u8, x_h, lane);
+                if constexpr (DIRECT_X || BLK_THREADS == 32u) { if ((k & 384u) != 0u) __syncwarp(); }
             }
-            if ((k & 384u) != 0u && BLK_THREADS > 32u) prim::block_sync();
+            if constexpr (!DIRECT_X && BLK_THREADS > 32u) { if ((k & 384u) != 0u) prim::block_sync(); }
         }
         if ((k & 256u) != 0u) {
-            fg_stage_chunk<BLK_THREADS>(x_h, x, (chunks << 10) + (k & 512u), 64u);
+            u32 xb = (chunks << 10) + (k & 512u);
+            if constexpr (!DIRECT_X) fg_stage_chunk<BLK_THREADS>(x_h, x, xb, 64u);
             if (live) {
                 const u8* p = w0_a + u64(chunks) * 1056ull + ((k & 512u) ? 528ull : 0ull);
                 if (align16) {
@@ -376,19 +453,23 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
                     if (lane < n_v4) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_mxfp8_ld4(p + (lane << 4), pol);
                 }
                 __syncwarp();
-                acc0 = fg_mxfp8_accum<2u>(acc0, sm_m_u32, sm_m_u8, x_h, lane);
+                if constexpr (DIRECT_X) acc0 = fg_mxfp8_accum_g<2u>(acc0, sm_m_u32, sm_m_u8, x, xb, lane);
+                else acc0 = fg_mxfp8_accum<2u>(acc0, sm_m_u32, sm_m_u8, x_h, lane);
+                if constexpr (DIRECT_X || BLK_THREADS == 32u) { if ((k & 128u) != 0u) __syncwarp(); }
             }
-            if ((k & 128u) != 0u && BLK_THREADS > 32u) prim::block_sync();
+            if constexpr (!DIRECT_X && BLK_THREADS > 32u) { if ((k & 128u) != 0u) prim::block_sync(); }
         }
         if ((k & 128u) != 0u) {
-            fg_stage_chunk<BLK_THREADS>(x_h, x, (chunks << 10) + (k & 768u), 32u);
+            u32 xb = (chunks << 10) + (k & 768u);
+            if constexpr (!DIRECT_X) fg_stage_chunk<BLK_THREADS>(x_h, x, xb, 32u);
             if (live) {
                 const u32* p32 = reinterpret_cast<const u32*>(
                     w0 + u64(chunks) * 1056ull + ((k & 512u) ? 528ull : 0ull) + ((k & 256u) ? 264ull : 0ull));
                 sm_u32[lane] = __ldg(p32 + lane);
                 if (lane == 0u) sm_u32[32u] = __ldg(p32 + 32u);
                 __syncwarp();
-                acc0 = fg_mxfp8_accum<1u>(acc0, sm_u32, sm_u8, x_h, lane);
+                if constexpr (DIRECT_X) acc0 = fg_mxfp8_accum_g<1u>(acc0, sm_u32, sm_u8, x, xb, lane);
+                else acc0 = fg_mxfp8_accum<1u>(acc0, sm_u32, sm_u8, x_h, lane);
             }
         }
     } else {

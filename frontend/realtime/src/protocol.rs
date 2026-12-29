@@ -507,6 +507,7 @@ pub(crate) fn transcript_done(
     event_id: &str,
     item_id: &str,
     transcript: &str,
+    seconds: f64,
     speaker: Option<&str>,
     words: &[WordTimestamp],
 ) -> Value {
@@ -516,6 +517,7 @@ pub(crate) fn transcript_done(
         "item_id": item_id,
         "content_index": 0,
         "transcript": transcript,
+        "usage": {"type": "duration", "seconds": seconds},
     });
     if let Some(spk) = speaker {
         v["speaker"] = json!(spk);

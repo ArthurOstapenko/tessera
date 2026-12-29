@@ -7,8 +7,8 @@ use crate::select::Selected;
 use crate::{KernelRef, Knobs, Plan};
 use tessera_steps::assign::{self as packing, Packing};
 
-fn copy(from: &'static dyn Load, to: &'static dyn Load) -> KernelRef {
-    KernelRef::new(Map::copy(from, to))
+fn copy(len: usize, from: &'static dyn Load, to: &'static dyn Load) -> KernelRef {
+    KernelRef::new(Map::copy_for(len, from, to))
 }
 
 /// Buffers and steps for `s`, its ops in `order`.

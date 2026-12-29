@@ -35,6 +35,7 @@ tessera_lower::knob_table! {
     order = 1, knob 0..=1;
     // Host MiB cap for F32 logits in one prompt-logprobs chunk.
     prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
+    fine_rows = 1, chip "sm_120";
     fine_rows = 1, chip "sm_121";
     pad_cut = 1, chip "applegpu_g17d";
 }

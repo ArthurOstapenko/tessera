@@ -98,21 +98,27 @@ pub struct Call {
 /// # Safety
 /// `call` holds live handles and parameters.
 pub unsafe fn plain(f: LaunchFn, call: &Call) -> c_int {
-    let ([gx, gy, gz], [bx, by, bz]) = (call.grid, call.block);
-    let null = std::ptr::null_mut();
+    let Call {
+        kernel,
+        grid: [gx, gy, gz],
+        block: [bx, by, bz],
+        shared_bytes: s,
+        stream,
+        params,
+    } = *call;
     unsafe {
         f(
-            call.kernel,
+            kernel,
             gx,
             gy,
             gz,
             bx,
             by,
             bz,
-            call.shared_bytes,
-            call.stream,
-            call.params,
-            null,
+            s,
+            stream,
+            params,
+            std::ptr::null_mut(),
         )
     }
 }
@@ -381,6 +387,8 @@ struct Inner<A: Api> {
     lanes: Mutex<Vec<usize>>,
     /// Reusable cross-lane sync events, as addresses.
     lane_events: Mutex<Vec<usize>>,
+    /// Reusable graph capture stream and its active L2 window.
+    capture_stream: Mutex<(usize, (u64, usize, usize))>,
     /// Made on first use.
     gate: Mutex<Option<Gate<A>>>,
     /// Tickets issued for queued async work on this context.
@@ -401,25 +409,27 @@ impl<A: Api> Drop for Inner<A> {
     fn drop(&mut self) {
         // Modules must unload before their context goes.
         if self.api.set_current(&self.own, self.device).is_ok() {
-            if let Ok(mut gate) = self.gate.lock() {
-                gate.take();
+            let _ = self.gate.get_mut().map(Option::take);
+            let free = |k, s: usize| self.api.destroy(k, s as Handle);
+            for (k, v) in [
+                ((|| Kind::Stream) as fn() -> Kind, self.lanes.get_mut()),
+                ((|| Kind::Event) as fn() -> Kind, self.lane_events.get_mut()),
+            ] {
+                v.into_iter().flatten().for_each(|h| free(k(), *h));
             }
-            if let Ok(mut lanes) = self.lanes.lock() {
-                for s in lanes.drain(..) {
-                    self.api.destroy(Kind::Stream, s as Handle);
-                }
-            }
-            if let Ok(mut events) = self.lane_events.lock() {
-                for e in events.drain(..) {
-                    self.api.destroy(Kind::Event, e as Handle);
-                }
+            if let Ok(c) = self.capture_stream.get_mut()
+                && c.0 != 0
+            {
+                free(Kind::Stream, std::mem::take(&mut c.0));
             }
         }
-        if let Ok(mut modules) = self.modules.lock() {
-            modules.clear();
-        }
+        let _ = self.modules.get_mut().map(HashMap::clear);
         self.api.close(&self.own);
     }
+}
+
+pub(super) fn lock_mut<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl<A: Api> Context<A> {
@@ -430,9 +440,7 @@ impl<A: Api> Context<A> {
         name: String,
         numa_node: Option<u32>,
     ) -> Self {
-        if let Some(node) = numa_node {
-            crate::numa::bind_cpu(node);
-        }
+        let _ = numa_node.map(crate::numa::bind_cpu);
         Self(Arc::new(Inner {
             api,
             own,
@@ -444,6 +452,7 @@ impl<A: Api> Context<A> {
             stamps: Mutex::new(Vec::new()),
             lanes: Mutex::new(Vec::new()),
             lane_events: Mutex::new(Vec::new()),
+            capture_stream: Mutex::new((0, (0, 0, 0))),
             gate: Mutex::new(None),
             queued: AtomicU64::new(0),
             finished: AtomicU64::new(0),
@@ -454,9 +463,7 @@ impl<A: Api> Context<A> {
 
     /// Narrows the calling thread to the device's NUMA CPUs.
     pub fn bind_numa(&self) {
-        if let Some(node) = self.0.numa_node {
-            crate::numa::bind_cpu(node);
-        }
+        let _ = self.0.numa_node.map(crate::numa::bind_cpu);
     }
 
     pub(crate) fn own(&self) -> &A::Own {
@@ -483,10 +490,10 @@ impl<A: Api> Context<A> {
 
     /// The lock, unless this thread is the one capturing.
     fn hold(&self) -> Option<MutexGuard<'_, ()>> {
-        match A::capturing().with(Cell::get).is_null() {
-            true => Some(self.0.exclusive.lock().unwrap_or_else(|e| e.into_inner())),
-            false => None,
-        }
+        A::capturing()
+            .with(Cell::get)
+            .is_null()
+            .then(|| lock_mut(&self.0.exclusive))
     }
 
     /// Runs `f` under the lock with this device current.
@@ -497,11 +504,7 @@ impl<A: Api> Context<A> {
     }
 
     fn lane_handles(&self) -> Vec<usize> {
-        self.0
-            .lanes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock_mut(&self.0.lanes).clone()
     }
 
     fn drain_if_retired(&self, api: &A) {
@@ -515,20 +518,21 @@ impl<A: Api> Context<A> {
             return Ok(A::capturing().with(Cell::get));
         }
         let idx = (lane - 1) as usize;
-        let mut lanes = self.0.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lanes = lock_mut(&self.0.lanes);
         while lanes.len() <= idx {
             // Copies and overlap yield to compute and comm.
-            let stream = match lanes.len() + 1 >= COPY_LANE as usize {
-                true => api.stream()?,
-                false => api.stream_high()?,
+            let s = if lanes.len() + 1 >= COPY_LANE as usize {
+                api.stream()?
+            } else {
+                api.stream_high()?
             };
-            lanes.push(stream as usize);
+            lanes.push(s as usize);
         }
         Ok(lanes[idx] as Handle)
     }
 
     fn event_of(&self, api: &A, slot: usize) -> Result<Handle, Error> {
-        let mut events = self.0.lane_events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events = lock_mut(&self.0.lane_events);
         while events.len() <= slot {
             events.push(api.sync_event()? as usize);
         }
@@ -583,22 +587,21 @@ impl<A: Api> Context<A> {
     /// Records a timing event after the work queued so far.
     pub fn stamp(&self) -> Result<(), Error> {
         let event = self.locked(|a| a.event())?;
-        let mut stamps = self.0.stamps.lock().unwrap_or_else(|e| e.into_inner());
-        stamps.push(event as usize);
+        lock_mut(&self.0.stamps).push(event as usize);
         Ok(())
     }
 
     /// Seconds between each pair of stamps. Waits, then frees all.
     pub fn stamps(&self) -> Result<Vec<f64>, Error> {
         self.synchronize()?;
-        let taken = std::mem::take(&mut *self.0.stamps.lock().unwrap_or_else(|e| e.into_inner()));
-        let events: Vec<Handle> = taken.into_iter().map(|e| e as Handle).collect();
+        let ev: Vec<Handle> = std::mem::take(&mut *lock_mut(&self.0.stamps))
+            .into_iter()
+            .map(|e| e as Handle)
+            .collect();
         let gaps = self.locked(|a| {
-            let pairs = events.windows(2);
-            let ms: Result<Vec<f32>, Error> = pairs.map(|w| a.elapsed(w[0], w[1])).collect();
-            for e in &events {
-                a.destroy(Kind::Event, *e);
-            }
+            let ms: Result<Vec<f32>, Error> =
+                ev.windows(2).map(|w| a.elapsed(w[0], w[1])).collect();
+            ev.iter().for_each(|&e| a.destroy(Kind::Event, e));
             ms
         })?;
         Ok(gaps.into_iter().map(|ms| ms as f64 / 1e3).collect())
@@ -607,13 +610,12 @@ impl<A: Api> Context<A> {
     /// The device address of `kernel`'s module global `name`.
     pub fn global(&self, kernel: &Kernel<A>, name: &str) -> Result<Option<u64>, Error> {
         let name = CString::new(name).map_err(|e| A::error(format!("global {name:?}: {e}")))?;
-        let module = kernel._module.raw;
-        self.locked(|a| Ok(a.global(module, &name)))
+        self.locked(|a| Ok(a.global(kernel._module.raw, &name)))
     }
 
     /// Holds the default stream until `release`.
     pub fn gate(&self) -> Result<(), Error> {
-        let mut gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = lock_mut(&self.0.gate);
         let _hold = self.hold();
         self.set_current()?;
         if gate.is_none() {
@@ -624,76 +626,9 @@ impl<A: Api> Context<A> {
 
     /// Lets the default stream run past the gate.
     pub fn release(&self) {
-        let gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(gate) = gate.as_ref() {
+        if let Some(gate) = lock_mut(&self.0.gate).as_ref() {
             gate.open();
         }
-    }
-
-    /// Runs `record` and keeps its launches as one graph.
-    pub fn capture<E: From<Error>>(
-        &self,
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        self.capture_l2((0, 0, 0), record)
-    }
-
-    /// Runs `record` with an L2 persistence window into one graph.
-    pub fn capture_l2<E: From<Error>>(
-        &self,
-        l2: (u64, usize, usize),
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        struct CaptureGuard<A: Api> {
-            api: &'static A,
-            stream: Handle,
-            graph: Handle,
-            active: bool,
-            prev_lane: u8,
-        }
-        impl<A: Api> Drop for CaptureGuard<A> {
-            fn drop(&mut self) {
-                if self.active {
-                    A::active_lane().with(|c| c.set(self.prev_lane));
-                    A::capturing().with(|c| c.set(std::ptr::null_mut()));
-                    let _ = self.api.end_capture(self.stream, &mut self.graph);
-                }
-                if !self.graph.is_null() {
-                    self.api.destroy(Kind::Graph, self.graph);
-                }
-                if !self.stream.is_null() {
-                    self.api.destroy(Kind::Stream, self.stream);
-                }
-            }
-        }
-        let _l2 = self.lock_l2();
-        let _hold = self.hold();
-        self.set_current()?;
-        let api = self.0.api;
-        let prev_lane = A::active_lane().with(Cell::get);
-        let mut guard = CaptureGuard {
-            api,
-            stream: api.stream()?,
-            graph: std::ptr::null_mut(),
-            active: false,
-            prev_lane,
-        };
-        api.apply_capture_l2_persist(&self.0.own, guard.stream, l2)?;
-        api.begin_capture(guard.stream)?;
-        guard.active = true;
-        A::capturing().with(|c| c.set(guard.stream));
-        A::active_lane().with(|c| c.set(0));
-        let recorded = record();
-        guard.active = false;
-        A::active_lane().with(|c| c.set(prev_lane));
-        A::capturing().with(|c| c.set(std::ptr::null_mut()));
-        // The capture ends either way, or the stream stays stuck.
-        let ended = api.end_capture(guard.stream, &mut guard.graph);
-        self.drain_if_retired(api);
-        recorded.and(ended.map_err(E::from))?;
-        let exec = api.instantiate(guard.graph)?;
-        drop(guard);
-        Ok(Graph::new(api, exec))
     }
 
     /// Runs a captured graph on the active lane.
@@ -707,13 +642,14 @@ impl<A: Api> Context<A> {
     /// Load a code image, reusing identical images.
     pub fn load_module(&self, image: &[u8]) -> Result<Arc<Module<A>>, Error> {
         let key = image_hash(image);
-        if let Some(existing) = self.0.modules.lock().unwrap().get(&key) {
-            return Ok(Arc::clone(existing));
+        if let Some(m) = self.0.modules.lock().unwrap().get(&key) {
+            return Ok(Arc::clone(m));
         }
         self.set_current()?;
+        let raw = self.0.api.load(image)?;
         let module = Arc::new(Module {
             api: self.0.api,
-            raw: self.0.api.load(image)?,
+            raw,
         });
         self.0
             .modules
@@ -727,11 +663,13 @@ impl<A: Api> Context<A> {
     pub fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
         let _policy = crate::numa::prefer(self.0.numa_node);
         self.locked(|a| {
-            let can_sync = A::capturing().with(Cell::get).is_null();
-            let lanes = self.lane_handles();
-            let (host, dev) = a.pin_alloc(&self.0.own, self.0.device, size, &lanes, can_sync)?;
-            a.on_pin(&self.0.own, host, dev, size);
-            Ok((host, dev))
+            let (ok, lanes) = (
+                A::capturing().with(Cell::get).is_null(),
+                self.lane_handles(),
+            );
+            let (h, d) = a.pin_alloc(&self.0.own, self.0.device, size, &lanes, ok)?;
+            a.on_pin(&self.0.own, h, d, size);
+            Ok((h, d))
         })
     }
 
@@ -747,17 +685,13 @@ impl<A: Api> Context<A> {
     }
 
     pub fn unpin(&self, host: u64) {
-        let can_sync = A::capturing().with(Cell::get).is_null();
-        let _hold = self.hold();
+        let (can_sync, _hold) = (A::capturing().with(Cell::get).is_null(), self.hold());
         if self.set_current().is_err() {
-            self.0.api.retire_pin(&self.0.own, host);
-            return;
+            return self.0.api.retire_pin(&self.0.own, host);
         }
-        let lanes = self.lane_handles();
-        self.0.api.on_unpin(&self.0.own, host);
-        self.0
-            .api
-            .pin_free(&self.0.own, self.0.device, host, &lanes, can_sync);
+        let (api, lanes) = (self.0.api, self.lane_handles());
+        api.on_unpin(&self.0.own, host);
+        api.pin_free(&self.0.own, self.0.device, host, &lanes, can_sync);
     }
 
     /// Maps `size` bytes at `host` for the device.
@@ -863,17 +797,14 @@ impl<A: Api> Launch for Context<A> {
         self.locked(|api| {
             Self::opt_in(api, kernel, shared_bytes)?;
             let stream = self.stream_of(api, A::active_lane().with(Cell::get))?;
-            api.launch_with(
-                &self.0.own,
-                kernel,
-                LaunchSpec {
-                    grid: [grid.0, grid.1, grid.2],
-                    block: [block.0, block.1, block.2],
-                    shared_bytes,
-                    stream,
-                },
-                args,
-            )
+            let (g, b) = ([grid.0, grid.1, grid.2], [block.0, block.1, block.2]);
+            let spec = LaunchSpec {
+                grid: g,
+                block: b,
+                shared_bytes,
+                stream,
+            };
+            api.launch_with(&self.0.own, kernel, spec, args)
         })
     }
 
@@ -889,20 +820,19 @@ impl<A: Api> Launch for Context<A> {
         self.locked(|api| {
             self.drain_if_retired(api);
             let stream = shared::Stream::new(api, api.stream()?);
+            let (g, b) = ([grid.0, grid.1, grid.2], [block.0, block.1, block.2]);
             let mut params = args.pointers();
-            api.launch(&Call {
+            let call = Call {
                 kernel: kernel.raw,
-                grid: [grid.0, grid.1, grid.2],
-                block: [block.0, block.1, block.2],
+                grid: g,
+                block: b,
                 shared_bytes: 0,
                 stream: stream.raw,
                 params: params.as_mut_ptr(),
-            })?;
-            let untracked_id = api.on_apart(&self.0.own, stream.raw);
-            Ok(
-                Box::new(shared::Apart::new(self.clone(), stream, untracked_id))
-                    as Box<dyn launch::Apart>,
-            )
+            };
+            api.launch(&call)?;
+            let id = api.on_apart(&self.0.own, stream.raw);
+            Ok(Box::new(shared::Apart::new(self.clone(), stream, id)) as Box<dyn launch::Apart>)
         })
     }
 }

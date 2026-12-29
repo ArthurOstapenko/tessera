@@ -91,7 +91,7 @@ pub fn rule_slices(
         let shape = shape_of(g, &w.ty.shape);
         if stem.contains("{}") {
             for e in 0..shape[0] {
-                let name = stem_name(&stem.replace("{}", &e.to_string()), false);
+                let name = stem_name(&stem.replace("{}", &e.to_string()), bare(stem));
                 out.push(slice(name, &shape[1..], stored));
             }
             continue;

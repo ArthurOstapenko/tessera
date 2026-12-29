@@ -15,8 +15,8 @@ use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, BoundedKvConfig, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig,
-    PleStore, Recipe, SavedKv, Settings, Steps,
+    Batch, BoundedKvConfig, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
+    SavedKv, Settings, Steps,
 };
 use tessera_tasks::api::{Diarize, Recall, Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
@@ -122,7 +122,7 @@ pub(super) fn resolve_kv(
         let [total, avail] = tessera_engine::sizer::host();
         let floor = (8u64 << 30).min(total / 4);
         let ranks = e.rank_count().max(1) as u64;
-        let bytes = (avail.saturating_sub(floor) / (2 * ranks)).min(DEFAULT_RAM_CAP);
+        let bytes = avail.saturating_sub(floor) / (2 * ranks);
         if bytes < (256u64 << 20) {
             return Ok(None);
         }
@@ -840,7 +840,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let seat = load.seat();
     let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
-    check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
+    check_lowering(o, &mut engine, (o.slots > 1).then_some(o.slots))?;
     if o.ranks.follows() {
         // Rank 0 syncs after warming, once paging ends.
         if lazy {

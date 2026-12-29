@@ -19,6 +19,8 @@ mod plan;
 mod plan_test;
 #[cfg(feature = "ax8860")]
 pub mod runner;
+#[cfg_attr(not(all(feature = "ax8860", target_os = "linux")), allow(dead_code))]
+mod selector;
 #[cfg(feature = "ax8860")]
 pub mod serve;
 #[allow(dead_code)]

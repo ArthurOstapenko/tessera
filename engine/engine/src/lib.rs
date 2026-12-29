@@ -59,8 +59,7 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
 pub use tessera_engine_forward::recipe::{
-    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs,
-    lower_recipe,
+    draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs, lower_recipe,
 };
 pub use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvMode, DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner,
@@ -251,10 +250,14 @@ pub struct Engine {
     pending_bounded: Vec<[u32; 2]>,
     /// Unified-memory launch counter gating periodic pressure checks.
     pressure_steps: u32,
+    /// Whether the prior pressure check already MRU-trimmed under `Full`.
+    pressure_full: bool,
 }
 
 /// Launches between unified-memory pressure checks.
 const PRESSURE_CHECK_STEPS: u32 = 64;
+/// Active prefill + decode-1 plans kept on first `CacheTrim::Full`.
+const FULL_KEEP_PLANS: usize = 2;
 
 /// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
 fn flatten_override(
@@ -473,6 +476,7 @@ impl Engine {
             bounded_verify: None,
             pending_bounded: Vec::new(),
             pressure_steps: 0,
+            pressure_full: false,
         };
         engine.check_bounded_layout()?;
         Ok(engine)
@@ -957,19 +961,21 @@ impl Engine {
     fn trim_pressure(&mut self) -> Result<(), Error> {
         self.pressure_steps = self.pressure_steps.wrapping_add(1);
         let (n, steps) = (self.plans.len(), self.plans.total_steps());
-        match self.runner.check_memory_pressure(n, steps)? {
-            CacheTrim::None => {}
-            CacheTrim::Partial => {
-                if self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0 {
-                    trim_heap();
-                }
-            }
+        let trim = self.runner.check_memory_pressure(n, steps)?;
+        self.pressure_full = matches!(trim, CacheTrim::Full) && !self.pressure_full;
+        let trimmed = match trim {
+            CacheTrim::None => return Ok(()),
+            CacheTrim::Partial => self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0,
             CacheTrim::Full => {
-                self.plans.clear();
+                match self.pressure_full {
+                    true => _ = self.plans.trim_to(FULL_KEEP_PLANS, PRESSURE_KEEP_STEPS),
+                    false => self.plans.clear(),
+                }
                 self.plans.set_unified(self.runner.platform().integrated);
-                trim_heap();
+                true
             }
-        }
+        };
+        _ = trimmed.then(trim_heap);
         Ok(())
     }
 
