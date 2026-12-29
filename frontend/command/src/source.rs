@@ -965,6 +965,8 @@ impl Source {
                 apply(&mut options, &flag, value)?;
             }
         }
+        let hub = hub_of(&self.origin).and_then(|s| s.split('@').next());
+        options.name = options.name.take().or(hub.map(String::from));
         let mut given = rest.iter().cloned();
         while let Some(flag) = given.next() {
             if options.switch(&flag) {
