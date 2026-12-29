@@ -66,6 +66,7 @@ kernel_file! {
     }
     entries {
         twy_wide = 1, chip "sm_121";
+        twy_wide = 1, rows 1..=127, chip "sm_120";
     }
 }
 
