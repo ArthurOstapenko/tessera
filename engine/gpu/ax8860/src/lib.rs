@@ -31,6 +31,6 @@ pub mod serve;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod stage;
 #[allow(dead_code)]
-mod transcode;
+pub mod transcode;
 #[cfg(test)]
 mod transcode_test;

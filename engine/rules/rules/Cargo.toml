@@ -11,6 +11,7 @@ tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-attention = { workspace = true }
+tessera-ax8860-linear = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
 tessera-cuda-conv = { workspace = true }

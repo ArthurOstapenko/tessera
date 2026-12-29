@@ -87,6 +87,7 @@ tessera-frontend-registry = { path = "frontend/registry" }
 tessera-frontend-settings = { path = "frontend/settings" }
 tessera-dl = { path = "engine/gpu/dl" }
 tessera-ax8860 = { path = "engine/gpu/ax8860" }
+tessera-ax8860-linear = { path = "engine/rules/ax8860-linear" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }
 tessera-bundle = { path = "frontend/bundle/bundle" }
 tessera-bundle-core = { path = "frontend/bundle/core" }

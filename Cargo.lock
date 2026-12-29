@@ -2615,6 +2615,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-linear"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-tinyc",
+ "tessera-ax8860",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-lower",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
@@ -4832,6 +4844,7 @@ name = "tessera-rules"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-ax8860-linear",
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-conv",
