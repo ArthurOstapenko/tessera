@@ -174,6 +174,44 @@ pub fn run_gumbel_checks() {
         Speculate::new(te, dr).unwrap().follow().unwrap();
     };
     assert_eq!(collect_ids(&ranks(open, lead, follow).0), seq_k3);
+
+    // Two concurrent sampled streams exercise `parallel_host_verify` and match solo bit-for-bit.
+    let sampled2 = Sampling {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 6,
+        min_p: 0.05,
+        seed: Some(999),
+        ..Sampling::default()
+    };
+    let mk_req2 = || Request {
+        sampling: sampled2,
+        ..req(&greedy_p, 12)
+    };
+    let want2 = {
+        let mut te = open_target(&t_graph, &tw, 48, &settings);
+        let mut dr = open_dflash(&d_graph, &dw, 48, &settings);
+        let (evs, _) = spec_events(|e| {
+            Speculate::new(&mut te, &mut dr)
+                .unwrap()
+                .with_spec_len(SpecLen::fixed(3))
+                .with_knobs(knob_on)
+                .generate(mk_req2(), e)
+        });
+        collect_ids(&evs)
+    };
+    let mut te = open_target(&t_graph, &tw, 48, &settings);
+    let mut dr = open_dflash(&d_graph, &dw, 48, &settings);
+    let mut batch = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_knobs(knob_on);
+    let req1 = Request {
+        sampling: sampled,
+        ..req(&prompt, 16)
+    };
+    let got_both = ids_of(&run_all(&mut batch, vec![req1, mk_req2()]));
+    assert_eq!(got_both, vec![seq_k3, want2]);
+
     tessera_engine_cases::testing::decouple::run_decouple_checks();
 }
 

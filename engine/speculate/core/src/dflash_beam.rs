@@ -356,6 +356,51 @@ pub fn has_cached_entry(graph: &Graph) -> bool {
             .any(|o| o.role == Role::Candidates)
 }
 
+/// Whether `graph` supports Entry-1 cached-KV block chaining (`Role::Tokens` or `Role::Candidates`).
+pub fn has_cached_chain_entry(graph: &Graph) -> bool {
+    graph.entries.len() >= 2
+        && graph.entries[1].inputs.len() >= 6
+        && graph.entries[1]
+            .outputs
+            .iter()
+            .any(|o| matches!(o.role, Role::Tokens | Role::Candidates))
+}
+
+/// Returns `1` when a slot qualifies for another chained block.
+pub fn chain_pick_ok(len: usize, room: usize, end_ok: bool, lp: Option<&[f32]>, thresh: f32) -> u8 {
+    if len == 0 || len >= room || !end_ok {
+        return 0;
+    }
+    if thresh <= 0.0 {
+        return 1;
+    }
+    let ok = lp.is_some_and(|lps| {
+        let sum: f32 = lps.iter().copied().sum();
+        sum.is_finite() && sum.exp() >= thresh
+    });
+    u8::from(ok)
+}
+
+/// Computes `(start, seed)` for zero-MASK causal KV refill before chaining.
+pub fn chain_refill_seed(
+    anchor: u32,
+    d_new: usize,
+    toks: &[u32],
+    block: usize,
+) -> (usize, Vec<u32>) {
+    if toks.len() >= block {
+        (
+            d_new + toks.len() - block + 1,
+            toks[toks.len() - block..].to_vec(),
+        )
+    } else {
+        let mut seed = Vec::with_capacity(toks.len() + 1);
+        seed.push(anchor);
+        seed.extend_from_slice(toks);
+        (d_new, seed)
+    }
+}
+
 /// Input sizes for an Entry-1 cached-KV launch (`Rows` omitted).
 pub fn cached_sizes(slots: usize, ctx_bucket: u64, picks: usize) -> [(DimName, u64); 4] {
     [

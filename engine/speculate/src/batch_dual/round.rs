@@ -102,6 +102,10 @@ pub trait SlotDraft<'a>: Sized {
     fn chain(&mut self) -> Option<&mut [usize; 3]> {
         None
     }
+    /// Maximum active batch size eligible for draft chaining (`0` = unlimited).
+    fn chain_max_batch(&mut self) -> Option<&mut usize> {
+        None
+    }
     /// Confidence percent threshold for wide draft block selection.
     fn wide_conf(&mut self) -> Option<&mut usize> {
         None

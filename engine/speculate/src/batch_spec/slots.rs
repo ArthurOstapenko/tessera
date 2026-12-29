@@ -196,6 +196,10 @@ impl BatchCore<'_> {
     /// Max suffix draft tokens allowed for `seq` across `streams`.
     pub(crate) fn suffix_room(&self, seq: &ActiveSeq, streams: usize) -> usize {
         let per = (self.prefill_chunk.min(self.max_ctx) / streams.max(1)).saturating_sub(1);
+        let warm_cap = (streams > 1)
+            .then(|| self.target.knob("warm", "per_slot_cap"))
+            .flatten()
+            .map_or(usize::MAX, |c| c.saturating_sub(1));
         let tier_cap = self
             .target
             .lanes()
@@ -206,6 +210,7 @@ impl BatchCore<'_> {
         seq.room(self.max_ctx)
             .min(self.target.exact_tail_slack())
             .min(per)
+            .min(warm_cap)
             .min(tier_cap)
     }
 }
