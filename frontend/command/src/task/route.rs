@@ -383,6 +383,7 @@ pub fn run(words: &[String]) -> Result<(), Stop> {
 pub fn chat(args: &[String]) -> Result<(), Stop> {
     let driver = Driver::parse(args, &|_| None).map_err(|_| Stop::Usage)?;
     let session = Session::open(driver.max_tokens, driver.yes)?;
+    let model_name = model(&session.slot).info.name.clone();
     let (name, mut script) = open_script(
         driver.script.as_deref(),
         driver.guest.as_deref(),
@@ -392,6 +393,7 @@ pub fn chat(args: &[String]) -> Result<(), Stop> {
         return Err(failed(format!("{name} exports no function `turn`")));
     }
     let mut print = super::terminal();
+    print.model(&model_name);
     while let Some(line) = print.turn() {
         let line = line.trim();
         if line.is_empty() {
