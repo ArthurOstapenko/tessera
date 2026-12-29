@@ -1,7 +1,6 @@
 use super::{companion, refuse, unshared};
 use crate::start::Options;
 use crate::task::{Pick, hooks, pick};
-
 fn live(args: &str) -> Options {
     let mut o = Options::default();
     assert!(o.flag("--task", "live".into()).is_some());
@@ -15,7 +14,6 @@ fn live(args: &str) -> Options {
     }
     o
 }
-
 #[test]
 fn live_flags() {
     let asr = |s: &str| live(&format!("--asr a {s}"));
@@ -54,15 +52,11 @@ fn live_flags() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("codec.safetensors");
     std::fs::write(&file, b"ok").unwrap();
-    let (d, f, cp) = (
-        dir.display().to_string(),
-        file.display().to_string(),
-        "--codec-path",
-    );
+    let (d, f) = (dir.display().to_string(), file.display().to_string());
+    let cp = "--codec-path";
     let at = |k, v: &str, af| companion(&live(&format!("{k} {v}")), k, None, af);
     assert_eq!(at("--tts", &d, false).unwrap(), Some(dir.clone()));
     assert!(at("--tts", &f, false).unwrap_err().contains("directory"));
-    assert_eq!(at(cp, &d, true).unwrap(), Some(dir));
-    assert_eq!(at(cp, &f, true).unwrap(), Some(file));
+    assert!(at(cp, &d, true).unwrap() == Some(dir) && at(cp, &f, true).unwrap() == Some(file));
     assert!(at(cp, "hf:bad", true).unwrap_err().contains("path"));
 }

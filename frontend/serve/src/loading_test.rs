@@ -61,8 +61,7 @@ fn api_key_auth() {
 #[test]
 fn warm_rows_buckets() {
     use crate::task::{warm, warm_rows};
-    assert_eq!(warm_rows(1, None), vec![1]);
-    assert_eq!(warm_rows(8, Some(4)), vec![1, 2, 4, 8, 3]);
+    assert!(warm_rows(1, None) == [1] && warm_rows(8, Some(4)) == [1, 2, 4, 8, 3]);
     assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 8, 9, 12]);
     let some = [1, 2, 4, 8, 3, 5, 6, 7, 9, 12, 16, 24, 32];
     assert_eq!(warm_rows(8, Some(32)), some);
@@ -83,16 +82,12 @@ fn warm_rows_buckets() {
     assert!(fine.len() == base.len() + 7 && fine.windows(2).all(|w| w[0] > w[1]));
     let steps = [1920, 1664, 1408, 1152, 896, 640, 384];
     assert!(steps.iter().all(|r| fine.contains(r)));
-    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);
-    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 15, 256), 16);
-    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 15, 256), 64);
-    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 64, 256), 65);
-    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 256), 129);
-    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
-    assert_eq!(crate::task::spec_warm_rows(16, 12, 64, 128, 256), 208);
-    assert_eq!(crate::task::mtp_warm_rows(16, 3, 64, 256), 64);
-    assert_eq!(crate::task::mtp_warm_rows(16, 3, 0, 256), 64);
-    assert_eq!(crate::task::mtp_warm_rows(128, 3, 0, 256), 256);
+    let (sw, mw) = (crate::task::spec_warm_rows, crate::task::mtp_warm_rows);
+    assert!(sw(1, 7, 64, 0, 256) == 8 && sw(1, 7, 64, 15, 256) == 16);
+    assert!(sw(4, 15, 64, 15, 256) == 64 && sw(4, 15, 64, 64, 256) == 65);
+    assert!(sw(4, 15, 64, 128, 256) == 129 && sw(4, 15, 64, 128, 64) == 64);
+    assert!(sw(16, 12, 64, 128, 256) == 208 && mw(16, 3, 64, 256) == 64);
+    assert!(mw(16, 3, 0, 256) == 64 && mw(128, 3, 0, 256) == 256);
     let ord = warm::warm_plan_buckets(2048, false, &many);
     let mut exp: Vec<_> = base.iter().map(|&r| (true, r)).collect();
     exp.extend(many.iter().map(|&r| (false, r)));
@@ -180,10 +175,8 @@ fn sizing_store_unlocked() {
     let (mut options, rs) = (Options::default(), dir.join("rs").display().to_string());
     options.given.insert("--recall-store", vec![rs]);
     let (slot, open) = (Arc::new(OnceLock::new()), Arc::new(Open::default()));
-    let (step, turns) = (
-        Progress::new(open).step("m", Unit::Items, None),
-        Turns::new(RULES),
-    );
+    let step = Progress::new(open).step("m", Unit::Items, None);
+    let turns = Turns::new(RULES);
     let load = Load::new(&options, INFO, &slot, step, None, &turns);
     let _sizing = tessera_engine::sizer::sizing();
     let got = crate::recall::open(&load, &host_settings()).unwrap();
@@ -230,15 +223,11 @@ fn drain_on_apply(tuner: &Tuner) {
     // The running answer finishes. The queued one waits.
     let asked = drive_tuned(&mut batch, &mut feed, Some(tuner), None).unwrap();
     let warps = asked.unwrap().recipe.shape.get("attn_res", "warps");
-    assert_eq!(warps, Some(4));
-    assert_eq!((batch.steps, batch.submitted), (3, 1));
+    assert!(warps == Some(4) && (batch.steps, batch.submitted) == (3, 1));
     assert_eq!(feed.ready(false).len(), 1);
     drop(queue);
-    assert!(
-        drive_tuned(&mut batch, &mut feed, None, None)
-            .unwrap()
-            .is_none()
-    );
+    let idle = drive_tuned(&mut batch, &mut feed, None, None).unwrap();
+    assert!(idle.is_none());
 }
 fn check_spec(immediate: bool) {
     spec_load(&[], None, |load, engine, at, slot| {
@@ -319,7 +308,6 @@ fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, 
     let _ = generator.generate(vec![1], Params::default(), Box::new(|_| true));
     (got, refused)
 }
-
 #[test]
 fn ranked_retune_rollback() {
     use crate::task::tune::{follow_retune, sync_retune};
@@ -360,7 +348,6 @@ fn ranked_retune_rollback() {
     let _ = (0..2).try_for_each(|_| lead.dismiss());
     assert_eq!(f.join().unwrap(), next);
 }
-
 const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
 pub(crate) const INFO: Info = Info {
     name: String::new(),

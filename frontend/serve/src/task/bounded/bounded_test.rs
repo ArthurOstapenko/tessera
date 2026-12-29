@@ -3,8 +3,7 @@ fn bounded_serving_budget() {
     use super::{config, parse};
     use crate::start::Options;
     let mut o = Options::default();
-    assert!(config(&o).unwrap().is_none());
-    assert!(o.switch("--reuse-prefix") && o.switch("--tune"));
+    assert!(config(&o).unwrap().is_none() && o.switch("--reuse-prefix") && o.switch("--tune"));
     o.flag("--bounded-kv-prefix", "256".into()).unwrap();
     assert!(config(&o).is_err());
     o.flag("--bounded-kv", "code".into()).unwrap();
@@ -19,22 +18,15 @@ fn bounded_serving_budget() {
     assert!(config(&o).is_err());
     let sized = parse("streaming:64,0,512,64").unwrap().unwrap();
     assert_eq!(sized.c_max(), 640);
-    for bad in [
-        "merge:64,0,512,64",
-        "code:1",
-        "merge:64,64,64",
-        "merge:64,64,64,64,64",
-    ] {
+    for bad in "merge:64,0,512,64 code:1 merge:64,64,64 merge:64,64,64,64,64".split(' ') {
         assert!(parse(bad).is_err());
     }
     assert!(super::parse_pool("sysmem").unwrap().is_none());
     assert!(super::parse_pool("nvme:/tmp/p").unwrap().is_some());
     assert!(super::parse_pool("gpu").is_err() && super::parse_pool("nvme:").is_err());
-
     let stream = parse("streaming").unwrap().unwrap();
     assert_eq!((stream.merged, stream.window), (0, 512));
 }
-
 #[test]
 fn dense_frame_override() {
     use super::{dense_frame_override, parse};

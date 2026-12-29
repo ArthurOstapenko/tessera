@@ -12,7 +12,6 @@ use tessera_models::shared::Swiglu;
 use tessera_tasks::api::{AsrStream, StreamAsr, StreamAsrConfig, StreamAsrInfo};
 use tessera_tasks::{Error, Job};
 use tessera_testkit::{Noise, weights};
-
 fn send_cmd(
     tx: &mpsc::Sender<Job>,
     compute: bool,
@@ -20,7 +19,6 @@ fn send_cmd(
 ) {
     tx.send(Job::command(Box::new(f), compute)).unwrap();
 }
-
 /// Offline speech that reports the gate holds during its call.
 struct Probe(Arc<Priority>);
 impl StreamAsr for Probe {
@@ -34,7 +32,6 @@ impl StreamAsr for Probe {
         Ok(self.0.held.load(Acquire).to_string())
     }
 }
-
 fn step_rx(rx: mpsc::Receiver<Job>, gates: &Gates, spec: bool) -> bool {
     let mut feed = Feed::new(rx, Box::new(Arrival::default()));
     if !spec {
@@ -52,11 +49,9 @@ fn step_rx(rx: mpsc::Receiver<Job>, gates: &Gates, spec: bool) -> bool {
     let mut d = MtpDrafter::open(mg, 32, &r, &s).unwrap();
     d.load(&mw).unwrap();
     let mut b = BatchMtp::new(&mut e, &mut d, 2).unwrap();
-    drive_tuned(&mut b, &mut feed, None, Some(gates))
-        .unwrap()
-        .is_some()
+    let asked = drive_tuned(&mut b, &mut feed, None, Some(gates)).unwrap();
+    asked.is_some()
 }
-
 #[test]
 fn yield_waits_for_calls() {
     let gate = Arc::new(Priority::default());
@@ -80,7 +75,6 @@ fn yield_waits_for_calls() {
     assert_eq!(asr.transcribe(&[], &cfg).unwrap(), "0");
     assert_eq!(asr.transcribe_words(&[], &cfg).unwrap().0, "0");
 }
-
 #[test]
 fn control_skips_gates() {
     let (ms, sec) = (Duration::from_millis(100), Duration::from_secs(10));

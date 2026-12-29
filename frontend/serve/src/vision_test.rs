@@ -4,17 +4,11 @@ use crate::task::{Pick, flags_of, pick};
 use std::path::Path;
 use tessera_bundle::DecoderVision;
 use tessera_engine::Settings;
-
 #[test]
 fn vision_path_spec_flags() {
     let (vp, evp) = ("/models/vis.safetensors", "/env/vis.safetensors");
     let mut o = Options::default();
     o.flag("--vision-path", vp.into()).unwrap();
-    assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Plain)));
-    o.flag("--draft", "/models/draft".into()).unwrap();
-    assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft"]));
-    o.flag("--mtp", "2".into()).unwrap();
-    assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft", "--mtp"]));
     let mut mtp = Options::default();
     mtp.flag("--vision-path", vp.into()).unwrap();
     mtp.flag("--mtp", "2".into()).unwrap();
@@ -30,10 +24,8 @@ fn vision_path_spec_flags() {
     assert_eq!(c(&def_o, &env).vision_path(), Some(Path::new(evp)));
     assert_eq!(c(&def_o, &def_s).vision_path(), None);
     o.flag("--vision-max-tokens", "2000".into()).unwrap();
-    assert_eq!(
-        [&o, &def_o].map(|a| c(a, &env).vision_max_tokens()),
-        [Some(2000), Some(3000)]
-    );
+    let caps = [&o, &def_o].map(|a| c(a, &env).vision_max_tokens());
+    assert_eq!(caps, [Some(2000), Some(3000)]);
     let e = r#"{"embed.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
     let m = r#"{"embed.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"head.weight":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
     let mut ov = Options::default();

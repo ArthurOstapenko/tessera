@@ -1,6 +1,7 @@
 use super::draft::{SpecRun, retune_step, serve_tuned, settle};
 use super::intake::{Arrival, Feed, Waker};
 use super::tune::{Asked, ReloadMode, Tuner};
+use crate::{ranks::Ranks, start::Options};
 use std::sync::{Arc, mpsc, mpsc::Sender};
 use tessera_engine::{Engine, Error, Event, Norm, Recipe, Request, Settings, Sink, SpecStats};
 use tessera_engine::{PathSeg, Pins, form, testing::host_settings, turns::Turns};
@@ -57,7 +58,7 @@ fn draft_waiting_metrics() {
 }
 #[test]
 fn mtp_recipe_paged() {
-    let (s, mut o) = (host_settings(), crate::start::Options::default());
+    let (s, mut o) = (host_settings(), Options::default());
     let d = |o: &_| super::mtp::draft_recipe((o, &s), Default::default(), &None, true);
     assert!(d(&o).kept.page().is_none());
     o.kv_stores.push("ram:,size=1M".into());
@@ -69,7 +70,7 @@ fn mtp_recipe_paged() {
     let mg = tessera_engine::qwen35::mtp_stepper(&tessera_engine::qwen35::mtp_config(&c));
     let mut e = Engine::open(tg, 16, &Recipe::default(), &s).unwrap();
     let mut dr = tessera_engine::MtpDrafter::open(mg, 16, &Recipe::default(), &s).unwrap();
-    let mut mo = crate::start::Options::default();
+    let mut mo = Options::default();
     mo.given.insert("--prefix-marks", vec!["0".into()]);
     assert!(super::mtp::check_mtp_marks(&mo, &mut e, &mut dr).is_ok());
     mo.given.insert("--prefix-marks", vec!["64".into()]);
@@ -159,7 +160,7 @@ fn ranked_guided_steps() {
     let msg = Some("batched speculative decoding");
     assert!(gs(true, false) == Ok((msg, Plain)) && gs(true, true).is_err());
 }
-fn open_spec_pair(r: &crate::ranks::Ranks, rec: &Recipe) -> (Engine, tessera_engine::MtpDrafter) {
+fn open_spec_pair(r: &Ranks, rec: &Recipe) -> (Engine, tessera_engine::MtpDrafter) {
     use tessera_engine::{MtpDrafter, Place, qwen35, testing::float_weights as fw};
     let s = host_settings();
     let tg = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
@@ -186,16 +187,12 @@ pub(super) fn paged() -> Recipe {
         ..Recipe::default()
     }
 }
-/// Options for `r`, with KV stores `kv`.
-pub(super) fn spec_opts(
-    r: crate::ranks::Ranks,
-    slots: usize,
-    kv: Vec<String>,
-) -> crate::start::Options {
-    crate::start::Options {
-        ranks: r,
+/// Options for `ranks`, with KV stores `kv_stores`.
+pub(super) fn spec_opts(ranks: Ranks, slots: usize, kv_stores: Vec<String>) -> Options {
+    Options {
+        ranks,
         slots,
-        kv_stores: kv,
+        kv_stores,
         ..Default::default()
     }
 }
@@ -276,7 +273,7 @@ fn draft_head_recipe() {
     let mut o = spec_opts(Default::default(), 1, vec![]);
     let nm = |p: &Pins| (p.form(&h).name(), p.weights.name());
     let dr = |o: &_, p: &Pins, k| super::mtp::draft_recipe((o, &s), p.clone(), &None, k).pins;
-    let chk = |o: &mut crate::start::Options, d: &str, l: &Pins, p: &Pins, w| {
+    let chk = |o: &mut Options, d: &str, l: &Pins, p: &Pins, w| {
         o.draft_lower.insert(Recipe::default()).pins = l.clone();
         let _ = (!d.is_empty()).then(|| o.flag("--draft-head-dtype", d.into()).unwrap());
         let a = nm(&super::draft::initial_draft_recipe(o, p.clone()).pins);

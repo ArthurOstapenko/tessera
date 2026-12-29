@@ -4,14 +4,12 @@ use std::collections::BTreeSet;
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::testing as te;
 use tessera_engine::{Engine, KnobEntry, KnobTable, Knobs, Norm, Recipe, Target};
-
 /// The entry of `kernel` called `name` in `all`.
 fn entry<'a>(all: &'a Value, kernel: &str, name: &str) -> &'a Value {
     let mut all = all.as_array().unwrap().iter();
     let found = all.find(|v| v["kernel"] == kernel && v["name"] == name);
     found.unwrap()
 }
-
 #[test]
 fn tune_helpers() {
     let rules = BTreeSet::from(["attn_res_cuda"]);
@@ -43,16 +41,15 @@ fn tune_helpers() {
     assert!(plain_entries(&[t], "demo", "tile")[0]["value"] == 8);
     let rows = [("mm".into(), (0.25, 0.125)), ("mm".into(), (0.5, f64::NAN))];
     let want = json!([["mm", 250000.0, 125000.0], ["mm", 500000.0, null]]);
-    assert_eq!(step_us(rows.into_iter()), want);
-    assert!(check_draft_spec(&knobs).is_ok());
+    assert!(step_us(rows.into_iter()) == want && check_draft_spec(&knobs).is_ok());
     knobs.set("spec:suffix_max", 8).unwrap();
     assert!(check_draft_spec(&knobs).is_err());
     let clean = without_spec(&knobs);
     assert!(check_draft_spec(&clean).is_ok() && Vec::<(String, u64)>::from(clean).len() == 1);
-    assert_eq!(reload_plan(true, false, false), ReloadPlan::TargetOnly);
-    assert_eq!(reload_plan(false, true, true), ReloadPlan::DraftOnly);
-    assert_eq!(reload_plan(true, true, true), ReloadPlan::DraftThenLive);
-    assert_eq!(reload_plan(true, false, true), ReloadPlan::Both);
+    use ReloadPlan::{Both, DraftOnly, DraftThenLive, TargetOnly};
+    let rp = reload_plan;
+    assert!(rp(true, false, false) == TargetOnly && rp(true, false, true) == Both);
+    assert!(rp(false, true, true) == DraftOnly && rp(true, true, true) == DraftThenLive);
     let g = stepper::<Norm, tessera_engine::shared::Swiglu>(&Config::toy(1, 16));
     let (mut s, now) = (te::host_settings(), Recipe::default());
     s.profile = Some(1);
@@ -126,8 +123,7 @@ fn tune_helpers() {
     assert!(fk("fast_gemv_bf16", "warps")["default"].is_null());
     assert!(fk("listed_split", "row_cap")["default"] == 16);
     assert!(fk("kv", "grow_percent")["default"] == 200);
-    assert!(fk("spec", "suffix_max")["live"] == true);
-    assert!(fk("spec", "tree_budget")["live"] == false);
+    assert!(fk("spec", "suffix_max")["live"] == true && fk("spec", "tree_budget")["live"] == false);
     let bus = Arc::new(ProfileBus::default());
     assert!(bus.check().unwrap_err().contains("stopped"));
     let mut sink = bus.attach_sink();

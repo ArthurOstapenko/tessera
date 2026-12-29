@@ -1,3 +1,4 @@
+use crate::loading_test::INFO;
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
 use crate::task::{Load, SamplingSource, ready_line};
@@ -7,7 +8,7 @@ use tessera_bundle::Overrides;
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_routes::Fault;
 use tessera_routes::mocks::{MockTokens, models_call, served};
-use tessera_tasks::api::{Info, SamplingDefaults};
+use tessera_tasks::api::SamplingDefaults;
 #[test]
 fn health_boot_phases() {
     let (open, slot) = (Arc::new(Open::default()), Arc::new(OnceLock::new()));
@@ -25,15 +26,8 @@ fn health_boot_phases() {
     assert_eq!(counts, [&json!(1), &json!(2)]);
     bucket.finish();
     warm.finish();
-    let options = Options {
-        name: Some("m".into()),
-        ..Options::default()
-    };
-    let info = Info {
-        name: "m".into(),
-        context: 16,
-    };
-    let mut load = Load::new(&options, info, &slot, outer, None, &models.turns);
+    let options = Options::default();
+    let mut load = Load::new(&options, INFO, &slot, outer, None, &models.turns);
     load.sampling.temperature = Some(0.5);
     load.fill(Arc::new(MockTokens), |_| {});
     assert_eq!(slot.get().unwrap().default_sampling.temperature, Some(0.5));
@@ -102,17 +96,17 @@ fn loading_flags() {
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
     let def = crate::start::http_limits(&o);
-    assert_eq!(def.body_limit("/v1/chat/completions"), 32 << 20);
-    assert_eq!(def.body_limit("/v1/diarize"), 256 << 20);
-    assert_eq!(def.body_limit("/v1/audio/transcriptions"), 256 << 20);
+    let [chat, diarize, asr] = ["chat/completions", "diarize", "audio/transcriptions"]
+        .map(|p| def.body_limit(&format!("/v1/{p}")));
+    assert_eq!([chat, diarize, asr], [32 << 20, 256 << 20, 256 << 20]);
     for (raw, want) in [("256M", 256 << 20), ("1G", 1 << 30), ("1024", 1024)] {
         assert!(o.flag("--max-body", raw.into()).is_some() && o.max_body == Some(want));
     }
     assert!(o.flag("--max-body", "0".into()).is_none());
     assert!(o.flag("--max-body", "bogus".into()).is_none());
     let custom = crate::start::http_limits(&o);
-    assert_eq!(custom.body_limit("/v1/chat/completions"), 1024);
-    assert_eq!(custom.body_limit("/v1/diarize"), 1024);
+    let custom = ["/v1/chat/completions", "/v1/diarize"].map(|p| custom.body_limit(p));
+    assert_eq!(custom, [1024, 1024]);
     let h = crate::start::help();
     assert!(h.contains("/v1/chat/completions") && h.contains("/v1/audio/transcriptions"));
     assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));
@@ -123,7 +117,6 @@ fn loading_flags() {
     o.model = dir.to_path_buf();
     assert!(crate::task::transcribe::is_diarizer(&o).unwrap());
 }
-
 #[test]
 fn health_progress_during_prepare() {
     use std::io::{Read, Write};
@@ -159,10 +152,8 @@ fn health_progress_during_prepare() {
     let mut raw = String::new();
     conn.read_to_string(&mut raw).unwrap();
     release.send(()).unwrap();
-    assert_eq!(
-        handle.join().unwrap().unwrap_err(),
-        "stop after prepare test"
-    );
+    let stopped = handle.join().unwrap().unwrap_err();
+    assert_eq!(stopped, "stop after prepare test");
     assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
     let body: serde_json::Value =
         serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).expect("valid json");
@@ -171,7 +162,6 @@ fn health_progress_during_prepare() {
     let shown = ["name", "unit", "done", "total"].map(|k| steps[0][k].clone());
     assert_eq!(json!(shown), json!([name, "bytes", 420, 1000]));
 }
-
 #[test]
 fn sampling_sources() {
     use SamplingSource::{Auto, Greedy, Model};
@@ -222,7 +212,6 @@ fn sampling_sources() {
         assert!(warned && Model.read(&dir, &bad, |_| unreachable!()).is_err());
     }
 }
-
 #[test]
 fn embed_shape_bounds() {
     use crate::task::embed::embed_shape;

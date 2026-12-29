@@ -1,7 +1,6 @@
 use crate::ranks_test::{both, finish, joined, pair, toy};
 use tessera_engine::Recipe;
 use tessera_engine::testing::{float_weights, host_settings, row};
-
 #[test]
 fn steering_ranks() {
     let dir = tessera_testkit::Scratch::new("steer-ranks");

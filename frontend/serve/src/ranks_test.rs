@@ -1,12 +1,10 @@
 use crate::ranks::{Links, Ranks};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
-use tessera_engine::decoder::stepper;
-use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::{Event, Progress, Report, State};
-use tessera_engine::shared::Swiglu;
 use tessera_engine::testing::{float_weights, host_settings, row};
 use tessera_engine::{Asks, DType, Engine, Graph, Norm, Pins, Place, Recipe, Settings, Tag};
+use tessera_engine::{decoder::stepper, form::BF16_FORM, shared::Swiglu};
 use tessera_models::decoder;
 use tessera_testkit::{tcp_bind, tcp_pair};
 /// A faux-weight engine as one of `ranks`.
@@ -113,14 +111,12 @@ fn ranks_match() {
     drop(ask);
     lead.settle().unwrap();
     let ranks = lead.ranks().unwrap();
-    assert_eq!(ranks.launches, 1);
-    assert!(ranks.profiles.iter().all(Option::is_some));
+    assert!(ranks.launches == 1 && ranks.profiles.iter().all(Option::is_some));
     lead.dismiss().unwrap();
     follower.join().unwrap();
     let mut bad = Ranks::default();
-    assert!(bad.flag("--peers", "nowhere").is_none());
+    assert!(bad.flag("--peers", "nowhere").is_none() && bad.flag("--sums", "auto").is_some());
     assert!(bad.flag("--rank", "1").is_some() && bad.follows());
-    assert!(bad.flag("--sums", "auto").is_some());
     assert!(bad.flag("--moe", "ep+24").is_some() && bad.flag("--moe", "ep+0").is_none());
     assert!(bad.flag("--moe", "tp2+64").is_some() && bad.flag("--moe", "tp2+0").is_none());
     assert!(bad.flag("--moe", "tp0+64").is_none());
@@ -148,9 +144,7 @@ fn sizes_ranks_offline() {
     assert!(guard.sized().weights > 0);
     // Unequal --parts size differently per rank after copy_topology.
     let size_part = |rank| {
-        let (mut prep, mut sizing) = (Ranks::default(), Ranks::default());
-        prep.flag("--rank", rank).unwrap();
-        prep.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
+        let (prep, mut sizing) = (ranked(rank, "127.0.0.1:1,127.0.0.2:1"), Ranks::default());
         sizing.flag("--parts", "1,3").unwrap();
         sizing.copy_topology(&prep);
         let g = tessera_engine::sizer::sizing();
@@ -215,13 +209,9 @@ fn mentat_flags() {
     assert!(!set(&mut o, "--ranks", "0") && !set(&mut o, "--peer-port", "0"));
     assert!(!set(&mut o, "--mentat-shape", "star") && set(&mut o, "--mentat-shape", "ring"));
     assert!(o.ranks.validate_mentat().is_err());
-    for (k, v) in [
-        ("--group", "g"),
-        ("--ranks", "4"),
-        ("--head", "10.0.0.1"),
-        ("--peer-port", "29501"),
-        ("--join-timeout", "0"),
-    ] {
+    let args = "--group g --ranks 4 --head 10.0.0.1 --peer-port 29501 --join-timeout 0";
+    let mut args = args.split(' ');
+    while let (Some(k), Some(v)) = (args.next(), args.next()) {
         assert!(o.flag(k, v.into()).is_some(), "{k}");
     }
     assert!(!o.ranks.alone() && o.ranks.count() == 4 && o.ranks.validate_mentat().is_ok());
@@ -256,15 +246,14 @@ fn mentat_flags() {
 #[test]
 fn control_kept_with_arx() {
     use crate::ranks::{ControlMode, SharedControl, control_mode};
+    use ControlMode::{ControlFabric, FullFabric, HostOnly};
     use std::{cell::RefCell, rc::Rc, time::Duration};
     use tessera_engine::comm::{
         Blocking, CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport, Memory, Transport,
         exchange_regions,
     };
-    assert_eq!(control_mode(false, false), ControlMode::HostOnly);
-    assert_eq!(control_mode(false, true), ControlMode::FullFabric);
-    assert_eq!(control_mode(true, true), ControlMode::ControlFabric);
-    assert_eq!(control_mode(true, false), ControlMode::HostOnly);
+    assert!(control_mode(false, false) == HostOnly && control_mode(true, false) == HostOnly);
+    assert!(control_mode(false, true) == FullFabric && control_mode(true, true) == ControlFabric);
     let w = Duration::from_secs(10);
     let f = Memory::ranks(2, &exchange_regions(2, CONTROL_CAPACITY));
     let s = Memory::ranks(2, &exchange_regions(2, CONTROL_CAPACITY * 2));
@@ -286,7 +275,7 @@ fn control_kept_with_arx() {
 }
 #[test]
 fn syncs_memory_checks_config() {
-    use crate::ranks::{MemoryBounds, check_config};
+    use crate::ranks::{MemoryBounds, RankConfig, check_config};
     use crate::start::Options;
     let s = host_settings();
     let mb = |d: u64, h: u64| MemoryBounds {
@@ -316,79 +305,42 @@ fn syncs_memory_checks_config() {
     assert_eq!(unbound[0].fabric_kind(), None);
     run_sync(unbound);
     // Any manual flag mismatch fails fast, naming the differing field.
-    let run_pair = |o0: Options, o1: Options| {
-        let own = [o0, o1];
-        let [e0, e1] = both(pair(), |i, r| check_config(&mut joined(&r, &s), &own[i]));
-        (e0, e1)
-    };
-    assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
+    let run_pair = |o: [Options; 2]| both(pair(), |i, r| check_config(&mut joined(&r, &s), &o[i]));
+    assert!(matches!(run_pair([base(), base()]), [Ok(()), Ok(())]));
     // PeerLink keeps default KV and folds opt-in clamps.
-    let cfg = crate::ranks::RankConfig::from_options(&base());
-    let opt = crate::ranks::RankConfig {
-        clamp_kv: true,
-        ..cfg.clone()
-    };
-    let ex = |m0: Option<(&crate::ranks::RankConfig, Option<usize>)>,
-              m1: Option<(&crate::ranks::RankConfig, Option<usize>)>| {
+    let cfg = RankConfig::from_options(&base());
+    let (mut opt, knobs) = (cfg.clone(), Default::default());
+    opt.clamp_kv = true;
+    type Mine<'a> = Option<(&'a RankConfig, Option<usize>)>;
+    let meet = |p: &mut Ranks, m: Mine| p.meet_peers(&knobs).unwrap().unwrap().exchange_kv(m);
+    let ex = |m0, m1| {
         let [mut p0, mut p1] = pair();
         std::thread::scope(|sc| {
-            let h = sc.spawn(|| {
-                p1.meet_peers(&Default::default())
-                    .unwrap()
-                    .unwrap()
-                    .exchange_kv(m1)
-            });
-            (
-                p0.meet_peers(&Default::default())
-                    .unwrap()
-                    .unwrap()
-                    .exchange_kv(m0),
-                h.join().unwrap(),
-            )
+            let h = sc.spawn(|| meet(&mut p1, m1));
+            (meet(&mut p0, m0), h.join().unwrap())
         })
     };
-    assert_eq!(
-        ex(Some((&cfg, None)), Some((&cfg, None))),
-        (Ok(None), Ok(None))
-    );
-    assert_eq!(
-        ex(Some((&opt, None)), Some((&opt, None))),
-        (Ok(None), Ok(None))
-    );
-    assert_eq!(
-        ex(Some((&opt, None)), Some((&opt, Some(1_966_080)))),
-        (Ok(Some(1_966_080)), Ok(Some(1_966_080)))
-    );
-    let below = ex(Some((&opt, None)), Some((&opt, Some(65_536))));
-    assert!(
-        below.0.unwrap_err().contains("max_model_len")
-            && below.1.unwrap_err().contains("max_model_len")
-    );
-    for (theirs, want) in [
-        (None, "rank 1"),
-        (
-            Some((
-                &crate::ranks::RankConfig {
-                    kv_cache_tokens: Some(4_046_848),
-                    ..cfg.clone()
-                },
-                None,
-            )),
-            "kv_cache_tokens",
-        ),
-        (Some((&opt, None)), "clamp_kv"),
+    for (c, theirs, want) in [
+        (&cfg, None, None),
+        (&opt, None, None),
+        (&opt, Some(1_966_080), Some(1_966_080)),
     ] {
-        let (e0, e1) = ex(Some((&cfg, None)), theirs);
+        assert_eq!(ex(Some((c, None)), Some((c, theirs))), (Ok(want), Ok(want)));
+    }
+    let mut big = cfg.clone();
+    big.kv_cache_tokens = Some(4_046_848);
+    for (mine, theirs, want) in [
+        (&cfg, None, "rank 1"),
+        (&cfg, Some((&big, None)), "kv_cache_tokens"),
+        (&cfg, Some((&opt, None)), "clamp_kv"),
+        (&opt, Some((&opt, Some(65_536))), "max_model_len"),
+    ] {
+        let (e0, e1) = ex(Some((mine, None)), theirs);
         assert!(e0.unwrap_err().contains(want) && e1.unwrap_err().contains(want));
     }
     let [mut p0, mut p1] = pair();
     let gone = std::thread::spawn(move || drop(p1.meet_peers(&Default::default()).unwrap()));
-    let err = p0
-        .meet_peers(&Default::default())
-        .unwrap()
-        .unwrap()
-        .exchange_kv(Some((&cfg, None)))
-        .unwrap_err();
+    let err = meet(&mut p0, Some((&cfg, None))).unwrap_err();
     gone.join().unwrap();
     assert!(err.contains("preflight exchange"));
     type Mut = fn(&mut Options);
@@ -401,8 +353,7 @@ fn syncs_memory_checks_config() {
     ] {
         let mut o1 = base();
         mutate(&mut o1);
-        let (e0, e1) = run_pair(base(), o1);
-        for err in [e0, e1] {
+        for err in run_pair([base(), o1]) {
             assert!(err.unwrap_err().contains(field), "{field}");
         }
     }

@@ -3,12 +3,9 @@ use super::{FIXED_REFUSAL, Fixed};
 use crate::lower::{Lowers, Phase, Rows, merge_recipe};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Duration;
-use tessera_engine::testing::host_settings;
-use tessera_engine::turns::Turns;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tessera_engine::{Drafter, Engine, Graph, Norm, Probe, Recipe};
+use tessera_engine::{testing::host_settings, turns::Turns};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
@@ -75,11 +72,9 @@ fn reload_stages() {
     let mut reload = Reload::default();
     assert!(!reload.applying() && reload.take().is_none());
     reload.ask(asked()).unwrap();
-    assert!(reload.applying() && reload.ask(asked()).is_err());
-    assert!(reload.take().is_some());
+    assert!(reload.applying() && reload.ask(asked()).is_err() && reload.take().is_some());
     // Loading: nothing to take, and a new apply waits.
-    assert!(reload.take().is_none() && reload.applying());
-    assert!(reload.ask(asked()).is_err());
+    assert!(reload.take().is_none() && reload.applying() && reload.ask(asked()).is_err());
     reload.done(0.5, Some("failed".into()));
     assert!(!reload.applying() && reload.fenced(0, None).unwrap_err().contains("changed"));
     assert_eq!(reload.fenced(1, Some(asked())), Ok(2));
@@ -118,8 +113,7 @@ fn prepare_lowers_ask() {
     let (engine, _, now) = toy();
     let ask = |n| serde_json::to_vec(&json!({"recipe": warped(n)})).unwrap();
     let recipe = prepare(&engine, &now, &ask(4), 4).unwrap();
-    assert_eq!(recipe.barred, ["k"]);
-    assert_eq!(recipe.pins.mixed.get("experts"), Some(&vec![2, 3]));
+    assert!(recipe.barred == ["k"] && recipe.pins.mixed.get("experts") == Some(&vec![2, 3]));
     assert_eq!(recipe.shape.get("attn_res", "warps"), Some(4));
     let refused = prepare(&engine, &now, &ask(99), 4).unwrap_err();
     assert!(refused.contains("takes 1 to 32"), "{refused}");
@@ -202,10 +196,8 @@ fn measure_times_tokens() {
     // A stop id step adds time after the last token.
     let late = ran(2, 2);
     let (first, last) = (late.first.unwrap(), late.last.unwrap());
-    assert!(
-        first <= last && last + 0.015 < late.seconds && late.token_ids == [0, 1],
-        "{late:?}"
-    );
+    assert!(first <= last && last + 0.015 < late.seconds, "{late:?}");
+    assert_eq!(late.token_ids, [0, 1]);
     let none = ran(0, 0);
     assert!(none.first.is_none() && none.last.is_none() && none.token_ids.is_empty());
     // A cut stop ends on a token only `Done` counts.
@@ -229,11 +221,9 @@ fn reopen_shapes() {
     };
     let (got, now, failed) = reopen(&current, candidate.clone(), open).unwrap();
     assert_eq!((got, failed.as_deref()), (2, Some("Some(4)")));
-    assert_eq!(now.shape, current.shape);
-    assert_eq!(seen.take(), [Some(4), Some(2)]);
+    assert!(now.shape == current.shape && seen.take() == [Some(4), Some(2)]);
     let (_, now, failed) = reopen(&candidate, current.clone(), open).unwrap();
-    assert_eq!((now.shape, failed), (current.shape, None));
-    assert_eq!(seen.take(), [Some(2)]);
+    assert!((now.shape, failed) == (current.shape, None) && seen.take() == [Some(2)]);
 }
 fn check_fast(slot: &Slot, tuner: &Arc<Tuner>, r_slot: &Slot, recipe: &Recipe, w: &Value) {
     let sc_r = json(r_slot, "/tune/schema", None).1;
@@ -243,9 +233,8 @@ fn check_fast(slot: &Slot, tuner: &Arc<Tuner>, r_slot: &Slot, recipe: &Recipe, w
     let fx = tuning(Arc::new(Fixed(tuner.clone())));
     let fsc = json(&fx, "/tune/schema", None).1;
     assert!(fsc["can_reload"] == false && fsc["draft_reload"] == false);
-    assert_eq!(fsc["reload_refusal"], FIXED_REFUSAL);
+    assert!(fsc["reload_refusal"] == FIXED_REFUSAL && fsc["reload_mode"] == "fixed");
     assert!(fsc["explain_phase"] == true && fsc["apply_force"] == false);
-    assert_eq!(fsc["reload_mode"], "fixed");
     let (fst, ferr) = json(&fx, "/tune/apply", Some(json!({})));
     assert!(fst == 400 && err_text(&ferr) == FIXED_REFUSAL);
     let c_ask = json!({"recipe": w, "draft": w, "rows": 1, "spots": false});
@@ -378,9 +367,7 @@ fn phase_cache_apply() {
     assert!(tuner.cached(&rec(2), &lw(1)).is_some() && tuner.cached(&rec(4), &lw(1)).is_some());
     tuner.loaded_live(&tuner.take().unwrap().recipe, 0.0);
     assert!(tuner.cached(&rec(2), &lw(1)).is_none());
-    for n in 1..=16 {
-        tuner.remember((rec(2), lw(n), json!(n)));
-    }
+    (1..=16).for_each(|n| tuner.remember((rec(2), lw(n), json!(n))));
     assert!(tuner.cached(&rec(2), &lw(1)).is_some());
     tuner.remember((rec(2), lw(17), json!(17)));
     assert!(tuner.cached(&rec(2), &lw(1)).is_some() && tuner.cached(&rec(2), &lw(2)).is_none());
