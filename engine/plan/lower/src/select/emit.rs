@@ -4,7 +4,7 @@ use crate::Error;
 use crate::Unsupported;
 use crate::form::{self, Load};
 use crate::kept;
-use crate::kernels::{Move, Narrow, Scatter, SwaBounds, SwaCopy, Widen};
+use crate::kernels::{Map, Move, Narrow, Scatter, SwaBounds, SwaCopy, Widen};
 use crate::rule::Draft;
 use crate::select::cover::{EDGE, graph_site};
 use crate::select::{Home, Op, Selected, Val, Value};
@@ -158,9 +158,26 @@ impl<'a> Emit<'a> {
 
     /// `v` converted to `want` if its form differs.
     pub(crate) fn as_form(&mut self, v: Val, want: &'static dyn Load) -> Val {
-        let have = self.out.values[v.0 as usize].form;
+        let val = self.out.values[v.0 as usize];
+        let have = val.form;
         if have.name() == want.name() {
             return v;
+        }
+        if have.narrow()
+            && want.narrow()
+            && form::plain(have).name() == have.name()
+            && form::writable(want).name() == want.name()
+        {
+            let cache = !matches!(val.home, Home::Kept { .. });
+            if cache && let Some(&cast) = self.narrowed.get(&(v, want.name())) {
+                return cast;
+            }
+            let kernel = KernelRef::new(Map::copy_for(val.len, have, want));
+            let write = self.unary(v, val.zone, want, kernel, "cast");
+            if cache {
+                self.narrowed.insert((v, want.name()), write);
+            }
+            return write;
         }
         let wide = self.widen_val(v);
         match want.narrow() {

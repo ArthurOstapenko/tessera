@@ -156,12 +156,19 @@ impl Map {
 
     /// A copy from `from` into `to`.
     pub fn copy(from: &'static dyn Stored, to: &'static dyn Stored) -> Self {
+        Self::copy_for(0, from, to)
+    }
+
+    /// A copy from `from` into `to`, four-wide when aligned.
+    pub fn copy_for(len: usize, from: &'static dyn Stored, to: &'static dyn Stored) -> Self {
+        let wide =
+            len > 0 && len.is_multiple_of(4) && from.dtype().is_float() && to.dtype().is_float();
         Self(
             Vec::new(),
             Vec::new(),
             vec![plain(from)],
             writable(to),
-            false,
+            wide,
         )
     }
 
@@ -549,4 +556,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-crate::rule!("map", propose);
+crate::rule!("map", propose, terms = crate::rule::TERM_STAGE);

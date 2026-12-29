@@ -18,8 +18,7 @@ const TREE_QT_MIN_ROWS: usize = 4;
 const TX_MIN_ROWS: usize = 8;
 const TREE_TX_MIN_ROWS: usize = 4;
 const TX_BM: usize = 64;
-const TX_MAX_Q: usize = 16;
-const TX_SMEM: usize = 17_920;
+const TX_SMEM: usize = 9_728;
 const SOURCE: &str = concat!(
     include_str!("kv.metal"),
     include_str!("indexer_metal.metal")
@@ -155,7 +154,16 @@ fn mode_block(heads: usize, k_form: &dyn Stored, mode: IdxMode) -> Option<(usize
             let h_stride = if heads <= 4 { 4 } else { 8 };
             Some((q_rows / h_stride, bk))
         }
-        IdxMode::Tx => Some(((2 * (TX_BM / heads)).min(TX_MAX_Q), 32)),
+        IdxMode::Tx => {
+            let bq = if heads <= 8 {
+                16
+            } else if heads <= 16 {
+                8
+            } else {
+                4
+            };
+            Some((bq, 32))
+        }
     }
 }
 
