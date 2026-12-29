@@ -91,19 +91,24 @@ pub(super) fn send_fit(wire: DType, ranks: usize) -> usize {
     wire_elems(wire, ArxLink::SEND_BYTES).min(wire_elems(wire, ArxLink::SLOT_BYTES) * ranks)
 }
 
-/// Bytes `elems` floats take on FP4/RFP4 wire.
-pub(crate) fn fp4_bytes(elems: usize) -> usize {
-    (elems / 1024) * 640 + (elems % 1024) * 4
+/// Bytes per 1024-element chunk for low-bit wire `mode`.
+pub(crate) const fn fp4_chunk_bytes(mode: u8) -> usize {
+    if mode == 4 { 896 } else { 640 }
 }
 
-/// Whole floats that `bytes` hold on FP4/RFP4 wire.
-pub(crate) fn fp4_elems(bytes: usize) -> usize {
-    (bytes / 640) * 1024
+/// Bytes `elems` floats take on low-bit wire `mode`.
+pub(crate) fn fp4_bytes(elems: usize, mode: u8) -> usize {
+    (elems / 1024) * fp4_chunk_bytes(mode) + (elems % 1024) * 4
 }
 
-/// Floats fitting send buffer and `ranks` slots on FP4.
-pub(crate) fn fp4_send_fit(ranks: usize) -> usize {
-    fp4_elems(ArxLink::SEND_BYTES).min(fp4_elems(ArxLink::SLOT_BYTES) * ranks)
+/// Whole floats that `bytes` hold on low-bit wire `mode`.
+pub(crate) fn fp4_elems(bytes: usize, mode: u8) -> usize {
+    (bytes / fp4_chunk_bytes(mode)) * 1024
+}
+
+/// Floats fitting send buffer and `ranks` slots on low-bit wire.
+pub(crate) fn fp4_send_fit(ranks: usize, mode: u8) -> usize {
+    fp4_elems(ArxLink::SEND_BYTES, mode).min(fp4_elems(ArxLink::SLOT_BYTES, mode) * ranks)
 }
 
 /// Whether `rem` elements prefer two-shot over one-shot.
@@ -144,17 +149,17 @@ pub(crate) fn sum_chunk(
     two_shot: bool,
     two_shot_bytes: usize,
 ) -> (usize, bool) {
-    sum_chunk_fit(rem, wire, ranks, two_shot, two_shot_bytes, false)
+    sum_chunk_fit(rem, wire, ranks, two_shot, two_shot_bytes, 0)
 }
 
-/// Computes `(step_elems, use_two_shot)` with optional FP4 two-shot sizing.
+/// Computes `(step_elems, use_two_shot)` with optional low-bit two-shot sizing.
 pub(crate) fn sum_chunk_fit(
     rem: usize,
     wire: DType,
     ranks: usize,
     two_shot: bool,
     two_shot_bytes: usize,
-    fp4_two: bool,
+    fp4_mode: u8,
 ) -> (usize, bool) {
     let align = match wire {
         DType::Fp8 => ranks * 1024,
@@ -167,8 +172,8 @@ pub(crate) fn sum_chunk_fit(
     if !two_shot {
         return (rem.min(one_max), false);
     }
-    let fit = if fp4_two && wire == DType::Fp8 {
-        fp4_send_fit(ranks)
+    let fit = if fp4_mode > 0 && wire == DType::Fp8 {
+        fp4_send_fit(ranks, fp4_mode)
     } else {
         send_fit(wire, ranks)
     };
