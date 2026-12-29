@@ -868,9 +868,9 @@ impl Engine {
         let Some(kept) = kept.filter(|_| hit > 0) else {
             return Ok(skip);
         };
-        if kept.grow(slot, (vram + hit) * page).is_err() {
+        let Ok((_, copies)) = kept.grow(slot, (vram + hit) * page) else {
             return Ok(skip);
-        }
+        };
         let Some(pages) = kept.pages(slot).map(<[u32]>::to_vec) else {
             return Ok(skip);
         };
@@ -879,7 +879,18 @@ impl Engine {
         if let Some(lanes) = &mut self.lanes {
             lanes.set(slot, &pages);
         }
+        // A loaded page already holds the rows the grow moved.
         if loaded == 0 {
+            if !copies.is_empty() {
+                self.ensure_kept_plan()?;
+                if !self.runner.copy_kept_pages(page, &copies, None)? {
+                    return Err(Error::RowPlace);
+                }
+                if lead && self.is_lead() {
+                    let queued = copies.iter().map(|&c| (page, c, None));
+                    self.pending_copies.extend(queued);
+                }
+            }
             return Ok(skip);
         }
         if self.stateful {
