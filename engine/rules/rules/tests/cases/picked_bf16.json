@@ -906,7 +906,7 @@
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "knobs": ["picked_bf16:min_rows=128"],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8", "entry": "cuda_picked_bf16_dec"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.5, "peak": 0.0}
   },
   {
@@ -928,7 +928,7 @@
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "knobs": ["picked_bf16:min_rows=128"],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8", "entry": "cuda_picked_bf16_dec"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.3, "peak": 0.0}
   },
   {
@@ -950,7 +950,7 @@
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "knobs": ["picked_bf16:min_rows=128"],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu", "entry": "cuda_picked_bf16_gu"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu_grp4", "entry": "cuda_picked_mxfp8_gu_grp4"}},
     "tol": {"abs": 20.0, "peak": 0.0}
   },
   {
@@ -1014,7 +1014,7 @@
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "knobs": ["picked_bf16:min_rows_per_expert=16"],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8", "entry": "cuda_picked_bf16_dec"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.5, "peak": 0.0}
   },
   {
@@ -1036,7 +1036,7 @@
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "knobs": ["picked_bf16:min_rows_per_expert=16"],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8", "entry": "cuda_picked_bf16_dec"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.3, "peak": 0.0}
   },
   {
@@ -1058,7 +1058,7 @@
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "knobs": ["picked_bf16:min_rows_per_expert=16"],
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu", "entry": "cuda_picked_bf16_gu"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu_grp4", "entry": "cuda_picked_mxfp8_gu_grp4"}},
     "tol": {"abs": 20.0, "peak": 0.0}
   },
   {
@@ -1117,7 +1117,7 @@
     "platform": "rtx5090",
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"all": [{"pick": {"kernel": "pbf16_gemm", "entry": "pbf16_gemm_bf16_bf16"}}, {"decline": "cuda_picked_bf16"}]},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.4, "peak": 0.0}
   },
   {
@@ -1137,7 +1137,7 @@
     "platform": "rtx5090",
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"all": [{"pick": {"kernel": "pbf16_gemm", "entry": "pbf16_gemm_bf16_bf16"}}, {"decline": "cuda_picked_bf16"}]},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.3, "peak": 0.0}
   },
   {
@@ -1157,7 +1157,7 @@
     "platform": "rtx5090",
     "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
     "gain": {"inputs": 1.0, "weights": 1.0},
-    "want": {"all": [{"pick": {"kernel": "pbf16_gu", "entry": "pbf16_gu_bf16_bf16"}}, {"decline": "cuda_picked_bf16"}]},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu_grp4", "entry": "cuda_picked_mxfp8_gu_grp4"}},
     "tol": {"abs": 9.0, "peak": 0.0}
   }
 ]

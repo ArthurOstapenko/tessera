@@ -49,8 +49,10 @@ tessera_lower::knob_table! {
     swiglu_narrow_max_n = u32::MAX as usize, chip "sm_121";
     narrow_min_k = 1024, knob 256..=131072;
     narrow_min_trips = 1, knob 1..=16;
+    narrow_min_trips = 3, chip "sm_120";
     narrow_min_trips = 3, chip "sm_121";
     narrow_x_kib = 0, knob 0..=256;
+    narrow_x_kib = 32, chip "sm_120";
     narrow_x_kib = 32, chip "sm_121";
     min_blocks = 2, knob 1..=16;
     unroll_max_rows = 4, knob 1..=8;
