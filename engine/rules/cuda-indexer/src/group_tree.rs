@@ -42,7 +42,7 @@ fn gt_source(entry: &'static str, def: Option<(&'static str, usize)>) -> Source 
     launches = tpool_launches,
     commit = tpool_commit,
     load = tpool_load,
-    load_key = tessera_lower::load_key(((self.p.seqs, self.p.rows, self.p.context, self.p.max_groups, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8), (self.p.kept.name(), self.bf16_flags, self.g_fmt, self.min_blocks))),
+    load_key = tessera_lower::load_key(((self.p.seqs, self.p.rows, self.p.context, self.p.max_groups, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8), ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.kept.name(), self.bf16_flags, self.g_fmt, self.min_blocks))),
     no_spare,
     unproven,
 )]
@@ -100,7 +100,7 @@ fn tpool_launches(k: &FastTreePool, step: &Step) -> Vec<Launch> {
     ),
     launches = tbatch_launches,
     load = tbatch_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.rope, self.p.tile_groups), (self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.bf16_flags, self.g_fmt, self.tc, self.mx8, self.min_blocks))),
+    load_key = tessera_lower::load_key(((self.seqs, self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.rope, self.p.tile_groups), ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.bf16_flags, self.g_fmt, self.tc, self.mx8, self.min_blocks))),
     unproven,
 )]
 struct FastTreeBatch {
@@ -212,7 +212,10 @@ pub(crate) fn check_tree(
 ) -> Option<Result<Vec<Draft>, String>> {
     let state @ ([_, gk], _) = site.state?;
     let tree_ids = site.tree?;
-    if tree.keeping() == Keeping::Stores
+    if site.cfg.layer_norm
+        || site.cfg.rope_leading
+        || site.cfg.include_complete_cur
+        || tree.keeping() == Keeping::Stores
         || site.rows.most() == 0
         || site.rows.most() > MAX_NODES
         || site.dim > MAX_DIM

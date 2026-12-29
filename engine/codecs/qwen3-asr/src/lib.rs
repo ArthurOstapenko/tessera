@@ -19,16 +19,209 @@ const MAX_NEW_TOKENS: usize = 1024;
 const TEXT_MARK: &str = "<asr_text>";
 
 const N_FFT: usize = 400;
+const N_HALF: usize = N_FFT / 2;
 const HOP_LEN: usize = 160;
 const N_BINS: usize = N_FFT / 2 + 1;
 const N_MELS: usize = 128;
+
+type C64 = (f64, f64);
+
+#[inline]
+fn cmul(a: C64, b: C64) -> C64 {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+#[inline]
+fn cadd(a: C64, b: C64) -> C64 {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+#[inline]
+fn csub(a: C64, b: C64) -> C64 {
+    (a.0 - b.0, a.1 - b.1)
+}
+
+/// 5-point forward complex DFT.
+#[inline]
+fn dft5(a: [C64; 5]) -> [C64; 5] {
+    // cos(2pi/5), cos(4pi/5), sin(2pi/5), sin(4pi/5)
+    const C1: f64 = 0.309_016_994_374_947_45;
+    const C2: f64 = -0.809_016_994_374_947_5;
+    const S1: f64 = 0.951_056_516_295_153_5;
+    const S2: f64 = 0.587_785_252_292_473_1;
+    let t1 = cadd(a[1], a[4]);
+    let t2 = cadd(a[2], a[3]);
+    let t3 = csub(a[1], a[4]);
+    let t4 = csub(a[2], a[3]);
+    let b0 = cadd(a[0], cadd(t1, t2));
+    let m1 = (
+        a[0].0 + C1 * t1.0 + C2 * t2.0,
+        a[0].1 + C1 * t1.1 + C2 * t2.1,
+    );
+    let m2 = (
+        a[0].0 + C2 * t1.0 + C1 * t2.0,
+        a[0].1 + C2 * t1.1 + C1 * t2.1,
+    );
+    let n1 = (S1 * t3.1 + S2 * t4.1, -(S1 * t3.0 + S2 * t4.0));
+    let n2 = (S2 * t3.1 - S1 * t4.1, -(S2 * t3.0 - S1 * t4.0));
+    [b0, cadd(m1, n1), cadd(m2, n2), csub(m2, n2), csub(m1, n1)]
+}
+
+/// 8-point forward complex DFT.
+#[inline]
+fn dft8(a: [C64; 8]) -> [C64; 8] {
+    const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let e02 = cadd(a[0], a[4]);
+    let e13 = cadd(a[2], a[6]);
+    let e02d = csub(a[0], a[4]);
+    let e13d = csub(a[2], a[6]);
+    let e0 = cadd(e02, e13);
+    let e2 = csub(e02, e13);
+    let e1 = cadd(e02d, (e13d.1, -e13d.0));
+    let e3 = csub(e02d, (e13d.1, -e13d.0));
+
+    let o02 = cadd(a[1], a[5]);
+    let o13 = cadd(a[3], a[7]);
+    let o02d = csub(a[1], a[5]);
+    let o13d = csub(a[3], a[7]);
+    let o0 = cadd(o02, o13);
+    let o2 = csub(o02, o13);
+    let o1 = cadd(o02d, (o13d.1, -o13d.0));
+    let o3 = csub(o02d, (o13d.1, -o13d.0));
+
+    let t1 = (INV_SQRT2 * (o1.0 + o1.1), INV_SQRT2 * (o1.1 - o1.0));
+    let t2 = (o2.1, -o2.0);
+    let t3 = (INV_SQRT2 * (o3.1 - o3.0), INV_SQRT2 * (-o3.0 - o3.1));
+    [
+        cadd(e0, o0),
+        cadd(e1, t1),
+        cadd(e2, t2),
+        cadd(e3, t3),
+        csub(e0, o0),
+        csub(e1, t1),
+        csub(e2, t2),
+        csub(e3, t3),
+    ]
+}
+
+/// Real-to-complex 400-point FFT via 200-point Stockham mixed-radix (`8 * 5 * 5`).
+struct Fft400 {
+    tw40: [[C64; 4]; 8],
+    tw200: [[C64; 4]; 40],
+    tw_r2c: [C64; 99],
+}
+
+impl Fft400 {
+    fn new() -> Self {
+        let tw = |num: usize, den: usize| -> C64 {
+            let a = -2.0 * PI * (num as f64) / (den as f64);
+            (a.cos(), a.sin())
+        };
+        let mut tw40 = [[(0.0, 0.0); 4]; 8];
+        for (s, row) in tw40.iter_mut().enumerate() {
+            for (p, cell) in row.iter_mut().enumerate() {
+                *cell = tw(s * (p + 1), 40);
+            }
+        }
+        let mut tw200 = [[(0.0, 0.0); 4]; 40];
+        for (s, row) in tw200.iter_mut().enumerate() {
+            for (p, cell) in row.iter_mut().enumerate() {
+                *cell = tw(s * (p + 1), 200);
+            }
+        }
+        let mut tw_r2c = [(0.0, 0.0); 99];
+        for (i, cell) in tw_r2c.iter_mut().enumerate() {
+            *cell = tw(i + 1, N_FFT);
+        }
+        Self {
+            tw40,
+            tw200,
+            tw_r2c,
+        }
+    }
+
+    fn power(&self, frame: &[f64; N_FFT], power: &mut [f64; N_BINS]) {
+        let mut buf = [(0.0f64, 0.0f64); N_HALF];
+        let mut tmp = [(0.0f64, 0.0f64); N_HALF];
+        for m in 0..N_HALF {
+            buf[m] = (frame[2 * m], frame[2 * m + 1]);
+        }
+        // Stage 1: radix-8 (m=1, q'=25), unit twiddles.
+        for j in 0..25 {
+            let b = dft8([
+                buf[j],
+                buf[25 + j],
+                buf[50 + j],
+                buf[75 + j],
+                buf[100 + j],
+                buf[125 + j],
+                buf[150 + j],
+                buf[175 + j],
+            ]);
+            for (u, v) in b.into_iter().enumerate() {
+                tmp[u * 25 + j] = v;
+            }
+        }
+        // Stage 2: radix-5 (m=8, q'=5).
+        for s in 0..8 {
+            let tw = &self.tw40[s];
+            let base = s * 25;
+            for j in 0..5 {
+                let b = dft5([
+                    tmp[base + j],
+                    cmul(tmp[base + 5 + j], tw[0]),
+                    cmul(tmp[base + 10 + j], tw[1]),
+                    cmul(tmp[base + 15 + j], tw[2]),
+                    cmul(tmp[base + 20 + j], tw[3]),
+                ]);
+                for (u, v) in b.into_iter().enumerate() {
+                    buf[(u * 8 + s) * 5 + j] = v;
+                }
+            }
+        }
+        // Stage 3: radix-5 (m=40, q'=1).
+        for s in 0..40 {
+            let tw = &self.tw200[s];
+            let base = s * 5;
+            let b = dft5([
+                buf[base],
+                cmul(buf[base + 1], tw[0]),
+                cmul(buf[base + 2], tw[1]),
+                cmul(buf[base + 3], tw[2]),
+                cmul(buf[base + 4], tw[3]),
+            ]);
+            for (u, v) in b.into_iter().enumerate() {
+                tmp[u * 40 + s] = v;
+            }
+        }
+        // Unpack 400-point real DFT power spectrum from 200-point complex DFT.
+        let z0 = tmp[0];
+        let dc = z0.0 + z0.1;
+        let nyq = z0.0 - z0.1;
+        power[0] = dc * dc;
+        power[N_HALF] = nyq * nyq;
+        let z100 = tmp[100];
+        power[100] = z100.0 * z100.0 + z100.1 * z100.1;
+        for k in 1..100 {
+            let (zr, zi) = tmp[k];
+            let (cr, ci) = tmp[N_HALF - k];
+            let (er, ei) = (0.5 * (zr + cr), 0.5 * (zi - ci));
+            let (or, oi) = (0.5 * (zi + ci), 0.5 * (cr - zr));
+            let (wr, wi) = self.tw_r2c[k - 1];
+            let (tr, ti) = (wr * or - wi * oi, wr * oi + wi * or);
+            let (xr, xi) = (er + tr, ei + ti);
+            let (yr, yi) = (er - tr, ti - ei);
+            power[k] = xr * xr + xi * xi;
+            power[N_HALF - k] = yr * yr + yi * yi;
+        }
+    }
+}
 
 struct MelTables {
     window: [f64; N_FFT],
     filters: Vec<f64>,
     ranges: [(usize, usize); N_MELS],
-    dft_cos: Vec<f64>,
-    dft_sin: Vec<f64>,
+    fft: Fft400,
 }
 
 fn build_tables() -> MelTables {
@@ -61,22 +254,11 @@ fn build_tables() -> MelTables {
         let hi = row.iter().rposition(|&v| v > 0.0).map_or(lo, |p| p + 1);
         ranges[m] = (lo, hi);
     }
-    let mut dft_cos = vec![0.0f64; N_BINS * N_FFT];
-    let mut dft_sin = vec![0.0f64; N_BINS * N_FFT];
-    for k in 0..N_BINS {
-        let base = -2.0 * PI * (k as f64) / (N_FFT as f64);
-        for n in 0..N_FFT {
-            let a = base * (n as f64);
-            dft_cos[k * N_FFT + n] = a.cos();
-            dft_sin[k * N_FFT + n] = a.sin();
-        }
-    }
     MelTables {
         window,
         filters,
         ranges,
-        dft_cos,
-        dft_sin,
+        fft: Fft400::new(),
     }
 }
 
@@ -117,18 +299,7 @@ pub(crate) fn log_mel(samples: &[f32]) -> (Vec<f32>, usize) {
             let idx = reflect_index(center + i as isize - pad as isize, samples.len());
             *slot = samples[idx] as f64 * t.window[i];
         }
-        for (k, p_out) in power.iter_mut().enumerate() {
-            let c_row = &t.dft_cos[k * N_FFT..(k + 1) * N_FFT];
-            let s_row = &t.dft_sin[k * N_FFT..(k + 1) * N_FFT];
-            let mut re = 0.0f64;
-            let mut im = 0.0f64;
-            for n in 0..N_FFT {
-                let x = frame[n];
-                re += x * c_row[n];
-                im += x * s_row[n];
-            }
-            *p_out = re * re + im * im;
-        }
+        t.fft.power(&frame, &mut power);
         for (m, &(lo, hi)) in t.ranges.iter().enumerate() {
             let row = &t.filters[m * N_BINS..(m + 1) * N_BINS];
             let mut sum = 0.0f64;

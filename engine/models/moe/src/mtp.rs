@@ -9,6 +9,7 @@ use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::dflash_shard::{
     adopt_split, insert_stage, shard_topk, split_weight,
 };
+use tessera_models_core::shared::rope_scale::{ROPE_HALF, ROPE_POS, ROPE_TABLES};
 use tessera_models_core::shared::{Steps, base_step_ports, port};
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -56,6 +57,9 @@ pub struct Mtp<R: Routed> {
     pub norm: Norm,
     #[shape(Hidden, Vocab)]
     pub head: Linear,
+    /// Cos, then sin, by position.
+    #[shape(ROPE_TABLES, ROPE_POS, ROPE_HALF)]
+    pub rope_tables: Vec<Embed>,
 }
 
 #[derive(Weights)]
@@ -80,6 +84,8 @@ struct MtpBody<R: Routed> {
     moe: R,
     #[shape(Hidden)]
     norm: Norm,
+    #[shape(ROPE_TABLES, ROPE_POS, ROPE_HALF)]
+    rope_tables: Vec<Embed>,
 }
 
 /// Headless MTP step entry sharing the target output head.
@@ -130,6 +136,7 @@ fn headless_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             &x,
             &ins[1],
             &ins[2],
+            &w.rope_tables,
         );
         [x.rms_norm(&w.norm, c.eps)]
     });
@@ -173,6 +180,7 @@ pub fn stepper<R: Routed>(c: &Config) -> Graph {
             &x,
             &positions,
             &slots,
+            &w.rope_tables,
         );
         let h = x.rms_norm(&w.norm, c.eps);
         [h.matmul(&w.head), h]

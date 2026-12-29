@@ -119,10 +119,11 @@ pub(crate) fn dense_tx_bm(
     if m < tune.tx_min_rows() {
         return 0;
     }
+    if a8 == 2 {
+        return tessera_metal_trellis_a8::tile_rows(a8);
+    }
     let (nb, goal) = (n / BLOCK, tune.tx_tile_goal());
-    if a8 != 0 {
-        tessera_metal_trellis_a8::tile_rows(a8)
-    } else if is_pipe_k6(book, bits, a8) && tune.tx_bm128() > 0 && m >= tune.tx_bm128() {
+    if (a8 == 1 || is_pipe_k6(book, bits, a8)) && tune.tx_bm128() > 0 && m >= tune.tx_bm128() {
         128
     } else if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
         16
@@ -170,7 +171,10 @@ pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
         names!(["tm_densetx_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
     ];
     if a8 != 0 {
-        return Source::metal(a8_text(), tessera_metal_trellis_a8::entry(a8));
+        return Source::metal(
+            a8_text(),
+            tessera_metal_trellis_a8::dense_entry(bm, book, bits, a8),
+        );
     }
     if bm == 128 && is_pipe_k6(book, bits, a8) {
         return source("tm_densetx128_mul1f16_k6");
@@ -262,9 +266,9 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
 }
 
 /// Tensor-op matmul group memory.
-pub(crate) fn tx_smem(book: u32, bits: u32, a8: u32) -> usize {
+pub(crate) fn tx_smem(book: u32, bits: u32, bm: usize, a8: u32) -> usize {
     if a8 != 0 {
-        tessera_metal_trellis_a8::SMEM
+        tessera_metal_trellis_a8::dense_smem(bm, a8)
     } else if is_pipe_k6(book, bits, a8) {
         DENSE_PIPE_SMEM
     } else {
@@ -357,7 +361,7 @@ fn tx_source(bm: usize, book: u32, bits: u32, a8: u32) -> Source {
     if a8 != 0 {
         return Source::metal(
             a8_text(),
-            tessera_metal_trellis_a8::pick_entry(bm, bits, a8),
+            tessera_metal_trellis_a8::pick_entry(bm, book, bits, a8),
         );
     }
     source(tx_entry(bm, book, bits))

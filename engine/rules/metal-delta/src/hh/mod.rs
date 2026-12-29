@@ -55,8 +55,7 @@ tessera_lower::knob_table! {
     rec_v1 = 1, knob 0..=1;
     dec_sgs = 4, knob 1..=8;
     one_row = 1, knob 0..=1;
-    v1_wide_max = 0, knob 0..=65536;
-    v1_wide_max = 63, chip "applegpu_g17d";
+    v1_wide_max, knob 0..=65536, dynamic;
     wy = 1, knob 0..=1;
     wy_min_rows = 512, knob 2..=65536;
     wy_max_hh = 2, knob 0..=32;
@@ -367,10 +366,11 @@ fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<D
     )
 }
 
-fn pick_mode(site: &sites::Delta, tune: Tune) -> HhMode {
+fn pick_mode(site: &sites::Delta, tune: Tune, is_m4: bool) -> HhMode {
     let one = tune.one_row() == 1 && site.rows.most() == 1;
     if !one && site.key_width == 128 && site.householder <= V1_STEPS && tune.rec_v1() != 0 {
-        return if site.rows.most() <= tune.v1_wide_max() {
+        let wide_max = tune.v1_wide_max(|| if is_m4 { 63 } else { 0 });
+        return if site.rows.most() <= wide_max {
             HhMode::RecV1Wide
         } else {
             HhMode::RecV1
@@ -402,7 +402,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
     let max_sgs = site.width.div_ceil(4).clamp(1, 8);
     let dec_sgs = tune.dec_sgs().clamp(1, max_sgs);
-    let mode = pick_mode(&site, tune);
+    let is_m4 = is_metal4_chip(&tree.chip);
+    let mode = pick_mode(&site, tune, is_m4);
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
     let work = site
@@ -418,7 +419,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && site.rows.most() / site.seqs.max(1) >= tune.wy_min_rows()
         && work >= WY_MIN_WORK
         && tune.wy() != 0
-        && is_metal4_chip(&tree.chip);
+        && is_m4;
     if wy_ok && let Some(drafts) = wy_drafts(site, io_flags, reads.clone()) {
         return Some(drafts);
     }

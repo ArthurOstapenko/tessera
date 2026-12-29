@@ -262,13 +262,8 @@ fn platform(
         limits: Limits {
             lanes,
             group_bytes: compute.local_bytes as usize,
-            dynamic_group_bytes: 0,
             group_threads: compute.group_size as usize,
-            compiler: true,
-            pdl: false,
-            msl_bfloat: false,
-            tensor_ops: false,
-            max_buffer_bytes: None,
+            ..Limits::assumed()
         },
         units: props.slices as usize * props.subslices as usize,
         bandwidth,
@@ -494,31 +489,11 @@ impl Drop for CaptureGuard {
 }
 
 impl Device for Context {
-    type Kernel = Kernel;
-    type Graph = Graph;
-
-    const BACKEND: Backend = Backend::Intel;
-
-    fn open() -> Result<Self, Error> {
-        Self::new(crate::device::ordinal())
-    }
-
-    fn error(msg: String) -> Error {
-        Error::Intel(msg)
-    }
-
-    fn caches() -> &'static Caches<Self> {
-        static CACHE: Caches<Context> = Caches::new();
-        &CACHE
-    }
-
-    fn name(&self) -> String {
-        self.0.platform.name.clone()
-    }
-
-    fn platform(&self) -> Platform {
-        self.0.platform.clone()
-    }
+    crate::device_platform_methods!(
+        Backend::Intel,
+        Error::Intel,
+        Self::new(crate::device::ordinal()),
+    );
 
     fn alloc(&self, size: usize) -> Result<u64, Error> {
         let (state, desc) = (&self.0, ze::AllocDesc::default());

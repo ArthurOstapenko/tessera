@@ -15,10 +15,7 @@ TESSERA_FN void load_f32x16(const float* src, u64 blk, bool aligned, float4& v0,
                             float4& v2, float4& v3) {
     if (aligned) {
         const float4* p = reinterpret_cast<const float4*>(src) + (blk << 2);
-        v0 = p[0];
-        v1 = p[1];
-        v2 = p[2];
-        v3 = p[3];
+        v0 = p[0]; v1 = p[1]; v2 = p[2]; v3 = p[3];
     } else {
         const float* p = src + (blk << 4);
         v0 = make_float4(p[0], p[1], p[2], p[3]);
@@ -32,10 +29,7 @@ TESSERA_FN void store_f32x16(float* dst, u64 blk, bool aligned, float4 v0, float
                              float4 v3) {
     if (aligned) {
         float4* p = reinterpret_cast<float4*>(dst) + (blk << 2);
-        p[0] = v0;
-        p[1] = v1;
-        p[2] = v2;
-        p[3] = v3;
+        p[0] = v0; p[1] = v1; p[2] = v2; p[3] = v3;
     } else {
         float* p = dst + (blk << 4);
         p[0] = v0.x; p[1] = v0.y; p[2] = v0.z; p[3] = v0.w;
@@ -93,7 +87,9 @@ TESSERA_FN uint2 pack_bf16x4(float4 v) {
 }
 
 TESSERA_FN WireBlk pack_fp8_16(float4 v0, float4 v1, float4 v2, float4 v3) {
-#if defined(ARX_FP4_WIRE)
+#if defined(ARX_FP4_WIRE) && ARX_FP4_WIRE == 4
+    return p2p_fp4::pack_lm6(v0, v1, v2, v3);
+#elif defined(ARX_FP4_WIRE)
     return p2p_fp4::pack_blk<ARX_FP4_WIRE>(v0, v1, v2, v3);
 #else
     float amax = fmaxf(fmaxf(prim::max4_abs(v0), prim::max4_abs(v1)),
@@ -126,37 +122,43 @@ TESSERA_FN WireBlk pack_fp8_16(float4 v0, float4 v1, float4 v2, float4 v3) {
 TESSERA_FN void store_fp8_blk(u8* base, u32 blk_idx, WireBlk blk, bool stream = false) {
     u8* p = base + u64(blk_idx >> 6) * FP8_CHUNK_BYTES;
     u32 b = blk_idx & 63u;
-#if defined(ARX_FP4_WIRE)
+#if defined(ARX_FP4_WIRE) && ARX_FP4_WIRE == 4
     if (stream) {
-        store_cs2(p + u64(b) * 8ull, blk.q);
-        store_cs_u16(reinterpret_cast<u16*>(p + FP8_SCALE_OFF) + b, blk.s);
+        store_cs2(p + u64(b) * 8ull, blk.lo);
+        store_cs_u32(reinterpret_cast<u32*>(p + FP8_HI_OFF) + b, blk.hi);
     } else {
-        reinterpret_cast<uint2*>(p)[b] = blk.q;
-        reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[b] = blk.s;
+        reinterpret_cast<uint2*>(p)[b] = blk.lo;
+        reinterpret_cast<u32*>(p + FP8_HI_OFF)[b] = blk.hi;
     }
+#elif defined(ARX_FP4_WIRE)
+    if (stream) store_cs2(p + u64(b) * 8ull, blk.q);
+    else reinterpret_cast<uint2*>(p)[b] = blk.q;
 #else
-    if (stream) {
-        store_cs4(p + u64(b) * 16ull, blk.q);
-        store_cs_u16(reinterpret_cast<u16*>(p + FP8_SCALE_OFF) + b, blk.s);
-    } else {
-        reinterpret_cast<uint4*>(p)[b] = blk.q;
-        reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[b] = blk.s;
-    }
+    if (stream) store_cs4(p + u64(b) * 16ull, blk.q);
+    else reinterpret_cast<uint4*>(p)[b] = blk.q;
 #endif
+    if (stream) store_cs_u16(reinterpret_cast<u16*>(p + FP8_SCALE_OFF) + b, blk.s);
+    else reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[b] = blk.s;
 }
 
 // Reads one 16-float quantized block from a wire chunk.
 TESSERA_FN WireBlk load_fp8_blk(const u8* base, u32 blk_idx, bool is_me) {
     const u8* p = base + u64(blk_idx >> 6) * FP8_CHUNK_BYTES;
     u32 b = blk_idx & 63u;
-#if defined(ARX_FP4_WIRE)
-    uint2 q = is_me ? reinterpret_cast<const uint2*>(p)[b] : load_cv2(p + u64(b) * 8ull);
-#else
-    uint4 q = is_me ? reinterpret_cast<const uint4*>(p)[b] : load_cv4(p + u64(b) * 16ull);
-#endif
     const u16* sp = reinterpret_cast<const u16*>(p + FP8_SCALE_OFF) + b;
     u16 s = is_me ? *sp : prim::load_fresh(sp);
+#if defined(ARX_FP4_WIRE) && ARX_FP4_WIRE == 4
+    uint2 lo = is_me ? reinterpret_cast<const uint2*>(p)[b] : load_cv2(p + u64(b) * 8ull);
+    const u32* hp = reinterpret_cast<const u32*>(p + FP8_HI_OFF) + b;
+    u32 hi = is_me ? *hp : prim::load_fresh(hp);
+    return {lo, hi, s};
+#elif defined(ARX_FP4_WIRE)
+    uint2 q = is_me ? reinterpret_cast<const uint2*>(p)[b] : load_cv2(p + u64(b) * 8ull);
     return {q, s};
+#else
+    uint4 q = is_me ? reinterpret_cast<const uint4*>(p)[b] : load_cv4(p + u64(b) * 16ull);
+    return {q, s};
+#endif
 }
 
 // Sums one 16-float FP8 block across ranks in 4-rank batches.
@@ -171,16 +173,10 @@ TESSERA_FN void sum_fp8_blk(const u8* mine, const u8* recv, u64 par, u32 blk_idx
             unpack_bf16x8(sp[1], a2, a3);
         } else {
             const float4* sp = reinterpret_cast<const float4*>(own) + (u64(blk_idx) << 2);
-            a0 = sp[0];
-            a1 = sp[1];
-            a2 = sp[2];
-            a3 = sp[3];
+            a0 = sp[0]; a1 = sp[1]; a2 = sp[2]; a3 = sp[3];
         }
     } else {
-        a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        a2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        a3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        a0 = a1 = a2 = a3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     for (u32 r0 = 0u; r0 < nr; r0 += 4u) {
         WireBlk blk[4];
@@ -198,10 +194,8 @@ TESSERA_FN void sum_fp8_blk(const u8* mine, const u8* recv, u64 par, u32 blk_idx
             if (r < nr && (!DIRECT || r != me)) {
                 float4 v0, v1, v2, v3;
                 unpack_fp8_16(blk[k], v0, v1, v2, v3);
-                a0 = prim::add4(a0, v0);
-                a1 = prim::add4(a1, v1);
-                a2 = prim::add4(a2, v2);
-                a3 = prim::add4(a3, v3);
+                a0 = prim::add4(a0, v0); a1 = prim::add4(a1, v1);
+                a2 = prim::add4(a2, v2); a3 = prim::add4(a3, v3);
             }
         }
     }
@@ -297,14 +291,8 @@ TESSERA_FN void sum_bf16x8(const u8* mine, const u8* recv, u64 par, u32 idx, u32
             a = sp[u64(idx) * 2ull];
             b = sp[u64(idx) * 2ull + 1ull];
         }
-        acc[0] = a.x;
-        acc[1] = a.y;
-        acc[2] = a.z;
-        acc[3] = a.w;
-        acc[4] = b.x;
-        acc[5] = b.y;
-        acc[6] = b.z;
-        acc[7] = b.w;
+        acc[0] = a.x; acc[1] = a.y; acc[2] = a.z; acc[3] = a.w;
+        acc[4] = b.x; acc[5] = b.y; acc[6] = b.z; acc[7] = b.w;
     } else {
 #pragma unroll
         for (int k = 0; k < 8; k++) acc[k] = 0.0f;
@@ -853,7 +841,6 @@ TESSERA_FN void reduce_ring3_store(const u8* own_rs,
     }
 }
 
-
 // Unpacks one rank's wire buffer into a contiguous destination.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void unpack_one_rank(const u8* rp, typename Local<LOCAL_BF16>::type* dst_r, u32 n,
@@ -917,7 +904,6 @@ TESSERA_FN void unpack_one_rank(const u8* rp, typename Local<LOCAL_BF16>::type* 
         }
     }
 }
-
 
 constexpr u32 PIECES = 16;
 

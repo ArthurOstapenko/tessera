@@ -343,6 +343,15 @@ pub struct Ssm {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GroupIndex {
+    /// LayerNorm with weight and bias rows in `kn`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub layer_norm: bool,
+    /// Rotate leading rather than trailing channels.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rope_leading: bool,
+    /// Select complete blocks plus the incomplete tail.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_complete_cur: bool,
     /// Tokens pooled into one compressed group key.
     pub ratio: u32,
     /// Trailing rotary dimensions on each key.
@@ -383,6 +392,10 @@ pub struct Hca {
     /// Kept per-slot state in ragged mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<u32>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(n: &u32) -> bool {

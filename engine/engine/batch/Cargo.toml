@@ -1,0 +1,23 @@
+[package]
+name = "tessera-engine-batch"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Steps many answers at once over one engine"
+
+[dependencies]
+tessera-engine-forward = { workspace = true }
+tessera-engine-hooks = { workspace = true }
+tessera-engine-settings = { workspace = true }
+tessera-kv = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-run = { workspace = true }
+
+[dev-dependencies]
+tessera-engine = { workspace = true }
+tessera-models = { workspace = true }
+tessera-rules = { workspace = true }
+tessera-run-device = { workspace = true }
+tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

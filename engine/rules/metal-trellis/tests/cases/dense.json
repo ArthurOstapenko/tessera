@@ -142,7 +142,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
     "favor": "trellis_metal",
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -153,7 +153,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
     "favor": "trellis_metal",
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05},
     "reason": "16 rows, 2048x2048 on M5 Max: stays on tensor ops"
   },
@@ -165,7 +165,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k6_mul1_f16"]]},
     "favor": "trellis_metal",
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05},
     "reason": "32 rows: the last row count on 16-row tensor tiles"
   },
@@ -189,7 +189,7 @@
     "knobs": ["trellis_metal:tx_tile_goal=1"],
     "favor": "trellis_metal",
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx32_mul1f16_k6"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k6_mul1_f16", "entry": "tm_densetx32_mul1f16_k6"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
