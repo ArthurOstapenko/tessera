@@ -452,3 +452,25 @@ fn chain_folds_clamp() {
         }
     }
 }
+
+#[test]
+fn timed_fast_skips_sizes() {
+    #[derive(Debug, Kernel)]
+    #[launch(
+        name = "cnt_sz",
+        sizes = { self.0.fetch_add(1, Ordering::Relaxed); vec![16] },
+        source = Map::plain(vec![]).source(),
+        launches = vec![],
+        load_key = 42,
+    )]
+    struct CntSz(Arc<AtomicUsize>);
+    let (calls, mut dev) = (Arc::new(AtomicUsize::new(0)), Device::default());
+    let (k, st) = (
+        CntSz(Arc::clone(&calls)),
+        step_of(CntSz(Arc::clone(&calls)), 16),
+    );
+    dev.fit([(&st, 1e-3)]);
+    calls.store(0, Ordering::Relaxed);
+    (0..8).for_each(|_| assert!((dev.seconds(&k, 16) - 1e-3).abs() < 1e-9));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}

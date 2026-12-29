@@ -523,6 +523,57 @@ fn router_lane_default() {
     assert!(rs(&k, "sm_120", 4));
 }
 
+#[test]
+fn copy_cast_and_mxfp8() {
+    use tessera_lower::{Dialect, Kernel, Shape, Site, Source, form::*, kernels::Map};
+    let cuda = |s: Source| match s {
+        Source::Made(b) => b.text().render(Dialect::Cuda),
+        _ => panic!(),
+    };
+    let (w, o) = (
+        Map::copy_for(16, BF16_FORM, FP8_FORM),
+        Map::copy_for(15, BF16_FORM, FP8_FORM),
+    );
+    assert!(w.4 && !o.4 && !Map::copy_for(0, F32_FORM, F32_FORM).4);
+    assert!(!Map::copy_for(16, U32_FORM, U32_FORM).4 && !Map::copy(BF16_FORM, FP8_FORM).4);
+    assert!((w.row_plan().unwrap().align, o.row_plan().unwrap().align) == (4, 1));
+    assert!(cuda(w.source()).contains("f_store4_e4m3"));
+    #[derive(Debug, Kernel)]
+    #[launch(name = "sh_bf16", shared, guess = 1e-12, emits = form.name() == "bf16",
+        source = Map::plain(vec![]).source(), launches = vec![])]
+    struct ShBf16;
+    let mut g = stage_chain(vec![Dim::fixed(Rows, 4)], &[Stage::Scale(2.0)]);
+    let ty = f32t(vec![4u64.into(), 32u64.into()]);
+    g.entries[0].inputs[0].ty = ty.clone();
+    g.nodes.iter_mut().for_each(|n| n.ty = ty.clone());
+    let (op, x) = (g.nodes[1].op.clone(), g.nodes[1].args[0]);
+    let b2 = push_node(&mut g, op, vec![x], ty);
+    g.entries[0].outputs[0].role = Role::Taps;
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: b2,
+    });
+    let sh = common::made("sh", |tr, t| {
+        matches!(tr.node(t).term, Term::Stage(_))
+            .then(|| vec![Draft::new(ShBf16, tr.node(t).args.clone(), tr.elements(t))])
+    });
+    let mk = |out| {
+        let p = Pins::default().outputs(BF16_FORM).site(Site::Logits, out);
+        let d = Device::default().adding(sh).favoring("sh").pinned(p);
+        lower(&g, 0, &[], &d).unwrap()
+    };
+    let rs = |p: &tessera_lower::Plan| p.steps.iter().map(|s| s.rule).collect::<Vec<_>>();
+    for out in [FP8_FORM, F16_FORM] {
+        let p = mk(out);
+        assert!(rs(&p) == ["sh", "cast"] && p.steps[1].launches()[0].shape == Shape::Line(32));
+    }
+    let pm = mk(named("mxfp8").unwrap());
+    let cu = cuda(pm.steps[2].kernel.source());
+    assert!(
+        rs(&pm) == ["sh", "widen", "narrow"] && cu.contains("f_f32x4") && cu.contains("f_to_e4m3")
+    );
+}
+
 /// Streaming follows a mixed weight's exact span, not its bound.
 #[test]
 fn mixed_span_streams() {

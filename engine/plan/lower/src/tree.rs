@@ -408,7 +408,9 @@ impl<'a> Tree<'a> {
     /// A weight's bytes, at its exact span when mixed.
     pub fn weight_span(&self, t: T, pins: &Pins) -> usize {
         let n = self.node(t);
-        if let Term::Leaf(Home::Weight(w)) = n.term {
+        if !pins.mixed.is_empty()
+            && let Term::Leaf(Home::Weight(w)) = n.term
+        {
             let p = tessera_graph::PathSeg::dotted(&self.g.weights[w as usize].path);
             if let Some(b) = pins.mixed_bytes(&p, self.share(t), &n.shape) {
                 return b;
@@ -495,6 +497,9 @@ impl<'a> Tree<'a> {
     }
     /// Graph region indices anchored at `t`.
     pub fn regions_at(&self, t: T) -> &[usize] {
+        if self.regions_at.is_empty() {
+            return &[];
+        }
         self.regions_at.get(&t).map_or(&[], Vec::as_slice)
     }
     /// The tree node holding graph node `id`'s value.
