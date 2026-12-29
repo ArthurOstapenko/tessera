@@ -79,7 +79,9 @@ impl Voice {
         if cfg.rate == 0 || !cfg.params.emit_pcm {
             return Err("voice needs a positive rate and PCM output".into());
         }
-        let clauses = speech.open_clauses(cfg.voice.as_deref(), cfg.params)?;
+        // Clients send OpenAI voice names. Unknown ones use the default.
+        let voice = cfg.voice.as_deref().filter(|n| speech.has_voice(n));
+        let clauses = speech.open_clauses(voice, cfg.params)?;
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let pipe = Pipe {
