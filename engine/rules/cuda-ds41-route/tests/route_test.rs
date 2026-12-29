@@ -10,12 +10,12 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
-use tessera_lower::{Device, LowerPlatform, lower};
+use tessera_lower::{Device, LowerPlatform, Step, lower};
 use tessera_rule_cases::testing::cuda::{cuda_gb10, cuda_runner};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::Noise;
 use tessera_testkit::graphs::{push_input, push_node};
+use tessera_testkit::{Noise, max_abs_diff};
 
 struct B(Graph, Vec<tessera_graph::Port>);
 
@@ -24,12 +24,8 @@ impl B {
         Self(Graph::new(dims), Vec::new())
     }
     fn port(&mut self, sh: &[DimExpr], dt: DType) -> NodeId {
-        push_input(
-            &mut self.0,
-            &mut self.1,
-            TensorType::new(sh.to_vec(), dt),
-            Role::Tokens,
-        )
+        let ty = TensorType::new(sh.to_vec(), dt);
+        push_input(&mut self.0, &mut self.1, ty, Role::Tokens)
     }
     fn n(&mut self, op: Op, a: Vec<NodeId>, sh: &[DimExpr], dt: DType) -> NodeId {
         push_node(&mut self.0, op, a, TensorType::new(sh.to_vec(), dt))
@@ -270,15 +266,9 @@ fn route_parity() {
         let got = open(plan, &set).unwrap().run(&vs).unwrap();
         let (gi, wi) = (got[1].view(), want[1].view());
         assert_eq!(gi.as_u32().unwrap(), wi.as_u32().unwrap());
-        let (tol, ga, wa) = (
-            if bf16 { 2e-2 } else { 1e-5 },
-            got[0].floats().unwrap(),
-            want[0].floats().unwrap(),
-        );
-        for (a, b) in ga.iter().zip(wa) {
-            let d = (a - b).abs();
-            assert!(!d.is_nan() && d < tol, "e={e} vl={vl} bf16={bf16} err={d}");
-        }
+        let tol = if bf16 { 2e-2 } else { 1e-5 };
+        let d = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+        assert!(d < tol, "e={e} vl={vl} bf16={bf16} err={d}");
     }
 }
 
@@ -328,10 +318,8 @@ fn bf16_bos_tie_guard() {
 
 #[test]
 fn route_side_lane() {
-    let (h, sd) = (
-        tessera_graph::DimName::named("H"),
-        tessera_graph::DimName::named("S"),
-    );
+    let named = tessera_graph::DimName::named;
+    let (h, sd) = (named("H"), named("S"));
     let dims = vec![
         Dim::bounded(Rows, 64),
         Dim::fixed(h, 128),
@@ -343,19 +331,12 @@ fn route_side_lane() {
     let (re, r1) = ([Rows.into(), Experts.into()], [Rows.into(), 1u64.into()]);
     let rk = [Rows.into(), TopK.into()];
     let f = DType::F32;
-    let (x, wr) = (
-        b.port(&[Rows.into(), h.into()], f),
-        b.port(&[Experts.into(), h.into()], f),
-    );
-    let (bt, bv, mk) = (
-        b.port(&[Experts.into()], f),
-        b.port(&[Experts.into()], f),
-        b.port(&r1, f),
-    );
-    let (wu, wd) = (
-        b.port(&[sd.into(), h.into()], f),
-        b.port(&[TopK.into(), sd.into()], f),
-    );
+    let x = b.port(&[Rows.into(), h.into()], f);
+    let wr = b.port(&[Experts.into(), h.into()], f);
+    let (bt, bv) = (b.port(&[Experts.into()], f), b.port(&[Experts.into()], f));
+    let mk = b.port(&r1, f);
+    let wu = b.port(&[sd.into(), h.into()], f);
+    let wd = b.port(&[TopK.into(), sd.into()], f);
     let raw = b.f(Op::Matmul, vec![x, wr], &re);
     let (gates, ids) = route_core(&mut b, raw, bt, Some((bv, mk)), None, (false, true, 1.0));
     let sh = b.f(Op::Matmul, vec![x, wu], &[Rows.into(), sd.into()]);
@@ -365,24 +346,16 @@ fn route_side_lane() {
     let dev = cuda_dev(cuda_gb10("sm_121").into(), false);
     let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
     let st = &plan.steps;
-    let rt = st
-        .iter()
-        .position(|s| s.kernel.name() == "cuda_ds41_route")
-        .unwrap();
-    let prod = st[..rt]
-        .iter()
-        .rposition(|s| s.write == st[rt].reads[0])
-        .unwrap();
+    let is_rt = |s: &Step| s.kernel.name() == "cuda_ds41_route";
+    let rt = st.iter().position(is_rt).unwrap();
+    let made = |s: &Step| s.write == st[rt].reads[0];
+    let prod = st[..rt].iter().rposition(made).unwrap();
     let mut outs = vec![(st[rt].write.buffer, st[rt].write.offset)];
     outs.extend(st[rt].also.iter().map(|s| (s.buffer, s.offset)));
-    let reads_rt =
-        |s: &tessera_lower::Step| s.reads.iter().any(|r| outs.contains(&(r.buffer, r.offset)));
+    let reads_rt = |s: &Step| s.reads.iter().any(|r| outs.contains(&(r.buffer, r.offset)));
     let join = rt + 1 + st[rt + 1..].iter().position(reads_rt).unwrap();
     assert_eq!((st[rt].lane, st[prod].lane), (3, 3));
     assert!(st[rt + 1..join].iter().any(|s| s.lane == 0));
-    assert!(
-        st.iter()
-            .enumerate()
-            .all(|(i, s)| i == rt || i == prod || s.lane == 0)
-    );
+    let rest = |(i, s): (usize, &Step)| i == rt || i == prod || s.lane == 0;
+    assert!(st.iter().enumerate().all(rest));
 }

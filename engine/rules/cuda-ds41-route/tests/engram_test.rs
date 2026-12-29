@@ -15,6 +15,8 @@ use tessera_lower::{Device, lower};
 use tessera_rule_cases::testing::cuda::{
     assert_close, cuda_runs, find_step, gb10_dev, gpu_out, ref_out, step_entry, with_knobs,
 };
+use tessera_rule_cases::testing::has_step;
+use tessera_rule_cases::testing::live::bf16_io;
 use tessera_testkit::graphs::{push_input, push_node};
 use tessera_testkit::{Noise, x_pair_of};
 
@@ -32,10 +34,8 @@ fn engram_graph(
     let mut inp = |ty| push_input(&mut g, &mut ins, ty, Role::Tokens);
     let (hch, rhc) = (vec![r.clone(), c(hc), c(hid)], vec![r.clone(), c(hc)]);
     let (rh, rkh) = (vec![r.clone(), c(hid)], vec![r.clone(), c(hc * hid)]);
-    let (h, kv) = (
-        inp(ft(hch.clone())),
-        inp(ft(vec![r.clone(), c((hc + 1) * hid)])),
-    );
+    let h = inp(ft(hch.clone()));
+    let kv = inp(ft(vec![r.clone(), c((hc + 1) * hid)]));
     let (qw, kw) = (inp(wt(vec![c(hc), c(hid)])), inp(wt(vec![c(hc), c(hid)])));
     let lead = msl.map_or_else(|| r.clone(), |(w, _)| c(w));
     let mk = mask.then(|| inp(wt(vec![lead.clone(), c(1)])));
@@ -51,10 +51,8 @@ fn engram_graph(
     let vr = op(rsh(&r1h), vec![vsl], r1h);
     let val = op(exp(1, hc), vec![vr], hch.clone());
     let rms = rw(vec![Stage::Rms { eps: 1e-20 }]);
-    let (hr, kr) = (
-        op(rms.clone(), vec![h], hch.clone()),
-        op(rms, vec![keys], hch.clone()),
-    );
+    let hr = op(rms.clone(), vec![h], hch.clone());
+    let kr = op(rms, vec![keys], hch.clone());
     let qn = op(rw(vec![Stage::Mul]), vec![hr, qw], hch.clone());
     let kn = op(rw(vec![Stage::Mul]), vec![kr, kw], hch.clone());
     let prod = op(rw(vec![Stage::Mul]), vec![qn, kn], hch.clone());
@@ -80,10 +78,8 @@ fn engram_graph(
     let gate = op(exp(2, hid), vec![gr], hch.clone());
     let vg = op(rw(vec![Stage::Mul]), vec![val, gate], hch.clone());
     let node = op(rw(vec![Stage::Add]), vec![h, vg], hch);
-    let outputs = vec![Output {
-        role: Role::Logits,
-        node,
-    }];
+    let role = Role::Logits;
+    let outputs = vec![Output { role, node }];
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: ins,
@@ -94,36 +90,21 @@ fn engram_graph(
 
 #[test]
 fn ds41_engram_parity() {
-    let (k, fast, generic) = (
-        "cuda_ds41_engram",
-        "tessera_ds41_engram_bf16_s2",
-        "tessera_ds41_engram_generic",
-    );
-    let dev = gb10_dev(BF16_FORM).pinned(
-        Pins::all(BF16_FORM)
-            .activations(BF16_FORM)
-            .outputs(BF16_FORM),
-    );
+    let (k, fast) = ("cuda_ds41_engram", "tessera_ds41_engram_bf16_s2");
+    let generic = "tessera_ds41_engram_generic";
+    let dev = gb10_dev(BF16_FORM).pinned(bf16_io(Pins::all(BF16_FORM)));
     for (mask, msl) in [(false, None), (true, Some((24576u64, 6144u64)))] {
         let g = engram_graph(4, 5120, DType::Bf16, DType::F32, mask, msl);
         let p = lower(&g, 0, &[(Rows, 6144)], &dev).unwrap();
         assert_eq!((p.steps.len(), step_entry(find_step(&p, k))), (1, fast));
     }
     let g_gen = engram_graph(4, 130, DType::Bf16, DType::F32, false, None);
-    assert_eq!(
-        step_entry(find_step(&lower(&g_gen, 0, &[(Rows, 8)], &dev).unwrap(), k)),
-        generic
-    );
+    let p_gen = lower(&g_gen, 0, &[(Rows, 8)], &dev).unwrap();
+    assert_eq!(step_entry(find_step(&p_gen, k)), generic);
     let g_bf = engram_graph(4, 5120, DType::Bf16, DType::F32, false, None);
-    let p_off = lower(
-        &g_bf,
-        0,
-        &[(Rows, 6144)],
-        &with_knobs(dev, k, &["enabled=0"]),
-    )
-    .unwrap();
-    assert!(p_off.steps.iter().all(|s| s.kernel.name() != k));
-
+    let off = with_knobs(dev, k, &["enabled=0"]);
+    let p_off = lower(&g_bf, 0, &[(Rows, 6144)], &off).unwrap();
+    assert!(!has_step(&p_off, k));
     for s in cuda_runs() {
         let base = Device::guess(&s);
         for (rows, hid, bf16, w_bf16, mask, msl) in [
@@ -153,10 +134,8 @@ fn ds41_engram_parity() {
                 let v: Vec<f32> = (0..sh.iter().product()).map(|_| rng.draw() * sc).collect();
                 x_pair_of(sh, v, b)
             };
-            let ((hr, hd), (kr, kd)) = (
-                mk(vec![rows, 4, hid], 0.5, bf16),
-                mk(vec![rows, 5 * hid], 0.4, bf16),
-            );
+            let (hr, hd) = mk(vec![rows, 4, hid], 0.5, bf16);
+            let (kr, kd) = mk(vec![rows, 5 * hid], 0.4, bf16);
             let ((qr, qd), (wr, wd)) =
                 (mk(vec![4, hid], 0.6, w_bf16), mk(vec![4, hid], 0.6, w_bf16));
             let (mut ref_in, mut dev_in) = (vec![hr, kr, qr, wr], vec![hd, kd, qd, wd]);
@@ -171,13 +150,8 @@ fn ds41_engram_parity() {
             }
             let want = ref_out(&g_ref, &[], &ref_in);
             let got = gpu_out(pl, &s, &[], &dev_in);
-            assert_close(
-                &want,
-                &got,
-                0.9998,
-                0.03,
-                &format!("r={rows} d={hid} bf={bf16}"),
-            );
+            let tag = format!("r={rows} d={hid} bf={bf16}");
+            assert_close(&want, &got, 0.9998, 0.03, &tag);
         }
     }
 }

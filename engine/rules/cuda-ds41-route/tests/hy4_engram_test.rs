@@ -9,6 +9,7 @@ use tessera_lower::{Device, lower};
 use tessera_rule_cases::testing::cuda::{
     assert_close, cuda_runs, find_step, gb10_dev, gpu_out, ref_out, step_entry, with_knobs,
 };
+use tessera_rule_cases::testing::has_step;
 use tessera_testkit::{Noise, x_pair_of};
 
 #[derive(Clone, Copy)]
@@ -44,16 +45,12 @@ fn hy4_graph(c: Case) -> Graph {
     };
     use tessera_testkit::graphs::{push_input, push_node};
     let (co, r) = (DimExpr::Const, DimExpr::from(Rows));
-    let (ft, wt) = (
-        |ds| TensorType::new(ds, c.dt),
-        |ds| TensorType::new(ds, c.w_dt),
-    );
+    let ft = |ds| TensorType::new(ds, c.dt);
+    let wt = |ds| TensorType::new(ds, c.w_dt);
     let (mut g, mut ins) = (Graph::new(vec![Dim::bounded(Rows, 4096)]), Vec::new());
     let mut add_in = |ty| push_input(&mut g, &mut ins, ty, Role::Tokens);
-    let (rh, hch) = (
-        vec![r.clone(), co(c.hid)],
-        vec![r.clone(), co(c.hc), co(c.hid)],
-    );
+    let rh = vec![r.clone(), co(c.hid)];
+    let hch = vec![r.clone(), co(c.hc), co(c.hid)];
     let wh = vec![co(c.hc), co(c.hid)];
     let (h, v_in) = (add_in(ft(hch.clone())), add_in(ft(rh.clone())));
     let k_in = add_in(ft(vec![r.clone(), co(c.hc * c.hid)]));
@@ -116,10 +113,8 @@ fn hy4_graph(c: Case) -> Graph {
         None => delta,
     };
     let node = nd(st(vec![Stage::Add]), vec![h, eff], hch);
-    let outputs = vec![Output {
-        role: Role::Logits,
-        node,
-    }];
+    let role = Role::Logits;
+    let outputs = vec![Output { role, node }];
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: ins,
@@ -129,11 +124,8 @@ fn hy4_graph(c: Case) -> Graph {
 }
 
 fn check_lower(dev: &Device) {
-    let (k, fast, generic) = (
-        "cuda_hy4_engram",
-        "tessera_hy4_engram_bf16",
-        "tessera_hy4_engram_generic",
-    );
+    let (k, fast) = ("cuda_hy4_engram", "tessera_hy4_engram_bf16");
+    let generic = "tessera_hy4_engram_generic";
     for rows in [1u64, 4, 64, 4096] {
         for mask_mode in [0u8, 1, 2] {
             let c = mk_case(3072, DType::Bf16, DType::F32, true, true, mask_mode);
@@ -151,25 +143,10 @@ fn check_lower(dev: &Device) {
         assert_eq!(step_entry(find_step(&p, k)), generic);
     }
     let g = hy4_graph(mk_case(3072, DType::Bf16, DType::F32, true, true, 0));
-    let p_off = lower(
-        &g,
-        0,
-        &[(Rows, 64)],
-        &with_knobs(dev.clone(), k, &["enabled=0"]),
-    )
-    .unwrap();
-    assert!(p_off.steps.iter().all(|s| s.kernel.name() != k));
-    let p_cs = lower(
-        &g,
-        0,
-        &[(Rows, 64)],
-        &with_knobs(dev.clone(), k, &["out_cs=16"]),
-    )
-    .unwrap();
-    assert_eq!(
-        (p_cs.steps.len(), find_step(&p_cs, k).kernel.name()),
-        (1, k)
-    );
+    let low = |kv| lower(&g, 0, &[(Rows, 64)], &with_knobs(dev.clone(), k, &[kv])).unwrap();
+    assert!(!has_step(&low("enabled=0"), k));
+    let p_cs = low("out_cs=16");
+    assert_eq!((p_cs.steps.len(), has_step(&p_cs, k)), (1, true));
 }
 
 #[test]
@@ -235,11 +212,7 @@ fn hy4_engram_parity() {
                 push(mk(vec![4, hid], 0.2, w_bf16));
             }
             if mask_mode > 0 {
-                let sh = if mask_mode == 1 {
-                    vec![rows, 1]
-                } else {
-                    vec![rows, hid]
-                };
+                let sh = vec![rows, if mask_mode == 1 { 1 } else { hid }];
                 let mv: Vec<f32> = (0..sh.iter().product())
                     .map(|i| f32::from(i % 3 != 0))
                     .collect();
@@ -248,13 +221,8 @@ fn hy4_engram_parity() {
             let want = ref_out(&hy4_graph(c_ref), &[], &ref_in);
             let got = gpu_out(pl, &s, &[], &dev_in);
             let tol = if bf16 { 0.03 } else { 1e-4 };
-            assert_close(
-                &want,
-                &got,
-                0.9998,
-                tol,
-                &format!("r={rows} d={hid} bf={bf16} m={mask_mode}"),
-            );
+            let tag = format!("r={rows} d={hid} bf={bf16} m={mask_mode}");
+            assert_close(&want, &got, 0.9998, tol, &tag);
             if rows == 4 && hid == 3072 && bf16 && mask_mode == 1 {
                 let p1 = lower(&hy4_graph(c), 0, &[(Rows, 1)], &ld).unwrap();
                 let mut d1 = dev_in.clone();

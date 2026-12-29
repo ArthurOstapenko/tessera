@@ -9,11 +9,12 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
-use tessera_lower::{Device, LowerPlatform, lower};
+use tessera_lower::{Device, LowerPlatform, Plan, lower};
 use tessera_rule_cases::testing::cuda::{cuda_gb10, cuda_runner};
+use tessera_rule_cases::testing::{names, rule_step};
 use tessera_run::open;
-use tessera_testkit::Noise;
 use tessera_testkit::graphs::{push_input, push_node};
+use tessera_testkit::{Noise, max_abs_diff};
 
 fn rope_graph(
     heads: Option<u64>,
@@ -50,20 +51,12 @@ fn rope_graph(
         (Some(_), true) => (x, vec![Rows.into(), Heads.into()], 2),
         (Some(_), false) => {
             let sh = vec![Heads.into(), Rows.into(), HeadDim.into()];
-            (
-                nd(perm.clone(), vec![x], sh),
-                vec![Heads.into(), Rows.into()],
-                2,
-            )
+            let xp = nd(perm.clone(), vec![x], sh);
+            (xp, vec![Heads.into(), Rows.into()], 2)
         }
         (None, _) => (x, vec![Rows.into()], 1),
     };
-    let cat = |t: &[DimExpr]| {
-        pre.iter()
-            .cloned()
-            .chain(t.iter().cloned())
-            .collect::<Vec<_>>()
-    };
+    let cat = |t: &[DimExpr]| [pre.as_slice(), t].concat();
     let sl = |axis, start: u64, len: u64| {
         Op::View(View::Slice {
             axis,
@@ -112,36 +105,25 @@ fn rope_graph(
     let (cv, sv) = (wrap_cs(cos), wrap_cs(sin));
     let mut rot_pair = |a, b, sc| {
         let p0 = nd(rw(vec![Stage::Mul]), vec![a, cv], h_sh.clone());
-        let p1 = nd(
-            rw(vec![Stage::Mul, Stage::Scale(sc)]),
-            vec![b, sv],
-            h_sh.clone(),
-        );
+        let scaled = rw(vec![Stage::Mul, Stage::Scale(sc)]);
+        let p1 = nd(scaled, vec![b, sv], h_sh.clone());
         nd(rw(vec![Stage::Add]), vec![p0, p1], h_sh.clone())
     };
     let (re, ro) = (rot_pair(ev, od, sg), rot_pair(od, ev, -sg));
     let rr = nd(Op::View(View::Concat), vec![re, ro], p_sh);
     let rot = nd(rsh(&r_sh), vec![rr], r_sh);
     let nsl = nd(sl(ax, 0, nope), vec![xw], cat(&[nope.into()]));
-    let jn = nd(
-        Op::View(View::Concat),
-        vec![nsl, rot],
-        cat(&[HeadDim.into()]),
-    );
+    let j_sh = cat(&[HeadDim.into()]);
+    let jn = nd(Op::View(View::Concat), vec![nsl, rot], j_sh);
     let out = if heads.is_some() && !use_exp {
         nd(perm, vec![jn], x_sh)
     } else {
         jn
     };
-    let mut outputs = vec![Output {
-        role: Role::Logits,
-        node: out,
-    }];
+    let role = Role::Logits;
+    let mut outputs = vec![Output { role, node: out }];
     if shared {
-        outputs.push(Output {
-            role: Role::Logits,
-            node: x,
-        });
+        outputs.push(Output { role, node: x });
     }
     g.entries.push(Entry {
         kind: EntryKind::Step,
@@ -151,21 +133,13 @@ fn rope_graph(
     g
 }
 
-fn find_rope(plan: &tessera_lower::Plan) -> &str {
-    plan.steps
-        .iter()
-        .find(|s| s.rule == "fast_ds41_rope_tail")
-        .unwrap()
-        .kernel
-        .name()
-}
-
 #[test]
 fn rope_tail_lowers() {
     let p: LowerPlatform = cuda_gb10("sm_121").into();
     let bf_pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
     let dev = Device::default().on(p.clone()).pinned(bf_pins);
     let (ip, cp) = ("fast_ds41_rope_tail_inplace", "fast_ds41_rope_tail_copy");
+    let find_rope = |p: &Plan| rule_step(p, "fast_ds41_rope_tail", None).kernel.name();
     for (heads, inv, shared, sl, want) in [
         (Some(16), false, false, None, ip),
         (Some(16), true, false, None, ip),
@@ -181,14 +155,8 @@ fn rope_tail_lowers() {
         for rows in [1, 8] {
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             assert_eq!(find_rope(&plan), want, "rows={rows} heads={heads:?}");
-            let ok = plan
-                .steps
-                .iter()
-                .all(|s| !s.kernel.name().starts_with("strided"));
-            assert!(
-                ok,
-                "unexpected strided copy for rows={rows} heads={heads:?} sl={sl:?}"
-            );
+            let strided = names(&plan).iter().any(|n| n.starts_with("strided"));
+            assert!(!strided, "rows={rows} heads={heads:?} sl={sl:?}");
         }
     }
     let mix = Device::default()
@@ -215,11 +183,7 @@ fn rope_tail_parity() {
         (Some(32), false, true, true, 4, Some(3u64)),
         (None, false, false, true, 4, Some(5u64)),
     ] {
-        let (nope, rope) = if heads == Some(32) {
-            (64, 64)
-        } else {
-            (448, 64)
-        };
+        let (nope, rope) = (if heads == Some(32) { 64 } else { 448 }, 64);
         let (dim, half) = ((nope + rope) as usize, (rope / 2) as usize);
         let io = if bf16 { BF16_FORM } else { F32_FORM };
         let g = rope_graph(heads, nope, rope, inv, shared, sl);
@@ -245,17 +209,8 @@ fn rope_tail_parity() {
             .unwrap();
         let tol = if bf16 { 2e-2 } else { 1e-5 };
         for (gv, wv) in got.iter().zip(want.iter()) {
-            let err = gv
-                .floats()
-                .unwrap()
-                .iter()
-                .zip(wv.floats().unwrap())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                err < tol,
-                "heads={heads:?} inv={inv} shared={shared} bf16={bf16} err={err}"
-            );
+            let err = max_abs_diff(gv.floats().unwrap(), wv.floats().unwrap());
+            assert!(err < tol, "heads={heads:?} inv={inv} bf16={bf16} err={err}");
         }
     }
 }

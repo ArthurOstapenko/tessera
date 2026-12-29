@@ -63,10 +63,8 @@ fn fp8_rms_graph(layers: u64, slot: u64, heads: u64, hdim: u64, own_lo: Option<u
         hsh.clone(),
     );
     let node = nd(Op::Row(Row(vec![Stage::Mul])), vec![rms, w], hsh);
-    let outputs = vec![Output {
-        role: Role::Logits,
-        node,
-    }];
+    let role = Role::Logits;
+    let outputs = vec![Output { role, node }];
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: ins,
@@ -76,10 +74,8 @@ fn fp8_rms_graph(layers: u64, slot: u64, heads: u64, hdim: u64, own_lo: Option<u
 }
 
 fn check_step(p: &Plan, want: &str) {
-    assert_eq!(
-        (p.steps.len(), step_entry(find_step(p, "cuda_fp8_row_rms"))),
-        (1, want)
-    );
+    let entry = step_entry(find_step(p, "cuda_fp8_row_rms"));
+    assert_eq!((p.steps.len(), entry), (1, want));
 }
 
 fn exec_plan(s: &Settings, pl: Plan, raw: &[u8], w: &Tensor) -> Vec<f32> {
@@ -93,10 +89,8 @@ fn exec_plan(s: &Settings, pl: Plan, raw: &[u8], w: &Tensor) -> Vec<f32> {
 
 #[test]
 fn fp8_row_rms_parity() {
-    let (f96, f4) = (
-        named("fp8_row96_bf16").unwrap(),
-        named("fp8_row4_bf16").unwrap(),
-    );
+    let f96 = named("fp8_row96_bf16").unwrap();
+    let f4 = named("fp8_row4_bf16").unwrap();
     let b = BF16_FORM;
     let p0 = Pins::all(b).activations(b).outputs(b);
     let pin = |f| gb10_dev(b).pinned(p0.clone().ple(f));
@@ -107,13 +101,8 @@ fn fp8_row_rms_parity() {
         assert_eq!(got, ("fp8_row96_bf16", rows as usize * 6272));
         check_step(&p, "tessera_fp8_row96_rms");
     }
-    let p4 = lower(
-        &fp8_rms_graph(4, 1, 16, 96, Some(4)),
-        0,
-        &[(Rows, 8)],
-        &dev96,
-    )
-    .unwrap();
+    let g4 = fp8_rms_graph(4, 1, 16, 96, Some(4));
+    let p4 = lower(&g4, 0, &[(Rows, 8)], &dev96).unwrap();
     check_step(&p4, "tessera_fp8_row96_rms");
     let pf = lower(&fp8_rms_graph(2, 1, 4, 4, None), 0, &[(Rows, 7)], &pin(f4)).unwrap();
     check_step(&pf, "tessera_fp8_row_rms_generic");
@@ -127,17 +116,13 @@ fn fp8_row_rms_parity() {
     let du = |(a, b): (&f32, &f32)| (a.to_bits() as i32 - b.to_bits() as i32).unsigned_abs();
     for rows in [1usize, 7, 8, 64] {
         let pl = lower(&g96, 0, &[(Rows, rows as u64)], &hdev).unwrap();
-        assert_eq!(
-            (pl.inputs[0].form.name(), pl.inputs[0].bytes()),
-            ("fp8_row96_bf16", rows * 6272)
-        );
+        let got_in = (pl.inputs[0].form.name(), pl.inputs[0].bytes());
+        assert_eq!(got_in, ("fp8_row96_bf16", rows * 6272));
         let raw = pack_fp8_rows(rows, 64, 96);
         let ple_f32 = Tensor::f32(vec![rows, 6144], f96.unpack_all(&raw));
         let mut rng = Noise(0x51C0 ^ rows as u64);
-        let w = Tensor::f32(
-            vec![16, 96],
-            (0..1536).map(|_| rng.draw() * 0.5 + 0.75).collect(),
-        );
+        let wv = (0..1536).map(|_| rng.draw() * 0.5 + 0.75).collect();
+        let w = Tensor::f32(vec![16, 96], wv);
         let want = ref_out(&g96, &[], &[ple_f32, w.clone()]);
         let got = exec_plan(&host_s, pl, &raw, &w);
         let ulp = want.iter().zip(&got).map(du).max().unwrap_or(0);
