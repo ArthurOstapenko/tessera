@@ -51,9 +51,7 @@ fn preflight_ranks_agree() {
         slots: 8,
         max_model_len: 131_072,
         kv_cache_tokens: Some(4_194_304),
-        kv_dtype: None,
-        steering: false,
-        clamp_kv: false,
+        ..RankConfig::from_options(&Default::default())
     };
     let mut opt = cfg.clone();
     opt.clamp_kv = true;
