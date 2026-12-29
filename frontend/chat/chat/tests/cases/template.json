@@ -4,7 +4,8 @@
     "compact_off_effort": "{%- set valid = ('xhigh', 'high', 'low', 'off') -%}{%- if reasoning_effort is defined and reasoning_effort not in valid -%}{{ raise_exception('bad effort') }}{%- endif -%}{%- if enable_thinking is defined and reasoning_effort is defined -%}{%- if (enable_thinking is false and reasoning_effort != 'off') or (enable_thinking is true and reasoning_effort == 'off') -%}{{ raise_exception('conflict') }}{%- endif -%}{%- endif -%}{%- set eff = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is defined and enable_thinking is false else 'high') -%}{%- set keep = preserve_thinking if preserve_thinking is defined and preserve_thinking is boolean else false -%}effort={{ eff }};{%- for m in messages -%}{% if m.role == 'assistant' %}{% if keep and m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content or '' }}{% endif %}{%- endfor -%}{%- if eff == 'off' %}<think></think>{% else %}<think>{% endif -%}{%- if false %}<tool_call><function={% endif -%}",
     "excl_effort": "{%- if enable_thinking is defined and reasoning_effort is defined -%}{{ raise_exception('both set') }}{%- endif -%}{%- set e = reasoning_effort if reasoning_effort is defined else ('off' if enable_thinking is false else 'high') -%}{{ e }}",
     "glm_sentinel_minimal": "{% for m in messages %}<|{{ m.role }}|>{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}<reminder>no image</reminder>{% endif %}{% endfor %}{% endif %}{% endfor %}<|assistant|>",
-    "plain_content": "{% for m in messages %}{{ m.content }}{% endfor %}",
+    "no_think_high": "{%- if reasoning_effort not in ['no_think', 'high'] -%}{{ raise_exception('bad ' ~ reasoning_effort) }}{%- endif -%}{{ reasoning_effort }}",
+    "plain_content":"{% for m in messages %}{{ m.content }}{% endfor %}",
     "with_med": "{%- if reasoning_effort not in ['off', 'low', 'medium', 'high'] -%}{{ raise_exception('bad') }}{%- endif -%}{{ reasoning_effort }}"
   },
   "cases": [
@@ -941,6 +942,22 @@
     },
     {
       "kind": "render",
+      "name": "hy4_xhigh_maps_max",
+      "hf_fixture": "hy4",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "reasoning_effort": "xhigh",
+      "want": {
+        "text": "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:max<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>hi<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>",
+        "starts_thinking": true
+      }
+    },
+    {
+      "kind": "render",
       "name": "inkling_effort_half",
       "hf_fixture": "inkling2",
       "messages": [
@@ -1152,6 +1169,36 @@
         "order": [
           0
         ]
+      }
+    },
+    {
+      "kind": "render",
+      "name": "no_think_max_maps_high",
+      "template_ref": "no_think_high",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "reasoning_effort": "max",
+      "want": {
+        "text": "high"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "no_think_xhigh_maps_high",
+      "template_ref": "no_think_high",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "reasoning_effort": "xhigh",
+      "want": {
+        "text": "high"
       }
     },
     {
