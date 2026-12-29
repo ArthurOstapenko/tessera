@@ -359,8 +359,8 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     send_frame(&mut s, 1, br#"{"type":"input_audio_buffer.commit"}"#);
     let stop = ["conversation.item.input_audio_transcription.completed"];
     let done = until(&mut s, &stop).pop().unwrap();
-    let create = r#"{"type":"response.create"}"#;
-    assert_eq!(ask(&mut s, create)["type"], "response.created");
+    let create = r#"{"type":"response.create","response":{"metadata":{"k":"v"}}}"#;
+    assert_eq!(ask(&mut s, create)["response"]["metadata"]["k"], "v");
     let (ids, mut first_sink) = replies.recv_timeout(timeout).unwrap();
     let tr = done["transcript"].as_str().unwrap();
     assert_eq!(prompt(ids), format!("AB{tr}"));
@@ -376,7 +376,7 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     let (ids, mut second_sink) = replies.recv_timeout(timeout).unwrap();
     assert!(ids.ends_with(&[111, 107, 33, 66]));
     let c = ask(&mut s, r#"{"type":"response.cancel"}"#);
-    assert_eq!(c["response"]["status"], "cancelled");
+    assert!(c["response"]["status"] == "cancelled" && c["response"]["metadata"]["k"] == "v");
     assert!(!second_sink(tok(2, "late")));
     assert_eq!(ask(&mut s, create)["type"], "response.created");
     drop(replies.recv_timeout(timeout).unwrap());

@@ -1,9 +1,10 @@
-//! Audio preferences, speech detection and client playback reports.
+//! Audio preferences, speech detection, response options and playback reports.
 
 use crate::audio::AudioFormat;
+use crate::items::string;
 use crate::protocol::parse_format_value;
 use crate::voice::{Playback, VoiceConfig};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tessera_tasks::api::SpeechParams;
 
 #[derive(Default)]
@@ -99,6 +100,31 @@ impl Output {
             ahead_ms,
             params,
         }
+    }
+}
+
+/// Options of one `response.create`.
+pub(crate) struct Ask {
+    pub instructions: Option<String>,
+    pub metadata: Option<Map<String, Value>>,
+}
+
+impl Ask {
+    pub fn parse(v: &Value) -> Result<Self, &'static str> {
+        let r = &v["response"];
+        let metadata = match &r["metadata"] {
+            Value::Null => None,
+            Value::Object(m) if m.values().all(Value::is_string) => Some(m.clone()),
+            _ => return Err("expected metadata as an object of strings"),
+        };
+        Ok(Self {
+            instructions: r
+                .get("instructions")
+                .filter(|x| !x.is_null())
+                .map(|_| string(r, "instructions"))
+                .transpose()?,
+            metadata,
+        })
     }
 }
 
