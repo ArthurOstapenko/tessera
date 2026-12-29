@@ -120,6 +120,8 @@ pub(crate) fn inkling(generator: &Arc<MockGenerator>, effort: &str, budget: Opti
     let mut model = on_chat(Arc::new(TemplateChat::inkling2()), generator.clone());
     model.default_effort = Some(effort.into());
     model.default_thinking_budget = budget;
+    model.score = Some(generator.clone());
+    model.info.context = 1024;
     Arc::new(OnceLock::from(model))
 }
 /// Model `m` with the GLM-5.3 template and sentinel fallback.
