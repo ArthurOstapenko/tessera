@@ -28,11 +28,15 @@ mla_knob_table! {
     fp8_db_max_rows = 32, knob 0..=usize::MAX as u64;
     i4_v512_min_rows = 16, knob 1..=128;
     i4_wide_min_heads = 32, knob 17..=128;
+    i4_pipe = 0, knob 0..=1;
+    i4_256 = 0, knob 0..=1;
+    i4_sparse_256 = 0, knob 0..=1;
     split_wave = 512, chip "sm_120";
     split_min_keys = 128, chip "sm_120";
     fp8_db_max_rows = usize::MAX, chip "sm_120";
     kv_l1 = 1, chip "sm_120";
     i4_wide_min_heads = 17, chip "sm_120";
+    i4_pipe = 1, chip "sm_120";
     split_wave = 96, chip "sm_121";
     split_cap = 24, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -41,6 +45,8 @@ mla_knob_table! {
     reduce_min_blocks = 8, chip "sm_121";
     kv_l1 = 1, chip "sm_121";
     i4_wide_min_heads = 17, chip "sm_121";
+    i4_pipe = 1, chip "sm_121";
+    i4_sparse_256 = 1, chip "sm_121";
 }
 
 mla_knob_table! {
@@ -50,6 +56,7 @@ mla_knob_table! {
     multirow_fp8_row_keys = 0, knob 0..=262_144;
     multirow_i4_min_rows = 0, knob 0..=4096;
     multirow_i4_min_keys = 0, knob 0..=1_048_576;
+    i4_pipe = 0, knob 0..=1;
     multirow_fp8_row_keys = 2560, chip "sm_120";
     multirow_i4_min_rows = 64, chip "sm_120";
     multirow_i4_min_keys = 256, chip "sm_120";
@@ -58,6 +65,7 @@ mla_knob_table! {
     multirow_fp8_row_keys = 2560, chip "sm_121";
     multirow_i4_min_rows = 64, chip "sm_121";
     multirow_i4_min_keys = 256, chip "sm_121";
+    i4_pipe = 1, chip "sm_121";
     split_wave = 48, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
     reduce_threads = 128, chip "sm_121";
@@ -191,6 +199,19 @@ impl<'a> AttendTune<'a> {
             Self::Mla64(t) => t.kv_l1() != 0,
             Self::Gqa(t) => t.kv_l1() != 0,
         }
+    }
+
+    pub(super) fn i4_pipe(self) -> bool {
+        matches!(self, Self::Mla(t) if t.i4_pipe() != 0)
+            || matches!(self, Self::Mla64(t) if t.i4_pipe() != 0)
+    }
+
+    pub(super) fn i4_256(self) -> bool {
+        matches!(self, Self::Mla(t) if t.i4_256() != 0)
+    }
+
+    pub(super) fn i4_sparse_256(self) -> bool {
+        matches!(self, Self::Mla(t) if t.i4_sparse_256() != 0)
     }
 
     pub(super) fn multirow_i4_min_rows(self) -> usize {
