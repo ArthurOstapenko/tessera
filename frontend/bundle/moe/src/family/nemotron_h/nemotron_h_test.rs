@@ -3,6 +3,7 @@
 use super::{adjust_padded_ffn, rules, wrap_offer};
 use std::collections::HashMap;
 use tessera_bundle_core::names::resolve;
+use tessera_bundle_core::testing::slice;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::nemotron_h::{Config, program, program_rotated};
 use tessera_engine::trellis::{self, Codebook};
@@ -33,11 +34,7 @@ fn bf16_and_exlr8_resolve() {
     let (e, hd, kh, nh, mh) = (4usize, 8usize, 2usize, 4usize, 4usize);
     let (inner, conv) = (mh * 8, mh * 8 + 32);
     let (bf, f32s) = (Stored::BF16, Stored::F32);
-    let mk = |n: &str, s: &[usize], stored: Stored| Slice {
-        name: n.into(),
-        shape: s.to_vec(),
-        stored,
-    };
+    let mk = |n: &str, s: &[usize], stored: Stored| slice(n, s, stored);
     let mut raw = vec![
         mk("llm.model.embed_tokens.weight", &[64, h], bf),
         mk("llm.model.norm.weight", &[h], bf),
@@ -73,10 +70,8 @@ fn bf16_and_exlr8_resolve() {
     }
     let key = "llm.model.layers.1.mixer.experts.gate_and_up_projs".to_string();
     let vals: Vec<f32> = (0..e * h * ffn).map(|i| i as f32).collect();
-    let offer = wrap_offer(Box::new(Mem(
-        raw.clone(),
-        HashMap::from([(key.clone(), vals)]),
-    )));
+    let mem = Mem(raw.clone(), HashMap::from([(key.clone(), vals)]));
+    let offer = wrap_offer(Box::new(mem));
     let r = rules(&c, &offer.slices());
     assert!(resolve(&program(&c), &offer.slices(), &[&r]).is_ok());
     assert_eq!(offer.floats(&key).unwrap()[1], ffn as f32);

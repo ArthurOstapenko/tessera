@@ -1,7 +1,8 @@
+use super::ds41_test::covers;
 use super::mistral5::{mtp_rules, parse_config, parse_mtp_config, rules_with};
 use std::collections::{HashMap, HashSet};
 use tessera_bundle_core::arch::spot;
-use tessera_bundle_core::testing::{FloatOffer, shape_of, slice, stem_name};
+use tessera_bundle_core::testing::{FloatOffer, rule_slices, shape_of};
 use tessera_checkpoint::Stored;
 use tessera_engine::PathSeg;
 use tessera_engine::mistral5::{
@@ -39,7 +40,6 @@ fn parse_nano_flash() {
     assert_eq!(nano.gdp.decay_lower, None);
     assert_eq!((nano.index.raw_heads, nano.index.heads), (4, 4));
     assert_eq!(nano.stack.layers, 40);
-
     let flash = parse_config(FLASH_JSON, [4, 1024]).unwrap();
     let want_f = Config::flash(4, 1024);
     assert_eq!(flash.blocks, want_f.blocks);
@@ -57,15 +57,7 @@ fn rules_cover_graphs() {
         (true, stepper::<RotatedMoe>(&c)),
     ] {
         let rules = rules_with(&c, rotated, "tok_embeddings", &HashSet::new());
-        let mapped: HashSet<String> = rules.iter().map(|(k, _)| k.clone()).collect();
-        for w in &g.weights {
-            let p = PathSeg::dotted(&w.path);
-            assert!(
-                mapped.contains(&p),
-                "missing rule for {p} rotated={rotated}"
-            );
-        }
-        assert_eq!(mapped.len(), g.weights.len(), "rotated={rotated}");
+        covers(&g, &rules);
     }
     let r = rules_with(&c, false, "mm_embeddings.tok_embeddings", &HashSet::new());
     let has = |k, v| r.iter().any(|(a, b)| a == k && b == v);
@@ -73,7 +65,6 @@ fn rules_cover_graphs() {
     assert!(has("layers.0.dense.w1", "layers.1.ffn.ffn.w1"));
     assert!(has("layers.2.moe.router", "layers.3.gate"));
     assert!(has("layers.2.moe.up", "layers.3.experts.{}.w1"));
-
     for (json, shortcut) in [(NANO_JSON, true), (FLASH_JSON, false)] {
         let mut p: serde_json::Value = serde_json::from_str(json).unwrap();
         p["mtp"] = serde_json::json!({"n_layers":1,"shortcut_moe":shortcut,"dsa":p["dsa"]});
@@ -94,54 +85,24 @@ fn rules_cover_graphs() {
             (false, true) => mtp_stepper_host_embed::<Moe>(&mc),
             (false, false) => mtp_stepper::<Moe>(&mc),
         };
-        let r = mtp_rules(&mc, rotated, !host_emb, &[]);
-        let mapped: HashSet<String> = r.iter().map(|(k, _)| k.clone()).collect();
-        for w in &g.weights {
-            let p = PathSeg::dotted(&w.path);
-            assert!(mapped.contains(&p), "missing mtp rule {p}");
-        }
-        assert_eq!(mapped.len(), g.weights.len());
+        covers(&g, &mtp_rules(&mc, rotated, !host_emb, &[]));
     }
 }
 
 #[test]
 fn resolve_mistral_tensors() {
+    const BARE: &str = "read_logit write_logit retention_logit A_log dt_bias router_biases .bias";
     let c = Config::mistral5_small();
     let g = stepper::<Moe>(&c);
     let rules = rules_with(&c, false, "tok_embeddings", &HashSet::new());
-    let rmap: HashMap<_, _> = rules.iter().cloned().collect();
-    let (mut slices, mut floats) = (Vec::new(), HashMap::new());
-    for w in &g.weights {
-        let (p, shape) = (PathSeg::dotted(&w.path), shape_of(&g, &w.ty.shape));
-        let stem = &rmap[&p];
-        if let Some((pre, post)) = stem.split_once("{}") {
-            let (sub, n) = (&shape[1..], shape[1..].iter().product());
-            for e in 0..shape[0] {
-                let name = format!("{pre}{e}{post}.weight");
-                slices.push(slice(&name, sub, Stored::F32));
-                floats.insert(name, vec![0.25; n]);
-            }
-            continue;
+    let bare = |s: &str| BARE.split_whitespace().any(|b| s.ends_with(b));
+    let mut slices = rule_slices(&g, &rules, Stored::F32, bare);
+    let mut floats = HashMap::new();
+    for s in &mut slices {
+        floats.insert(s.name.clone(), vec![0.5; s.elements()]);
+        if s.name.ends_with("_conv1d.weight") {
+            s.shape = vec![s.shape[0], 1, s.shape[1]];
         }
-        let bare = [
-            "read_logit",
-            "write_logit",
-            "retention_logit",
-            "A_log",
-            "dt_bias",
-            "router_biases",
-            ".bias",
-        ]
-        .iter()
-        .any(|s| stem.ends_with(s));
-        let name = stem_name(stem, bare);
-        let s_shape = if stem.ends_with("_conv1d") {
-            vec![shape[0], 1, shape[1]]
-        } else {
-            shape.clone()
-        };
-        slices.push(slice(&name, s_shape, Stored::F32));
-        floats.insert(name, vec![0.5; shape.iter().product()]);
     }
     let offer = FloatOffer { slices, floats };
     tessera_bundle_core::pins(&g, &offer, c.stack.layers, &[&rules]).unwrap();

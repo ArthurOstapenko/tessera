@@ -1,10 +1,10 @@
+use super::bailing_offer::SplitOffer;
+
 #[test]
 fn ling33_checkpoint_views() {
     use tessera_checkpoint::Offer;
-    let fixture = fixture();
-    let (offer, bytes) = (&fixture.offer, &fixture.bytes);
-    let norm = "model.layers.7.attention.indexer.k_norm.weight";
-    let bias = "model.layers.7.attention.indexer.k_norm.bias";
+    let (_dir, offer, bytes) = fixture();
+    let (norm, bias) = (NORM, BIAS);
     for (name, [h, r, c]) in NAMES.iter().zip(SHAPES) {
         let slices = offer.slices();
         let s = slices.iter().find(|s| s.name == *name).unwrap();
@@ -31,10 +31,8 @@ fn ling33_checkpoint_views() {
     }
     assert_eq!(offer.float_rows(norm, (0, 1)).unwrap(), [1.0; 128]);
     assert_eq!(offer.float_rows(norm, (1, 1)).unwrap(), [2.0; 128]);
-    assert_eq!(
-        offer.packed_rows(norm, (1, 1)).unwrap(),
-        offer.packed(bias).unwrap()
-    );
+    let row1 = offer.packed_rows(norm, (1, 1)).unwrap();
+    assert_eq!(row1, offer.packed(bias).unwrap());
     assert!(offer.filed(norm).is_none());
 }
 
@@ -71,14 +69,10 @@ const NAMES: [&str; 2] = [
     "model.layers.7.attention.w_vc",
 ];
 const SHAPES: [[usize; 3]; 2] = [[64, 128, 512], [64, 512, 128]];
-struct Fixture {
-    _dir: tessera_testkit::Scratch,
-    offer: super::bailing_offer::SplitOffer,
-    bytes: Vec<u8>,
-}
+const NORM: &str = "model.layers.7.attention.indexer.k_norm.weight";
+const BIAS: &str = "model.layers.7.attention.indexer.k_norm.bias";
 
-fn fixture() -> Fixture {
-    use super::bailing_offer::SplitOffer;
+fn fixture() -> (tessera_testkit::Scratch, SplitOffer, Vec<u8>) {
     use tessera_bundle_core::testing::St;
     use tessera_checkpoint::File;
     let dir = tessera_testkit::Scratch::new("ling33-views");
@@ -90,19 +84,11 @@ fn fixture() -> Fixture {
     for (name, shape) in NAMES.iter().zip(SHAPES) {
         st.raw(name, "BF16", &shape, &bytes);
     }
-    let (norm, bias) = (
-        "model.layers.7.attention.indexer.k_norm.weight",
-        "model.layers.7.attention.indexer.k_norm.bias",
-    );
-    for (name, value) in [(norm, 1.0), (bias, 2.0)] {
+    for (name, value) in [(NORM, 1.0), (BIAS, 2.0)] {
         let vals = [tessera_checkpoint::narrow(&value); 128].concat();
         st.raw(name, "BF16", &[128], &vals);
     }
     st.write(&path);
     let offer = SplitOffer::new(Box::new(File::open(&path).unwrap())).unwrap();
-    Fixture {
-        _dir: dir,
-        offer,
-        bytes,
-    }
+    (dir, offer, bytes)
 }

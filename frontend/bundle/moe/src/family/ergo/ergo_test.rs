@@ -40,21 +40,10 @@ impl Offer for MemOffer {
     }
 }
 fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
-    let [v, h, q, kv] = [
-        c.stack.vocab,
-        c.stack.hidden,
-        c.stack.heads * c.stack.head_dim,
-        c.kv_heads * c.stack.head_dim,
-    ]
-    .map(|x| x as usize);
-    let [hd, df, sf, ef, e] = [
-        c.stack.head_dim,
-        c.dense_ffn,
-        c.shared_ffn,
-        c.stack.ffn,
-        c.experts,
-    ]
-    .map(|x| x as usize);
+    let s = &c.stack;
+    let [v, h, hd, ef] = [s.vocab, s.hidden, s.head_dim, s.ffn].map(|x| x as usize);
+    let [q, kv] = [s.heads, c.kv_heads].map(|x| x as usize * hd);
+    let [df, sf, e] = [c.dense_ffn, c.shared_ffn, c.experts].map(|x| x as usize);
     let mut slices = vec![
         sl("tok_embeddings.weight", vec![v, h], Stored::F32),
         sl("norm.weight", vec![h], Stored::F32),
@@ -87,16 +76,10 @@ fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
             slices.push(sl(format!("{p}.{tail}"), sh, st));
         }
         if (l as u64) < c.dense_layers {
-            slices.push(sl(
-                format!("{p}.feed_forward.up.weight"),
-                vec![df, h],
-                Stored::BF16,
-            ));
-            slices.push(sl(
-                format!("{p}.feed_forward.down.weight"),
-                vec![h, df],
-                Stored::BF16,
-            ));
+            for (tail, sh) in [("up", [df, h]), ("down", [h, df])] {
+                let name = format!("{p}.feed_forward.{tail}.weight");
+                slices.push(sl(name, sh, Stored::BF16));
+            }
             continue;
         }
         let quant = !matches!(expert_stored.name(), "bf16" | "f32" | "f16");
@@ -139,36 +122,18 @@ fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
     }
 }
 fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
+    const BARE: &str = ".scale bias gate_kernel residual_gate signs_in signs_out .su .sv";
     let g = program_rotated(c);
     let prefix = if hf { "model.layers." } else { "layers." };
-    let mut seed = vec![
-        sl(
-            format!("{prefix}1.mlp.experts.signs_in"),
-            vec![128],
-            Stored::F32,
-        ),
-        sl(
-            format!("{prefix}1.mlp.shared_experts.up_proj.weight"),
-            vec![128, 128],
-            Stored::F32,
-        ),
-    ];
+    let f32s = |n: &str, s: &[usize]| sl(format!("{prefix}{n}"), s, Stored::F32);
+    let up = f32s("1.mlp.shared_experts.up_proj.weight", &[128, 128]);
+    let mut seed = vec![f32s("1.mlp.experts.signs_in", &[128]), up];
     if hf {
         seed.push(sl("model.embed_tokens.weight", vec![1, 1], Stored::F32));
     }
     let r = rules(c, &seed);
     let routed = Stored::Form(trellis::form_for_half(6, Codebook::Mul1).unwrap());
     let shared = Stored::Form(trellis::turned_for_half(8, Codebook::Mul1).unwrap());
-    let bare = [
-        ".scale",
-        "bias",
-        "gate_kernel",
-        "residual_gate",
-        "signs_in",
-        "signs_out",
-        ".su",
-        ".sv",
-    ];
     let mut slices = Vec::new();
     for w in &g.weights {
         let dot = PathSeg::dotted(&w.path);
@@ -179,7 +144,7 @@ fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
             (routed, format!("{stem}.weight"))
         } else if stem.contains(".mlp.shared_experts.") && stem.ends_with("_proj") {
             (shared, format!("{stem}.weight"))
-        } else if bare.iter().any(|b| stem.ends_with(b)) {
+        } else if BARE.split_whitespace().any(|b| stem.ends_with(b)) {
             if stem.ends_with(".gate_kernel") {
                 sh.swap(0, 1);
             }
@@ -236,27 +201,13 @@ fn offer_resolves_transforms() {
             assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         }
         if stored == Stored::BF16 {
-            let (h, e, ef) = (
-                c.stack.hidden as usize,
-                c.experts as usize,
-                c.stack.ffn as usize,
-            );
-            assert_eq!(
-                offer.floats("layers.0.attention.wq.weight").unwrap()[0],
-                0.0
-            );
+            let [h, e, ef] = [c.stack.hidden, c.experts, c.stack.ffn].map(|x| x as usize);
+            let at = |n: &str, i: usize| offer.floats(n).unwrap()[i];
+            assert_eq!(at("layers.0.attention.wq.weight", 0), 0.0);
             let k0 = (c.stack.heads * c.stack.head_dim * c.stack.hidden) as f32;
-            assert_eq!(offer.floats("layers.0.attention.wk.weight").unwrap()[0], k0);
-            assert_eq!(
-                offer.floats("layers.1.feed_forward.gate_kernel").unwrap()[1],
-                e as f32
-            );
-            assert_eq!(
-                offer
-                    .floats("layers.1.feed_forward.up_proj.weight")
-                    .unwrap()[1],
-                ef as f32
-            );
+            assert_eq!(at("layers.0.attention.wk.weight", 0), k0);
+            assert_eq!(at("layers.1.feed_forward.gate_kernel", 1), e as f32);
+            assert_eq!(at("layers.1.feed_forward.up_proj.weight", 1), ef as f32);
             let row1 = offer
                 .packed_rows("layers.1.feed_forward.up_proj.weight", (1, 1))
                 .unwrap();
@@ -278,7 +229,6 @@ fn offer_resolves_transforms() {
         }
     }
 }
-
 #[test]
 fn host_embed_table() {
     let dir = tessera_testkit::Scratch::new("ergo-ple");
@@ -289,10 +239,8 @@ fn host_embed_table() {
     let mut c = Config::ergo_small();
     (c.stack.vocab, c.stack.hidden) = (4, 8);
     let ple_cfg = host_embed(&dir, None, &[], &c).unwrap().unwrap();
-    let row = PleStore::open(ple_cfg)
-        .unwrap()
-        .fill_tokens(&[2], 1)
-        .unwrap();
+    let mut store = PleStore::open(ple_cfg).unwrap();
+    let row = store.fill_tokens(&[2], 1).unwrap();
     assert_eq!(row.floats().unwrap(), &vals[16..24]);
     let json = r#"{"hidden_size":8,"vocab_size":4,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":4,"local_attention_window":4,"tie_word_embeddings":false}"#;
     let (empty, mut ov) = (Weights::Held(Vec::new()), Overrides::default());

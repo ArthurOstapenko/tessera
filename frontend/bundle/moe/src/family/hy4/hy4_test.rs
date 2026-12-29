@@ -18,10 +18,8 @@ fn parses_hy4_config() {
     let fcfg = parse_config(full, [2, 16]).unwrap();
     assert!(!fcfg.latent_moe && !fcfg.post_proj_norm && !fcfg.post_fc2_norm);
     let (g, r) = (program::<RotatedLatent>(&fcfg), rules(&fcfg, true));
-    let n = names::resolve(&g, &slices_for(&g, &r), &[&r])
-        .unwrap()
-        .len();
-    assert_eq!(n, g.weights.len());
+    let claims = names::resolve(&g, &slices_for(&g, &r), &[&r]).unwrap();
+    assert_eq!(claims.len(), g.weights.len());
 }
 
 fn slices_for(g: &tessera_engine::Graph, r: &[Rule]) -> Vec<tessera_checkpoint::Slice> {

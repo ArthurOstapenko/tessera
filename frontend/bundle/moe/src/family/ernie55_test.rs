@@ -1,9 +1,9 @@
+use super::ds41_test::covers;
 use super::ernie55::{ErnieOffer, mlp_shared_layers, parse_config, rules_with};
 use std::collections::{HashMap, HashSet};
 use tessera_bundle_core::arch::spot;
 use tessera_bundle_core::testing::{FloatOffer, ScaledOffer, slice};
 use tessera_checkpoint::{Offer, Stored};
-use tessera_engine::PathSeg;
 use tessera_engine::ernie55::{Config, Mixing, Moe, RotatedMoe, stepper};
 
 const SAMPLE_CFG: &str = r#"{
@@ -29,19 +29,15 @@ const SAMPLE_CFG: &str = r#"{
 #[test]
 fn spot_and_parse() {
     assert_eq!(spot(SAMPLE_CFG).unwrap().name, "ernie55");
-    let (got, want) = (
-        parse_config(SAMPLE_CFG, [2, 512]).unwrap(),
-        Config::ernie55_flash(2, 512),
-    );
+    let got = parse_config(SAMPLE_CFG, [2, 512]).unwrap();
+    let want = Config::ernie55_flash(2, 512);
     assert_eq!(
         (got.compress_ratio, got.hca_yarn, got.multimax),
         (128, want.hca_yarn, true)
     );
     assert_eq!(got.layers, want.layers);
-    assert_eq!(
-        (got.stack.vocab, got.stack.hidden, got.stack.layers),
-        (want.stack.vocab, want.stack.hidden, want.stack.layers)
-    );
+    let dims = |c: &Config| (c.stack.vocab, c.stack.hidden, c.stack.layers);
+    assert_eq!(dims(&got), dims(&want));
     assert_eq!(
         (got.layers[0], got.layers[7], got.layers[42]),
         (Mixing::Hca, Mixing::Mla, Mixing::Mla)
@@ -54,14 +50,7 @@ fn rules_cover_graphs() {
         (false, stepper::<Moe>(&c)),
         (true, stepper::<RotatedMoe>(&c)),
     ] {
-        let mut exp: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
-        let mut got: Vec<String> = rules_with(&c, rot, &HashSet::new())
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        exp.sort();
-        got.sort();
-        assert_eq!(got, exp, "rotated={rot}");
+        covers(&g, &rules_with(&c, rot, &HashSet::new()));
     }
     let ex = rules_with(&c, true, &HashSet::from([1usize]));
     assert!(ex.iter().any(|(k, v)| k == "layers.1.moe.shared.gate"
@@ -92,15 +81,11 @@ fn transposes_mhc_projections() {
     assert_eq!(to_f32(offer.packed_rows(name, (1, 1)).unwrap()), want[3..]);
     assert!(offer.packed_rows(name, (1, 2)).is_err());
     assert_eq!(to_f32(offer.packed_axis(name, 1, (0, 1)).unwrap()), want);
-    assert_eq!(
-        to_f32(offer.packed_axes(name, (0, 1), (1, 0, 1)).unwrap()),
-        want
-    );
+    let axes = offer.packed_axes(name, (0, 1), (1, 0, 1)).unwrap();
+    assert_eq!(to_f32(axes), want);
     assert_eq!(to_f32(offer.packed_share(name, (0, 1)).unwrap()), want);
-    let (cos, sin) = (
-        offer.floats("__ernie55.hca_cos").unwrap(),
-        offer.floats("__ernie55.hca_sin").unwrap(),
-    );
+    let cos = offer.floats("__ernie55.hca_cos").unwrap();
+    let sin = offer.floats("__ernie55.hca_sin").unwrap();
     assert_eq!((cos.len(), sin.len(), cos[0], sin[0]), (128, 128, 1.0, 0.0));
     assert_eq!(
         to_f32(offer.packed_rows("__ernie55.hca_cos", (1, 1)).unwrap()),

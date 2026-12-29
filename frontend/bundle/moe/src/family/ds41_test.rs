@@ -3,15 +3,17 @@ use super::ds41::{
 };
 use super::ds41_vision::vision_rules;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::Path;
 use tessera_bundle_core::arch::{parse_keys, spot};
-use tessera_bundle_core::names::{has_rotated_experts, resolve};
+use tessera_bundle_core::names::{Rule, has_rotated_experts, resolve};
 use tessera_bundle_core::testing::{FloatOffer, ScaledOffer, slice};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::vision::{VisionConfig, vision_program};
 use tessera_engine::ds41::{Config, Moe, RotatedMoe, stepper};
-use tessera_engine::{Linear, PathSeg, PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row};
+use tessera_engine::testing::push_rows;
+use tessera_engine::{
+    Graph, Linear, PathSeg, PleConfig, PleRowFormat, PleShard, PleStore, PleTable,
+};
 
 const SAMPLE_CFG: &str = concat!(
     r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41","image_token_id":129264,"#,
@@ -34,11 +36,7 @@ const SAMPLE_CFG: &str = concat!(
 );
 
 fn vis_slices() -> Vec<Slice> {
-    let sl = |n: &str, s: &[usize]| Slice {
-        name: n.into(),
-        shape: s.to_vec(),
-        stored: Stored::BF16,
-    };
+    let sl = |n: &str, s: &[usize]| slice(n, s, Stored::BF16);
     let mut out = vec![
         sl("vision.patch_embed.proj.weight", &[1024, 588]),
         sl("vision.patch_embed.proj.bias", &[1024]),
@@ -67,6 +65,14 @@ fn vis_slices() -> Vec<Slice> {
     }
     out
 }
+/// The rule keys are the weight paths of `g`.
+pub(super) fn covers(g: &Graph, rules: &[Rule]) {
+    let mut exp: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+    let mut got: Vec<String> = rules.iter().map(|(k, _)| k.clone()).collect();
+    exp.sort();
+    got.sort();
+    assert_eq!(got, exp);
+}
 #[test]
 fn ds41_rules_match() {
     assert_eq!(spot(SAMPLE_CFG).unwrap().name, "ds41");
@@ -82,20 +88,9 @@ fn ds41_rules_match() {
         (&mm, false, stepper::<Moe>(&mm)),
         (&mm, true, stepper::<RotatedMoe>(&mm)),
     ] {
-        let mut exp: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
-        let mut got: Vec<String> = rules_with(c, rot, &HashSet::new())
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        exp.sort();
-        got.sort();
-        assert_eq!(got, exp);
+        covers(&g, &rules_with(c, rot, &HashSet::new()));
     }
-    let sl = |n: &str| Slice {
-        name: n.into(),
-        shape: vec![1],
-        stored: Stored::F32,
-    };
+    let sl = |n: &str| slice(n, [1], Stored::F32);
     let ex_slices = vec![
         sl("layers.0.mlp.experts.signs_in"),
         sl("layers.0.mlp.shared_experts.gate_proj.weight"),
@@ -142,13 +137,8 @@ fn ds41_rules_match() {
     };
     let offer = Ds41Offer::with_rope(Box::new(mock), &sm);
     assert_eq!(offer.floats("__ds41.yarn_cos").unwrap().len(), 64);
-    assert_eq!(
-        offer
-            .packed_rows("__ds41.yarn_cos_r2", (1, 1))
-            .unwrap()
-            .len(),
-        16
-    );
+    let r2 = offer.packed_rows("__ds41.yarn_cos_r2", (1, 1)).unwrap();
+    assert_eq!(r2.len(), 16);
 }
 #[test]
 fn ds41_vision_check() {
@@ -170,13 +160,8 @@ fn ds41_vision_check() {
 fn engram_dead_token() {
     let dir = tessera_testkit::Scratch::new("ds41-dead-ple");
     let path = dir.join("ple.bin");
-    let data: Vec<u8> = (0..31usize)
-        .flat_map(|r| (r as f32).to_le_bytes())
-        .collect();
-    std::fs::File::create(&path)
-        .unwrap()
-        .write_all(&data)
-        .unwrap();
+    let data: Vec<u8> = (0..31).flat_map(|r| (r as f32).to_le_bytes()).collect();
+    std::fs::write(&path, data).unwrap();
     let mut map: Vec<i32> = (0..16).collect();
     map[9] = -1;
     let tbl = PleTable {
@@ -198,15 +183,8 @@ fn engram_dead_token() {
         cache_rows: 64,
     };
     let mut store = PleStore::open(cfg).unwrap();
-    let rows: Vec<Row> = [4u32, 9, 5, 6, 7]
-        .iter()
-        .enumerate()
-        .map(|(p, &t)| Row {
-            slot: 0,
-            position: p as u32,
-            token: t,
-        })
-        .collect();
+    let mut rows = Vec::new();
+    push_rows(&mut rows, 0, &[4, 9, 5, 6, 7], 0..5);
     let got = store.fill(&rows, 5).unwrap().floats().unwrap().to_vec();
     let h = |a: i64, b: i64, c: i64| {
         let m2 = (a * 3) ^ (b * 5);
@@ -278,17 +256,9 @@ fn ds41_guard_check() {
             .unwrap()
             .is_none()
     );
-
     cfg.non_bos_guard = rg(p1214, None, None).unwrap();
     let g = stepper::<RotatedMoe>(&cfg);
-    let mut exp: Vec<_> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
-    let mut got: Vec<_> = rules_with(&cfg, true, &HashSet::new())
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-    exp.sort();
-    got.sort();
-    assert_eq!(got, exp);
+    covers(&g, &rules_with(&cfg, true, &HashSet::new()));
     let (pc, me) = ("__ds41.plain_cos", "model.embed.weight");
     let sc = [(pc, 0.9), (me, 0.5)];
     let s = ScaledOffer::named(vec![slice(me, [2, 2], Stored::F32)], &sc);

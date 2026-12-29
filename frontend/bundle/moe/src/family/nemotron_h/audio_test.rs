@@ -4,6 +4,7 @@ use super::audio::{CtcOffer, stage_rules};
 use super::nemotron_h_test::Mem;
 use std::collections::HashMap;
 use tessera_bundle_core::names::resolve;
+use tessera_bundle_core::testing::slice;
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::Linear;
 use tessera_engine::nemotron_transcribe::{
@@ -11,11 +12,7 @@ use tessera_engine::nemotron_transcribe::{
     diar_program, proj_program,
 };
 fn sl(name: String, shape: &[usize]) -> Slice {
-    Slice {
-        name,
-        shape: shape.to_vec(),
-        stored: Stored::BF16,
-    }
+    slice(name, shape, Stored::BF16)
 }
 fn add_all(raw: &mut Vec<Slice>, p: &str, names: &str, sh: &[usize]) {
     raw.extend(names.split_whitespace().map(|s| sl(format!("{p}.{s}"), sh)));
@@ -30,11 +27,9 @@ fn audio_stages_resolve() {
         audio_token_id: 131_072,
     };
     let (mut raw, ah, af) = (Vec::new(), 32usize, 64usize);
-    let (p_asr, p_diar, p_ctc) = (
-        "perception.encoder.asr_encoder",
-        "perception.encoder.diarization_model.encoder",
-        "ctc_timestamp.decoder.transformer",
-    );
+    let p_asr = "perception.encoder.asr_encoder";
+    let p_diar = "perception.encoder.diarization_model.encoder";
+    let (dec, p_ctc) = ("ctc_timestamp.decoder", "ctc_timestamp.decoder.transformer");
     raw.push(sl(format!("{p_asr}.pre_encode.proj.weight"), &[ah, ah]));
     let norms = "embed_norm.weight embed_norm.bias final_norm.weight final_norm.bias";
     for p in [p_asr, p_diar, p_ctc] {
@@ -74,14 +69,10 @@ fn audio_stages_resolve() {
         ("perception", "encoder.diar_norm.bias", &[4]),
         ("perception", "proj.weight", &[64, ah]),
         ("perception", "proj.bias", &[64]),
-        ("ctc_timestamp.decoder", "upsample.weight", &[ah, ah, 2]),
-        ("ctc_timestamp.decoder", "upsample.bias", &[ah]),
-        (
-            "ctc_timestamp.decoder",
-            "decoder_layers.0.weight",
-            &[64, ah],
-        ),
-        ("ctc_timestamp.decoder", "decoder_layers.0.bias", &[64]),
+        (dec, "upsample.weight", &[ah, ah, 2]),
+        (dec, "upsample.bias", &[ah]),
+        (dec, "decoder_layers.0.weight", &[64, ah]),
+        (dec, "decoder_layers.0.bias", &[64]),
     ] {
         raw.push(sl(format!("{p}.{s}"), sh));
     }
@@ -89,10 +80,8 @@ fn audio_stages_resolve() {
     let vals: Vec<f32> = (0..ah * ah * 2).map(|i| i as f32).collect();
     let mem = Mem(raw.clone(), HashMap::from([(up.clone(), vals)]));
     let ctc = CtcOffer::wrap(&mem);
-    assert_eq!(
-        ctc.floats(&up).unwrap()[(ah + 2) * ah + 1],
-        ((ah + 2) * 2 + 1) as f32
-    );
+    let at = (ah + 2) * ah + 1;
+    assert_eq!(ctc.floats(&up).unwrap()[at], ((ah + 2) * 2 + 1) as f32);
     let [ar, dr, pr, cr] = stage_rules(&acfg);
     assert!(resolve(&asr_program::<Linear>(&acfg.asr), &raw, &[&ar]).is_ok());
     assert!(resolve(&diar_program::<Linear>(&acfg.diar), &raw, &[&dr]).is_ok());

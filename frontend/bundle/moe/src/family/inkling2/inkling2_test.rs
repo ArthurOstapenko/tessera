@@ -159,34 +159,18 @@ fn parses_inkling2_small() {
     tc.insert("local_layer_ids".into(), local.into());
     tc.remove("loop_config");
     let json = v.to_string();
-
-    assert_eq!(
-        tessera_bundle_core::arch::spot(&json).unwrap().name,
-        "inkling2"
-    );
-    assert_eq!(
-        tessera_bundle_core::arch::spot(r#"{"model_type": "inkling2"}"#)
-            .unwrap()
-            .name,
-        "inkling2"
-    );
-    assert_eq!(
-        tessera_bundle_core::arch::spot(
-            r#"{"architectures": ["Inkling2ForConditionalGeneration"]}"#
-        )
-        .unwrap()
-        .name,
-        "inkling2"
-    );
+    let by_type = r#"{"model_type": "inkling2"}"#;
+    let by_arch = r#"{"architectures": ["Inkling2ForConditionalGeneration"]}"#;
+    for text in [json.as_str(), by_type, by_arch] {
+        let name = tessera_bundle_core::arch::spot(text).unwrap().name;
+        assert_eq!(name, "inkling2");
+    }
     let cfg = parse_config(&json, [1, 16]).unwrap();
     assert!(!cfg.is_looped());
     assert_eq!(cfg.stack.layers, 48);
     assert_eq!(cfg.n_virtual_layers(), 48);
-    assert_eq!(
-        (cfg.stack.hidden, cfg.stack.ffn, cfg.n_experts),
-        (4608, 2304, 384)
-    );
-    assert_eq!(cfg.global.iter().filter(|g| **g).count(), 8);
+    let dims = (cfg.stack.hidden, cfg.stack.ffn, cfg.n_experts);
+    assert_eq!(dims, (4608, 2304, 384));
     for l in 0..48 {
         assert_eq!(cfg.global[l], l % 6 == 5, "layer {l}");
     }
@@ -196,12 +180,8 @@ fn small_rules_resolve() {
     let mut looped = Config::small();
     (looped.stack.hidden, looped.stack.ffn) = (256, 128);
     let mut flat = looped.clone();
-    (
-        flat.loop_start,
-        flat.loop_end,
-        flat.loop_passes,
-        flat.gate_rank,
-    ) = (0, 0, 1, 0);
+    (flat.loop_start, flat.loop_end) = (0, 0);
+    (flat.loop_passes, flat.gate_rank) = (1, 0);
     assert!(!flat.is_looped());
     assert_eq!(flat.n_virtual_layers(), 8);
     for cfg in [looped, flat] {
@@ -220,24 +200,12 @@ fn small_rules_resolve() {
 
 /// A config with the weight shapes of `small_release`.
 const SMALL: &str = r#"{
-    "model_type": "inkling2_loop",
-    "architectures": ["Inkling2LoopForConditionalGeneration"],
+    "model_type": "inkling2_loop", "architectures": ["Inkling2LoopForConditionalGeneration"],
     "text_config": {
-        "vocab_size": 64,
-        "hidden_size": 256,
-        "num_hidden_layers": 8,
-        "num_attention_heads": 4,
-        "head_dim": 4,
-        "intermediate_size": 128,
-        "num_key_value_heads": 2,
-        "unpadded_vocab_size": 60,
-        "d_rel": 4,
-        "rel_extent": 8,
-        "local_layer_ids": [0, 2, 4, 6],
-        "sliding_window_size": 4,
-        "n_layers_per_attn_res_block": 2,
-        "n_routed_experts": 4,
-        "num_experts_per_tok": 2,
+        "vocab_size": 64, "hidden_size": 256, "num_hidden_layers": 8, "num_attention_heads": 4,
+        "head_dim": 4, "intermediate_size": 128, "num_key_value_heads": 2, "unpadded_vocab_size": 60,
+        "d_rel": 4, "rel_extent": 8, "local_layer_ids": [0, 2, 4, 6], "sliding_window_size": 4,
+        "n_layers_per_attn_res_block": 2, "n_routed_experts": 4, "num_experts_per_tok": 2,
         "loop_config": {"core_start": 2, "core_end": 6, "num_passes": 3, "gate_rank": 4}
     }
 }"#;
