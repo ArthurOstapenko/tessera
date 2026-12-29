@@ -21,12 +21,15 @@ tessera_lower::knob_table! {
     kernel "cuda_kda_decay" as DecayTune;
     // Grid-Y holds up to 65535 blocks of 8 rows.
     max_rows = 32, knob 0..=524280;
+    max_rows = 512, chip "sm_120";
     max_rows = 512, chip "sm_121";
     warps = 2, knob 1..=8;
+    warps = 4, rows 33..=u64::MAX, chip "sm_120";
     warps = 4, rows 33..=u64::MAX, chip "sm_121";
     min_blocks = 4, knob 1..=16;
     tc_min_rows = 33, knob 1..=65536;
     fast_exp = 0, knob 0..=1;
+    fast_exp = 1, chip "sm_120";
     fast_exp = 1, chip "sm_121";
 }
 

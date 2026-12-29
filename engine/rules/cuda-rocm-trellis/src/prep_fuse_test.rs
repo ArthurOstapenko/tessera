@@ -169,8 +169,10 @@ fn rms_launch_knobs() {
     }
     let (gpu, g) = (sm120("cuda sm_120", 170, 1502e9), rms_turned());
     let mut dev = pinned(&gpu, Compute::Bf16, "trellis_k6_mul1_f16");
-    let g1 = dev.clone().on(gb10());
-    assert_entries("sm_121", &low(&g, 2048, &g1), &["dtr_prep_fused_f16"]);
+    let mut g1 = dev.clone().on(gb10());
+    assert_entries("sm_121", &low(&g, 2048, &g1), &["dtr_prep_rms_f16"]);
+    g1.knobs.parse("trellis_turned:prep_rms=0").unwrap();
+    assert_entries("sm_121_off", &low(&g, 2048, &g1), &["dtr_prep_fused_f16"]);
     for s in [
         "prep_min_blocks=2",
         "prep_rms_min_blocks=6,chip=sm_120",

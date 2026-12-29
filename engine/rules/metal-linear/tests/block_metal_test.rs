@@ -333,7 +333,7 @@ fn mx8_chip_schedule() {
         launch(8, 3072, 12288, "apple9", &[]),
         ("bm_mxfp8_m8_c4", 192, 1)
     );
-    // applegpu_g17d enables auto NC and wider split-K thresholds.
+    // applegpu_g17+ enables auto NC and unit-scaled split-K thresholds.
     assert_eq!(
         launch(1, 3072, 12288, "applegpu_g17d", &[]),
         ("bm_mxfp8_m1_c1", 768, 1)
@@ -341,6 +341,16 @@ fn mx8_chip_schedule() {
     assert_eq!(
         launch(8, 3072, 12288, "applegpu_g17d", &[]),
         ("bm_mxfp8_m8", 384, 3)
+    );
+    let m5s_dev = Device::guess(&host())
+        .on(m5_max())
+        .favoring("block_metal")
+        .pinned(Pins::all(form));
+    let p_m5s = lower(&linear(16, 12288, 1024), 0, &[(Rows, 8)], &m5s_dev).unwrap();
+    assert_eq!(grid(&p_m5s.steps[0]), (128, 4, 128));
+    assert_eq!(
+        launch_as(q8, 4, 12288, 7168, "applegpu_g18d", &[]),
+        ("bm_q8_0_mx_m4_c2_sk", 1536, 4)
     );
     // Unsupported mx_cols values are rejected.
     for (m, spec) in [(1, "block_metal:mx_cols=3"), (8, "block_metal:mx_cols=1")] {

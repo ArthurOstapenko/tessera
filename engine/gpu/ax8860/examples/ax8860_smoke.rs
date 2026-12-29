@@ -24,26 +24,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let data = fs::read(model_path)?;
     let model = ctx.load_axmodel(&data)?;
-
-    let mut inputs = Vec::with_capacity(model.inputs().len());
-    let mut total_in = 0u64;
-    for spec in model.inputs() {
-        let bytes = spec.bytes.max(64);
-        let ptr = ctx.alloc(bytes as usize)?;
-        ctx.zero(ptr, bytes as usize)?;
-        inputs.push(ptr);
-        total_in += bytes;
-    }
-
-    let mut outputs = Vec::with_capacity(model.outputs().len());
-    let mut total_out = 0u64;
-    for spec in model.outputs() {
-        let bytes = spec.bytes.max(64);
-        let ptr = ctx.alloc(bytes as usize)?;
-        ctx.zero(ptr, bytes as usize)?;
-        outputs.push(ptr);
-        total_out += bytes;
-    }
+    let (inputs, outputs, total_in, total_out) =
+        tessera_ax8860::runner::alloc_zeroed_io(&ctx, &model, false)?;
 
     let run_result = (|| -> Result<(), Box<dyn std::error::Error>> {
         for _ in 0..warmup {
@@ -67,12 +49,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })();
 
-    for ptr in inputs {
-        ctx.free(ptr);
-    }
-    for ptr in outputs {
-        ctx.free(ptr);
-    }
+    tessera_ax8860::runner::free_io(&ctx, &inputs, &outputs);
     run_result
 }
 

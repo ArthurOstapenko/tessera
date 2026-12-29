@@ -19,7 +19,7 @@ use tessera_trace::{
 use tessera_trace::{mask_port, pick, tokens};
 
 /// Width of the low-rank query.
-const Q_LATENT: DimName = DimName::named("QLatent");
+pub(crate) const Q_LATENT: DimName = DimName::named("QLatent");
 /// Width of the low-rank keys and values.
 pub(crate) const LATENT: DimName = DimName::named("Latent");
 /// A dense layer's MLP width. Experts use `Ffn`.
@@ -237,7 +237,7 @@ impl Config {
 }
 
 #[derive(Weights)]
-pub struct Attention {
+pub struct Attention<B: Weights = Linear> {
     #[shape(Hidden)]
     pub norm: Norm,
     #[shape(Hidden, Q_LATENT)]
@@ -252,7 +252,7 @@ pub struct Attention {
     pub kv_norm: Norm,
     /// Per head: an unrotated key part, then a value.
     #[shape(LATENT, Heads * (NOPE + HeadDim))]
-    pub kv_b: Linear,
+    pub kv_b: B,
     #[shape(Heads * HeadDim, Hidden)]
     pub o: Linear,
 }
@@ -959,6 +959,7 @@ pub(crate) fn step_layer<R: Routed>(
     x: &Tensor,
     positions: &Tensor,
     slots: &Tensor,
+    tables: &[Embed],
 ) -> Tensor {
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
@@ -984,7 +985,7 @@ pub(crate) fn step_layer<R: Routed>(
     let [out] = m.composite(Composite::Layer, || {
         let h = x.rms_norm(&attn.norm, c.eps);
         let [a] = m.composite(Composite::Attention, || {
-            [pass.mla(0, 0, attn, &h, read, (None, &[]), false).0]
+            [pass.mla(0, 0, attn, &h, read, (None, tables), false).0]
         });
         let x = x.add(&a);
         let h = x.rms_norm(mlp_norm, c.eps);

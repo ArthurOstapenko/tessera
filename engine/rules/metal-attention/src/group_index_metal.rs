@@ -61,7 +61,7 @@ fn form_match(fmt: usize, form: &dyn Stored) -> bool {
     load = pool_load,
     load_key = load_key((
         (self.p.seqs, self.p.rows, self.p.context, self.p.max_groups, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8),
-        (self.p.kept.name(), self.fmts),
+        ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.kept.name(), self.fmts),
     )),
 )]
 struct MetalGroupPool {
@@ -108,7 +108,9 @@ fn pool_launches(k: &MetalGroupPool, step: &Step) -> Vec<Launch> {
         | (k.fmts[1] << 4)
         | (k.fmts[2] << 6)
         | (k.fmts[3] << 8)
-        | (k.fmts[4] << 10);
+        | (k.fmts[4] << 10)
+        | ((p.layer_norm as usize) << 12)
+        | ((p.rope_leading as usize) << 13);
     let tail = [
         Arg::count(kept_param),
         Arg::count(page_shift),
@@ -136,7 +138,7 @@ fn pool_launches(k: &MetalGroupPool, step: &Step) -> Vec<Launch> {
     load = batch_load,
     load_key = load_key((
         (self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.p.tile_groups),
-        (self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.fmts, self.mode as u8, self.p.batch),
+        ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.fmts, self.mode as u8, self.p.batch),
     )),
 )]
 struct MetalGroupBatch {
@@ -189,7 +191,11 @@ fn batch_launches(k: &MetalGroupBatch, step: &Step) -> Vec<Launch> {
     let p = &k.p;
     let (kept_mode, kept_param, page_shift, page_mask) =
         kept_params(p.kept, p.context).expect("verified layout");
-    let flags = kept_mode | (k.fmts[0] << 2) | (k.fmts[1] << 4) | (k.fmts[2] << 6);
+    let flags = kept_mode
+        | (k.fmts[0] << 2)
+        | (k.fmts[1] << 4)
+        | (k.fmts[2] << 6)
+        | ((p.include_complete_cur as usize) << 8);
     let tail = [
         Arg::count(kept_param),
         Arg::count(page_shift),

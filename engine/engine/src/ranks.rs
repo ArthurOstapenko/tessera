@@ -73,14 +73,19 @@ impl Engine {
         self.check_control()?;
         if let Some(control) = self.control.as_mut() {
             let fp = hooks::rank_wire::guard_fingerprint(&self.graph);
-            let parts = control.exchange(&fp).map_err(tessera_run::Error::from)?;
-            if parts.iter().any(|p| p.as_slice() != fp) {
+            let host = tessera_run::sizer::host_id();
+            let mut msg = [0u8; 16];
+            msg[..8].copy_from_slice(&fp);
+            msg[8..].copy_from_slice(&host.to_le_bytes());
+            let parts = control.exchange(&msg).map_err(tessera_run::Error::from)?;
+            if parts.iter().any(|p| p.get(..8) != Some(fp.as_slice())) {
                 return Err(tessera_run::Error::fatal(
                     "router guard configuration differs across ranks",
                     tessera_run::Error::Inconsistent,
                 )
                 .into());
             }
+            self.local_ranks = hooks::rank_wire::count_host_peers(&parts, host);
         }
         if self.owned_sync.is_some() {
             return self.sync_owned_attn();
@@ -152,7 +157,11 @@ impl Engine {
                 if let Some(b) = &mut self.bounded {
                     b.active_frame_pos.clear();
                 }
-                return Err(e);
+                // Rank 0 fails one request on a budget error.
+                match e {
+                    Error::Run(r) if r.is_oom() => continue,
+                    e => return Err(e),
+                }
             }
             self.commit_bounded(&t.rows);
             self.report();
@@ -868,9 +877,9 @@ impl Engine {
         let Some(kept) = kept.filter(|_| hit > 0) else {
             return Ok(skip);
         };
-        if kept.grow(slot, (vram + hit) * page).is_err() {
+        let Ok((_, copies)) = kept.grow(slot, (vram + hit) * page) else {
             return Ok(skip);
-        }
+        };
         let Some(pages) = kept.pages(slot).map(<[u32]>::to_vec) else {
             return Ok(skip);
         };
@@ -879,7 +888,18 @@ impl Engine {
         if let Some(lanes) = &mut self.lanes {
             lanes.set(slot, &pages);
         }
+        // A loaded page already holds the rows the grow moved.
         if loaded == 0 {
+            if !copies.is_empty() {
+                self.ensure_kept_plan()?;
+                if !self.runner.copy_kept_pages(page, &copies, None)? {
+                    return Err(Error::RowPlace);
+                }
+                if lead && self.is_lead() {
+                    let queued = copies.iter().map(|&c| (page, c, None));
+                    self.pending_copies.extend(queued);
+                }
+            }
             return Ok(skip);
         }
         if self.stateful {

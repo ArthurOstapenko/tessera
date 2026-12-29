@@ -132,7 +132,12 @@ fn native_launches(k: &NativeBf16, step: &Step) -> Vec<Launch> {
 }
 
 /// Optional native MSL 3.1 BF16 GEMV draft for `M=1..9`.
-pub(super) fn native_draft(product: &Product, reads: &[Read], tune: Tune<'_>) -> Option<Draft> {
+pub(super) fn native_draft(
+    product: &Product,
+    reads: &[Read],
+    tune: Tune<'_>,
+    g17: bool,
+) -> Option<Draft> {
     if product.form.name() != BF16_FORM.name()
         || product.x_form.name() != F32_FORM.name()
         || product.out_form.name() != F32_FORM.name()
@@ -143,8 +148,10 @@ pub(super) fn native_draft(product: &Product, reads: &[Read], tune: Tune<'_>) ->
         return None;
     }
     let post = Post::from_product(product, true)?;
+    let coop8_n = tune.native_coop8_n(|| if g17 { 256 } else { 128 });
+    let coop_n = tune.native_coop_n(|| if g17 { 768 } else { 1536 });
     let kind = if product.n <= tune.small_n() {
-        let simds = if product.n <= 128 || (product.m == 1 && product.n <= tune.native_coop8_n()) {
+        let simds = if product.n <= 128 || (product.m == 1 && product.n <= coop8_n) {
             8
         } else {
             4
@@ -160,12 +167,12 @@ pub(super) fn native_draft(product: &Product, reads: &[Read], tune: Tune<'_>) ->
                 cols: forced,
                 simds,
             }
-        } else if product.n <= tune.native_coop_n() && product.k >= 1024 {
+        } else if product.n <= coop_n && product.k >= 1024 {
             Kind::Coop { simds: 4 }
         } else {
             Kind::Wide { cols: 2, simds }
         }
-    } else if product.m <= 4 && product.n <= tune.native_coop_n() && product.k >= 1024 {
+    } else if product.m <= 4 && product.n <= coop_n && product.k >= 1024 {
         Kind::Coop { simds: 4 }
     } else {
         Kind::Wide {

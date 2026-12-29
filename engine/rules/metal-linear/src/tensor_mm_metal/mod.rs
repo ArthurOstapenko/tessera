@@ -42,13 +42,6 @@ const NATIVE_TENSOR_SCALE: f64 = 0.62;
 const F32X_TENSOR_RATIO: f64 = 1.44;
 const F32X_TENSOR_SCALE: f64 = NATIVE_TENSOR_SCALE * F32X_TENSOR_RATIO;
 const LACKS: &[Backend] = Backend::Metal.others();
-
-fn hw_tensor_chip(arch: &str) -> bool {
-    arch.strip_prefix("applegpu_g")
-        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|d| d.parse::<u32>().ok())
-        .is_some_and(|fam| fam >= 17)
-}
 const SOURCE: &str = concat!(
     include_str!("../dense.metal"),
     "\n",
@@ -482,7 +475,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let post = Post::from_product(&product, true)?;
-    let hw_tensor = hw_tensor_chip(&tree.chip);
+    let hw_tensor = crate::is_g17_plus(&tree.chip);
     let (m, n, k, outputs) = (product.m, product.n, product.k, product.outputs());
     let is_bf16 = product.form.name() == BF16_FORM.name();
     let is_mxfp8 = product.form.name() == "mxfp8";

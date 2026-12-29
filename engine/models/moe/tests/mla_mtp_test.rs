@@ -2,7 +2,8 @@ use tessera_graph::{
     EntryKind, Graph, NodeId, Op, Parts, PathSeg, Placement, Role, Row, Stage, View, trim, verify,
 };
 use tessera_graph_passes::{MoeShard, own_rows, own_rows_attn, shard_mode};
-use tessera_models_moe::mla::{Config, Moe, RotatedMoe, stepper, stepper_host_embed};
+use tessera_models_core::shared::rope_scale::Scaled;
+use tessera_models_moe::mla::{Config, Moe, RopeScale, RotatedMoe, stepper, stepper_host_embed};
 use tessera_models_moe::mtp::{config, headless_host_embed, headless_stepper, shard, tap_layer};
 
 fn has_field(g: &Graph, name: &str) -> bool {
@@ -72,7 +73,13 @@ fn tapped_mla_shards_head() {
 
 #[test]
 fn headless_mtp_shards() {
-    let cfg = config(&Config::glm53_small(), true);
+    let mut target = Config::glm53_small();
+    let scaled = Scaled {
+        inv_freq: vec![1.0; 8],
+        attention: 1.0,
+    };
+    target.rope_scale = Some(RopeScale { scaled, score: 1.0 });
+    let cfg = config(&target, true);
     let parts = Parts::even(2);
     for (g, host) in [
         (headless_stepper::<RotatedMoe>(&cfg), false),

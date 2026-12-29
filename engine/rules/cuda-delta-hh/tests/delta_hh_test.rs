@@ -655,8 +655,9 @@ fn cuda_hh_narrow_lowering() {
     chk(&g, 4, &sm90, "cuda_delta_hh_dec128", 128, 4);
     chk(&g, 32, &wide90, "cuda_delta_hh_wide128", 128, 4);
     let sm70 = sm90.clone().on(cuda_plat("sm_70", 96));
+    let sm120_n = tuned(&sm120, &["cuda_delta_hh_co:enabled=0"]);
     let sm121_n = tuned(&sm121, &["cuda_delta_hh_co:enabled=0"]);
-    for dev in [&sm70, &sm120, &sm121_n] {
+    for dev in [&sm70, &sm120_n, &sm121_n] {
         let wide = tuned(dev, &wide);
         chk(&g, 1, dev, "cuda_delta_hh_one128_n16", 64, 16);
         chk(&g, 4, dev, "cuda_delta_hh_dec128_n16", 64, 16);
@@ -675,9 +676,9 @@ fn cuda_hh_narrow_lowering() {
     let f = BF16_FORM;
     let bp = Pins::all(f).activations(f).outputs(f);
     let gb = retyped(g.clone(), Bf, Bf);
-    let db = sm120.pinned(bp);
+    let db = sm120_n.pinned(bp);
     chk(&gb, 4, &db, "cuda_delta_hh_dec128_n16_bf16", 64, 16);
-    let standard = tuned(&db, &off);
+    let standard = tuned(&db, &["cuda_delta_hh_dec:dec_narrow=0"]);
     chk(&gb, 4, &standard, "cuda_delta_hh_dec128_bf16", 128, 4);
 }
 

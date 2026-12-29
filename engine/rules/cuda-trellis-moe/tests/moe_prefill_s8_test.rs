@@ -634,7 +634,7 @@ fn prefill_weight_tma() {
     let p120 = sm120("NVIDIA RTX PRO 6000", 188, 1792e9);
     let p121 = gb10();
     for (plat, bm, knob, enabled) in [
-        (&p120, "bm=64", None, false),
+        (&p120, "bm=64", None, true),
         (&p120, "bm=64", Some("w_tma=0"), false),
         (&p120, "bm=64", Some("w_tma=1"), true),
         (&p121, "bm=64", None, true),

@@ -57,3 +57,13 @@ fn codec_grid_encode() {
     assert_eq!((&e[..2], &e[e.len() - 2..]), (&[1.0; 2][..], &[2.0; 2][..]));
     assert_eq!(&e[(1 + gw as usize) * 2..(2 + gw as usize) * 2], &[3.0; 2]);
 }
+
+#[test]
+fn pack_batch_parallel_parity() {
+    let p = prepare_rgb(&synthetic_rgb(544, 544, 3).pixels, 544, 544, 295_936, 1024).unwrap();
+    let mut s = vec![0.0; 1521 * super::PATCH_DIM];
+    super::patchify_range(&p.rgb, &mut s, &super::norm_lut(), p.vit_w, 0);
+    let g = pack_batch(&[p]);
+    let gp = g[0].floats().unwrap();
+    assert!(gp.len() == s.len() && gp.iter().zip(&s).all(|(a, b)| a.to_bits() == b.to_bits()));
+}

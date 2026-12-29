@@ -481,6 +481,9 @@ impl GlmIndexer {
             .add_vector(&self.k_bias);
         let kg = idx_g;
         let cfg = GroupIndex {
+            layer_norm: false,
+            rope_leading: false,
+            include_complete_cur: false,
             ratio: ix.ratio as u32,
             rope: 0,
             theta: 1.0,

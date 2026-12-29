@@ -41,12 +41,18 @@ fn decode_moe_selection() {
     assert_eq!(p1.steps.len(), 2);
     assert_ne!(p1.order(), Order::Any);
     assert!(!explain(&g, 0, &[(Rows, 1)], &dev).unwrap().has_fallbacks());
-    // sm_120 groups at rows>=2 up to max_rows=32.
+    // sm_120 groups rows>=2 up to prefill_min_rows (51 for 512x10).
     let is = |p: &Plan, w: &[&str]| (plan_entries(p), p.steps.len()) == (w.to_vec(), w.len());
-    for m in [2u64, 3, 4, 5, 8, 9, 32] {
+    for m in [2u64, 3, 4, 5, 8, 9, 32, 33] {
         assert!(is(&low(&g, m, &dev), &k3_g), "m={m}");
     }
-    assert!(plan_entries(&low(&g, 33, &dev)).is_empty());
+    let k3_gu = [
+        "ptr_group",
+        "dec_fc1_gu_k3_pmcgx_v3",
+        "dec_down_s_k3_pmcgx_v3",
+    ];
+    assert!(is(&low(&g, 51, &dev), &k3_gu), "m=51");
+    assert!(plan_entries(&low(&g, 52, &dev)).is_empty());
     // sm_90 stays ungrouped for rows=2..3, max_rows=8.
     let mut d90 = dev.clone();
     d90.platform.arch = "sm_90".into();

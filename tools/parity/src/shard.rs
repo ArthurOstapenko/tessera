@@ -399,9 +399,9 @@ pub fn check_indexer_bf16(sh: &Graph, ow: &Graph) {
     let off = tune(dev.clone(), "fast_indexer:bf16_scores=0");
     let b_off = chk(&low(ow, 2048, &off), false, "tessera_topk_row_full");
     assert_eq!((b_on, b_on * 2), (2048 * 131_072 * 2, b_off));
-    chk(&low(ow, 2048, &sm120), false, "tessera_topk_row");
-    let s_on = tune(sm120, "fast_indexer:bf16_scores=1");
-    chk(&low(ow, 2048, &s_on), true, "tessera_topk_bf16_row");
+    chk(&low(ow, 2048, &sm120), true, "tessera_topk_bf16_row");
+    let s_off = tune(sm120, "fast_indexer:bf16_scores=0");
+    chk(&low(ow, 2048, &s_off), false, "tessera_topk_row");
     let no_tk = tune(dev.clone(), "fast_top_k:min_width=262144");
     assert!(all_f(&low(ow, 2048, &no_tk), "fast_indexer", true, "f32"));
     assert!(all_f(

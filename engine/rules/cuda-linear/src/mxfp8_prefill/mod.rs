@@ -317,6 +317,7 @@ impl<'a> PrefillTune<'a> {
 pub struct PrefillKnobs {
     tile_128s: Option<usize>,
     pub min_rows_128: usize,
+    pub min_groups_256: usize,
     pub min_groups_128: usize,
     pub target_sk_groups: usize,
     pub evict: Option<u32>,
@@ -338,6 +339,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
     PrefillKnobs {
         tile_128s: tune.tile_128s(),
         min_rows_128: tune.min_rows_128(),
+        min_groups_256: tune.min_groups_256(),
         min_groups_128: tune.min_groups_128(),
         target_sk_groups: tune.target_sk_groups(),
         evict: opt(tune.evict()),

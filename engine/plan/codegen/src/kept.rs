@@ -234,6 +234,13 @@ crate::layout!("paged" => PAGED);
 crate::layout!("paged16" => PAGED16);
 
 pub const DENSE: &dyn Layout = &Dense;
+
+/// Kept rows are dense unless a recipe says otherwise.
+impl Default for &'static dyn Layout {
+    fn default() -> Self {
+        DENSE
+    }
+}
 pub const INTERLEAVED: &dyn Layout = &Interleaved;
 pub const RING: &dyn Layout = &Ring;
 

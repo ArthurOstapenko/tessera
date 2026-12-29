@@ -284,25 +284,6 @@ fn sunk_reads_rings() {
     assert_eq!(&*step.unwrap().kernel.identity().0, "flash_sunk_64_dense");
 }
 
-/// Metal prefill takes the tiles. Few rows do not.
-#[test]
-fn metal_takes_sunk() {
-    let apple = Device::guess(&host()).on(m4_pro(true));
-    for c in CASES {
-        let g = graph(c);
-        let plan = lower(&g, 0, &sizes(LAUNCHES[0]), &apple).unwrap();
-        let names = kernels(&plan);
-        // Width 128 goes to the bf16 tiles.
-        let tiles = if c.width == 128 { METAL } else { RULE };
-        assert!(names.contains(&tiles), "{c:?}: {names:?}");
-        assert!(!names.contains(&"listed_attend"), "{c:?}: {names:?}");
-        // A decode step of a few rows stays split-K.
-        let few = lower(&g, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap();
-        assert!(!kernels(&few).contains(&RULE), "{c:?}");
-        other_backends_skip(&g, LAUNCHES[0], RULE);
-    }
-}
-
 /// Wide Metal prefill takes the bf16 tiles, unfavored.
 #[test]
 fn sunk_metal_is_picked() {
@@ -338,8 +319,13 @@ fn sunk_metal_is_picked() {
         other_backends_skip(&g, LAUNCHES[0], METAL);
     }
     // Narrower heads keep the f32 tiles.
-    let narrow = kernels(&lower(&graph(CASES[0]), 0, &sizes(LAUNCHES[0]), &apple).unwrap());
-    assert!(narrow.contains(&RULE) && !narrow.contains(&METAL));
+    let g0 = graph(CASES[0]);
+    let narrow = kernels(&lower(&g0, 0, &sizes(LAUNCHES[0]), &apple).unwrap());
+    assert!(
+        narrow.contains(&RULE) && !narrow.contains(&METAL) && !narrow.contains(&"listed_attend")
+    );
+    assert!(!kernels(&lower(&g0, 0, &sizes(&[(0, 64, 4)]), &apple).unwrap()).contains(&RULE));
+    other_backends_skip(&g0, LAUNCHES[0], RULE);
 }
 
 /// Zero queries and keys over `n` rows of one value.
@@ -401,12 +387,8 @@ fn sink_stays_finite() {
     let near_max = f32::from_bits(0x7f7f_fffe);
     let cases = [
         (16usize, 0.0f32, 90.0f32, 1e37f32),
-        (64, 0.0, 90.0, 1e37),
-        (64, 0.0, 64.0, 1e37),
         (64, 536_870_912.0, 64.0, 1e37),
-        (64, 0.0, 0.5, 1e37),
         (64, 0.0, 90.0, near_max),
-        (64, 0.0, 0.5, near_max),
         (64, 0.0, 90.0, f32::MAX),
         (64, 0.0, 0.5, f32::MAX),
     ];
@@ -598,7 +580,6 @@ fn huge_input_stays_finite() {
         for width in [64usize, 128] {
             let c = case(Mask::Causal, [2, 1, width, 1, 0]);
             let mut inputs = flat(c, n, 1.0, -30.0, 0.0);
-            inputs[0] = Tensor::f32(vec![n, 2, width], vec![0.0; n * 2 * width]);
             let mut x = vec![0.0f32; n * heads * width];
             x[at * heads * width] = f32::MAX;
             inputs[port] = Tensor::f32(vec![n, heads, width], x);

@@ -121,10 +121,11 @@ tessera_lower::knob_table! {
     wide_min_blocks, knob 1..=16, unset;
     batch_sk_lo = 2720, chip "sm_120";
     batch_sk_hi = 5440, chip "sm_120";
-    max_rows = 32, chip "sm_120";
+    max_rows = U32_MOST as usize, chip "sm_120";
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
+    fast_math = 1, chip "sm_120";
     reg8 = 1, chip "sm_120";
     reg12 = 1, chip "sm_120";
     reg_fc1 = 1, chip "sm_120";
@@ -133,6 +134,10 @@ tessera_lower::knob_table! {
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
     fused_gu_min_ctas = 1100, chip "sm_120";
+    gu_par = 1, chip "sm_120";
+    down_par = 1, chip "sm_120";
+    fc1_par = 1, chip "sm_120";
+    wide_par = 1, chip "sm_120";
     max_rows = U32_MOST as usize, chip "sm_121";
     relu2_max_rows = 0, chip "sm_121";
     max_rows_per_expert = 2, chip "sm_121";

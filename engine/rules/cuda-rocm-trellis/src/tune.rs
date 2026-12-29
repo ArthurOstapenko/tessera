@@ -94,6 +94,11 @@ dtr_knobs! {
     m1f_db = 1, rows 1..=8, chip "sm_70";
     prep_rms = 1, chip "sm_120";
     prefill_min_groups = 1, chip "sm_120";
+    w_keep_l2 = 1, chip "sm_120";
+    prep_stream_mb = 80, chip "sm_120";
+    out_stream_mb = 80, chip "sm_120";
+    dec_tma = 1, chip "sm_120";
+    prep_rms = 1, chip "sm_121";
     prefill_min_groups = 16, chip "sm_121";
     prefill_t128_tail_min = 48, chip "sm_121";
     prefill_t96_wave_max = 96, chip "sm_121";

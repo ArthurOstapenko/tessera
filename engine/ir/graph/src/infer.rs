@@ -811,12 +811,13 @@ fn compact_kept(
 fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorType, TypeError> {
     finite(gi.theta, "group index rope theta")?;
     finite(gi.eps, "group index norm eps")?;
+    let legacy = !(gi.layer_norm || gi.rope_leading || gi.include_complete_cur);
     let valid = gi.ratio > 0
         && gi.group_topk > 0
         && gi.candidate_topk > 0
         && gi.rope.is_multiple_of(2)
         && gi.raw_state.is_some() == gi.group_cache.is_some()
-        && (!gi.tree || gi.raw_state.is_some());
+        && (!gi.tree || (gi.raw_state.is_some() && legacy));
     need(valid, ErrorKind::Shape, || {
         "group index requires positive ratio, topk, even rope, and paired kept caches".into()
     })?;
@@ -828,7 +829,7 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         && kv.rank() == lead + 1
         && kg.rank() == lead + 1
         && ape.rank() == 2
-        && kn.rank() == 1
+        && kn.rank() == if gi.layer_norm { 2 } else { 1 }
         && same_shape(&g.dims, &front(&q.shape, lead), &front(&hw.shape, lead))?
         && same_shape(&g.dims, &front(&q.shape, lead), &front(&kv.shape, lead))?
         && same_shape(&g.dims, &front(&q.shape, lead), &front(&kg.shape, lead))?
@@ -837,7 +838,8 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         && same(&g.dims, &q.shape.0[lead + 1], &kg.shape.0[lead])?
         && same(&g.dims, &ape.shape.0[0], &DimExpr::Const(gi.ratio as u64))?
         && same(&g.dims, &ape.shape.0[1], &kv.shape.0[lead])?
-        && same(&g.dims, &kn.shape.0[0], &kv.shape.0[lead])?;
+        && (!gi.layer_norm || same(&g.dims, &kn.shape.0[0], &DimExpr::Const(2))?)
+        && same(&g.dims, &kn.shape.0[kn.rank() - 1], &kv.shape.0[lead])?;
     need(fits, ErrorKind::Shape, || {
         format!(
             "group index shapes mismatch: q={}, hw={}, kv={}, kg={}, ape={}, kn={}",
