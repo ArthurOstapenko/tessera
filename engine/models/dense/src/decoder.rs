@@ -177,10 +177,10 @@ fn rope_scale(k: &mut Keys, theta: f32, dim: u64) -> Option<Scaled> {
     }
 }
 
-/// `rope_theta` at the root, else under `rope_parameters`.
+/// `rope_theta` at the root, else under `rope_parameters`, else 1e4.
 pub(crate) fn rope_theta(k: &mut Keys) -> f32 {
     let top = At::top();
-    k.read(&top.clone().or(top.under(ROPE_PARAMETERS)), ROPE_THETA)
+    k.read_or(&top.clone().or(top.under(ROPE_PARAMETERS)), ROPE_THETA, 1e4)
 }
 
 impl Config {
@@ -223,7 +223,7 @@ impl Config {
         let rope_scale = rope_scale(k, theta, head_dim);
         Self {
             stack: Stack::sized(sizes, max_seqs, max_context),
-            kv_heads: k.read(&top, KV_HEADS),
+            kv_heads: k.read_or(&top, KV_HEADS, heads),
             rope_theta: theta,
             rope_scale,
             eps: k.read(&top, EPS),
