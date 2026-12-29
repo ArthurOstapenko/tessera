@@ -9,8 +9,20 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DimName, Graph, NodeId, Op, Parts, Placement, Role, Select, Shape, Stage, View,
+    Composite, DimName, Graph, NodeId, Op, Parts, Placement, Port, Role, Select, Shape, Stage, View,
 };
+
+/// Input port storage form, honoring `pins.ple` on aligned PLE ports.
+fn input_form(port: &Port, shape: &[usize], pins: &Pins) -> &'static dyn Load {
+    if port.role == Role::Ple
+        && port.ty.dtype.is_float()
+        && let Some(f) = pins.ple
+        && shape.last().is_some_and(|&d| d.is_multiple_of(f.align()))
+    {
+        return f;
+    }
+    tessera_codegen::form::of(port.ty.dtype)
+}
 
 /// Which graph nodes lie inside a MoE region.
 fn moe_nodes(g: &Graph) -> Vec<bool> {
@@ -220,7 +232,8 @@ impl<'a> Tree<'a> {
             let extents = sized(g, sizes, upto, &port.ty.shape)?;
             let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
             let len = shape.iter().product();
-            tree.ports.push((len, shape, port.ty.dtype));
+            let form = input_form(port, &shape, base_pins);
+            tree.ports.push((len, shape, form));
         }
         // Each graph node's value, as a view node.
         let mut at: Vec<Option<T>> = vec![None; g.nodes.len()];
@@ -252,6 +265,9 @@ impl<'a> Tree<'a> {
             own::slice_bias_heads(&mut tree, g, n, &mut args);
             let form = match &n.op {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
+                Op::Input { entry: en, port } if *en as usize == entry => {
+                    tree.ports[*port as usize].2
+                }
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),

@@ -1,8 +1,9 @@
 //! Parallel decoders, fixtures and rank-sharding for host PLE tables.
 
 use std::io;
+use std::sync::Arc;
 use tessera_graph::{Bf16, E4M3, F16};
-use tessera_kv::file_at::RangeCache;
+use tessera_kv::file_at::{RangeCache, advise_random};
 pub use tessera_kv::ple_io::PleShard;
 pub(super) use tessera_kv::ple_io::pad_tail;
 use tessera_mem::fitq;
@@ -386,20 +387,8 @@ impl super::PleStore {
         rank: usize,
         world: usize,
     ) -> io::Result<Vec<f32>> {
-        self.last_warm.clear();
-        if let Some(res) = self.state.take_prefetch_vec(
-            self.bg.as_ref(),
-            rows,
-            filled,
-            None,
-            None,
-            Some((rank, world)),
-        ) {
-            return res;
-        }
-        self.state
-            .reclaim(self.bg.as_ref())
-            .fill_vec(rows, filled, None, None, Some((rank, world)))
+        self.fill_out(rows, filled, None, None, Some((rank, world)), false)
+            .map(super::shard::PrefetchOut::into_f32)
     }
 }
 
@@ -424,4 +413,38 @@ pub(super) fn hash_all_tables<'a>(
         );
         off += heads;
     }
+}
+
+/// Resolves open file handles for `shards`, preferring pinned handles.
+pub(super) fn open_shard_files(
+    shards: &[super::PleShard],
+    open_files: &mut std::collections::HashMap<std::path::PathBuf, Arc<std::fs::File>>,
+) -> std::io::Result<(Vec<Arc<std::fs::File>>, Vec<usize>)> {
+    let mut files = Vec::new();
+    let mut local_idx = std::collections::HashMap::new();
+    let mut indices = Vec::with_capacity(shards.len());
+    for s in shards {
+        let idx = if let Some(f) = &s.file {
+            files.push(Arc::clone(f));
+            files.len() - 1
+        } else if let Some(&i) = local_idx.get(&s.path) {
+            i
+        } else {
+            let file = match open_files.get(&s.path) {
+                Some(f) => Arc::clone(f),
+                None => {
+                    let f = Arc::new(std::fs::File::open(&s.path)?);
+                    advise_random(&f);
+                    open_files.insert(s.path.clone(), Arc::clone(&f));
+                    f
+                }
+            };
+            files.push(file);
+            let i = files.len() - 1;
+            local_idx.insert(s.path.clone(), i);
+            i
+        };
+        indices.push(idx);
+    }
+    Ok((files, indices))
 }

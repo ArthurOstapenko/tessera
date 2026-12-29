@@ -73,6 +73,8 @@ pub mod mxint8_soa;
 mod mxint8_soa_test;
 pub mod ops;
 pub mod ple;
+#[cfg(test)]
+mod ple_test;
 pub mod rocmfpx;
 #[cfg(test)]
 mod rocmfpx_test;

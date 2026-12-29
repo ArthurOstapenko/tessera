@@ -111,8 +111,8 @@ pub struct Tree<'a> {
     pub(crate) early_outputs: Vec<bool>,
     /// Gather stages whose wire stays f32 for masked top-k.
     f32_wires: Vec<T>,
-    /// Elements, shape and type of each input port.
-    pub ports: Vec<(usize, Vec<usize>, DType)>,
+    /// Elements, shape and storage form of each input port.
+    pub ports: Vec<(usize, Vec<usize>, &'static dyn Load)>,
     /// The sizes this tree was viewed at.
     pub(crate) sizes: Vec<(DimName, u64)>,
     /// Where kept rows lie.

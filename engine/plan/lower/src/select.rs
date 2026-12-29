@@ -245,12 +245,12 @@ pub(crate) fn select_with(
         .filter(|en| en.kind == tessera_graph::EntryKind::Step);
     e.out.split_kept = steps.count() > 1 || crate::tree::yoco_tail(tree.g, entry) > 0;
     e.out.offered = std::mem::take(&mut cover.offered);
-    for (port, (len, shape, dtype)) in tree.ports.iter().enumerate() {
+    for (port, (len, shape, form)) in tree.ports.iter().enumerate() {
         let val = e.value(
             *len,
             Home::Input(port as u32),
             EDGE,
-            tessera_codegen::form::of(*dtype),
+            *form,
             pack_shape(shape, *len),
         );
         e.out.inputs.push(val);

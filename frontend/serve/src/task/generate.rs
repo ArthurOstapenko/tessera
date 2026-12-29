@@ -589,8 +589,9 @@ impl Source<'_> {
                 .open_bounded(links, self.graph.clone(), o.max_model_len, at, self.bounded)
         })?;
         engine.building(progress.root());
-        let sizing = engine.device().contains("sizing");
-        if let Some(ple) = &self.ple {
+        let (sizing, mut ple_cfg) = (engine.device().contains("sizing"), self.ple.clone());
+        if let Some(ple) = &mut ple_cfg {
+            engine.size_ple(ple);
             engine
                 .reserve_ple(ple.host_bytes())
                 .map_err(|e| e.to_string())?;
@@ -603,7 +604,7 @@ impl Source<'_> {
                 .load_engine(&mut engine, progress, count)
                 .map_err(|e| e.to_string())?;
         }
-        if let Some(ple) = self.ple.clone() {
+        if let Some(ple) = ple_cfg {
             let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             let _ = (!sizing).then(|| store.prewarm_direct());
             engine.try_set_ple(store).map_err(|e| e.to_string())?;

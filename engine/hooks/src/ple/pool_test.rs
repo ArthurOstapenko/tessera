@@ -316,3 +316,21 @@ fn synced_owned_peer_scales() {
         }
     });
 }
+
+#[test]
+fn direct_keepalive_touch_lifecycle() {
+    let (dir, hot) = (Scratch::new("ple-direct-ka"), [r(0, 2, 0), r(0, 5, 1)]);
+    let p = dir.join("direct.bin");
+    crate::ple_test::write_f32_table(&p, 16, 4, |i, j| (i * 4 + j) as f32);
+    let cfg = crate::PleConfig::direct(p, 0, crate::PleRowFormat::F32, 16, 4, 64);
+    let mut s = crate::PleStore::open(cfg).unwrap();
+    let a = s.fill(&hot, 2).unwrap();
+    for _ in 0..2 {
+        s.warm_rows(&hot);
+    }
+    assert!(!s.is_busy() && s.table_stats(0).1 == 0);
+    assert_eq!(
+        a.floats().unwrap(),
+        s.fill(&hot, 2).unwrap().floats().unwrap()
+    );
+}
