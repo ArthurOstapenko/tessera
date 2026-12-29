@@ -55,6 +55,7 @@ crate_test_limits = [
     { path = "engine/codecs/nemotron-parse/", max = 25, reason = "Measured 25 with tests moved from frontend/tasks. Target 15." },
     { path = "engine/codecs/qwen35/", max = 17, reason = "Measured 17 with tests moved from frontend/tasks. Target 15." },
     { path = "engine/engine/", max = 38, reason = "Measured 38 after sharing test setup. Target 15." },
+    { path = "engine/engine/cases/", max = 11, reason = "Measured 11 with tests moved from engine/speculate/cases. Target 15." },
     { path = "engine/gpu/gpukit/", max = 16, reason = "Measured 16 after automod removed mod lines. Target 15." },
     { path = "engine/gpu/platform/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/hooks/", max = 21, reason = "Measured 21 after moving PLE store and tests from engine/engine. Target 15." },

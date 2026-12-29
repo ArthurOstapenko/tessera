@@ -1,7 +1,5 @@
 //! End-to-end Gumbel-Max coupled speculation verification harness.
 
-mod decouple;
-
 use super::ranks;
 use crate::testing::{
     ids_of, open_dflash, open_tp_pair, run_all, spec_events, thirds_guide, toy_tapped,
@@ -176,7 +174,7 @@ pub fn run_gumbel_checks() {
         Speculate::new(te, dr).unwrap().follow().unwrap();
     };
     assert_eq!(collect_ids(&ranks(open, lead, follow).0), seq_k3);
-    decouple::run_decouple_checks();
+    tessera_engine_cases::testing::decouple::run_decouple_checks();
 }
 
 fn check_bpe_drift_gain() {

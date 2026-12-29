@@ -4,20 +4,16 @@ mod beam;
 mod build;
 mod case;
 pub mod d2d;
-pub mod drift;
 mod drive;
 pub mod guided;
-pub mod guided_head;
 mod gumbel;
 mod helpers;
 pub mod mtp_reuse;
 pub mod ple;
-pub mod ranks_state;
-pub mod sampling;
+mod shaped;
 mod spec_len;
 mod suffix;
 pub mod tp_dfly_edge;
-pub mod tp_host_kv;
 pub mod tp_kv_grow;
 pub mod tp_kv_proto;
 pub mod tp_rank_abort;
@@ -34,7 +30,7 @@ pub use helpers::{
     greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on, open_mtp_pair,
     open_tp_dflash, open_tp_pair, ple_file, ranks, ssd_stores, tight_paged,
 };
-pub use sampling::shaped::{knob_off_answers, solo_sampled_launches};
+pub use shaped::{knob_off_answers, solo_sampled_launches};
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
 pub use tree::{

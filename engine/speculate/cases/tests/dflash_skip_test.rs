@@ -192,7 +192,6 @@ check_tests! {
     dflash_gumbel_coupled => run_gumbel_checks;
     dflash_staged_d2d_parity => d2d::dflash_staged_d2d_parity;
     dflash_online_ttt => run_ttt_checks;
-    sampling_think_phase => sampling::run_sampling_checks;
     dflash_beam_tree => run_beam_checks;
     spec_len_dual => run_spec_len_checks;
     host_embed_tp_dual => ple::host_embed_tp_dual;
@@ -209,13 +208,6 @@ check_tests! {
     short_mtp_keeps => mtp_reuse::short_mtp_keeps;
     mixed_mtp_keeps => mtp_reuse::mixed_mtp_keeps;
     paged_mismatch_err => mtp_reuse::paged_mismatch_err;
-    ds41_yoco_dspark_parity => guided_head::ds41_yoco_dspark_parity;
-}
-
-#[test]
-fn dflash_adaptive_no_drift() {
-    tessera_speculate_cases::testing::drift::kimi_prose_calibration();
-    tessera_speculate_cases::testing::drift::kimi_concave_no_drift();
 }
 
 /// `BatchDFlash` grows paged KV mid-decode and on follower admit.

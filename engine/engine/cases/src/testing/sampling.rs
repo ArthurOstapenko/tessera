@@ -1,7 +1,8 @@
 //! Sampling, thinking-limit, and think-phase checks.
 
 mod seeded;
-pub(super) mod shaped;
+
+pub use seeded::card;
 
 use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice, decode_logits};
 use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, top_above};

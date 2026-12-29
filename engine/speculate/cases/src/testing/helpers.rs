@@ -2,18 +2,18 @@
 
 use super::build::stored;
 use std::path::Path;
-use tessera_engine::comm::{Sockets, Transport};
+use tessera_engine::comm::Transport;
 use tessera_engine::kv::KvConfig;
-use tessera_engine::testing::{
-    float_weights, gen_ids, loopback_links, open_ranked_target, req, two_place,
-};
+use tessera_engine::testing::{float_weights, gen_ids, open_ranked_target, req, two_place};
 use tessera_engine::{Engine, PleConfig, PleRowFormat, Recipe};
-use tessera_engine_hooks::sample::Weights;
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_lower::Settings;
 use tessera_speculate::{Drafter, MtpDrafter};
 use tessera_testkit::Scratch;
+
+pub use tessera_engine_cases::testing::ranks;
+pub(crate) use tessera_engine_cases::testing::{assert_chi2, prob};
 
 /// Opens a host DFlash drafter loaded with `w`.
 pub fn open_drafter(
@@ -277,41 +277,4 @@ pub fn greedy_answers<P: AsRef<[u32]>>(base: &mut Engine, prompts: &[(P, usize)]
         .iter()
         .map(|(toks, max_tokens)| gen_ids(base, req(toks.as_ref(), *max_tokens)))
         .collect()
-}
-
-/// Exact probability mass assigned to `id` under `p`.
-pub(crate) fn prob(p: &Weights, id: u32) -> f64 {
-    let d = p.drawn(id, 0.0);
-    d.held as f64 / d.total as f64
-}
-
-/// Checks sample counts match `p` under chi-squared.
-pub(crate) fn assert_chi2(label: &str, counts: &[usize], n: usize, p: &Weights) {
-    let mut chi2 = 0.0f64;
-    for (id, &c) in counts.iter().enumerate() {
-        let pr = prob(p, id as u32);
-        if pr == 0.0 {
-            assert_eq!(c, 0, "{label}: nonzero count on zero-prob token {id}");
-        } else {
-            let exp = pr * n as f64;
-            chi2 += (c as f64 - exp).powi(2) / exp;
-        }
-    }
-    assert!(chi2 < 24.32, "{label}: chi2={chi2:.2}");
-}
-
-/// Runs rank 1 on a thread while rank 0 leads.
-pub fn ranks<R, A, B: Send>(
-    open: impl Fn(u32, Sockets, Sockets) -> R + Sync,
-    lead: impl FnOnce(&mut R) -> A,
-    follow: impl FnOnce(&mut R) -> B + Send,
-) -> (A, B) {
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let open = &open;
-    std::thread::scope(|sc| {
-        let f = sc.spawn(move || follow(&mut open(1, s1, c1)));
-        let mut r = open(0, s0, c0);
-        let a = lead(&mut r);
-        (a, f.join().unwrap())
-    })
 }

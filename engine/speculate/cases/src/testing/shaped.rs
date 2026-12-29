@@ -1,10 +1,10 @@
 //! Solo sampled answers on a target rounding by launch.
 
-use super::super::helpers::open_mtp;
-use super::seeded::card;
+use super::helpers::open_mtp;
 use tessera_engine::qwen4_exp::{self, Moe};
 use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
 use tessera_engine::{Batch, Engine, Fair, PleStore, Request};
+use tessera_engine_cases::testing::sampling::card;
 use tessera_engine_hooks::{Error, Head, Hooks, Lanes, Pick, Row, TapsBuf, VerifyOut};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
@@ -194,7 +194,7 @@ pub fn solo_sampled_launches() {
                 let mut sp = MtpSpeculate::new(&mut shaped, &mut drafter, depth)
                     .unwrap()
                     .with_knobs(on);
-                let (got, _) = super::super::spec_events(|e| sp.generate(mk(&stop), e));
+                let (got, _) = super::spec_events(|e| sp.generate(mk(&stop), e));
                 same += usize::from(collect_ids(&got) == want);
                 asked += 1;
             }
@@ -233,7 +233,7 @@ pub fn knob_off_answers() {
             .with_knobs(|_: &str, _: &str| None)
             .with_prefill_chunk(3);
         for seed in 1..=6 {
-            let (got, _) = super::super::spec_events(|e| sp.generate(mk(seed), e));
+            let (got, _) = super::spec_events(|e| sp.generate(mk(seed), e));
             all.push(collect_ids(&got));
         }
     }

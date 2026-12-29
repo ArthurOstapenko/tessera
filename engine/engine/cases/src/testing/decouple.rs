@@ -1,12 +1,12 @@
 //! Exact 0-TV tests for Gumbel-coupled proposal temperature decoupling (`draft_temp_cap`).
 
-use crate::testing::helpers::assert_chi2;
+use super::assert_chi2;
 use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice, decode_logits};
 use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept};
 use tessera_engine_hooks::{Request, ThinkPhase, TokenSeq};
 
 /// Verifies `draft_temp_cap` bounds, two-phase think transitions, and Gumbel 0-TV coupling.
-pub(super) fn run_decouple_checks() {
+pub fn run_decouple_checks() {
     check_cap_bounds();
     check_gumbel_chi2();
 }

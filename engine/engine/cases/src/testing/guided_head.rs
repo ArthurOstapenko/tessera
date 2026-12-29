@@ -384,7 +384,7 @@ pub fn guided_head_cuda() {
 }
 
 /// Checks direct 0-ULP tap parity at the DSpark YOCO boundary.
-pub fn ds41_yoco_dspark_parity() {
+pub fn yoco_dspark_parity() {
     use tessera_engine::testing::open_engine;
     use tessera_engine_hooks::Hooks;
     use tessera_testkit::weights;

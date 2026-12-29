@@ -3520,6 +3520,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-engine-cases"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine",
+ "tessera-engine-hooks",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-graph-passes",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-speculate-core",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-engine-comm"
 version = "0.1.0"
 dependencies = [
@@ -4875,9 +4894,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-engine",
+ "tessera-engine-cases",
  "tessera-engine-hooks",
  "tessera-engine-settings",
- "tessera-gpukit",
  "tessera-graph",
  "tessera-graph-passes",
  "tessera-interp",

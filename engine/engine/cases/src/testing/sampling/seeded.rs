@@ -14,7 +14,7 @@ pub(crate) fn run_seeded_checks() {
 }
 
 /// Card sampling: temperature 1, top-k 20, top-p 0.95.
-pub(super) fn card(seed: u64) -> Sampling {
+pub fn card(seed: u64) -> Sampling {
     Sampling {
         temperature: 1.0,
         top_k: 20,
