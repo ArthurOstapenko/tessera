@@ -1,5 +1,8 @@
 //! Packed NVFP4 group and row tails.
 
+mod common;
+
+use common::{check_multi_projs, edge_rows, live_cuda, quant_dyn_rows, quant_static};
 use tessera_cuda_matmul as _;
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
@@ -9,8 +12,7 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_rule_cases::testing::cuda::{
-    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, opt_bf16_x, ref_out, step_text,
-    with_knobs,
+    assert_close, cuda_gb10, gpu_out, opt_bf16_x, ref_out, step_text, with_knobs,
 };
 use tessera_rule_cases::testing::linear::{prefix_def, rand_tensor};
 use tessera_rule_cases::testing::picked::act_in;
@@ -44,17 +46,6 @@ fn calibration_opt_in() {
         let plan = lower(&g, 0, &[(Rows, 4)], &d).unwrap();
         assert_eq!(plan.steps[0].kernel.name(), "cuda_nvfp4_mm");
     }
-}
-
-fn live_cuda(a4: bool) -> Option<tessera_lower::Settings> {
-    cuda_settings_strict().filter(|set| {
-        let p = tessera_run::sizer::platform(set);
-        let cuda = tessera_gpukit::backend::Backend::Cuda;
-        assert!(p.backend == cuda.name() || !tessera_gpukit::testing::gpu_required(cuda));
-        p.backend == cuda.name()
-            && p.bf16_tile().is_some()
-            && (!a4 || matches!(p.arch.as_str(), "sm_120" | "sm_121" | "sm_120a" | "sm_121a"))
-    })
 }
 
 fn exercise(n: usize, k: usize, scale: Option<f32>, first: &str) {
@@ -105,51 +96,24 @@ fn exercise(n: usize, k: usize, scale: Option<f32>, first: &str) {
 
 #[test]
 fn grouped_projections() {
-    use tessera_lower::form::F32_FORM;
-    use tessera_rule_cases::testing::linear::{pin_projs, proj_graph};
-    let nv = named("nvfp4").unwrap();
     let mut rng = Noise(79);
     let live = live_cuda(true);
-    let mut device = Device::default()
-        .on(cuda_gb10("sm_121"))
-        .favoring("cuda_nvfp4_mm")
-        .with_compute(Compute::Bf16);
-    device.knobs.parse("nvfp4:a4=1").unwrap();
     for (ns, scales, siblings) in [
-        (&[256, 64, 64, 256][..], &[0.; 4][..], 3),
+        (&[256u64, 64, 64, 256][..], &[0.0f32; 4][..], 3),
         (&[256, 256], &[0.002, 0.002], 1),
         (&[256, 256], &[0.002, 0.003], 0),
-        (&[255, 256], &[0., 0.], 0),
+        (&[255, 256], &[0.0, 0.0], 0),
     ] {
-        let g = proj_graph(ns, 256, 0);
-        let mut pins = pin_projs(ns.len(), F32_FORM, nv);
-        for (i, &v) in scales.iter().enumerate() {
-            if v > 0. {
-                std::sync::Arc::make_mut(&mut pins.input_scales).insert(format!("proj_{i}"), v);
-            }
-        }
-        let base = device.clone().pinned(pins);
-        let multi = with_knobs(base.clone(), "nvfp4", &["multi=1"]);
-        let weights: Vec<_> = ns
-            .iter()
-            .map(|&n| rand_tensor(&mut rng, vec![n as usize, 256], 0.125, nv))
-            .collect();
-        for m in [1, 4, 16, 33] {
-            let at = [(Rows, m)];
-            let p = lower(&g, 0, &at, &multi).unwrap();
-            let mm = p
-                .steps
-                .iter()
-                .filter(|s| s.kernel.name() == "cuda_nvfp4_mm");
-            assert_eq!(mm.clone().count(), ns.len() - siblings);
-            assert_eq!(mm.map(|s| s.also.len()).sum::<usize>(), siblings);
-            if let Some(set) = &live {
-                let input = [rand_tensor(&mut rng, vec![m as usize, 256], 1.0, F32_FORM)];
-                let ws: Vec<_> = weights.iter().collect();
-                let a = gpu_out(lower(&g, 0, &at, &base).unwrap(), set, &ws, &input);
-                assert_eq!(gpu_out(p, set, &ws, &input), a);
-            }
-        }
+        check_multi_projs(
+            ns,
+            256,
+            &[1, 4, 16, 33],
+            "1",
+            scales,
+            siblings,
+            &live,
+            &mut rng,
+        );
     }
 }
 
@@ -323,4 +287,435 @@ fn bf16_mma_parity() {
             assert!(got.iter().all(|v| v.is_finite() && *v == expect));
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_live_parity(
+    plan: tessera_lower::Plan,
+    reference: &tessera_graph::Graph,
+    w: &Tensor,
+    m: usize,
+    k: usize,
+    bf: bool,
+    scale: Option<f32>,
+    tol: f32,
+    tag: &str,
+    live: &Option<tessera_lower::Settings>,
+    rng: &mut Noise,
+) {
+    let Some(set) = live else { return };
+    let vals: Vec<_> = (0..m * k).map(|_| rng.draw()).collect();
+    let xs = [act_in(vec![m, k], &vals, bf)];
+    let x = match scale {
+        Some(sc) => quant_static(&vals, sc, bf),
+        None if bf => BF16_FORM.roundtrip(&vals),
+        None => vals,
+    };
+    let want = ref_out(
+        reference,
+        std::slice::from_ref(w),
+        &[act_in(vec![m, k], &x, false)],
+    );
+    let got = gpu_out(plan, set, &[w], &xs);
+    assert_close(&want, &got, 0.9999, tol, tag);
+}
+
+fn check_prefill_multi(ms: &[u64], live: &Option<tessera_lower::Settings>, rng: &mut Noise) {
+    check_multi_projs(&[256, 128, 128, 256], 192, ms, "1", &[0.0; 4], 3, live, rng);
+    check_multi_projs(&[256, 256], 192, ms, "1", &[0.002, 0.002], 1, live, rng);
+}
+
+#[test]
+fn sm121_fast_paths() {
+    for src in [
+        include_str!("../src/nvfp4.cu"),
+        include_str!("../src/nvfp4_common.cuh"),
+        include_str!("../src/nvfp4_mma.cuh"),
+        include_str!("../src/nvfp4_pack.cuh"),
+        include_str!("../src/nvfp4_a4.cuh"),
+    ] {
+        assert_eq!(
+            tessera_lower::module::bare_bounds(src, tessera_device::Backend::Cuda),
+            0
+        );
+    }
+    let nv = named("nvfp4").unwrap();
+    let live = live_cuda(true);
+    let mut rng = Noise(1217);
+    // Exercise sm_121a BF16-TC MMA modes with a4=1 enabled.
+    for (n, k) in [(17usize, 64usize), (267, 576)] {
+        let w = rand_tensor(&mut rng, vec![n, k], 0.125, nv);
+        let reference = linear(&[Dim::bounded(Rows, 129)], k as u64, n as u64);
+        for bf in [false, true] {
+            let g = opt_bf16_x(reference.clone(), bf);
+            let mut pins = Pins::default().pin("w", nv);
+            if bf {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let mut d = common::make_dev("sm_121", pins, "1", false);
+            d.knobs.parse("nvfp4_route:mma_rows=1").unwrap();
+            for m in [1usize, 16, 17, 48, 49, 64, 65, 129] {
+                let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
+                assert_eq!(plan.steps[0].kernel.source().entry(), "tessera_nvfp4_mma");
+                check_live_parity(
+                    plan,
+                    &reference,
+                    &w,
+                    m,
+                    k,
+                    bf,
+                    None,
+                    0.025,
+                    "nvfp4_sm121_mma",
+                    &live,
+                    &mut rng,
+                );
+            }
+        }
+    }
+    // Single-chunk K=64 and odd N=267 across small-M and prefill.
+    {
+        let (n, k) = (267usize, 64usize);
+        let w = rand_tensor(&mut rng, vec![n, k], 0.125, nv);
+        let reference = linear(&[Dim::bounded(Rows, 256)], k as u64, n as u64);
+        for bf in [false, true] {
+            let g = opt_bf16_x(reference.clone(), bf);
+            let mut pins = Pins::default().pin("w", nv);
+            if bf {
+                pins = pins.outputs(BF16_FORM);
+            }
+            std::sync::Arc::make_mut(&mut pins.input_scales).insert("w".into(), 0.002);
+            let d = common::make_dev("sm_121", pins, "1", false);
+            for m in [16usize, 33, 64, 129, 256] {
+                let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
+                assert_eq!(plan.steps[0].kernel.name(), "cuda_nvfp4_pack");
+                check_live_parity(
+                    plan,
+                    &reference,
+                    &w,
+                    m,
+                    k,
+                    bf,
+                    Some(0.002),
+                    if bf { 0.025 } else { 1e-4 },
+                    "nvfp4_sm121_a4",
+                    &live,
+                    &mut rng,
+                );
+            }
+        }
+    }
+    // Bit-exact multi=1 vs multi=0 at M=64 and M=128.
+    check_prefill_multi(&[64, 128], &live, &mut rng);
+}
+
+#[test]
+fn sm121_w2a_prefill() {
+    let nv = named("nvfp4").unwrap();
+    let live = live_cuda(true);
+    let mut rng = Noise(202612);
+
+    // A4M64, A4Pf, MmaM64, and MmaPfTiled parity on odd N=267.
+    for k in [192usize, 576] {
+        let n = 267usize;
+        let w = rand_tensor(&mut rng, vec![n, k], 0.125, nv);
+        let reference = linear(&[Dim::bounded(Rows, 260)], k as u64, n as u64);
+        for bf in [false, true] {
+            let g = opt_bf16_x(reference.clone(), bf);
+            let mut pins_mma = Pins::default().pin("w", nv);
+            if bf {
+                pins_mma = pins_mma.outputs(BF16_FORM);
+            }
+            let mut pins_a4 = pins_mma.clone();
+            std::sync::Arc::make_mut(&mut pins_a4.input_scales).insert("w".into(), 0.002);
+            let d_a4 = common::make_dev("sm_121", pins_a4, "1", false);
+            for m in [1usize, 16, 33, 48, 64, 65, 128, 256, 260] {
+                let plan = lower(&g, 0, &[(Rows, m as u64)], &d_a4).unwrap();
+                assert_eq!(plan.steps[0].kernel.name(), "cuda_nvfp4_pack");
+                let want_pack = if m <= 64 {
+                    "tessera_nvfp4_pack"
+                } else {
+                    "tessera_nvfp4_pack_tiled"
+                };
+                assert_eq!(plan.steps[0].kernel.source().entry(), want_pack);
+                assert_eq!(plan.steps[1].kernel.source().entry(), "tessera_nvfp4_a4");
+                if m > 64 {
+                    assert_eq!(plan.steps[1].kernel.needs().dynamic_shared, 84_096);
+                }
+                check_live_parity(
+                    plan,
+                    &reference,
+                    &w,
+                    m,
+                    k,
+                    bf,
+                    Some(0.002),
+                    if bf { 0.025 } else { 1e-4 },
+                    "nvfp4_w2a_a4",
+                    &live,
+                    &mut rng,
+                );
+            }
+            let d_mma = common::make_dev("sm_121", pins_mma, "1", false);
+            for m in [33usize, 48, 64, 256, 260] {
+                let plan = lower(&g, 0, &[(Rows, m as u64)], &d_mma).unwrap();
+                if m >= 256 {
+                    assert_eq!(plan.steps[0].kernel.name(), "cuda_nvfp4_pack");
+                    assert_eq!(
+                        plan.steps[0].kernel.source().entry(),
+                        "tessera_nvfp4_pack_bf16"
+                    );
+                    assert_eq!(plan.steps[1].kernel.source().entry(), "tessera_nvfp4_mma");
+                } else {
+                    assert_eq!(plan.steps[0].kernel.source().entry(), "tessera_nvfp4_mma");
+                }
+                check_live_parity(
+                    plan,
+                    &reference,
+                    &w,
+                    m,
+                    k,
+                    bf,
+                    None,
+                    0.025,
+                    "nvfp4_w2a_mma_tiled",
+                    &live,
+                    &mut rng,
+                );
+            }
+        }
+    }
+
+    // Bit-exact multi=1 vs multi=0 at M=260.
+    check_prefill_multi(&[260], &live, &mut rng);
+}
+
+#[test]
+fn sm121_dyn_a4() {
+    let nv = named("nvfp4").unwrap();
+    let live = live_cuda(true);
+    let mut rng = Noise(90210);
+
+    // a4=2 activates only on sm_121 uncalibrated M >= 128.
+    let g_route = linear(&[Dim::bounded(Rows, 260)], 192, 256);
+    let pins_uncal = Pins::default().pin("w", nv);
+    let mut d_a4_2 = Device::default()
+        .on(cuda_gb10("sm_121"))
+        .pinned(pins_uncal.clone())
+        .favoring("cuda_nvfp4_mm")
+        .with_compute(Compute::Bf16);
+    d_a4_2.knobs.parse("nvfp4:a4=2").unwrap();
+    assert_eq!(
+        lower(&g_route, 0, &[(Rows, 64)], &d_a4_2).unwrap().steps[0]
+            .kernel
+            .source()
+            .entry(),
+        "tessera_nvfp4_mma"
+    );
+    let p_dyn = lower(&g_route, 0, &[(Rows, 128)], &d_a4_2).unwrap();
+    assert_eq!(
+        p_dyn.steps[0].kernel.source().entry(),
+        "tessera_nvfp4_pack_dyn"
+    );
+    assert_eq!(p_dyn.steps[1].kernel.source().entry(), "tessera_nvfp4_a4");
+    let mut d_a4_1 = Device::default()
+        .on(cuda_gb10("sm_121"))
+        .pinned(pins_uncal.clone())
+        .favoring("cuda_nvfp4_mm")
+        .with_compute(Compute::Bf16);
+    d_a4_1.knobs.parse("nvfp4:a4=1").unwrap();
+    assert_eq!(
+        lower(&g_route, 0, &[(Rows, 256)], &d_a4_1).unwrap().steps[0]
+            .kernel
+            .source()
+            .entry(),
+        "tessera_nvfp4_pack_bf16"
+    );
+    let mut d_sm120 = Device::default()
+        .on(cuda_gb10("sm_120"))
+        .pinned(pins_uncal)
+        .favoring("cuda_nvfp4_mm")
+        .with_compute(Compute::Bf16);
+    d_sm120.knobs.parse("nvfp4:a4=2").unwrap();
+    assert_eq!(
+        lower(&g_route, 0, &[(Rows, 256)], &d_sm120).unwrap().steps[0]
+            .kernel
+            .source()
+            .entry(),
+        "tessera_nvfp4_mma"
+    );
+
+    // Live parity on 1-pass SMEM and 2-pass K=8256 fallback.
+    for (m, n, k) in [
+        (128usize, 267usize, 192usize),
+        (260, 267, 192),
+        (130, 144, 8256),
+    ] {
+        let w = rand_tensor(&mut rng, vec![n, k], 0.125, nv);
+        let reference = linear(&[Dim::bounded(Rows, m as u64)], k as u64, n as u64);
+        for bf in [false, true] {
+            let g = opt_bf16_x(reference.clone(), bf);
+            let mut pins = Pins::default().pin("w", nv);
+            if bf {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let mut d = Device::default()
+                .on(cuda_gb10("sm_121"))
+                .pinned(pins)
+                .favoring("cuda_nvfp4_mm")
+                .with_compute(Compute::Bf16);
+            d.knobs.parse("nvfp4:a4=2").unwrap();
+            let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
+            assert_eq!(
+                plan.steps[0].kernel.source().entry(),
+                "tessera_nvfp4_pack_dyn"
+            );
+            assert_eq!(plan.steps[1].kernel.source().entry(), "tessera_nvfp4_a4");
+            let Some(set) = &live else { continue };
+            let vals = edge_rows(&mut rng, m, k);
+            let xs = [act_in(vec![m, k], &vals, bf)];
+            let x_in = if bf { BF16_FORM.roundtrip(&vals) } else { vals };
+            let x_q = quant_dyn_rows(&x_in, m, k, false);
+            let want_q = ref_out(
+                &reference,
+                std::slice::from_ref(&w),
+                &[act_in(vec![m, k], &x_q, false)],
+            );
+            let want_exact = ref_out(
+                &reference,
+                std::slice::from_ref(&w),
+                &[act_in(vec![m, k], &x_in, false)],
+            );
+            let got = gpu_out(plan, set, &[&w], &xs);
+            assert!(got.iter().all(|v| v.is_finite()));
+            assert!(got[0..n].iter().all(|&v| v == 0.0));
+            assert!(got[n..2 * n].iter().all(|&v| v == 0.0));
+            assert_close(
+                &want_q,
+                &got,
+                0.9999,
+                if bf { 0.5 } else { 5e-3 },
+                "nvfp4_w2a_dyn_a4_quant",
+            );
+            assert_close(&want_exact, &got, 0.99, 25.0, "nvfp4_w2a_dyn_a4_exact");
+        }
+    }
+
+    // Bit-exact multi=1 vs multi=0 for dyn A4 at M=260.
+    check_multi_projs(
+        &[256, 128, 128, 256],
+        192,
+        &[260],
+        "2",
+        &[0.0; 4],
+        3,
+        &live,
+        &mut rng,
+    );
+}
+
+#[test]
+fn sm121_w3b_parity() {
+    let nv = named("nvfp4").unwrap();
+    let live = live_cuda(true);
+    let mut rng = Noise(0x73B1_4A09);
+
+    for (m, n, k, want_a4_mode, want_a4_smem) in [
+        (1usize, 17usize, 64usize, "#define NV4_MODE 1", 28_160usize),
+        (16, 33, 1088, "#define NV4_MODE 1", 28_160),
+        (17, 33, 192, "#define NV4_MODE 2", 28_160),
+        (24, 65, 1088, "#define NV4_MODE 2", 28_160),
+        (32, 33, 1088, "#define NV4_MODE 2", 28_160),
+        (33, 65, 576, "#define NV4_MODE 6", 37_888),
+        (64, 65, 192, "#define NV4_MODE 6", 37_888),
+    ] {
+        let w = rand_tensor(&mut rng, vec![n, k], 0.125, nv);
+        let reference = linear(&[Dim::bounded(Rows, m as u64)], k as u64, n as u64);
+        let vals: Vec<_> = (0..m * k).map(|_| rng.draw()).collect();
+        for bf in [false, true] {
+            let g = opt_bf16_x(reference.clone(), bf);
+            let mut pins = Pins::default().pin("w", nv);
+            if bf {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let scale = 0.002f32;
+            let mut pins_a4 = pins.clone();
+            std::sync::Arc::make_mut(&mut pins_a4.input_scales).insert("w".into(), scale);
+            let mut d = Device::default()
+                .on(cuda_gb10("sm_121"))
+                .pinned(pins_a4)
+                .favoring("cuda_nvfp4_mm")
+                .with_compute(Compute::Bf16);
+            d.knobs.parse("nvfp4:a4=1").unwrap();
+            let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
+            let a4_step = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.source().entry() == "tessera_nvfp4_a4")
+                .expect("expected tessera_nvfp4_a4");
+            assert!(
+                step_text(a4_step).contains(want_a4_mode),
+                "m={m} missing {want_a4_mode}"
+            );
+            assert_eq!(a4_step.kernel.needs().group_bytes, want_a4_smem);
+            if let Some(set) = &live {
+                let xs = [act_in(vec![m, k], &vals, bf)];
+                let x_q = quant_static(&vals, scale, bf);
+                let want = ref_out(
+                    &reference,
+                    std::slice::from_ref(&w),
+                    &[act_in(vec![m, k], &x_q, false)],
+                );
+                let got = gpu_out(plan, set, &[&w], &xs);
+                assert_close(
+                    &want,
+                    &got,
+                    0.9999,
+                    if bf { 0.5 } else { 5e-3 },
+                    "w3b_a4_parity",
+                );
+            }
+
+            let mut dm = Device::default()
+                .on(cuda_gb10("sm_121"))
+                .pinned(pins)
+                .favoring("cuda_nvfp4_mm")
+                .with_compute(Compute::Bf16);
+            dm.knobs.parse("nvfp4_route:mma_rows=1").unwrap();
+            let plan_m = lower(&g, 0, &[(Rows, m as u64)], &dm).unwrap();
+            assert_eq!(plan_m.steps[0].kernel.source().entry(), "tessera_nvfp4_mma");
+            if let Some(set) = &live {
+                let xs = [act_in(vec![m, k], &vals, bf)];
+                let x_in = if bf {
+                    BF16_FORM.roundtrip(&vals)
+                } else {
+                    vals.clone()
+                };
+                let want = ref_out(
+                    &reference,
+                    std::slice::from_ref(&w),
+                    &[act_in(vec![m, k], &x_in, false)],
+                );
+                let got = gpu_out(plan_m, set, &[&w], &xs);
+                assert_close(
+                    &want,
+                    &got,
+                    0.9999,
+                    if bf { 0.5 } else { 0.1 },
+                    "w3b_mma_parity",
+                );
+            }
+        }
+    }
+
+    check_multi_projs(
+        &[64, 96, 32],
+        1088,
+        &[16, 24, 48],
+        "1",
+        &[0.002; 3],
+        2,
+        &live,
+        &mut rng,
+    );
 }

@@ -2,158 +2,15 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "linear_util.cuh"
-
-#ifndef NV4_MULTI
-#define NV4_MULTI 0
-#endif
-#ifndef NV4_A4
-#define NV4_A4 1
-#endif
-#ifndef NV4_WARPS
-#define NV4_WARPS 8
-#endif
-#ifndef NV4_ROWS
-#define NV4_ROWS 4
-#endif
-#ifndef NV4_TILES
-#define NV4_TILES 4
-#endif
-#ifndef NV4_NTILES
-#define NV4_NTILES 2
-#endif
-#ifndef NV4_KWARPS
-#define NV4_KWARPS 4
-#endif
-#ifndef NV4_EVICT
-#define NV4_EVICT 1
-#endif
-
-#define NV4_THREADS (NV4_WARPS * 32)
+#include "nvfp4_common.cuh"
+#include "nvfp4_core.cuh"
+#include "nvfp4_mma.cuh"
+#include "nvfp4_pack.cuh"
+#include "nvfp4_a4.cuh"
 
 #if defined(TESSERA_CUDA)
-using namespace tessera;
-
-// No output tile straddles a matrix boundary.
-#if NV4_MULTI
-#define NV4_SLOT(i) , const u8* w##i, u8* y##i, u32 n##i
-#define NV4_MORE NV4_SLOT(1) NV4_SLOT(2) NV4_SLOT(3)
-#define NV4_NEXT(i) if (col >= n) { col -= n; w = w##i; y = y##i; n = n##i; }
-#define NV4_SELECT NV4_NEXT(1) NV4_NEXT(2) NV4_NEXT(3)
-#else
-#define NV4_MORE
-#define NV4_SELECT
-#endif
 
 namespace {
-constexpr u32 NV4_KW = (NV4_WARPS % NV4_KWARPS == 0) ? NV4_KWARPS : 1u;
-constexpr u32 NV4_COLS_CTA = NV4_WARPS / NV4_KW;
-constexpr u32 NV4_BM = 16u * NV4_TILES;
-
-TESSERA_FN u64 nv4_pol() {
-#if NV4_EVICT == 1
-    return lu_evict_pol();
-#else
-    return 0ull;
-#endif
-}
-
-TESSERA_FN u32 nv4_ld32(const u32* p, u64 pol) {
-#if NV4_EVICT == 2
-    (void)pol;
-    u32 v;
-    asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
-#elif NV4_EVICT == 1 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 v;
-    asm("ld.global.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(p);
-#endif
-}
-
-TESSERA_FN float nv4_e4m3(u32 byte) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    return mma::e4m3_to_f32(byte);
-#else
-    return prim::from_e4m3(static_cast<u8>(byte));
-#endif
-}
-
-TESSERA_FN float2 nv4_pair(u8 code) {
-#if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH__ >= 1000
-    u32 pair;
-    asm("{.reg .b8 p; cvt.u8.u16 p,%1; cvt.rn.f16x2.e2m1x2 %0,p;}"
-        : "=r"(pair) : "h"(u16(code)));
-    return make_float2(mma::f16_to_f32(pair), mma::f16_to_f32(pair >> 16));
-#else
-    return make_float2(prim::from_e2m1(code & 15u), prim::from_e2m1(code >> 4));
-#endif
-}
-
-TESSERA_FN void nv4_pre_scale(float head, u32& pre_b2, float& post) {
-    u32 bits = __float_as_uint(head);
-    u32 mag = bits & 0x7FFFFFFFu;
-    u32 exp = mag >> 23u;
-    if (mag == 0u) {
-        pre_b2 = 0u;
-        post = head;
-    } else if (exp >= 127u) {
-        pre_b2 = 0x3F803F80u;
-        post = head;
-    } else {
-        u32 pe = exp < 13u ? 13u : exp;
-        u32 bf = pe << 7u;
-        pre_b2 = bf | (bf << 16u);
-        post = head * __uint_as_float((254u - pe) << 23u);
-    }
-}
-
-TESSERA_FN u32 nv4_b2(u32 code, u32 sc_h2, u32 pre_b2) {
-#if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH__ >= 1000
-    u32 pair, prod, bf;
-    asm("{.reg .b8 p; cvt.u8.u16 p,%1; cvt.rn.f16x2.e2m1x2 %0,p;}"
-        : "=r"(pair) : "h"(u16(code)));
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prod) : "r"(pair), "r"(sc_h2));
-    bf = prim::to_bf16x2(mma::f16_to_f32(prod), mma::f16_to_f32(prod >> 16));
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(bf) : "r"(bf), "r"(pre_b2));
-    return bf;
-#else
-    float s = __uint_as_float(sc_h2) * __uint_as_float((pre_b2 & 0xFFFFu) << 16u);
-    float2 v = nv4_pair(static_cast<u8>(code));
-    return prim::to_bf16x2(v.x * s, v.y * s);
-#endif
-}
-
-TESSERA_FN u32 nv4_sc_pack(u32 sc_byte) {
-#if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH__ >= 1000
-    u32 h = mma::e4m3x2_to_f16x2(static_cast<u16>(sc_byte & 0xFFu));
-    u32 h2;
-    asm("prmt.b32 %0, %1, %1, 0x1010;" : "=r"(h2) : "r"(h));
-    return h2;
-#else
-    return __float_as_uint(nv4_e4m3(sc_byte));
-#endif
-}
-
-// Four lanes load nine words with zero redundant reads.
-TESSERA_FN void nv4_chunk_raw(const u8* p, u32 q, u64 pol, u32& l, u32& m, u32& h) {
-    const u32* u = reinterpret_cast<const u32*>(p);
-    l = nv4_ld32(u + q * 2u, pol);
-    m = nv4_ld32(u + q * 2u + 1u, pol);
-    h = (q == 3u) ? nv4_ld32(u + 8u, pol) : 0u;
-}
-
-TESSERA_FN void nv4_chunk_unpack(
-    u32 l, u32 m, u32 h, u32 q, u32& xw, u32& yw, u32& sc) {
-    u32 nxt = __shfl_down_sync(0xffffffffu, l, 1, 4);
-    u32 hi = (q == 3u) ? h : nxt;
-    xw = (q == 3u) ? m : __funnelshift_r(l, m, 8u * (q + 1u));
-    yw = (q == 3u) ? hi : __funnelshift_r(m, hi, 8u * (q + 1u));
-    sc = (l >> (8u * q)) & 0xFFu;
-}
-
 TESSERA_FN void nv4_unpack8(u32 w4, float scale, float out[8]) {
 #if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH__ >= 1000
     u32 h0, h1, h2, h3;
@@ -193,25 +50,6 @@ TESSERA_FN float nv4_fma8_f32(float d, const float w[8], float4 xa, float4 xb) {
     d = fmaf(w[4], xb.x, d); d = fmaf(w[5], xb.y, d);
     d = fmaf(w[6], xb.z, d); d = fmaf(w[7], xb.w, d);
     return d;
-}
-
-TESSERA_FN float4 nv4_load_f32x4(const float* p) {
-    if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) {
-        return __ldg(reinterpret_cast<const float4*>(p));
-    }
-    return make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-}
-
-TESSERA_FN uint4 nv4_load_u16x8(const u8* p) {
-    if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) {
-        return __ldg(reinterpret_cast<const uint4*>(p));
-    }
-    const u16* h = reinterpret_cast<const u16*>(p);
-    return make_uint4(
-        u32(__ldg(h)) | (u32(__ldg(h + 1)) << 16u),
-        u32(__ldg(h + 2)) | (u32(__ldg(h + 3)) << 16u),
-        u32(__ldg(h + 4)) | (u32(__ldg(h + 5)) << 16u),
-        u32(__ldg(h + 6)) | (u32(__ldg(h + 7)) << 16u));
 }
 
 TESSERA_FN void nv4_accum8(
@@ -287,50 +125,6 @@ TESSERA_FN void nv4_mm_tail(
     }
 }
 
-TESSERA_FN void nv4_store_one(u8* y, u64 idx, float val, u32 flags) {
-    if (flags & 2u) reinterpret_cast<u16*>(y)[idx] = mma::f32_to_bf16(val);
-    else reinterpret_cast<float*>(y)[idx] = val;
-}
-
-TESSERA_FN void nv4_cp16(void* dst, const void* src, bool ok) {
-    if (!ok) {
-        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-        return;
-    }
-    if ((reinterpret_cast<u64>(src) & 15ull) != 0ull) {
-        *reinterpret_cast<uint4*>(dst) = nv4_load_u16x8(reinterpret_cast<const u8*>(src));
-        return;
-    }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 sm = static_cast<u32>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sm), "l"(src));
-#else
-    *reinterpret_cast<uint4*>(dst) = __ldg(reinterpret_cast<const uint4*>(src));
-#endif
-}
-
-TESSERA_FN void nv4_cp4(void* dst, const void* src, bool ok) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 sm = static_cast<u32>(__cvta_generic_to_shared(dst));
-    if (ok) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sm), "l"(src));
-    else *reinterpret_cast<u32*>(dst) = 0u;
-#else
-    *reinterpret_cast<u32*>(dst) = ok ? __ldg(reinterpret_cast<const u32*>(src)) : 0u;
-#endif
-}
-
-TESSERA_FN void nv4_cp_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
-}
-
-TESSERA_FN void nv4_cp_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-#endif
-}
-
 TESSERA_FN u32 nv4_x2(const u8* x, u64 index, u32 flags) {
     if (flags & 1u) {
         const u8* p = x + index * 2ull;
@@ -378,12 +172,6 @@ TESSERA_FN void nv4_load_a(
     }
 }
 
-TESSERA_FN const u8* nv4_wrow(
-    const u8* w, u64 col, u32 nt, u32 r, u32 n, u64 row_bytes) {
-    u64 cc = col + nt * 8u + r;
-    return w + 4 + (cc < n ? cc : col) * row_bytes;
-}
-
 TESSERA_FN void nv4_mma_step(
     float acc[NV4_TILES][NV4_NTILES][4], const u32 (*sm)[32], const u8* w,
     u64 col, u32 n, u64 row_bytes, u32 c, u64 pol, u32 pre_b2, u32 lane, u32 r, u32 q) {
@@ -422,47 +210,6 @@ TESSERA_FN void nv4_mma_step(
     }
 }
 
-TESSERA_FN void nv4_store_mma(
-    const float acc[NV4_TILES][NV4_NTILES][4], u8* y, u64 base, u64 col,
-    u32 m, u32 n, u32 flags, float head, u32 r, u32 q) {
-#pragma unroll
-    for (u32 j = 0; j < NV4_TILES; j++) {
-#pragma unroll
-        for (u32 nt = 0; nt < NV4_NTILES; nt++) {
-            u64 cc = col + nt * 8u + q * 2u;
-            if (cc >= n) continue;
-#pragma unroll
-            for (u32 half = 0; half < 2u; half++) {
-                u64 rr = base + j * 16u + r + half * 8u;
-                if (rr >= m) continue;
-                float v0 = acc[j][nt][half * 2u] * head;
-                float v1 = acc[j][nt][half * 2u + 1u] * head;
-                u64 off = rr * n + cc;
-                if (cc + 1u < n) {
-                    if (flags & 2u) {
-                        u16* yp = reinterpret_cast<u16*>(y) + off;
-                        if ((reinterpret_cast<u64>(yp) & 3ull) == 0ull) {
-                            *reinterpret_cast<u32*>(yp) = prim::to_bf16x2(v0, v1);
-                        } else {
-                            nv4_store_one(y, off, v0, flags);
-                            nv4_store_one(y, off + 1u, v1, flags);
-                        }
-                    } else {
-                        float* yp = reinterpret_cast<float*>(y) + off;
-                        if ((reinterpret_cast<u64>(yp) & 7ull) == 0ull) {
-                            *reinterpret_cast<float2*>(yp) = make_float2(v0, v1);
-                        } else {
-                            nv4_store_one(y, off, v0, flags);
-                            nv4_store_one(y, off + 1u, v1, flags);
-                        }
-                    }
-                } else {
-                    nv4_store_one(y, off, v0, flags);
-                }
-            }
-        }
-    }
-}
 } // namespace
 
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mm(
@@ -571,6 +318,75 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_red(
 }
 
 // Group products fit BF16. Power-of-two head folds before MMA.
+#if NV4_MODE == 1 || NV4_MODE == 2
+extern "C" __global__ __launch_bounds__(NV4_T8, NV4_TWO) void tessera_nvfp4_mma(
+    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
+    u64 col = u64(blockIdx.x) * 32ull;
+    NV4_SELECT
+    if (col >= n) return;
+    nv4_mma_small_body<(NV4_MODE == 2)>(x, w, y, m, n, k, flags, col);
+}
+#elif NV4_MODE == 3
+extern "C" __global__ __launch_bounds__(NV4_T8, NV4_TWO) void tessera_nvfp4_mma(
+    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
+    u64 col = u64(blockIdx.x) * 64ull;
+    NV4_SELECT
+    if (col >= n) return;
+    nv4_mma_m64_body(x, w, y, m, n, k, flags, col);
+}
+#elif NV4_MODE == 4
+extern "C" __global__ __launch_bounds__(NV4_T8, NV4_TWO) void tessera_nvfp4_mma(
+    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
+    u32 bx = blockIdx.x, by = blockIdx.y;
+    nv4_swizzle(gridDim.x, gridDim.y, blockIdx.x, blockIdx.y, bx, by, 8u);
+    u64 col = u64(bx) * 128ull;
+    NV4_SELECT
+    if (col >= n) return;
+    nv4_mma_pf128_body<false>(x, w, y, m, n, k, flags, col, u64(by) * 128ull, by);
+}
+#elif NV4_MODE == 5
+// Packs activations into 128x64 swizzled BF16 tiles for TMA.
+extern "C" __global__ __launch_bounds__(NV4_T8) void tessera_nvfp4_pack_bf16(
+    const u8* x, u8* out, u32 m, u32 k, u32 bf) {
+    u32 nc = k >> 6u;
+    u32 m_blk = (m + 127u) >> 7u;
+    u64 m_pad = u64(m_blk) << 7u;
+    u64 tid = u64(blockIdx.x) * NV4_T8 + threadIdx.x;
+    u64 row_c = tid >> 3u;
+    u32 c16 = static_cast<u32>(tid) & 7u;
+    if (row_c >= m_pad * nc) return;
+    u32 row = static_cast<u32>(row_c / nc);
+    u32 c = static_cast<u32>(row_c - u64(row) * nc);
+    u32 by = row >> 7u, lr = row & 127u;
+    u64 tile = u64(by) * nc + c;
+    u32 sw = (c16 ^ (lr & 7u)) << 2u;
+    uint4 pk = make_uint4(0u, 0u, 0u, 0u);
+    if (row < m) {
+        u64 elem = u64(row) * k + (u64(c) << 6u) + (u64(c16) << 3u);
+        if (bf) {
+            pk = nv4_ld_cs_u4_safe(x + elem * 2ull);
+        } else {
+            const float* xp = reinterpret_cast<const float*>(x) + elem;
+            float4 a = nv4_ld_cs_f4_safe(xp);
+            float4 b = nv4_ld_cs_f4_safe(xp + 4u);
+            pk = make_uint4(prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
+                            prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
+        }
+    }
+    u32* dst = reinterpret_cast<u32*>(out) + tile * 4096ull + u64(lr) * 32ull + sw;
+    nv4_st_cs_u4(reinterpret_cast<uint4*>(dst), pk);
+}
+
+extern "C" __global__ __launch_bounds__(NV4_T8, NV4_TWO) void tessera_nvfp4_mma(
+    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
+    u32 bx = blockIdx.x, by = blockIdx.y;
+    nv4_swizzle(gridDim.x, gridDim.y, blockIdx.x, blockIdx.y, bx, by, 8u);
+    u64 col = u64(bx) * 128ull;
+    NV4_SELECT
+    if (col >= n) return;
+    nv4_mma_pf128_body<true>(x, w, y, m, n, k, flags, col, u64(by) * 128ull, by);
+}
+#else
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
     const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
     u32 lane = threadIdx.x & 31u, r = lane >> 2u, q = lane & 3u;
@@ -633,247 +449,8 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
         }
     }
     if (!active) return;
-    nv4_store_mma(acc, y, base, col, m, n, flags, head_post, r, q);
+    nv4_store_tile<NV4_TILES, NV4_NTILES, false>(acc, y, base, col, m, n, flags, head_post, r, q);
 }
 #endif
 
-#if defined(TESSERA_CUDA) && NV4_A4 && defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
-namespace {
-struct Nv4Block {
-    u32 p[8];
-    u32 scales;
-};
-
-TESSERA_FN u32 nv4_encode4(float v0, float v1, float v2, float v3) {
-    u16 out;
-    asm("{.reg .b8 q0, q1;"
-        " cvt.rn.satfinite.e2m1x2.f32 q0, %2, %1;"
-        " cvt.rn.satfinite.e2m1x2.f32 q1, %4, %3;"
-        " mov.b16 %0, {q0, q1};}"
-        : "=h"(out) : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
-    return out;
-}
-
-TESSERA_FN u32 nv4_encode8(
-    float v0, float v1, float v2, float v3,
-    float v4, float v5, float v6, float v7) {
-    u32 out;
-    asm("{.reg .b8 q0, q1, q2, q3;"
-        " cvt.rn.satfinite.e2m1x2.f32 q0, %2, %1;"
-        " cvt.rn.satfinite.e2m1x2.f32 q1, %4, %3;"
-        " cvt.rn.satfinite.e2m1x2.f32 q2, %6, %5;"
-        " cvt.rn.satfinite.e2m1x2.f32 q3, %8, %7;"
-        " mov.b32 %0, {q0, q1, q2, q3};}"
-        : "=r"(out)
-        : "f"(v0), "f"(v1), "f"(v2), "f"(v3),
-          "f"(v4), "f"(v5), "f"(v6), "f"(v7));
-    return out;
-}
-
-TESSERA_FN u32 nv4_scales(u32 mask, u32 s) {
-    s |= __shfl_xor_sync(mask, s, 1, 4) << 8;
-    return s | (__shfl_xor_sync(mask, s, 2, 4) << 16);
-}
-
-// Four lanes unpack nine words into B fragments and scales.
-TESSERA_FN u32 nv4_weight(const u8* w, u32 q, u64 pol, u32& b0, u32& b1) {
-    u32 l, m, h, x, y, sc;
-    nv4_chunk_raw(w, q, pol, l, m, h);
-    nv4_chunk_unpack(l, m, h, q, x, y, sc);
-    u32 p0 = __shfl_sync(0xffffffffu, x, q / 2u, 4);
-    u32 p1 = __shfl_sync(0xffffffffu, y, q / 2u, 4);
-    u32 p2 = __shfl_sync(0xffffffffu, x, 2u + q / 2u, 4);
-    u32 p3 = __shfl_sync(0xffffffffu, y, 2u + q / 2u, 4);
-    b0 = (q & 1u) ? p1 : p0;
-    b1 = (q & 1u) ? p3 : p2;
-    return nv4_scales(0xffffffffu, sc);
-}
-
-TESSERA_FN void nv4_load_a4(
-    u32 (*sm_lo)[4], u32 (*sm_hi)[4], u32* sm_sc,
-    const Nv4Block* x, u64 base, u32 m, u32 chunks, u32 c) {
-    for (u32 idx = threadIdx.x; idx < NV4_BM * 8u; idx += NV4_THREADS) {
-        u32 rm = idx >> 3u, wo = idx & 7u;
-        u64 gr = base + rm;
-        const u32* src = &x[(gr < m ? gr : 0ull) * chunks + c].p[wo];
-        u32* dst = (wo < 4u) ? &sm_lo[rm][wo] : &sm_hi[rm][wo - 4u];
-        nv4_cp4(dst, src, gr < m);
-    }
-    for (u32 rm = threadIdx.x; rm < NV4_BM; rm += NV4_THREADS) {
-        u64 gr = base + rm;
-        const u32* src = &x[(gr < m ? gr : 0ull) * chunks + c].scales;
-        nv4_cp4(&sm_sc[rm], src, gr < m);
-    }
-    nv4_cp_commit();
-}
-TESSERA_FN void nv4_a4_step(
-    float acc[NV4_TILES][NV4_NTILES][4], const u32 (*sm_lo)[4],
-    const u32 (*sm_hi)[4], const u32* sm_sc, const u8* w,
-    u64 col, u32 n, u64 row_bytes, u32 c, u64 pol, u32 r, u32 q) {
-    if constexpr (NV4_TILES == 1u) {
-        u32 a0 = sm_lo[r][q], a1 = sm_lo[r + 8u][q];
-        u32 a2 = sm_hi[r][q], a3 = sm_hi[r + 8u][q];
-        u32 sa = (q & 1u) ? sm_sc[r + 8u] : sm_sc[r];
-#pragma unroll
-        for (u32 nt = 0; nt < NV4_NTILES; nt++) {
-            const u8* wr = nv4_wrow(w, col, nt, r, n, row_bytes);
-            u32 b0, b1;
-            u32 sb = nv4_weight(wr + u64(c) * 36ull, q, pol, b0, b1);
-            asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
-                : "+f"(acc[0][nt][0]), "+f"(acc[0][nt][1]), "+f"(acc[0][nt][2]), "+f"(acc[0][nt][3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                  "r"(b0), "r"(b1), "r"(sa), "r"(sb));
-        }
-    } else {
-        u32 b0[NV4_NTILES], b1[NV4_NTILES], sb[NV4_NTILES];
-#pragma unroll
-        for (u32 nt = 0; nt < NV4_NTILES; nt++) {
-            const u8* wr = nv4_wrow(w, col, nt, r, n, row_bytes);
-            sb[nt] = nv4_weight(wr + u64(c) * 36ull, q, pol, b0[nt], b1[nt]);
-        }
-#pragma unroll
-        for (u32 j = 0; j < NV4_TILES; j++) {
-            u32 rm0 = j * 16u + r, rm1 = rm0 + 8u;
-            u32 a0 = sm_lo[rm0][q], a1 = sm_lo[rm1][q];
-            u32 a2 = sm_hi[rm0][q], a3 = sm_hi[rm1][q];
-            u32 sa = (q & 1u) ? sm_sc[rm1] : sm_sc[rm0];
-#pragma unroll
-            for (u32 nt = 0; nt < NV4_NTILES; nt++) {
-                asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
-                    : "+f"(acc[j][nt][0]), "+f"(acc[j][nt][1]), "+f"(acc[j][nt][2]), "+f"(acc[j][nt][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                      "r"(b0[nt]), "r"(b1[nt]), "r"(sa), "r"(sb[nt]));
-            }
-        }
-    }
-}
-} // namespace
-
-extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_pack(
-    const u8* x, Nv4Block* out, u32 groups, u32 bf, float scale) {
-    u64 warp_id = (u64(blockIdx.x) * blockDim.x + threadIdx.x) >> 5u;
-    u32 lane = threadIdx.x & 31u;
-    u64 g_warp = warp_id * 32ull;
-    if (g_warp >= groups) return;
-    float inv6s = (1.0f / 6.0f) / scale;
-    if (bf) {
-        u32 blk = lane / 9u, off = lane - blk * 9u;
-        u32 src_p = blk * 8u + (off & 7u), src_s = blk * 8u;
-#pragma unroll
-        for (u32 pass = 0u; pass < 2u; pass++) {
-            u64 g0 = g_warp + pass * 16u;
-            if (g0 >= groups) break;
-            u32 rem = static_cast<u32>((groups - g0 < 16ull) ? (groups - g0) : 16ull);
-            u32 half_g = lane >> 1u;
-            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-            float v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
-            if (half_g < rem) {
-                uint4 a = nv4_load_u16x8(x + (g0 * 2ull + lane) * 16ull);
-                v0 = __uint_as_float(a.x << 16u); v1 = __uint_as_float(a.x & 0xFFFF0000u);
-                v2 = __uint_as_float(a.y << 16u); v3 = __uint_as_float(a.y & 0xFFFF0000u);
-                v4 = __uint_as_float(a.z << 16u); v5 = __uint_as_float(a.z & 0xFFFF0000u);
-                v6 = __uint_as_float(a.w << 16u); v7 = __uint_as_float(a.w & 0xFFFF0000u);
-            }
-            float m0 = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-            float m1 = fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7)));
-            float mx = fmaxf(0.0f, fmaxf(m0, m1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1u));
-            u32 s = (half_g < rem && mx > 0.0f)
-                ? (mma::f2_e4m3x2(fminf(448.0f, mx * inv6s), 0.0f) & 0xFFu)
-                : 0u;
-            float den = scale * mma::e4m3_to_f32(s);
-            u32 p = 0u;
-            if (s && den > 0.0f) {
-                float inv = 1.0f / den;
-                p = nv4_encode8(v0 * inv, v1 * inv, v2 * inv, v3 * inv,
-                                v4 * inv, v5 * inv, v6 * inv, v7 * inv);
-            }
-            u32 sc = s;
-            sc |= __shfl_xor_sync(0xffffffffu, sc, 2u, 8) << 8u;
-            sc |= __shfl_xor_sync(0xffffffffu, sc, 4u, 8) << 16u;
-            u32 n_words = ((rem + 3u) >> 2u) * 9u;
-            u32* out_w = reinterpret_cast<u32*>(out + (g0 >> 2u));
-            u32 vp = __shfl_sync(0xffffffffu, p, src_p);
-            u32 vs = __shfl_sync(0xffffffffu, sc, src_s);
-            if (lane < n_words) out_w[lane] = (off == 8u) ? vs : vp;
-            u32 tp = __shfl_sync(0xffffffffu, p, 29u + (lane & 3u));
-            u32 ts = __shfl_sync(0xffffffffu, sc, 24u);
-            if (n_words == 36u && lane < 4u) out_w[32u + lane] = (lane == 3u) ? ts : tp;
-        }
-    } else {
-        u32 blk = (lane >= 9u) ? 1u : 0u, off = lane - blk * 9u;
-        u32 src_p = (blk * 8u + (off & 7u)) * 2u, src_s = blk * 16u;
-#pragma unroll
-        for (u32 pass = 0u; pass < 4u; pass++) {
-            u64 g0 = g_warp + pass * 8u;
-            if (g0 >= groups) break;
-            u32 rem = static_cast<u32>((groups - g0 < 8ull) ? (groups - g0) : 8ull);
-            u32 grp = lane >> 2u;
-            float4 a = (grp < rem)
-                ? nv4_load_f32x4(reinterpret_cast<const float*>(x) + g0 * 16ull + lane * 4ull)
-                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float mx = fmaxf(0.0f, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)),
-                                         fmaxf(fabsf(a.z), fabsf(a.w))));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1u, 4));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2u, 4));
-            u32 s = (grp < rem && mx > 0.0f)
-                ? (mma::f2_e4m3x2(fminf(448.0f, mx * inv6s), 0.0f) & 0xFFu)
-                : 0u;
-            float den = scale * mma::e4m3_to_f32(s);
-            u32 q16 = 0u;
-            if (s && den > 0.0f) {
-                float inv = 1.0f / den;
-                q16 = nv4_encode4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
-            }
-            u32 p32 = q16 | (__shfl_down_sync(0xffffffffu, q16, 1u) << 16u);
-            u32 sc = s
-                   | (__shfl_down_sync(0xffffffffu, s, 4u) << 8u)
-                   | (__shfl_down_sync(0xffffffffu, s, 8u) << 16u)
-                   | (__shfl_down_sync(0xffffffffu, s, 12u) << 24u);
-            u32 n_words = ((rem + 3u) >> 2u) * 9u;
-            u32* out_w = reinterpret_cast<u32*>(out + (g0 >> 2u));
-            u32 vp = __shfl_sync(0xffffffffu, p32, src_p);
-            u32 vs = __shfl_sync(0xffffffffu, sc, src_s);
-            if (lane < n_words) out_w[lane] = (off == 8u) ? vs : vp;
-        }
-    }
-}
-
-extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_a4(
-    const Nv4Block* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE, float scale) {
-    __shared__ u32 sm_lo[2][NV4_BM][4];
-    __shared__ u32 sm_hi[2][NV4_BM][4];
-    __shared__ u32 sm_sc[2][NV4_BM];
-    u32 chunks = k >> 6u;
-    u64 base = u64(blockIdx.y) * NV4_BM;
-    nv4_load_a4(sm_lo[0], sm_hi[0], sm_sc[0], x, base, m, chunks, 0u);
-    nv4_cp_wait();
-    prim::block_sync();
-    u32 lane = threadIdx.x & 31u, r = lane >> 2u, q = lane & 3u;
-    u64 col = (u64(blockIdx.x) * NV4_WARPS + (threadIdx.x >> 5u)) * (8u * NV4_NTILES);
-    NV4_SELECT
-    bool active = col < n;
-    u64 row_bytes = u64(k >> 4u) * 9ull;
-    u64 pol = nv4_pol();
-    float acc[NV4_TILES][NV4_NTILES][4] = {};
-#pragma unroll 1
-    for (u32 c = 0; c < chunks; c++) {
-        u32 st = c & 1u, nxt = st ^ 1u;
-        if (c + 1u < chunks) {
-            nv4_load_a4(sm_lo[nxt], sm_hi[nxt], sm_sc[nxt], x, base, m, chunks, c + 1u);
-        }
-        if (active) {
-            nv4_a4_step(acc, sm_lo[st], sm_hi[st], sm_sc[st], w, col, n, row_bytes, c, pol, r, q);
-        }
-        if (c + 1u < chunks) {
-            nv4_cp_wait();
-            prim::block_sync();
-        }
-    }
-    if (!active) return;
-    float head = *reinterpret_cast<const float*>(w) * scale;
-    nv4_store_mma(acc, y, base, col, m, n, flags, head, r, q);
-}
 #endif
