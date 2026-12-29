@@ -86,7 +86,14 @@ enum System {
 #[serde(untagged)]
 enum ResultText {
     Text(String),
-    Blocks(Vec<TextBlock>),
+    Blocks(Vec<ResultBlock>),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResultBlock {
+    Text { text: String },
+    Image { source: ImageSource },
 }
 
 #[derive(Deserialize)]
@@ -252,6 +259,24 @@ fn decode_image(source: ImageSource) -> Result<Vec<u8>, Fail> {
     }
 }
 
+/// Converts `tool_result` blocks into parts and decoded images.
+fn result_parts(
+    blocks: Vec<ResultBlock>,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<Vec<MessagePart>, Fail> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        out.push(match block {
+            ResultBlock::Text { text } => MessagePart::Text { text },
+            ResultBlock::Image { source } => {
+                images.push(decode_image(source)?);
+                MessagePart::ImageUrl {}
+            }
+        });
+    }
+    Ok(out)
+}
+
 /// Converts Anthropic turns and system prompt into template messages.
 fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<(Vec<Message>, Vec<Vec<u8>>), Fail> {
     let mut out = Vec::new();
@@ -290,12 +315,12 @@ fn push_blocks(
     let empty_input = blocks.is_empty();
     let mut thinking = String::new();
     let (mut calls, mut results) = (Vec::new(), Vec::new());
-    let mut parts = Vec::new();
+    let (mut parts, mut own) = (Vec::new(), Vec::new());
     for block in blocks {
         match block {
             Block::Text { text } => parts.push(MessagePart::Text { text }),
             Block::Image { source } => {
-                images.push(decode_image(source)?);
+                own.push(decode_image(source)?);
                 parts.push(MessagePart::ImageUrl {});
             }
             Block::Thinking { thinking: s } => thinking.push_str(&s),
@@ -319,7 +344,7 @@ fn push_blocks(
                 let body = match content {
                     None => ResultBody::Text(String::new()),
                     Some(ResultText::Text(s)) => ResultBody::Text(s),
-                    Some(ResultText::Blocks(bs)) => ResultBody::Parts(text_parts(bs)?),
+                    Some(ResultText::Blocks(bs)) => ResultBody::Parts(result_parts(bs, images)?),
                 };
                 results.push((tool_use_id, body));
             }
@@ -335,6 +360,8 @@ fn push_blocks(
             ..base
         });
     }
+    // Images follow message order: tool results first, then this turn.
+    images.extend(own);
     let has_blocks = !parts.is_empty();
     if has_blocks || empty_input || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
         let (content, msg_parts) = if has_blocks || empty_input {
