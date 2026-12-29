@@ -36,6 +36,7 @@ use shown::view;
 use state::State;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tern_sdk::Waker;
@@ -170,6 +171,13 @@ pub fn transcribe_event(event: TranscribeEvent) -> bool {
         s.transcribe(event, now);
         true
     })
+}
+
+/// The first Ctrl-C sets `flag`, a second one quits.
+pub fn catch_stop(flag: Arc<AtomicBool>) {
+    if let Some(shared) = SHARED.get() {
+        shared.change(|s, _| s.stop = Some(flag));
+    }
 }
 
 /// A sink that draws into the connected views.

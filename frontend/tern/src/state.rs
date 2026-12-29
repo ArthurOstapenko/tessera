@@ -10,6 +10,7 @@ use crate::{Msg, blocks, board};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tern_sdk::ui::{self, Icon, Transition, Wrap};
 use tern_sdk::{Input, Node, View, nodes};
@@ -99,6 +100,8 @@ pub(crate) struct State {
     pub(crate) done: bool,
     /// The person asked to stop.
     pub(crate) quit: bool,
+    /// The first Ctrl-C sets this flag in place of `quit`.
+    pub(crate) stop: Option<Arc<AtomicBool>>,
     /// The command asked to close the views.
     pub(crate) leave: bool,
     /// The views closed after `leave`.
@@ -361,9 +364,14 @@ impl State {
         if let Input::Key(key) = &input
             && key.is("ctrl+c")
         {
-            match self.mode {
-                Mode::Page => self.leave_page(now),
-                _ => self.quit = true,
+            if self.mode == Mode::Page {
+                self.leave_page(now);
+            } else if let Some(stop) = self.stop.take() {
+                stop.store(true, Ordering::Release);
+                let note = "stopping: press Ctrl-C again to quit now";
+                self.push(Block::Note(note.into()), now);
+            } else {
+                self.quit = true;
             }
         } else if self.ask.is_some() && self.answer().is_none() {
             self.reply(&input);
