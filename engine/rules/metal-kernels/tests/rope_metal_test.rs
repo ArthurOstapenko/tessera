@@ -146,14 +146,8 @@ fn assert_high_rows(
         let off = max_abs_diff(&got[s..s + stride], &want[s..s + stride]);
         assert!(off < tol, "{tag} row={row}: off={off:e}");
     }
-    assert_pair0_close(
-        &got[2 * stride..],
-        &want[2 * stride..],
-        heads,
-        dim,
-        pairs,
-        1e-4,
-    );
+    let (got, want) = (&got[2 * stride..], &want[2 * stride..]);
+    assert_pair0_close(got, want, heads, dim, pairs, 1e-4);
 }
 
 #[test]
@@ -163,52 +157,29 @@ fn rope_metal_matches_cpu() {
         return;
     };
     let mut noise = Noise(83);
-    type Case = (
-        usize,
-        usize,
-        usize,
-        Option<u32>,
-        Pairs,
-        &'static dyn Stored,
-        f32,
-    );
-    let cases: &[Case] = &[
-        (1, 32, 128, None, Pairs::Halves, F32_FORM, 5e-4),
-        (1, 32, 256, Some(32), Pairs::Halves, F32_FORM, 5e-4),
-        (4, 16, 128, None, Pairs::Adjacent, F32_FORM, 5e-4),
-        (33, 24, 64, Some(16), Pairs::Adjacent, F32_FORM, 1e-3),
-        (16, 32, 256, Some(32), Pairs::Halves, BF16_FORM, 2e-2),
-        (4, 8, 128, None, Pairs::Adjacent, BF16_FORM, 2e-2),
+    let (f, b): (&'static dyn Stored, &'static dyn Stored) = (F32_FORM, BF16_FORM);
+    let cases = [
+        ([1usize, 32, 128], None, Pairs::Halves, f, 5e-4),
+        ([1, 32, 256], Some(32), Pairs::Halves, f, 5e-4),
+        ([4, 16, 128], None, Pairs::Adjacent, f, 5e-4),
+        ([33, 24, 64], Some(16), Pairs::Adjacent, f, 1e-3),
+        ([16, 32, 256], Some(32), Pairs::Halves, b, 2e-2),
+        ([4, 8, 128], None, Pairs::Adjacent, b, 2e-2),
     ];
-
-    for &(rows, heads, dim, turned, pairs, form, tol) in cases {
-        let g = rope_graph(
-            heads,
-            dim,
-            10_000.0,
-            turned,
-            pairs,
-            form.name() != "f32",
-            None,
-        );
-
+    for ([rows, heads, dim], turned, pairs, form, tol) in cases {
+        let wrap = form.name() != "f32";
+        let g = rope_graph(heads, dim, 10_000.0, turned, pairs, wrap, None);
         let x_raw: Vec<f32> = (0..rows * heads * dim).map(|_| noise.draw()).collect();
         let x_in = Tensor::f32(vec![rows, heads, dim], form.roundtrip(&x_raw));
         let high = rows == 1 && heads == 32 && dim == 128;
-        let pos_vals: Vec<u32> = (0..rows)
-            .map(|r| {
-                if r == 0 && high {
-                    1_000_001
-                } else {
-                    (r as u32) * 13 + 5
-                }
-            })
-            .collect();
+        let mut pos_vals: Vec<u32> = (0..rows as u32).map(|r| r * 13 + 5).collect();
+        if high {
+            pos_vals[0] = 1_000_001;
+        }
         let pos_in = Tensor::u32(vec![rows], pos_vals);
         let want = run(&g, &[], 0, &[x_in.clone(), pos_in.clone()]).unwrap();
-
         let mut pins = Pins::default();
-        if form.name() != "f32" {
+        if wrap {
             pins = pins.activations(form);
         }
         let device = Device::guess(&settings).pinned(pins);
@@ -241,39 +212,6 @@ fn rope_metal_matches_cpu() {
     }
 }
 
-struct NormCase {
-    rows: usize,
-    heads: usize,
-    dim: usize,
-    turned: Option<u32>,
-    pairs: Pairs,
-    weighted: bool,
-    act: &'static dyn Stored,
-    weight: &'static dyn Stored,
-    tol: f32,
-}
-
-fn norm_case(
-    [rows, heads, dim]: [usize; 3],
-    turned: Option<u32>,
-    pairs: Pairs,
-    weighted: bool,
-    forms: [&'static dyn Stored; 2],
-    tol: f32,
-) -> NormCase {
-    NormCase {
-        rows,
-        heads,
-        dim,
-        turned,
-        pairs,
-        weighted,
-        act: forms[0],
-        weight: forms[1],
-        tol,
-    }
-}
-
 #[test]
 fn norm_rope_matches() {
     let Some(settings) = metal() else {
@@ -283,7 +221,7 @@ fn norm_rope_matches() {
     let (h, a) = (Pairs::Halves, Pairs::Adjacent);
     let (f, b): (&'static dyn Stored, &'static dyn Stored) = (F32_FORM, BF16_FORM);
     let specs = [
-        ([1, 16, 128], None, h, true, [f, b], 5e-4),
+        ([1usize, 16, 128], None, h, true, [f, b], 5e-4),
         ([32, 16, 128], None, h, true, [b, b], 2e-2),
         ([16, 8, 256], Some(32), h, true, [f, b], 1e-3),
         ([4, 1, 256], None, h, false, [f, f], 5e-4),
@@ -292,62 +230,41 @@ fn norm_rope_matches() {
         ([16, 1, 512], Some(160), h, true, [b, b], 2e-2),
         ([3, 2, 640], Some(64), h, true, [f, f], 1e-3),
     ];
-    let cases: Vec<NormCase> = specs
-        .iter()
-        .map(|&(dims, turned, pairs, weighted, forms, tol)| {
-            norm_case(dims, turned, pairs, weighted, forms, tol)
-        })
-        .collect();
-
-    for c in &cases {
-        let g = norm_rope_graph(
-            128,
-            c.heads,
-            c.dim,
-            c.turned,
-            c.pairs,
-            c.weighted,
-            c.act.name() != "f32",
-        );
-        let x_raw: Vec<f32> = (0..c.rows * c.heads * c.dim)
-            .map(|_| noise.draw())
-            .collect();
-        let x_in = Tensor::f32(vec![c.rows, c.heads, c.dim], c.act.roundtrip(&x_raw));
-        let high = c.rows == 1 && c.heads == 16 && c.dim == 128;
-        let pos_vals: Vec<u32> = (0..c.rows)
-            .map(|r| {
-                if r == 0 && high {
-                    1_000_001
-                } else {
-                    (r as u32) * 17 + 3
-                }
-            })
-            .collect();
-        let pos_in = Tensor::u32(vec![c.rows], pos_vals);
-        let weights: Vec<Tensor> = if c.weighted {
-            let w_raw: Vec<f32> = (0..c.dim).map(|_| 0.5 + noise.draw()).collect();
-            vec![Tensor::f32(vec![c.dim], c.weight.roundtrip(&w_raw))]
+    for ([rows, heads, dim], turned, pairs, weighted, [act, weight], tol) in specs {
+        let wrap = act.name() != "f32";
+        let g = norm_rope_graph(128, heads, dim, turned, pairs, weighted, wrap);
+        let x_raw: Vec<f32> = (0..rows * heads * dim).map(|_| noise.draw()).collect();
+        let x_in = Tensor::f32(vec![rows, heads, dim], act.roundtrip(&x_raw));
+        let high = rows == 1 && heads == 16 && dim == 128;
+        let mut pos_vals: Vec<u32> = (0..rows as u32).map(|r| r * 17 + 3).collect();
+        if high {
+            pos_vals[0] = 1_000_001;
+        }
+        let pos_in = Tensor::u32(vec![rows], pos_vals);
+        let weights: Vec<Tensor> = if weighted {
+            let w_raw: Vec<f32> = (0..dim).map(|_| 0.5 + noise.draw()).collect();
+            vec![Tensor::f32(vec![dim], weight.roundtrip(&w_raw))]
         } else {
             Vec::new()
         };
         let want = run(&g, &weights, 0, &[x_in.clone(), pos_in.clone()]).unwrap();
 
-        let mut pins = Pins::all(c.weight);
-        if c.act.name() != "f32" {
-            pins = pins.activations(c.act);
+        let mut pins = Pins::all(weight);
+        if wrap {
+            pins = pins.activations(act);
         }
         let mut device = Device::guess(&settings).pinned(pins);
-        if c.dim > 512 {
+        if dim > 512 {
             device = device.favoring("norm_rope_metal");
         }
-        let plan = lower(&g, 0, &[(Rows, c.rows as u64)], &device).unwrap();
-        let base = match (c.weighted, c.pairs) {
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+        let base = match (weighted, pairs) {
             (true, Pairs::Halves) => "norm_rope_metal",
             (true, Pairs::Adjacent) => "norm_rope_metal_adj",
             (false, Pairs::Halves) => "rms_rope_metal",
             (false, Pairs::Adjacent) => "rms_rope_metal_adj",
         };
-        let want_name = c.act.suffixed(base);
+        let want_name = act.suffixed(base);
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(
             names.contains(&want_name),
@@ -362,19 +279,13 @@ fn norm_rope_matches() {
         let got_f = got.floats().unwrap();
         let want_f = want[0].floats().unwrap();
         let diff = max_abs_diff(got_f, want_f);
-        let limit = if high { 0.25 } else { c.tol };
+        let limit = if high { 0.25 } else { tol };
         assert!(
             diff < limit,
-            "r={} h={} d={} {:?} {:?} w={}: diff={diff:e}",
-            c.rows,
-            c.heads,
-            c.dim,
-            c.pairs,
-            c.turned,
-            c.weighted
+            "r={rows} h={heads} d={dim} {pairs:?} {turned:?} w={weighted}: diff={diff:e}"
         );
         if high {
-            assert_pair0_close(got_f, want_f, c.heads, c.dim, c.pairs, c.tol);
+            assert_pair0_close(got_f, want_f, heads, dim, pairs, tol);
         }
     }
 }
@@ -471,15 +382,8 @@ fn check_mrope_case(dim: usize, axes: usize, sec: [u32; 3], inter: bool, want_k:
         [131_072, 131_075, 131_079],
         [1_000_001, 1_000_007, 1_000_013],
     ];
-    let g = rope_graph(
-        2,
-        dim,
-        1e6,
-        None,
-        Pairs::Halves,
-        false,
-        Some((axes, sec, inter)),
-    );
+    let mrope = Some((axes, sec, inter));
+    let g = rope_graph(2, dim, 1e6, None, Pairs::Halves, false, mrope);
     let x_val = noise.tensor(vec![rows, 2, dim]);
     let c_val = Tensor::u32(
         vec![rows, axes],
@@ -598,14 +502,8 @@ fn flash_metal_matches() {
         return;
     };
     let mut draws = Noise(123);
-    let cases = [
-        (
-            Mask::Bidirectional,
-            [4u64, 4, 128],
-            1usize,
-            97usize,
-            97usize,
-        ),
+    let cases: [(Mask, [u64; 3], usize, usize, usize); 7] = [
+        (Mask::Bidirectional, [4, 4, 128], 1, 97, 97),
         (Mask::Bidirectional, [4, 4, 128], 1, 73, 130),
         (Mask::Bidirectional, [8, 4, 64], 1, 35, 141),
         (Mask::Causal, [4, 2, 128], 2, 70, 70),
@@ -622,13 +520,8 @@ fn flash_metal_matches() {
             draws.tensor(vec![seqs, kn, kvh, w]),
         ];
         let sizes = [(Seqs, seqs as u64), (Rows, qn as u64), (Context, kn as u64)];
-        check_flash_runs(
-            &settings,
-            &g,
-            &inputs,
-            &sizes,
-            &format!("w={w} q={qn} k={kn}"),
-        );
+        let label = format!("w={w} q={qn} k={kn}");
+        check_flash_runs(&settings, &g, &inputs, &sizes, &label);
     }
     // Contiguous padded prefixes (MMA fast path) and sparse lists (fallback).
     let listed_cases: &[(Mask, [u64; 3], &[usize], bool)] = &[
@@ -638,19 +531,10 @@ fn flash_metal_matches() {
         (Mask::Within(32), [4, 2, 256], &[29], false),
     ];
     for &(mask, dims, lens, contig) in listed_cases {
-        let ([h, kvh, w], seqs, len) = (
-            dims.map(|d| d as usize),
-            lens.len(),
-            *lens.iter().max().unwrap(),
-        );
-        let g = whole_graph(
-            mask,
-            dims,
-            seqs as u64,
-            len as u64,
-            len as u64,
-            Some(len as u64),
-        );
+        let [h, kvh, w] = dims.map(|d| d as usize);
+        let (seqs, len) = (lens.len(), *lens.iter().max().unwrap());
+        let n = len as u64;
+        let g = whole_graph(mask, dims, seqs as u64, n, n, Some(n));
         let mut ids = Vec::with_capacity(seqs * len * len);
         for &own in lens {
             for r in 0..len {
@@ -674,17 +558,8 @@ fn flash_metal_matches() {
             draws.tensor(vec![seqs, len, kvh, w]),
             Tensor::u32(vec![seqs, len, len], ids),
         ];
-        let sizes = [
-            (Seqs, seqs as u64),
-            (Rows, len as u64),
-            (Context, len as u64),
-        ];
-        check_flash_runs(
-            &settings,
-            &g,
-            &inputs,
-            &sizes,
-            &format!("listed w={w} c={contig}"),
-        );
+        let sizes = [(Seqs, seqs as u64), (Rows, n), (Context, n)];
+        let label = format!("listed w={w} c={contig}");
+        check_flash_runs(&settings, &g, &inputs, &sizes, &label);
     }
 }

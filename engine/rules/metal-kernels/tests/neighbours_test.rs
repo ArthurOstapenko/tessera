@@ -77,16 +77,12 @@ enum NearEpi {
     BiasSiluAdd,
 }
 
-struct NearCase {
-    form: &'static dyn Stored,
-    batch: u64,
-    pixels: u64,
-    pre: u64,
-    width: u64,
-    taps: u64,
-    epi: NearEpi,
-    rule: &'static str,
-    tol: f32,
+fn near_rule(form: &dyn Stored) -> &'static str {
+    if form.name() == F16_FORM.name() {
+        "near_metal_f16"
+    } else {
+        "near_metal"
+    }
 }
 
 fn attach_epilogue(mut g: Graph, epi: NearEpi) -> Graph {
@@ -178,31 +174,17 @@ fn causal_near_ids(pixels: usize, pre: usize, taps: usize) -> Tensor {
 #[test]
 fn near_metal_selection() {
     let plat = Platform::preset("metal", "applegpu_g15s").unwrap();
-    let specs: [(&'static dyn Stored, [u64; 5], &str, &str); 7] = [
-        (
-            F16_FORM,
-            [1, 4, 6, 96, 7],
-            "near_metal_f16",
-            "near32x32_f16",
-        ),
-        (
-            F16_FORM,
-            [8, 32, 6, 96, 7],
-            "near_metal_f16",
-            "near64x32_f16",
-        ),
-        (
-            F16_FORM,
-            [8, 128, 6, 192, 7],
-            "near_metal_f16",
-            "near32x64_f16",
-        ),
-        (F32_FORM, [1, 16, 4, 64, 3], "near_metal", "near32x32_f32"),
-        (F32_FORM, [4, 32, 4, 64, 3], "near_metal", "near64x32_f32"),
-        (BF16_FORM, [1, 16, 4, 64, 3], "near_metal", "near32x32_bf16"),
-        (BF16_FORM, [4, 32, 4, 64, 3], "near_metal", "near64x32_bf16"),
+    let specs: [(&'static dyn Stored, [u64; 5], &str); 7] = [
+        (F16_FORM, [1, 4, 6, 96, 7], "near32x32_f16"),
+        (F16_FORM, [8, 32, 6, 96, 7], "near64x32_f16"),
+        (F16_FORM, [8, 128, 6, 192, 7], "near32x64_f16"),
+        (F32_FORM, [1, 16, 4, 64, 3], "near32x32_f32"),
+        (F32_FORM, [4, 32, 4, 64, 3], "near64x32_f32"),
+        (BF16_FORM, [1, 16, 4, 64, 3], "near32x32_bf16"),
+        (BF16_FORM, [4, 32, 4, 64, 3], "near64x32_bf16"),
     ];
-    for (form, [batch, pixels, pre, width, taps], rule, want_entry) in specs {
+    for (form, [batch, pixels, pre, width, taps], want_entry) in specs {
+        let rule = near_rule(form);
         let g = build_near(batch, pixels, pre, width, taps, NearEpi::Bias(false));
         let pins = if form.name() == "f32" {
             Pins::default()
@@ -229,84 +211,59 @@ fn near_metal_parity() {
         return;
     };
     let mut noise = Noise(977);
-    let f16 = |dims: [u64; 5], epi, tol| NearCase {
-        form: F16_FORM,
-        batch: dims[0],
-        pixels: dims[1],
-        pre: dims[2],
-        width: dims[3],
-        taps: dims[4],
-        epi,
-        rule: "near_metal_f16",
-        tol,
-    };
-    let full = |form, dims: [u64; 5], epi, tol| NearCase {
-        form,
-        batch: dims[0],
-        pixels: dims[1],
-        pre: dims[2],
-        width: dims[3],
-        taps: dims[4],
-        epi,
-        rule: "near_metal",
-        tol,
-    };
+    let [hf, sf, bf]: [&'static dyn Stored; 3] = [F16_FORM, F32_FORM, BF16_FORM];
     let suite = [
-        f16([1, 4, 6, 96, 7], NearEpi::Bias(false), 2e-2),
-        f16([1, 37, 2, 64, 3], NearEpi::None, 2e-2),
-        f16([2, 37, 6, 96, 7], NearEpi::Bias(true), 2e-2),
-        f16([8, 128, 6, 192, 7], NearEpi::Bias(false), 3e-2),
-        f16([2, 32, 0, 64, 2], NearEpi::Add, 2e-2),
-        f16([2, 67, 4, 192, 3], NearEpi::BiasAdd(false), 2e-2),
-        f16([1, 17, 3, 96, 2], NearEpi::BiasAdd(true), 2e-2),
-        full(F32_FORM, [1, 19, 4, 64, 3], NearEpi::Bias(false), 1e-3),
-        full(F32_FORM, [4, 25, 0, 64, 3], NearEpi::BiasAdd(false), 1e-3),
-        full(BF16_FORM, [2, 35, 4, 64, 3], NearEpi::Bias(true), 2e-3),
-        f16([1, 25, 0, 3, 9], NearEpi::BiasSilu, 2e-2),
-        f16([1, 25, 0, 16, 9], NearEpi::BiasSiluAdd, 2e-2),
-        f16([1, 16, 0, 85, 9], NearEpi::BiasSilu, 4e-2),
-        full(F32_FORM, [1, 25, 0, 16, 9], NearEpi::BiasSilu, 1e-3),
+        (hf, [1u64, 4, 6, 96, 7], NearEpi::Bias(false), 2e-2),
+        (hf, [1, 37, 2, 64, 3], NearEpi::None, 2e-2),
+        (hf, [2, 37, 6, 96, 7], NearEpi::Bias(true), 2e-2),
+        (hf, [8, 128, 6, 192, 7], NearEpi::Bias(false), 3e-2),
+        (hf, [2, 32, 0, 64, 2], NearEpi::Add, 2e-2),
+        (hf, [2, 67, 4, 192, 3], NearEpi::BiasAdd(false), 2e-2),
+        (hf, [1, 17, 3, 96, 2], NearEpi::BiasAdd(true), 2e-2),
+        (sf, [1, 19, 4, 64, 3], NearEpi::Bias(false), 1e-3),
+        (sf, [4, 25, 0, 64, 3], NearEpi::BiasAdd(false), 1e-3),
+        (bf, [2, 35, 4, 64, 3], NearEpi::Bias(true), 2e-3),
+        (hf, [1, 25, 0, 3, 9], NearEpi::BiasSilu, 2e-2),
+        (hf, [1, 25, 0, 16, 9], NearEpi::BiasSiluAdd, 2e-2),
+        (hf, [1, 16, 0, 85, 9], NearEpi::BiasSilu, 4e-2),
+        (sf, [1, 25, 0, 16, 9], NearEpi::BiasSilu, 1e-3),
     ];
-    for c in suite {
-        let g = build_near(c.batch, c.pixels, c.pre, c.width, c.taps, c.epi);
+    for (form, dims, epi, tol) in suite {
+        let rule = near_rule(form);
+        let [batch, pixels, pre, width, taps] = dims;
+        let g = build_near(batch, pixels, pre, width, taps, epi);
         let mut pins = Pins::default();
-        if c.form.name() != "f32" {
-            pins = pins.pin("w", c.form);
+        if form.name() != "f32" {
+            pins = pins.pin("w", form);
         }
-        let bias_bf16 = matches!(c.epi, NearEpi::Bias(true) | NearEpi::BiasAdd(true));
+        let bias_bf16 = matches!(epi, NearEpi::Bias(true) | NearEpi::BiasAdd(true));
         if bias_bf16 {
             pins = pins.pin("b", BF16_FORM);
         }
         let dev = Device::guess(&settings).pinned(pins);
-        let plan = lower(&g, 0, &[(Rows, c.batch)], &dev).unwrap();
+        let plan = lower(&g, 0, &[(Rows, batch)], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(names.contains(&c.rule), "missing {}: {names:?}", c.rule);
+        assert!(names.contains(&rule), "missing {rule}: {names:?}");
         assert!(!names.contains(&"map"), "unfused epilogue: {names:?}");
 
-        let (b, p, pr, w_dim, tp) = (
-            c.batch as usize,
-            c.pixels as usize,
-            c.pre as usize,
-            c.width as usize,
-            c.taps as usize,
-        );
+        let [b, p, pr, w_dim, tp] = dims.map(|d| d as usize);
         let k = w_dim * tp;
-        let w_packed = c.form.pack(&draw_vec(&mut noise, w_dim * k));
+        let w_packed = form.pack(&draw_vec(&mut noise, w_dim * k));
         let mut weights = vec![
             causal_near_ids(p, pr, tp),
-            Tensor::f32(vec![w_dim, k], c.form.unpack_all(&w_packed)),
+            Tensor::f32(vec![w_dim, k], form.unpack_all(&w_packed)),
         ];
         let mut runner = open(plan, &settings).unwrap();
         runner.load(0, weights[0].view()).unwrap();
-        if c.form.name() == "f32" {
+        if form.name() == "f32" {
             runner.load(1, weights[1].view()).unwrap();
         } else {
             runner
-                .load_weight(1, &Weight::Packed(c.form, w_packed))
+                .load_weight(1, &Weight::Packed(form, w_packed))
                 .unwrap();
         }
         if matches!(
-            c.epi,
+            epi,
             NearEpi::Bias(_) | NearEpi::BiasAdd(_) | NearEpi::BiasSilu | NearEpi::BiasSiluAdd
         ) {
             let b_form: &'static dyn Stored = if bias_bf16 { BF16_FORM } else { F32_FORM };
@@ -329,7 +286,7 @@ fn near_metal_parity() {
             vec![x_body.clone(), x_body]
         };
         if matches!(
-            c.epi,
+            epi,
             NearEpi::Add | NearEpi::BiasAdd(_) | NearEpi::BiasSiluAdd
         ) {
             ins.push(Tensor::f32(
@@ -345,10 +302,8 @@ fn near_metal_parity() {
         assert!(gv.iter().all(|v| v.is_finite()));
         let diff = max_abs_diff(gv, wv);
         assert!(
-            diff < c.tol,
-            "{} {b}x{p} w={w_dim} diff={diff:.5} >= {}",
-            c.rule,
-            c.tol
+            diff < tol,
+            "{rule} {b}x{p} w={w_dim} diff={diff:.5} >= {tol}"
         );
     }
 }
