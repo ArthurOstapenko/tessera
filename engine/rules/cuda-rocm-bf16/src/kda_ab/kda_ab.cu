@@ -101,8 +101,17 @@ TESSERA_FN u64 kd_evict_pol() {
     return 0ull;
 #endif
 }
-TESSERA_FN uint4 kd_ld_evict4_safe(const u8* base, u64 off, u64 rem, u64 pol) {
-    if (off + 16ull <= rem) {
+TESSERA_FN u32 kd_ld_word(const u8* p, u32 start, u64 avail) {
+    u32 word = 0u;
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++)
+        if (start + i < avail) word |= u32(__ldg(p + start + i)) << (i * 8u);
+    return word;
+}
+TESSERA_FN uint4 kd_ld_evict4_safe(const u8* base, u64 off, u64 rem, u64 pol, bool aligned = true) {
+    if (off >= rem) return make_uint4(0u, 0u, 0u, 0u);
+    u64 avail = rem - off;
+    if (aligned && avail >= 16ull) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         uint4 v;
         asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
@@ -113,22 +122,14 @@ TESSERA_FN uint4 kd_ld_evict4_safe(const u8* base, u64 off, u64 rem, u64 pol) {
         return *reinterpret_cast<const uint4*>(base + off);
 #endif
     }
-    u32 w[4] = {0u, 0u, 0u, 0u};
-    u32 avail = (off < rem) ? static_cast<u32>(rem - off) : 0u;
-    for (u32 i = 0u; i < avail; i++) w[i >> 2u] |= u32(base[off + i]) << ((i & 3u) << 3u);
-    return make_uint4(w[0], w[1], w[2], w[3]);
+    const u8* p = base + off;
+    return make_uint4(kd_ld_word(p, 0u, avail), kd_ld_word(p, 4u, avail),
+                      kd_ld_word(p, 8u, avail), kd_ld_word(p, 12u, avail));
 }
 TESSERA_FN float4 kd_scale_w4(u32 q, float sc) {
     float4 v = prim::from_w8x4(q);
     v.x *= sc; v.y *= sc; v.z *= sc; v.w *= sc;
     return v;
-}
-TESSERA_FN uint4 kd_ld_planar16(const u8* cp, u64 off, u64 k, bool cp_a16, u64 pol) {
-    if (cp_a16) return kd_ld_evict4_safe(cp, off, k, pol);
-    u32 rw[4] = {0u, 0u, 0u, 0u};
-    u32 avail = (off < k) ? static_cast<u32>(min(16ull, k - off)) : 0u;
-    for (u32 i = 0u; i < avail; i++) rw[i >> 2u] |= u32(__ldg(cp + off + i)) << ((i & 3u) << 3u);
-    return make_uint4(rw[0], rw[1], rw[2], rw[3]);
 }
 TESSERA_FN u32 kd_ld_bytes_safe(u32* sm_u32, const u8* w, u64 off, u64 w_total, u32 bytes, u64 pol, u32 lane) {
     u64 w_base = reinterpret_cast<u64>(w);
@@ -345,7 +346,7 @@ TESSERA_FN void kd_decay_body(
         for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
         for (u64 col = u64(warp << 9u) + u64(lane << 4u); col < u64(k); col += u64(KDA_DEC_WARPS << 9u)) {
             float sc = kd_e8m0(__ldg(sp + (col >> 5u)));
-            uint4 qv = kd_ld_planar16(cp, col, u64(k), cp_a16, pol);
+            uint4 qv = kd_ld_evict4_safe(cp, col, u64(k), pol, cp_a16);
             float4 w0 = kd_scale_w4(qv.x, sc), w1 = kd_scale_w4(qv.y, sc);
             float4 w2 = kd_scale_w4(qv.z, sc), w3 = kd_scale_w4(qv.w, sc);
 #pragma unroll
@@ -533,14 +534,18 @@ TESSERA_FN void kb_run(
         u64 pol = kd_evict_pol();
         for (u64 off = u64(warp << 9u) + u64(lane << 4u); off < u64(k); off += u64(KDA_BFA_WARPS << 9u)) {
             float sc = kd_e8m0(__ldg(sp + (off >> 5u)));
-            uint4 qv = kd_ld_planar16(cp, off, u64(k), cp_a16, pol);
-            float4 w0 = kd_scale_w4(qv.x, sc), w1 = kd_scale_w4(qv.y, sc);
-            float4 w2 = kd_scale_w4(qv.z, sc), w3 = kd_scale_w4(qv.w, sc);
+            uint4 qv = kd_ld_evict4_safe(cp, off, u64(k), pol, cp_a16);
+            // Limit live weights for larger F32 tiles.
+            constexpr int unroll_halves = X_BF16 || KDA_BFA_ROWS <= 4u ? 2 : 1;
+#pragma unroll unroll_halves
+            for (u32 half = 0u; half < 2u; half++) {
+                float4 w0 = kd_scale_w4(half ? qv.z : qv.x, sc);
+                float4 w1 = kd_scale_w4(half ? qv.w : qv.y, sc);
 #pragma unroll
-            for (u32 r = 0u; r < KDA_BFA_ROWS; r++) {
-                u64 x_idx = u64(r) * u64(k) + off;
-                acc[r] = kd_fma8(acc[r], w0, w1, kd_ld4(x, x_idx, X_BF16), kd_ld4(x, x_idx + 4ull, X_BF16));
-                acc[r] = kd_fma8(acc[r], w2, w3, kd_ld4(x, x_idx + 8ull, X_BF16), kd_ld4(x, x_idx + 12ull, X_BF16));
+                for (u32 r = 0u; r < KDA_BFA_ROWS; r++) {
+                    u64 x_idx = u64(r) * u64(k) + off + half * 8u;
+                    acc[r] = kd_fma8(acc[r], w0, w1, kd_ld4(x, x_idx, X_BF16), kd_ld4(x, x_idx + 4ull, X_BF16));
+                }
             }
         }
 #else
