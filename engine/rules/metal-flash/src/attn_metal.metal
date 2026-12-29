@@ -10,13 +10,49 @@ constant uint AM_BK = 32u;
 constant float AM_LOG2E = 1.4426950408889634f;
 constant float AM_LN2 = 0.6931471805599453f;
 
-enum AmFmt : uint {
-    AM_F32 = 0u,
-    AM_BF16 = 1u,
-    AM_F16 = 2u,
-    AM_FP8 = 3u,
-    AM_NVFP4 = 4u,
-};
+#ifdef X_BF16
+typedef ushort am_q_t;
+static inline float am_load_q1(device const am_q_t *p, ulong off) {
+    return as_type<float>(uint(p[off]) << 16u);
+}
+static inline float4 am_load_q4(device const am_q_t *p, ulong off) {
+    return as_type<float4>(uint4(*(device const ushort4 *)(p + off)) << 16u);
+}
+#else
+typedef float am_q_t;
+static inline float am_load_q1(device const am_q_t *p, ulong off) { return p[off]; }
+static inline float4 am_load_q4(device const am_q_t *p, ulong off) {
+    return *(device const float4 *)(p + off);
+}
+#endif
+
+#ifdef Y_BF16
+typedef ushort am_out_t;
+static inline ushort am_f32_to_bf16(float x) {
+#if __METAL_VERSION__ >= 310
+    return as_type<ushort>((bfloat)x);
+#else
+    uint u = as_type<uint>(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16u) | 0x0040u);
+    return ushort((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+#endif
+}
+static inline void am_store_out1(device am_out_t *p, ulong off, float v) {
+    p[off] = am_f32_to_bf16(v);
+}
+static inline void am_store_out2(device am_out_t *p, ulong off, float a, float b) {
+    *(device ushort2 *)(p + off) = ushort2(am_f32_to_bf16(a), am_f32_to_bf16(b));
+}
+#else
+typedef float am_out_t;
+static inline void am_store_out1(device am_out_t *p, ulong off, float v) { p[off] = v; }
+static inline void am_store_out2(device am_out_t *p, ulong off, float a, float b) {
+    p[off] = a;
+    p[off + 1u] = b;
+}
+#endif
+
+enum AmFmt : uint { AM_F32 = 0u, AM_BF16 = 1u, AM_F16 = 2u, AM_FP8 = 3u, AM_NVFP4 = 4u };
 
 constant half AM_E2M1_LUT[16] = {
     0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,
@@ -81,7 +117,7 @@ static inline half4 am_load4_half(device const uchar *base, ulong off) {
 // Reduces warp partials in threadgroup memory and writes output.
 template <uint D>
 static inline void am_dec_finish(
-    device float *out, uint row, uint qh, uint heads, uint splits, uint sp, uint tid,
+    device am_out_t *out, uint row, uint qh, uint heads, uint splits, uint sp, uint tid,
     threadgroup float sm_o[AM_WARPS][D], threadgroup float sm_m[AM_WARPS],
     threadgroup float sm_l[AM_WARPS]) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -100,14 +136,16 @@ static inline void am_dec_finish(
         }
         if (splits == 1u) {
             float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-            out[(ulong(row) * heads + qh) * ulong(D) + tid] = sum * inv;
+            am_store_out1(out, (ulong(row) * heads + qh) * ulong(D) + tid, sum * inv);
         } else {
+#ifndef Y_BF16
             ulong pbase = ((ulong(row) * heads + qh) * splits + sp) * ulong(D + 2u);
             if (tid == 0u) {
                 out[pbase] = (best == -INFINITY) ? -INFINITY : (best * AM_LN2);
                 out[pbase + 1u] = denom;
             }
             out[pbase + 2u + tid] = sum;
+#endif
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -116,19 +154,18 @@ static inline void am_dec_finish(
 // Single-pass GQA=6 decode for D=256 with Q in threadgroup memory.
 template <uint FMT>
 static inline void am_dec_g6(
-    device const float *q, device const uchar *k_buf, device const uchar *v_buf,
-    device const uint *page_table, device const float *slot_bias, device float *out, float scale,
+    device const am_q_t *q, device const uchar *k_buf, device const uchar *v_buf,
+    device const uint *page_table, device const float *slot_bias, device am_out_t *out, float scale,
     uint row, uint kvh, uint sp, uint heads, uint kv_heads, uint splits, uint slot, uint k_start,
     uint k_end, uint kept_mode, uint kept_param, uint page_shift, uint page_mask, uint bias_stride,
     uint tid, threadgroup half sm_q[6][256], threadgroup float sm_o[AM_WARPS][256],
     threadgroup float sm_m[AM_WARPS], threadgroup float sm_l[AM_WARPS]) {
-    uint simd = tid >> 5u;
-    uint lane = tid & 31u;
+    uint simd = tid >> 5u, lane = tid & 31u;
     float qscale = scale * AM_LOG2E;
     #pragma unroll
     for (uint g = 0u; g < 6u; g++) {
         uint qh = kvh * 6u + g;
-        sm_q[g][tid] = half(q[(ulong(row) * heads + qh) * 256ull + tid] * qscale);
+        sm_q[g][tid] = half(am_load_q1(q, (ulong(row) * heads + qh) * 256ull + tid) * qscale);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -136,10 +173,7 @@ static inline void am_dec_g6(
     float l_g[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float4 a0[6], a1[6];
     #pragma unroll
-    for (uint g = 0u; g < 6u; g++) {
-        a0[g] = float4(0.0f);
-        a1[g] = float4(0.0f);
-    }
+    for (uint g = 0u; g < 6u; g++) { a0[g] = float4(0.0f); a1[g] = float4(0.0f); }
 
     uint d0 = lane * 4u;
     uint d1 = 128u + lane * 4u;
@@ -187,12 +221,12 @@ static inline void am_dec_g6(
 }
 
 struct AmDecCtx {
-    device const float *q;
+    device const am_q_t *q;
     device const uchar *k_buf;
     device const uchar *v_buf;
     device const uint *page_table;
     device const float *slot_bias;
-    device float *out;
+    device am_out_t *out;
     float qscale;
     uint row, kvh, sp, heads, kv_heads, gqa, splits, slot;
     uint k_start, k_end, kept_mode, kept_param, page_shift, page_mask, bias_stride;
@@ -203,13 +237,8 @@ template <uint D, uint FMT, uint G>
 static inline void am_dec_group(
     thread const AmDecCtx &c, uint g0, uint tid, threadgroup float sm_o[AM_WARPS][D],
     threadgroup float sm_m[AM_WARPS], threadgroup float sm_l[AM_WARPS]) {
-    constexpr uint SUB = D / 8u;
-    constexpr uint TOKS = 32u / SUB;
-    uint simd = tid >> 5u;
-    uint lane = tid & 31u;
-    uint sub = lane / SUB;
-    uint sl = lane & (SUB - 1u);
-    uint d0 = sl << 3u;
+    constexpr uint SUB = D / 8u, TOKS = 32u / SUB;
+    uint simd = tid >> 5u, lane = tid & 31u, sub = lane / SUB, sl = lane & (SUB - 1u), d0 = sl << 3u;
     float m_g[G], l_g[G];
     half4 q0[G], q1[G];
     float4 a0[G], a1[G];
@@ -217,12 +246,9 @@ static inline void am_dec_group(
     for (uint g = 0u; g < G; g++) {
         uint qh = c.kvh * c.gqa + g0 + g;
         ulong qb = (ulong(c.row) * c.heads + qh) * ulong(D) + d0;
-        q0[g] = half4(*(device const float4 *)(c.q + qb) * c.qscale);
-        q1[g] = half4(*(device const float4 *)(c.q + qb + 4u) * c.qscale);
-        a0[g] = float4(0.0f);
-        a1[g] = float4(0.0f);
-        m_g[g] = -INFINITY;
-        l_g[g] = 0.0f;
+        q0[g] = half4(am_load_q4(c.q, qb) * c.qscale);
+        q1[g] = half4(am_load_q4(c.q, qb + 4u) * c.qscale);
+        a0[g] = float4(0.0f); a1[g] = float4(0.0f); m_g[g] = -INFINITY; l_g[g] = 0.0f;
     }
     uint per_w = (c.k_end - c.k_start + AM_WARPS - 1u) / AM_WARPS;
     uint t_beg = min(c.k_start + simd * per_w + sub, c.k_end);
@@ -285,29 +311,21 @@ static inline void am_dec_group(
 
 template <uint D, uint FMT>
 static inline void am_dec_body(
-    device const float *q, device const uchar *k_buf, device const uchar *v_buf,
+    device const am_q_t *q, device const uchar *k_buf, device const uchar *v_buf,
     device const uint *slots, device const uint *positions, device const uint *page_table,
-    device const float *slot_bias, device float *out, float scale, uint rows, uint keys, uint heads,
+    device const float *slot_bias, device am_out_t *out, float scale, uint rows, uint keys, uint heads,
     uint kv_heads, uint splits, uint kept_mode, uint kept_param, uint page_shift, uint page_mask,
     uint bias_stride, uint back, uint tg_x, uint tid,
     threadgroup half sm_q[(D == 256u) ? 6u : 1u][(D == 256u) ? D : 1u], threadgroup float sm_o[AM_WARPS][D],
     threadgroup float sm_m[AM_WARPS], threadgroup float sm_l[AM_WARPS]) {
-    uint sp = tg_x % splits;
-    uint rk = tg_x / splits;
-    uint kvh = rk % kv_heads;
-    uint row = rk / kv_heads;
+    uint sp = tg_x % splits, rk = tg_x / splits, kvh = rk % kv_heads, row = rk / kv_heads;
     if (row >= rows) return;
 
-    uint gqa = heads / kv_heads;
-    uint slot = slots[row];
-    uint pos = positions[row];
+    uint gqa = heads / kv_heads, slot = slots[row], pos = positions[row];
     uint k_to = (pos < keys) ? (pos + 1u) : keys;
-    uint k_from = min((pos > back) ? (pos - back) : 0u, k_to);
-    uint nkeys = k_to - k_from;
-
+    uint k_from = min((pos > back) ? (pos - back) : 0u, k_to), nkeys = k_to - k_from;
     uint chunk = (nkeys + splits - 1u) / splits;
-    uint k_start = k_from + min(sp * chunk, nkeys);
-    uint k_end = min(k_start + chunk, k_to);
+    uint k_start = k_from + min(sp * chunk, nkeys), k_end = min(k_start + chunk, k_to);
 
     if constexpr (D == 256u) {
         if (gqa == 6u) {
@@ -324,33 +342,25 @@ static inline void am_dec_body(
         k_start, k_end, kept_mode, kept_param, page_shift, page_mask, bias_stride
     };
     (void)sm_q;
-    if ((gqa % 3u) == 0u) {
-        for (uint g0 = 0u; g0 < gqa; g0 += 3u) am_dec_group<D, FMT, 3u>(ctx, g0, tid, sm_o, sm_m, sm_l);
-    } else if ((gqa & 3u) == 0u) {
-        for (uint g0 = 0u; g0 < gqa; g0 += 4u) am_dec_group<D, FMT, 4u>(ctx, g0, tid, sm_o, sm_m, sm_l);
-    } else if ((gqa & 1u) == 0u) {
-        for (uint g0 = 0u; g0 < gqa; g0 += 2u) am_dec_group<D, FMT, 2u>(ctx, g0, tid, sm_o, sm_m, sm_l);
-    } else {
-        for (uint g0 = 0u; g0 < gqa; g0 += 1u) am_dec_group<D, FMT, 1u>(ctx, g0, tid, sm_o, sm_m, sm_l);
-    }
+    if ((gqa % 3u) == 0u) for (uint g0 = 0u; g0 < gqa; g0 += 3u) am_dec_group<D, FMT, 3u>(ctx, g0, tid, sm_o, sm_m, sm_l);
+    else if ((gqa & 3u) == 0u) for (uint g0 = 0u; g0 < gqa; g0 += 4u) am_dec_group<D, FMT, 4u>(ctx, g0, tid, sm_o, sm_m, sm_l);
+    else if ((gqa & 1u) == 0u) for (uint g0 = 0u; g0 < gqa; g0 += 2u) am_dec_group<D, FMT, 2u>(ctx, g0, tid, sm_o, sm_m, sm_l);
+    else for (uint g0 = 0u; g0 < gqa; g0 += 1u) am_dec_group<D, FMT, 1u>(ctx, g0, tid, sm_o, sm_m, sm_l);
 }
 
 // Combines split-K partials into final output.
 kernel void am_dec_reduce(
-    device const float *part [[buffer(0)]], device float *out [[buffer(1)]],
+    device const float *part [[buffer(0)]], device am_out_t *out [[buffer(1)]],
     constant uint &lists [[buffer(2)]], constant uint &splits [[buffer(3)]],
     constant uint &width [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     uint list = tg.x;
     if (list >= lists || tid >= width) return;
-    ulong stride = ulong(width + 2u);
-    ulong base = ulong(list) * splits * stride;
-
-    float best = -INFINITY;
+    ulong stride = ulong(width + 2u), base = ulong(list) * splits * stride;
+    float best = -INFINITY, denom = 0.0f, sum = 0.0f;
     for (uint s = 0u; s < splits; s++) {
         if (part[base + ulong(s) * stride + 1u] > 0.0f) best = max(best, part[base + ulong(s) * stride]);
     }
-    float denom = 0.0f, sum = 0.0f;
     for (uint s = 0u; s < splits; s++) {
         float l = part[base + ulong(s) * stride + 1u];
         if (l > 0.0f) {
@@ -360,7 +370,7 @@ kernel void am_dec_reduce(
         }
     }
     float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-    out[ulong(list) * width + tid] = sum * inv;
+    am_store_out1(out, ulong(list) * width + tid, sum * inv);
 }
 
 // Returns key range and interior bounds for live rows.
@@ -368,17 +378,10 @@ static inline uint am_live_span(
     threadgroup const uint *from_s, threadgroup const uint *to_s, uint n,
     thread uint &lo, thread uint &max_from, thread uint &min_to) {
     uint hi = 0u;
-    lo = 0xFFFFFFFFu;
-    max_from = 0u;
-    min_to = 0xFFFFFFFFu;
+    lo = 0xFFFFFFFFu; max_from = 0u; min_to = 0xFFFFFFFFu;
     for (uint i = 0u; i < n; i++) {
         uint f = from_s[i], t = to_s[i];
-        if (t > f) {
-            lo = min(lo, f);
-            hi = max(hi, t);
-            max_from = max(max_from, f);
-            min_to = min(min_to, t);
-        }
+        if (t > f) { lo = min(lo, f); hi = max(hi, t); max_from = max(max_from, f); min_to = min(min_to, t); }
     }
     if (hi == 0u) { lo = 0u; min_to = 0u; }
     return hi;
@@ -386,11 +389,21 @@ static inline uint am_live_span(
 
 template <uint DTILES>
 static inline void am_store_o(
-    device float *row_out, uint cbase, thread simdgroup_float8x8 o_acc[DTILES], float inv) {
+    device am_out_t *row_out, uint cbase, thread simdgroup_float8x8 o_acc[DTILES], float inv) {
     #pragma unroll
     for (uint j = 0u; j < DTILES; j++) {
-        row_out[cbase + j * 8u] = o_acc[j].thread_elements()[0] * inv;
-        row_out[cbase + j * 8u + 1u] = o_acc[j].thread_elements()[1] * inv;
+        am_store_out2(row_out, cbase + j * 8u, o_acc[j].thread_elements()[0] * inv, o_acc[j].thread_elements()[1] * inv);
+    }
+}
+
+template <uint D, uint FMT>
+static inline void am_stage_kv_tile(
+    device const uchar *buf, ulong kv_base, bool live, uint kr, uint kt, threadgroup half *kvs) {
+    constexpr uint STRIDE = D + 8u, PER_T = D / 8u;
+    #pragma unroll
+    for (uint d = 0u; d < PER_T; d += 4u) {
+        *(threadgroup half4 *)(kvs + kr * STRIDE + kt * PER_T + d) =
+            live ? am_load4_half<FMT>(buf, kv_base + d) : half4(0.0h);
     }
 }
 
@@ -418,23 +431,10 @@ static inline void am_mma_kv_loop(
 
     for (uint k0 = k_start; k0 < k_end; k0 += AM_BK) {
         uint k_pos = k0 + kr;
-        uint kv_row = (k_pos < k_end)
-                          ? am_kept_row(slot, k_pos, kept_mode, kept_param, page_shift, page_mask, page_table)
-                          : 0u;
+        bool live = (k_pos < k_end);
+        uint kv_row = live ? am_kept_row(slot, k_pos, kept_mode, kept_param, page_shift, page_mask, page_table) : 0u;
         ulong kv_base = (ulong(kv_row) * kv_heads + kvh) * D + kt * PER_T;
-
-        if (k_pos < k_end) {
-            #pragma unroll
-            for (uint d = 0u; d < PER_T; d += 4u) {
-                *(threadgroup half4 *)(kvs + kr * STRIDE + kt * PER_T + d) =
-                    am_load4_half<FMT>(k_buf, kv_base + d);
-            }
-        } else {
-            #pragma unroll
-            for (uint d = 0u; d < PER_T; d += 4u) {
-                *(threadgroup half4 *)(kvs + kr * STRIDE + kt * PER_T + d) = half4(0.0h);
-            }
-        }
+        am_stage_kv_tile<D, FMT>(k_buf, kv_base, live, kr, kt, kvs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 s_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -471,18 +471,7 @@ static inline void am_mma_kv_loop(
                 diag_s[(r >> 3u) * 64u + (r & 7u) * 9u] = alpha;
             }
         }
-        if (k_pos < k_end) {
-            #pragma unroll
-            for (uint d = 0u; d < PER_T; d += 4u) {
-                *(threadgroup half4 *)(kvs + kr * STRIDE + kt * PER_T + d) =
-                    am_load4_half<FMT>(v_buf, kv_base + d);
-            }
-        } else {
-            #pragma unroll
-            for (uint d = 0u; d < PER_T; d += 4u) {
-                *(threadgroup half4 *)(kvs + kr * STRIDE + kt * PER_T + d) = half4(0.0h);
-            }
-        }
+        am_stage_kv_tile<D, FMT>(v_buf, kv_base, live, kr, kt, kvs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float a = alpha_s[qg * 8u + tile_row];
@@ -511,39 +500,30 @@ static inline void am_mma_kv_loop(
 // Native Metal FlashAttention-2 prefill for ragged attention.
 template <uint D, uint FMT>
 static inline void am_pf_body(
-    device const float *q, device const uchar *k_buf, device const uchar *v_buf,
+    device const am_q_t *q, device const uchar *k_buf, device const uchar *v_buf,
     device const uint *slots, device const uint *positions, device const uint *page_table,
-    device const float *slot_bias, device float *out, float scale, uint rows, uint keys, uint heads,
+    device const float *slot_bias, device am_out_t *out, float scale, uint rows, uint keys, uint heads,
     uint kv_heads, uint kept_mode, uint kept_param, uint page_shift, uint page_mask,
     uint bias_stride, uint back, uint tg_x, uint tid, threadgroup half *qs, threadgroup half *kvs,
     threadgroup float *ss, threadgroup half *ps, threadgroup float *alpha_s, threadgroup float *m_s,
     threadgroup float *l_s, threadgroup uint *from_s, threadgroup uint *to_s,
     threadgroup float *diag_s) {
-    constexpr uint STRIDE = D + 8u;
-    constexpr uint DTILES = D / 32u;
-    constexpr uint Q_ELEMS = AM_BQ * D;
+    constexpr uint STRIDE = D + 8u, DTILES = D / 32u, Q_ELEMS = AM_BQ * D;
 
-    uint head = tg_x % heads;
-    uint qb = tg_x / heads;
-    uint q0 = qb * AM_BQ;
+    uint head = tg_x % heads, qb = tg_x / heads, q0 = qb * AM_BQ;
     if (q0 >= rows) return;
 
-    uint kvh = head / (heads / kv_heads);
-    uint simd = tid >> 5u;
-    uint lane = tid & 31u;
-    uint qg = simd >> 2u;   // 0..1 (8 rows each)
-    uint dg = simd & 3u;    // 0..3 (8 keys in S, D/4 cols in O)
+    uint kvh = head / (heads / kv_heads), simd = tid >> 5u, lane = tid & 31u;
+    uint qg = simd >> 2u, dg = simd & 3u;
     uint tile_row = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
     uint tile_col = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
     float qscale = scale * AM_LOG2E;
 
     for (uint idx = tid * 4u; idx < Q_ELEMS; idx += AM_THREADS * 4u) {
-        uint r = idx / D;
-        uint d = idx % D;
+        uint r = idx / D, d = idx % D;
         half4 qh = half4(0.0h);
         if (q0 + r < rows) {
-            ulong q_off = (ulong(q0 + r) * heads + head) * D + d;
-            qh = half4(*(device const float4 *)(q + q_off) * qscale);
+            qh = half4(am_load_q4(q, (ulong(q0 + r) * heads + head) * D + d) * qscale);
         }
         *(threadgroup half4 *)(qs + r * STRIDE + d) = qh;
     }
@@ -588,7 +568,7 @@ static inline void am_pf_body(
         uint r = qg * 8u + tile_row;
         if (to_s[r] > from_s[r]) {
             float inv = (l_s[r] > 0.0f) ? (1.0f / l_s[r]) : 0.0f;
-            device float *row_out = out + (ulong(q0 + r) * heads + head) * D;
+            device am_out_t *row_out = out + (ulong(q0 + r) * heads + head) * D;
             am_store_o<DTILES>(row_out, dg * (D / 4u) + tile_col, o_acc, inv);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -596,14 +576,14 @@ static inline void am_pf_body(
 }
 
 struct AmPfCtx {
-    device const float *q;
+    device const am_q_t *q;
     device const uchar *k_buf;
     device const uchar *v_buf;
     device const uint *slots;
     device const uint *positions;
     device const uint *page_table;
     device const float *slot_bias;
-    device float *out;
+    device am_out_t *out;
     float qscale;
     uint rows, keys, heads, kv_heads, kept_mode, kept_param, page_shift, page_mask, bias_stride, back;
 };
@@ -660,7 +640,7 @@ static inline void am_pf64_body(
     for (uint r = r_base; r < BQ64; r += ROWS_STEP) {
         half4 qh = half4(0.0h);
         if (q0 + r < c.rows) {
-            qh = half4(*(device const float4 *)(c.q + (ulong(q0 + r) * c.heads + head) * D + d0) * c.qscale);
+            qh = half4(am_load_q4(c.q, (ulong(q0 + r) * c.heads + head) * D + d0) * c.qscale);
         }
         *(threadgroup half4 *)(kv + r * STRIDE + d0) = qh;
     }
@@ -802,10 +782,10 @@ static inline void am_pf64_body(
 }
 
 #define AM_DEC_ARGS                                                                          \
-    device const float *q [[buffer(0)]], device const uchar *k_buf [[buffer(1)]],            \
+    device const am_q_t *q [[buffer(0)]], device const uchar *k_buf [[buffer(1)]],           \
     device const uchar *v_buf [[buffer(2)]], device const uint *slots [[buffer(3)]],         \
     device const uint *positions [[buffer(4)]], device const uint *page_table [[buffer(5)]], \
-    device float *out [[buffer(6)]], constant float &scale [[buffer(7)]],                    \
+    device am_out_t *out [[buffer(6)]], constant float &scale [[buffer(7)]],                 \
     constant uint &rows [[buffer(8)]], constant uint &keys [[buffer(9)]],                    \
     constant uint &heads [[buffer(10)]], constant uint &kv_heads [[buffer(11)]],             \
     constant uint &splits [[buffer(12)]], constant uint &kept_mode [[buffer(13)]],           \
@@ -863,8 +843,7 @@ kernel void am_dec_m(AM_DEC_ARGS) {
         half4 qh = half4(0.0h);
         if (qi < chunk_q) {
             uint gidx = q_base + qi, row = sm_r[gidx / gqa], qh_idx = kvh * gqa + (gidx % gqa);
-            ulong q_off = (ulong(row) * heads + qh_idx) * ulong(D) + d;
-            qh = half4(*(device const float4 *)(q + q_off) * qscale);
+            qh = half4(am_load_q4(q, (ulong(row) * heads + qh_idx) * ulong(D) + d) * qscale);
         }
         *(threadgroup half4 *)(qs + qi * STRIDE + d) = qh;
     }
@@ -904,12 +883,14 @@ kernel void am_dec_m(AM_DEC_ARGS) {
             float inv = (l_s[r] > 0.0f) ? (1.0f / l_s[r]) : 0.0f;
             am_store_o<DTILES>(out + (ulong(row) * heads + qh_idx) * ulong(D), cbase, o_acc, inv);
         } else {
+#ifndef Y_BF16
             ulong pbase = ((ulong(row) * heads + qh_idx) * splits + sp) * ulong(D + 2u);
             if (dg == 0u && tile_col == 0u) {
                 out[pbase] = (l_s[r] > 0.0f) ? (m_s[r] * AM_LN2) : -INFINITY;
                 out[pbase + 1u] = l_s[r];
             }
             am_store_o<DTILES>(out + pbase + 2u, cbase, o_acc, 1.0f);
+#endif
         }
     }
 }

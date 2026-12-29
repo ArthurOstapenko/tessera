@@ -216,13 +216,14 @@ fn single_lane_balance() {
         let r = resolve_knobs(k, "sm_121a", 48, 2, 2);
         (r.wire_fp4, r.wire_fp4_ops)
     };
-    let (mut c, mut g) = (Knobs::default(), Knobs::default());
+    let (mut c, mut g, mut m6) = (Knobs::default(), Knobs::default(), Knobs::default());
     c.parse("arx_sum:wire_fp4=rfp4,chip=sm_121").unwrap();
     g.parse("arx_sum:wire_fp4=lm4").unwrap();
     g.parse("arx_sum:wire_fp4_ops=2").unwrap();
+    m6.parse("arx_sum:wire_fp4=lm6").unwrap();
     assert_eq!(
-        (fp4(&Knobs::default()), fp4(&c), fp4(&g)),
-        ((0, 0), (0, 0), (3, 2))
+        (fp4(&Knobs::default()), fp4(&c), fp4(&g), fp4(&m6)),
+        ((0, 0), (0, 0), (3, 2), (4, 0))
     );
     assert!(g.parse("arx_sum:wire_fp4=2").is_err() && g.parse("arx_sum:wire_fp4_ops=3").is_err());
 }

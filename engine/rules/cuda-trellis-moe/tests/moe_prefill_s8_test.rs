@@ -634,7 +634,7 @@ fn prefill_weight_tma() {
     let p120 = sm120("NVIDIA RTX PRO 6000", 188, 1792e9);
     let p121 = gb10();
     for (plat, bm, knob, enabled) in [
-        (&p120, "bm=64", None, false),
+        (&p120, "bm=64", None, true),
         (&p120, "bm=64", Some("w_tma=0"), false),
         (&p120, "bm=64", Some("w_tma=1"), true),
         (&p121, "bm=64", None, true),
@@ -745,7 +745,15 @@ fn prefill_f16_tma_select() {
     check(&p120, mix, &["bm=64"], k2, (true, true), (49_168, 49_168));
     check(&p121, mix, &["bm=64"], k2, (true, true), (49_168, 49_168));
     check(&p120, mix, &["bm=32"], k2, (true, true), (0, 0));
-    check(&p120, wide, &["bm=64"], k45, (false, false), (0, 0));
+    check(&p120, wide, &["bm=64"], k45, (true, true), (0, 0));
+    check(
+        &p120,
+        wide,
+        &["bm=64", "w_tma=0"],
+        k45,
+        (false, false),
+        (0, 0),
+    );
     check(&p120, wide, &["bm=32"], k45, (true, true), (0, 0));
     check(
         &p120,

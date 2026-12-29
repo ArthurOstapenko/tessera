@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::rank_wire::decide_plan;
+use crate::rank_wire::{count_host_peers, decide_plan};
 use tessera_engine_comm::Sockets;
 use tessera_lower::Error as Le;
 use tessera_run::Error as Re;
@@ -32,4 +32,19 @@ fn ranked_plan_votes() {
     assert!(is_u(a) && is_u(b));
     let (a, b) = vote((Ok(10), Ok(15)), (u(), u()));
     assert!(is_d(a) && is_u(b));
+    let pack = |h: u64| {
+        [0u8; 8]
+            .into_iter()
+            .chain(h.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        count_host_peers(&[pack(1), pack(2), pack(3), pack(4)], 1),
+        1
+    );
+    assert_eq!(
+        count_host_peers(&[pack(9), pack(9), pack(7), pack(7)], 9),
+        2
+    );
+    assert_eq!(count_host_peers(&[pack(5), pack(5)], 5), 2);
 }

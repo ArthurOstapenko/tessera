@@ -237,12 +237,7 @@ fn hc_mix_parity() {
         let db = dev.clone().with_compute(Compute::Bf16);
         let e16 = &["mhcm_deq_q8_bf16", "mhcm_up_nax_16x64"];
         let e64 = &["mhcm_cast_bf16", "mhcm_deq_q8_bf16", "mhcm_up_nax_64x64"];
-        for &(r, h, k) in &[
-            (24, 2048, 256),
-            (33, 130, 64),
-            (64, 2048, 256),
-            (512, 2048, 256),
-        ] {
+        for &(r, h, k) in &[(24, 2048, 256), (33, 130, 64), (64, 2048, 256)] {
             check_up((&s, &dn, q8), (r, h, k, None), e16, 2e-2, &mut rng);
         }
         check_up(
@@ -252,7 +247,14 @@ fn hc_mix_parity() {
             2e-2,
             &mut rng,
         );
-        check_up((&s, &dn, q8), (640, 2048, 256, None), e64, 2e-2, &mut rng);
+        for &(r, h, k) in &[
+            (128, 2048, 256),
+            (256, 2048, 256),
+            (512, 2048, 256),
+            (640, 2048, 256),
+        ] {
+            check_up((&s, &dn, q8), (r, h, k, None), e64, 2e-2, &mut rng);
+        }
     }
     let mut rng = Noise(0x5566_7788);
     for &(r, h, k, inf, w) in &[
@@ -540,12 +542,13 @@ fn mhc_full_fusion_parity() {
         rounded(BF16_FORM, &rng.scaled(&[24], false, 0.5)),
     ];
     let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
+    let nax_ok = dev.platform.limits.tensor_ops && dev.platform.limits.msl_bfloat;
     let mut cases = vec![1usize, 4, 20, 64];
-    if dev.platform.limits.tensor_ops {
+    if nax_ok {
         cases.extend([128usize, 133usize]);
     }
     for rows in cases {
-        let want_proj = if rows >= 128 && dev.platform.limits.tensor_ops {
+        let want_proj = if rows >= 64 && nax_ok {
             "metal_mhc_rms_nax"
         } else if rows <= 16 {
             "metal_mhc_rms_proj"
@@ -566,6 +569,25 @@ fn mhc_full_fusion_parity() {
         for (idx, (got, want)) in gpu.iter().zip(&cpu).enumerate() {
             let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
             assert!(off < 5e-3, "out[{idx}] rows={rows}: off={off:e}");
+        }
+    }
+    if nax_ok {
+        let mut dev32 = dev.clone();
+        dev32.knobs.parse("metal_mhc:nax_rms_rows=32").unwrap();
+        let plan = assert_full_mhc_plan(&g, &dev32, 32, "metal_mhc_rms_nax");
+        let xs = [
+            rng.scaled(&[32, 4, 64], false, 0.5),
+            rng.scaled(&[32, 64], false, 0.5),
+        ];
+        let cpu = run(&g, &ws, 0, &xs).unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        ws.iter()
+            .enumerate()
+            .for_each(|(i, w)| runner.load(i as u32, w.view()).unwrap());
+        let gpu = runner.run(&[xs[0].view(), xs[1].view()]).unwrap();
+        for (idx, (got, want)) in gpu.iter().zip(&cpu).enumerate() {
+            let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+            assert!(off < 5e-3, "out[{idx}] rows=32: off={off:e}");
         }
     }
 }

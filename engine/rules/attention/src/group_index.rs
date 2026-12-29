@@ -29,6 +29,9 @@ fn pool_groups<const RAGGED: bool>(
     #[build] rope: u32,
     eps: f32,
     theta: f32,
+    #[build] layer_norm: bool,
+    #[build] rope_leading: bool,
+    #[build] _include_complete_cur: bool,
     #[build] g_form: &'static dyn Stored,
 ) {
     let idx = gid();
@@ -36,7 +39,7 @@ fn pool_groups<const RAGGED: bool>(
     if idx >= total {
         return;
     }
-    let start = dim - rope;
+    let start = if rope_leading { 0 } else { dim - rope };
     let iters = if RAGGED { rows } else { 1u32 };
     let row_w = dim / ratio;
     let raw_elems = ratio * 2 * dim;
@@ -72,8 +75,14 @@ fn pool_groups<const RAGGED: bool>(
         if fire {
             let s = if RAGGED { idx } else { idx / max_groups };
             let mut sq = 0.0f32;
+            let mut mean = 0.0f32;
+            let mut sum = 0.0f32;
             let mut inv = 1.0f32;
-            let passes = if eps >= 0.0f32 { 2u32 } else { 1u32 };
+            let passes = if eps >= 0.0f32 {
+                if layer_norm { 3u32 } else { 2u32 }
+            } else {
+                1u32
+            };
             let gpos = (g * ratio) as f32;
             for pass in 0..passes {
                 let write = pass + 1 == passes;
@@ -109,14 +118,23 @@ fn pool_groups<const RAGGED: bool>(
                     }
                     let pooled = acc / sum_e;
                     if !write {
-                        sq += pooled * pooled;
+                        if layer_norm && pass == 0 {
+                            sum += pooled;
+                        } else {
+                            let centered = pooled - mean;
+                            sq += centered * centered;
+                        }
                     } else {
                         let val = if eps >= 0.0f32 {
-                            pooled * inv * kn[d as u64]
+                            if layer_norm {
+                                (pooled - mean) * inv * kn[d as u64] + kn[(dim + d) as u64]
+                            } else {
+                                pooled * inv * kn[d as u64]
+                            }
                         } else {
                             pooled
                         };
-                        if d < start {
+                        if d < start || d >= start + rope {
                             grp[dst + d as u64] = val;
                         } else if (d - start) % 2 == 0 {
                             prev = val;
@@ -131,7 +149,11 @@ fn pool_groups<const RAGGED: bool>(
                     }
                 }
                 if !write {
-                    inv = rsqrt(sq / dim as f32 + eps);
+                    if layer_norm && pass == 0 {
+                        mean = sum / dim as f32;
+                    } else {
+                        inv = rsqrt(sq / dim as f32 + eps);
+                    }
                 }
             }
         }
@@ -156,6 +178,9 @@ fn pick_rows<const RAGGED: bool>(
     #[build] dim: u32,
     #[build] group_topk: u32,
     #[build] cand_topk: u32,
+    #[build] _layer_norm: bool,
+    #[build] _rope_leading: bool,
+    #[build] include_complete_cur: bool,
     #[build] g_form: &'static dyn Stored,
 ) {
     let r = gid();
@@ -165,8 +190,18 @@ fn pick_rows<const RAGGED: bool>(
     let s = if RAGGED { slots[r as u64] } else { r / ctx };
     let p = positions[r as u64];
     let cur_g = p / ratio;
-    let complete = if cur_g < max_groups {
+    let finished = if include_complete_cur {
+        (p + 1) / ratio
+    } else {
         cur_g
+    };
+    let tail = if include_complete_cur {
+        (p + 1) % ratio
+    } else {
+        ratio
+    };
+    let complete = if finished < max_groups {
+        finished
     } else {
         max_groups
     };
@@ -175,7 +210,7 @@ fn pick_rows<const RAGGED: bool>(
         out[obase + i as u64] = 0xFFFF_FFFFu32;
     }
     let mut w = 0u32;
-    if complete < group_topk {
+    if complete < group_topk || (include_complete_cur && complete == group_topk) {
         for g in 0..complete {
             for sub in 0..ratio {
                 if w < cand_topk {
@@ -184,7 +219,7 @@ fn pick_rows<const RAGGED: bool>(
                 }
             }
         }
-        for sub in 0..ratio {
+        for sub in 0..tail {
             if w < cand_topk {
                 out[obase + w as u64] = cur_g * ratio + sub;
                 w += 1;
@@ -215,7 +250,13 @@ fn pick_rows<const RAGGED: bool>(
         }
         scores[sc_base + g as u64] = total;
     }
-    let take = if group_topk > 1 { group_topk - 1 } else { 0 };
+    let take = if include_complete_cur {
+        group_topk
+    } else if group_topk > 1 {
+        group_topk - 1
+    } else {
+        0
+    };
     for t in 0..take {
         let mut best_g = 0u32;
         let mut best_v = -1.0e38f32;
@@ -236,7 +277,7 @@ fn pick_rows<const RAGGED: bool>(
             }
         }
     }
-    for sub in 0..ratio {
+    for sub in 0..tail {
         if w < cand_topk {
             out[obase + w as u64] = cur_g * ratio + sub;
             w += 1;
@@ -254,15 +295,18 @@ fn pick_rows<const RAGGED: bool>(
     runs_on = self.zone,
     accepts = pool_accepts,
     emits = form.name() == "f32",
-    source = pool_source_of(self.ragged, (self.ratio, self.dim, self.rope), self.kept, self.g_form),
+    source = pool_source_of(self.ragged, (self.ratio, self.dim, self.rope), self.kept, self.g_form, (self.layer_norm, self.rope_leading, self.include_complete_cur)),
     launches = pool_launches,
     commit = self.keeping.twin(|keeping| PoolStep { keeping, ..*self }),
     shape = Shape::Line(1),
     load = step_pool_load,
-    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.g_form.name()))),
+    load_key = tessera_lower::load_key(((self.seqs, self.rows, self.context, self.ratio, self.dim, self.rope, self.keeping as u8), (self.kept.name(), self.g_form.name(), self.layer_norm, self.rope_leading, self.include_complete_cur))),
     unproven,
 )]
 struct PoolStep {
+    layer_norm: bool,
+    rope_leading: bool,
+    include_complete_cur: bool,
     zone: ZoneKind,
     ragged: bool,
     keeping: Keeping,
@@ -308,18 +352,35 @@ pub fn pool_source_of(
     (ratio, dim, rope): (usize, usize, usize),
     kept: &'static dyn Layout,
     g_form: &'static dyn Stored,
+    (layer_norm, rope_leading, include_complete_cur): (bool, bool, bool),
 ) -> Source {
     let [r, d, rp] = [ratio as u32, dim as u32, rope as u32];
     let ir = if ragged {
-        pool_groups_ir::<true>(r, d, rp, g_form)
+        pool_groups_ir::<true>(
+            r,
+            d,
+            rp,
+            layer_norm,
+            rope_leading,
+            include_complete_cur,
+            g_form,
+        )
     } else {
-        pool_groups_ir::<false>(r, d, rp, g_form)
+        pool_groups_ir::<false>(
+            r,
+            d,
+            rp,
+            layer_norm,
+            rope_leading,
+            include_complete_cur,
+            g_form,
+        )
     };
     let mode = if ragged { "rows" } else { "seq" };
     Source::named(
         kept::attach(ir, kept),
         format!(
-            "plan_group_pool_{mode}_{}_{}_{r}_{d}_{rp}",
+            "plan_group_pool_{mode}_{}_{}_{r}_{d}_{rp}_{layer_norm}_{rope_leading}_{include_complete_cur}",
             kept.name(),
             g_form.name()
         ),
@@ -430,10 +491,13 @@ fn step_pool_load(k: &PoolStep, _: usize) -> Option<Load> {
     launches = pick_launches,
     shape = Shape::Line(1),
     load = pick_load,
-    load_key = tessera_lower::load_key(((self.total_rows, self.context, self.ratio, self.heads, self.dim), (self.group_topk, self.cand_topk, self.kept.name(), self.g_form.name()))),
+    load_key = tessera_lower::load_key(((self.total_rows, self.context, self.ratio, self.heads, self.dim), (self.group_topk, self.cand_topk, self.kept.name(), self.g_form.name(), self.layer_norm, self.rope_leading, self.include_complete_cur))),
     unproven,
 )]
 struct PickStep {
+    layer_norm: bool,
+    rope_leading: bool,
+    include_complete_cur: bool,
     zone: ZoneKind,
     ragged: bool,
     seqs: usize,
@@ -476,9 +540,29 @@ fn pick_source(k: &PickStep) -> Source {
         k.cand_topk as u32,
     ];
     let raw = if k.ragged {
-        pick_rows_ir::<true>(r, h, d, gt, ct, k.g_form)
+        pick_rows_ir::<true>(
+            r,
+            h,
+            d,
+            gt,
+            ct,
+            k.layer_norm,
+            k.rope_leading,
+            k.include_complete_cur,
+            k.g_form,
+        )
     } else {
-        pick_rows_ir::<false>(r, h, d, gt, ct, F32_FORM)
+        pick_rows_ir::<false>(
+            r,
+            h,
+            d,
+            gt,
+            ct,
+            k.layer_norm,
+            k.rope_leading,
+            k.include_complete_cur,
+            F32_FORM,
+        )
     };
     let body = if k.ragged {
         kept::attach(raw, k.kept)
@@ -486,7 +570,7 @@ fn pick_source(k: &PickStep) -> Source {
         raw
     };
     let entry = format!(
-        "plan_group_pick_{}_{}_{}_{}_{}_{}_{}",
+        "plan_group_pick_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}",
         if k.ragged { k.kept.name() } else { "seq" },
         k.g_form.name(),
         r,
@@ -494,6 +578,9 @@ fn pick_source(k: &PickStep) -> Source {
         d,
         gt,
         ct,
+        k.layer_norm,
+        k.rope_leading,
+        k.include_complete_cur,
     );
     Source::named(body, entry)
 }
@@ -585,6 +672,9 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Keeping::Stores
     };
     let pool = PoolStep {
+        layer_norm: site.cfg.layer_norm,
+        rope_leading: site.cfg.rope_leading,
+        include_complete_cur: site.cfg.include_complete_cur,
         zone,
         ragged,
         keeping,
@@ -600,6 +690,9 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         g_form,
     };
     let pick = PickStep {
+        layer_norm: site.cfg.layer_norm,
+        rope_leading: site.cfg.rope_leading,
+        include_complete_cur: site.cfg.include_complete_cur,
         zone,
         ragged,
         seqs: site.seqs,

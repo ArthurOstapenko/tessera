@@ -39,7 +39,7 @@ constexpr u32 GQA_PREP_WORDS = 4096u; // 16 KB bitmask window
 
 struct alignas(16) gqa256_share_prep_smem {
     u32 masks[GQA_PREP_WORDS];
-    u32 wcnt[2][8];
+    u32 wcnt[2][2][8];
     u32 slot[8];
     u32 lslot[8];
     u32 from[8];
@@ -50,7 +50,7 @@ struct alignas(16) gqa256_share_prep_smem {
     u32 max_blk;
 };
 
-static_assert(sizeof(gqa256_share_prep_smem) <= 16592u, "prep smem exceeds budget");
+static_assert(sizeof(gqa256_share_prep_smem) <= 16656u, "prep smem exceeds budget");
 
 struct alignas(16) gqa256_fp8_share2_smem {
     union { u8 v_u8[32][256]; float s[16][4][32]; } sv;
@@ -89,6 +89,17 @@ static __device__ __forceinline__ void share_or_mask(u32* masks, u32 rel, u32 bi
         atomicOr(&masks[rel >> 1u], bits << ((rel & 1u) << 4u));
     } else {
         atomicOr(&masks[rel], bits);
+    }
+}
+
+template <u32 R>
+static __device__ __forceinline__ u32 share_load_mask(const u32* masks, u32 rel) {
+    if constexpr (R <= 2u) {
+        return (masks[rel >> 2u] >> ((rel & 3u) << 3u)) & 0xFFu;
+    } else if constexpr (R <= 4u) {
+        return (masks[rel >> 1u] >> ((rel & 1u) << 4u)) & 0xFFFFu;
+    } else {
+        return masks[rel];
     }
 }
 
@@ -162,74 +173,124 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
             }
             u32 w_blks = (win_hi_eff - w0 < WIN_BLKS) ? (win_hi_eff - w0) : WIN_BLKS;
             u32 w_words = (w_blks + BLKS_PER_WORD - 1u) / BLKS_PER_WORD;
-            for (u32 i = tid; i < w_words; i += GQA_SHARE_THREADS) sm.masks[i] = 0u;
+            u32 w_vec4 = (w_words + 3u) >> 2u;
+            uint4* masks4 = reinterpret_cast<uint4*>(sm.masks);
+            for (u32 i = tid; i < w_vec4; i += GQA_SHARE_THREADS) masks4[i] = make_uint4(0u, 0u, 0u, 0u);
             prim::block_sync();
 
             u32 t_occ_lo = 0u, t_occ_hi = 0u, t_max_blk = win_lo;
-            auto record_occ = [&](u32 b) {
-                if (!multi_win || !first_win) return;
-                u32 end_b = b + 1u;
-                if (end_b > t_max_blk) t_max_blk = end_b;
-                u32 win_idx = (b - win_lo) >> WIN_SHIFT;
-                if (win_idx < 32u) {
-                    t_occ_lo |= (1u << win_idx);
-                } else if (win_idx < 64u) {
-                    t_occ_hi |= (1u << (win_idx - 32u));
-                }
-            };
+            bool track_occ = multi_win && first_win;
 
-#pragma unroll
-            for (u32 ri = 0u; ri < R; ri++) {
-                if (sm.lslot[ri] != ls) continue;
-                u32 fr = sm.from[ri], t_end = sm.to[ri];
-                if (fr >= t_end) continue;
-                const u32* rp = ids + u64(r_base + ri) * picks;
-                u32 r_shift = ri << 2u;
-                for (u32 p = tid << 2u; p < p_vec; p += GQA_SHARE_THREADS << 2u) {
-                    u32 c0 = __ldg(rp + p);
-                    u32 c1 = __ldg(rp + p + 1u);
-                    u32 c2 = __ldg(rp + p + 2u);
-                    u32 c3 = __ldg(rp + p + 3u);
-                    bool ok0 = (c0 >= fr && c0 < t_end);
-                    bool ok1 = (c1 >= fr && c1 < t_end);
-                    bool ok2 = (c2 >= fr && c2 < t_end);
-                    bool ok3 = (c3 >= fr && c3 < t_end);
-                    u32 b0 = c0 >> 2u;
-                    if (ok0 && ok1 && ok2 && ok3 &&
-                        (c1 >> 2u) == b0 && (c2 >> 2u) == b0 && (c3 >> 2u) == b0) {
-                        record_occ(b0);
-                        if (b0 >= w0 && b0 < w0 + w_blks) {
-                            u32 sub = (1u << (c0 & 3u)) | (1u << (c1 & 3u)) |
-                                      (1u << (c2 & 3u)) | (1u << (c3 & 3u));
-                            share_or_mask<R>(sm.masks, b0 - w0, sub << r_shift);
+            if (track_occ) {
+                auto record_occ = [&](u32 b) {
+                    u32 end_b = b + 1u;
+                    if (end_b > t_max_blk) t_max_blk = end_b;
+                    u32 win_idx = (b - win_lo) >> WIN_SHIFT;
+                    if (win_idx < 32u) {
+                        t_occ_lo |= (1u << win_idx);
+                    } else if (win_idx < 64u) {
+                        t_occ_hi |= (1u << (win_idx - 32u));
+                    }
+                };
+#pragma unroll 1
+                for (u32 ri = 0u; ri < R; ri++) {
+                    if (sm.lslot[ri] != ls) continue;
+                    u32 fr = sm.from[ri], t_end = sm.to[ri];
+                    if (fr >= t_end) continue;
+                    u32 span = t_end - fr;
+                    const u32* rp = ids + u64(r_base + ri) * picks;
+                    u32 r_shift = ri << 2u;
+                    for (u32 p = tid << 2u; p < p_vec; p += GQA_SHARE_THREADS << 2u) {
+                        u32 c0 = __ldg(rp + p);
+                        u32 c1 = __ldg(rp + p + 1u);
+                        u32 c2 = __ldg(rp + p + 2u);
+                        u32 c3 = __ldg(rp + p + 3u);
+                        bool ok0 = (c0 - fr) < span;
+                        bool ok1 = (c1 - fr) < span;
+                        bool ok2 = (c2 - fr) < span;
+                        bool ok3 = (c3 - fr) < span;
+                        u32 b0 = c0 >> 2u;
+                        if (ok0 && ok1 && ok2 && ok3 &&
+                            (c1 >> 2u) == b0 && (c2 >> 2u) == b0 && (c3 >> 2u) == b0) {
+                            record_occ(b0);
+                            if ((b0 - w0) < w_blks) {
+                                u32 sub = (1u << (c0 & 3u)) | (1u << (c1 & 3u)) |
+                                          (1u << (c2 & 3u)) | (1u << (c3 & 3u));
+                                share_or_mask<R>(sm.masks, b0 - w0, sub << r_shift);
+                            }
+                        } else {
+                            auto emit1 = [&](u32 c, bool ok) {
+                                if (!ok) return;
+                                u32 b = c >> 2u;
+                                record_occ(b);
+                                if ((b - w0) < w_blks) {
+                                    share_or_mask<R>(sm.masks, b - w0, 1u << (r_shift | (c & 3u)));
+                                }
+                            };
+                            emit1(c0, ok0);
+                            emit1(c1, ok1);
+                            emit1(c2, ok2);
+                            emit1(c3, ok3);
                         }
-                    } else {
-                        auto emit1 = [&](u32 c, bool ok) {
-                            if (!ok) return;
+                    }
+                    if (tid < (picks & 3u)) {
+                        u32 c = __ldg(rp + p_vec + tid);
+                        if ((c - fr) < span) {
                             u32 b = c >> 2u;
                             record_occ(b);
-                            if (b >= w0 && b < w0 + w_blks) {
+                            if ((b - w0) < w_blks) {
                                 share_or_mask<R>(sm.masks, b - w0, 1u << (r_shift | (c & 3u)));
                             }
-                        };
-                        emit1(c0, ok0);
-                        emit1(c1, ok1);
-                        emit1(c2, ok2);
-                        emit1(c3, ok3);
+                        }
                     }
                 }
-                if (tid < (picks & 3u)) {
-                    u32 c = __ldg(rp + p_vec + tid);
-                    if (c >= fr && c < t_end) {
-                        u32 b = c >> 2u;
-                        record_occ(b);
-                        if (b >= w0 && b < w0 + w_blks) {
-                            share_or_mask<R>(sm.masks, b - w0, 1u << (r_shift | (c & 3u)));
+            } else {
+                u32 w_end = w0 + w_blks;
+                u32 w_key_lo = w0 << 2u;
+                u32 w_key_hi = (w_end >= 0x40000000u) ? 0xFFFFFFFFu : (w_end << 2u);
+#pragma unroll 1
+                for (u32 ri = 0u; ri < R; ri++) {
+                    if (sm.lslot[ri] != ls) continue;
+                    u32 fr = sm.from[ri], t_end = sm.to[ri];
+                    u32 c_lo = (fr > w_key_lo) ? fr : w_key_lo;
+                    u32 c_hi = (t_end < w_key_hi) ? t_end : w_key_hi;
+                    if (c_lo >= c_hi) continue;
+                    u32 c_len = c_hi - c_lo;
+                    const u32* rp = ids + u64(r_base + ri) * picks;
+                    u32 r_shift = ri << 2u;
+                    for (u32 p = tid << 2u; p < p_vec; p += GQA_SHARE_THREADS << 2u) {
+                        u32 c0 = __ldg(rp + p);
+                        u32 c1 = __ldg(rp + p + 1u);
+                        u32 c2 = __ldg(rp + p + 2u);
+                        u32 c3 = __ldg(rp + p + 3u);
+                        bool in0 = (c0 - c_lo) < c_len;
+                        bool in1 = (c1 - c_lo) < c_len;
+                        bool in2 = (c2 - c_lo) < c_len;
+                        bool in3 = (c3 - c_lo) < c_len;
+                        if (in0 || in1 || in2 || in3) {
+                            u32 b0 = c0 >> 2u;
+                            if (in0 && in1 && in2 && in3 &&
+                                (c1 >> 2u) == b0 && (c2 >> 2u) == b0 && (c3 >> 2u) == b0) {
+                                u32 sub = (1u << (c0 & 3u)) | (1u << (c1 & 3u)) |
+                                          (1u << (c2 & 3u)) | (1u << (c3 & 3u));
+                                share_or_mask<R>(sm.masks, b0 - w0, sub << r_shift);
+                            } else {
+                                if (in0) share_or_mask<R>(sm.masks, b0 - w0, 1u << (r_shift | (c0 & 3u)));
+                                if (in1) share_or_mask<R>(sm.masks, (c1 >> 2u) - w0, 1u << (r_shift | (c1 & 3u)));
+                                if (in2) share_or_mask<R>(sm.masks, (c2 >> 2u) - w0, 1u << (r_shift | (c2 & 3u)));
+                                if (in3) share_or_mask<R>(sm.masks, (c3 >> 2u) - w0, 1u << (r_shift | (c3 & 3u)));
+                            }
+                        }
+                    }
+                    if (tid < (picks & 3u)) {
+                        u32 c = __ldg(rp + p_vec + tid);
+                        if ((c - c_lo) < c_len) {
+                            share_or_mask<R>(sm.masks, (c >> 2u) - w0, 1u << (r_shift | (c & 3u)));
                         }
                     }
                 }
             }
-            if (multi_win && first_win) {
+            if (track_occ) {
                 for (u32 off = 16u; off > 0u; off >>= 1u) {
                     t_occ_lo |= __shfl_down_sync(0xFFFFFFFFu, t_occ_lo, off);
                     t_occ_hi |= __shfl_down_sync(0xFFFFFFFFu, t_occ_hi, off);
@@ -244,39 +305,46 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
             }
             prim::block_sync();
 
-            if (multi_win && first_win) {
+            if (track_occ) {
                 if (sm.max_blk < win_hi_eff) win_hi_eff = sm.max_blk;
                 if ((sm.occ_lo & 1u) == 0u) continue;
             }
 
             u32 buf_idx = 0u;
-            for (u32 b = 0u; b < w_blks; b += GQA_SHARE_THREADS) {
-                u32 rel = b + tid;
-                u32 m = 0u;
-                if (rel < w_blks) {
-                    if constexpr (R <= 2u) {
-                        m = (sm.masks[rel >> 2u] >> ((rel & 3u) << 3u)) & 0xFFu;
-                    } else if constexpr (R <= 4u) {
-                        m = (sm.masks[rel >> 1u] >> ((rel & 1u) << 4u)) & 0xFFFFu;
-                    } else {
-                        m = sm.masks[rel];
-                    }
-                }
-                u32 ball = __ballot_sync(0xFFFFFFFFu, m != 0u);
-                if (lane == 0u) sm.wcnt[buf_idx][warp] = __popc(ball);
+            u32 lane_lt = (1u << lane) - 1u;
+            for (u32 b = 0u; b < w_blks; b += GQA_SHARE_THREADS * 2u) {
+                u32 rel0 = b + tid;
+                u32 m0 = (rel0 < w_blks) ? share_load_mask<R>(sm.masks, rel0) : 0u;
+                u32 ball0 = __ballot_sync(0xFFFFFFFFu, m0 != 0u);
+                if (lane == 0u) sm.wcnt[buf_idx][0][warp] = __popc(ball0);
+                u32 rel1 = rel0 + GQA_SHARE_THREADS;
+                u32 m1 = (rel1 < w_blks) ? share_load_mask<R>(sm.masks, rel1) : 0u;
+                u32 ball1 = __ballot_sync(0xFFFFFFFFu, m1 != 0u);
+                if (lane == 0u) sm.wcnt[buf_idx][1][warp] = __popc(ball1);
+                u32 ranks = __popc(ball0 & lane_lt) | (__popc(ball1 & lane_lt) << 8u);
                 prim::block_sync();
-                u32 w_off = 0u, blk_tot = 0u;
+                u32 w_off0 = 0u, blk_tot0 = 0u, w_off1 = 0u, blk_tot1 = 0u;
 #pragma unroll
                 for (u32 w = 0u; w < 8u; w++) {
-                    u32 c = sm.wcnt[buf_idx][w];
-                    if (w < warp) w_off += c;
-                    blk_tot += c;
+                    u32 c0 = sm.wcnt[buf_idx][0][w];
+                    u32 c1 = sm.wcnt[buf_idx][1][w];
+                    if (w < warp) {
+                        w_off0 += c0;
+                        w_off1 += c1;
+                    }
+                    blk_tot0 += c0;
+                    blk_tot1 += c1;
                 }
-                if (m != 0u) {
-                    u32 dst = out_cnt + w_off + __popc(ball & ((1u << lane) - 1u));
-                    dst_entries[dst] = make_uint2(slot_tag | (w0 + rel), m);
+                if (m0 != 0u) {
+                    dst_entries[out_cnt + w_off0 + (ranks & 31u)] =
+                        make_uint2(slot_tag | (w0 + rel0), m0);
                 }
-                out_cnt += blk_tot;
+                out_cnt += blk_tot0;
+                if (m1 != 0u) {
+                    dst_entries[out_cnt + w_off1 + (ranks >> 8u)] =
+                        make_uint2(slot_tag | (w0 + rel1), m1);
+                }
+                out_cnt += blk_tot1;
                 buf_idx ^= 1u;
             }
             prim::block_sync();
@@ -580,9 +648,9 @@ static __device__ __forceinline__ void gqa_share_store_out_pair(
 template <u32 R, typename Smem>
 static __device__ __forceinline__ bool gqa_share_init_group(
     const u32* prep_buf, const u32* slots, mma::y_t* out, u32 rows, u32 queries,
-    u32 heads, u32 kv_heads, u32 ragged, u32 splits, u32 tid, Smem& sm) {
+    u32 keys, u32 heads, u32 kv_heads, u32 ragged, u32 splits, u32 tid, Smem& sm) {
     if (!gqa_share_place<R, GQA_SHARE_THREADS>(
-            prep_buf, slots, out, rows, queries, heads, kv_heads, ragged, splits, tid, sm)) {
+            prep_buf, slots, out, rows, queries, keys, heads, kv_heads, ragged, splits, tid, sm)) {
         return false;
     }
     if (tid == 0u) sm.v_has_nan = 0u;
@@ -626,7 +694,7 @@ static __device__ __forceinline__ const uint2* gqa_share_entries(
 template <u32 R, typename Smem>
 static __device__ __forceinline__ void gqa256_fp8_share_body(
     const mma::x_t* q, const u8* k_ptr, const u8* v_ptr, const u32* prep_buf,
-    const u32* slots, mma::y_t* out, float scale, u32 rows, u32 queries,
+    const u32* slots, mma::y_t* out, float scale, u32 rows, u32 queries, u32 keys,
     u32 context, u32 heads, u32 kv_heads, u32 ragged, u32 splits,
     u32 entries_off, u32 group_cap, const u32* page_table, u32 page_shift,
     const u8* k_host, const u8* v_host, Smem& sm) {
@@ -635,7 +703,7 @@ static __device__ __forceinline__ void gqa256_fp8_share_body(
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, t = lane & 3u, wg = warp >> 2u, wl = warp & 3u;
     if (!gqa_share_init_group<R>(
-            prep_buf, slots, out, rows, queries, heads, kv_heads, ragged, splits, tid, sm)) {
+            prep_buf, slots, out, rows, queries, keys, heads, kv_heads, ragged, splits, tid, sm)) {
         return;
     }
 
@@ -856,36 +924,36 @@ tessera_gqa256_share8_prep(
 extern "C" __global__ __launch_bounds__(GQA_SHARE_THREADS, GQA256_FP8_SHARE2_MIN_BLOCKS) void
 GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share2)(
     const mma::x_t* q, const u8* k, const u8* v, const u32* prep_buf, const u32* slots,
-    mma::y_t* out, float scale, u32 rows, u32 queries, u32 context, u32 heads,
+    mma::y_t* out, float scale, u32 rows, u32 queries, u32 keys, u32 context, u32 heads,
     u32 kv_heads, u32 ragged, u32 splits, u32 entries_off, u32 group_cap,
     const u32* page_table, u32 page_shift, const u8* k_host, const u8* v_host) {
     __shared__ gqa256_fp8_share2_smem sm;
     gqa256_fp8_share_body<2u>(
-        q, k, v, prep_buf, slots, out, scale, rows, queries, context, heads, kv_heads,
+        q, k, v, prep_buf, slots, out, scale, rows, queries, keys, context, heads, kv_heads,
         ragged, splits, entries_off, group_cap, page_table, page_shift, k_host, v_host, sm);
 }
 
 extern "C" __global__ __launch_bounds__(GQA_SHARE_THREADS, GQA256_FP8_SHARE4_MIN_BLOCKS) void
 GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share4)(
     const mma::x_t* q, const u8* k, const u8* v, const u32* prep_buf, const u32* slots,
-    mma::y_t* out, float scale, u32 rows, u32 queries, u32 context, u32 heads,
+    mma::y_t* out, float scale, u32 rows, u32 queries, u32 keys, u32 context, u32 heads,
     u32 kv_heads, u32 ragged, u32 splits, u32 entries_off, u32 group_cap,
     const u32* page_table, u32 page_shift, const u8* k_host, const u8* v_host) {
     __shared__ gqa256_fp8_share4_smem sm;
     gqa256_fp8_share_body<4u>(
-        q, k, v, prep_buf, slots, out, scale, rows, queries, context, heads, kv_heads,
+        q, k, v, prep_buf, slots, out, scale, rows, queries, keys, context, heads, kv_heads,
         ragged, splits, entries_off, group_cap, page_table, page_shift, k_host, v_host, sm);
 }
 
 extern "C" __global__ __launch_bounds__(GQA_SHARE8_THREADS, GQA256_FP8_SHARE8_MIN_BLOCKS) void
 GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share8)(
     const mma::x_t* q, const u8* k, const u8* v, const u32* prep_buf, const u32* slots,
-    mma::y_t* out, float scale, u32 rows, u32 queries, u32 context, u32 heads,
+    mma::y_t* out, float scale, u32 rows, u32 queries, u32 keys, u32 context, u32 heads,
     u32 kv_heads, u32 ragged, u32 splits, u32 entries_off, u32 group_cap,
     const u32* page_table, u32 page_shift, const u8* k_host, const u8* v_host) {
     __shared__ gqa256_fp8_share8_smem sm;
     share8_args a{k, v, k_host, v_host, prep_buf, page_table, kv_heads, context, page_shift, entries_off, group_cap};
-    gqa256_fp8_share8_body(q, slots, out, scale, rows, queries, heads, ragged, splits, a, sm);
+    gqa256_fp8_share8_body(q, slots, out, scale, rows, queries, keys, heads, ragged, splits, a, sm);
 }
 
 #endif

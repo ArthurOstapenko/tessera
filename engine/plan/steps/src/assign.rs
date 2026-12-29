@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use tessera_graph::DType;
 
 /// Makes the kernel that copies one form into another.
-pub type CopyKernel = fn(&'static dyn Load, &'static dyn Load) -> KernelRef;
+pub type CopyKernel = fn(usize, &'static dyn Load, &'static dyn Load) -> KernelRef;
 
 /// A last use that never comes: weights, inputs and outputs.
 const FOREVER: usize = usize::MAX;
@@ -62,7 +62,7 @@ pub struct Packing {
 
 /// Exact `assign(..).scratch()` bytes without building steps.
 pub fn scratch_bytes(s: &Selected, order: &[usize]) -> usize {
-    let copy: CopyKernel = |_, _| unreachable!("scratch-only packing emits no copies");
+    let copy: CopyKernel = |_, _, _| unreachable!("scratch-only packing emits no copies");
     assign_with(s, order, Packing::default(), true, copy).scratch()
 }
 
@@ -99,35 +99,33 @@ fn assign_with(
     // Keep overlapped comm inputs live until compute joins.
     let mut lanes = vec![0u8; order.len()];
     let mut extended = vec![false; nvals];
-    for (at, &i) in order.iter().enumerate() {
-        let op = &s.ops[i];
-        if !op.kernel.crosses() {
-            continue;
-        }
-        let join = order[at + 1..]
-            .iter()
-            .enumerate()
-            .find_map(|(d, &j)| {
-                let later = &s.ops[j];
-                let reads_out = std::iter::once(op.write)
-                    .chain(op.also.iter().copied())
-                    .any(|w| later.reads.iter().any(|r| s.base_val(*r) == s.base_val(w)));
-                (!later.kernel.crosses() && reads_out).then_some(at + 1 + d)
-            })
-            .unwrap_or(FOREVER);
-        let end = join.min(order.len());
-        if !order[at + 1..end]
-            .iter()
-            .any(|&j| !s.ops[j].kernel.crosses())
-        {
-            continue;
-        }
-        lanes[at] = COMM_LANE;
-        for &v in &op.reads {
-            let bv = s.base_val(v).0 as usize;
-            if join > last[bv] {
-                last[bv] = join;
-                extended[bv] = true;
+    if order.iter().any(|&i| s.ops[i].kernel.crosses()) {
+        let mut next_reader = vec![FOREVER; nvals];
+        let mut next_compute = FOREVER;
+        for (at, &i) in order.iter().enumerate().rev() {
+            let op = &s.ops[i];
+            if !op.kernel.crosses() {
+                next_compute = at;
+                for &r in &op.reads {
+                    next_reader[s.base_val(r).0 as usize] = at;
+                }
+                continue;
+            }
+            let join = std::iter::once(op.write)
+                .chain(op.also.iter().copied())
+                .map(|w| next_reader[s.base_val(w).0 as usize])
+                .min()
+                .unwrap_or(FOREVER);
+            if next_compute >= join.min(order.len()) {
+                continue;
+            }
+            lanes[at] = COMM_LANE;
+            for &v in &op.reads {
+                let bv = s.base_val(v).0 as usize;
+                if join > last[bv] {
+                    last[bv] = join;
+                    extended[bv] = true;
+                }
             }
         }
     }
@@ -561,10 +559,11 @@ impl Buffers<'_> {
                     (slot.dims, slot.shape) = pack_shape(&[slot.len], slot.len);
                     slot
                 };
+                let (src, dst) = (lane(spare), lane(state));
                 promotes.push(Step {
-                    kernel: (self.copy)(spare.form, state.form),
-                    reads: vec![lane(spare)],
-                    write: lane(state),
+                    kernel: (self.copy)(src.len, src.form, dst.form),
+                    reads: vec![src],
+                    write: dst,
                     also: Vec::new(),
                     covers: Vec::new(),
                     lane: (promotes.len() % 4) as u8,
@@ -709,7 +708,7 @@ impl Buffers<'_> {
                 if !self.scratch_only {
                     let covers = op.covers.clone();
                     self.plan.steps.push(Step {
-                        kernel: (self.copy)(reads[0].form, copy.form),
+                        kernel: (self.copy)(copy.len, reads[0].form, copy.form),
                         rule: op.rule,
                         site: op.site.clone(),
                         reads: vec![reads[0]],

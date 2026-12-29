@@ -59,6 +59,21 @@ impl Repack {
         Self::named("int4_g32", [16, 256], 0)
     }
 
+    /// Repack into INT4_G32 with 32-wide block alignment (e.g. rank-128 heads).
+    pub fn int4_g32_narrow() -> Option<Self> {
+        Self::named("int4_g32", [16, 32], 32)
+    }
+
+    /// Repack into INT8_G64 with stacked Tensor-Core alignment.
+    pub fn int8_g64() -> Option<Self> {
+        Self::named("int8_g64", [16, 64], 64)
+    }
+
+    /// Repack into Q8_0 with its native 32-element block alignment.
+    pub fn q8_0() -> Option<Self> {
+        Self::named("q8_0", [1, 32], 32)
+    }
+
     /// Repack into Q4_0 with its native 32-element block alignment.
     pub fn q4_0() -> Option<Self> {
         Self::named("q4_0", [1, named("q4_0")?.align().max(1)], 0)
@@ -126,7 +141,7 @@ pub fn pins(
     for (c, w) in claims.iter().zip(&graph.weights) {
         let slice = by_name[c.name.as_str()];
         let name = slice.stored.name();
-        let upgrade = (c.parts.is_empty() && c.rows.is_none())
+        let upgrade = (c.parts.is_empty() && c.rows.is_none() && !keep_csa_native(&w.path))
             .then(|| fixed_shape(graph, &w.ty.shape.0))
             .flatten()
             .and_then(|(e, d)| {
@@ -141,6 +156,14 @@ pub fn pins(
     }
     let pins = crate::names::pins(graph, &forms, layers);
     Ok(crate::names::attach_mixed(pins, graph, offer, &claims))
+}
+
+fn keep_csa_native(path: &[PathSeg]) -> bool {
+    matches!(path.first(), Some(PathSeg::Field(f)) if f == "csa")
+        && path.iter().any(|s| {
+            matches!(s, PathSeg::Field(f)
+            if matches!(f.as_str(), "w_kc" | "w_vc" | "indexer"))
+        })
 }
 
 fn is_router(path: &[PathSeg]) -> bool {
@@ -491,7 +514,7 @@ fn repack_matching(
         let src = pins.form(&w.path);
         let placement = base.as_ref().map(|s| s.graph.weights[idx].ty.placement);
         let dims = fixed_shape(graph, &w.ty.shape.0);
-        let picked = dims.and_then(|dims| {
+        let picked = dims.filter(|_| !keep_csa_native(&w.path)).and_then(|dims| {
             let cands = pick(idx, &w.path);
             let eligible = |t: Repack| {
                 let (from, into) = (src.name(), t.form.name());

@@ -28,12 +28,15 @@ tessera_kernel_registry::knob_table! {
     warps = 8, knob 1..=8;
     min_blocks = 2, knob 1..=8;
     load_hint, knob 0..=2, unset;
+    load_hint = 1, chip "sm_120";
     unroll = 8, knob 1..=8;
     max_narrow_n = 512, knob 0..=u32::MAX as u64;
     min_narrow_k = 2048, knob 256..=16384;
     wide_narrow_max_n = 0, knob 0..=u32::MAX as u64;
+    wide_narrow_max_n = 2048, chip "sm_120";
     wide_narrow_max_n = u32::MAX as usize, chip "sm_121";
     wide_narrow_min_k = 5120, knob 256..=16384;
+    wide_narrow_min_k = 2048, chip "sm_120";
     wide_narrow_min_k = 4096, chip "sm_121";
 }
 
@@ -231,8 +234,12 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     });
     let wide_n = [tune.wide_narrow_max_n(), 0]
         [usize::from(has("max_narrow_n") && !has("wide_narrow_max_n"))];
+    let wide_k = [
+        tune.wide_narrow_min_k(),
+        tune.wide_narrow_min_k().max(tune.min_narrow_k()),
+    ][usize::from(has("min_narrow_k") && !has("wide_narrow_min_k"))];
     let fits = (s.n <= tune.max_narrow_n().min(i32::MAX as usize) && s.k >= tune.min_narrow_k())
-        || (s.n <= wide_n.min(i32::MAX as usize) && s.k >= tune.wide_narrow_min_k());
+        || (s.n <= wide_n.min(i32::MAX as usize) && s.k >= wide_k);
     if (s.form.name() == "mxfp8p" && crate::mxfp8_decode::has_blocking_knobs(tree, 1))
         || s.m != 1
         || s.n == 0

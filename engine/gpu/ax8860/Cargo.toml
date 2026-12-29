@@ -1,0 +1,16 @@
+[package]
+name = "tessera-ax8860"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "AX8860P NPU codebooks, LUT transcoders, dispatch planner, and runners"
+
+[features]
+default = []
+ax8860 = ["dep:serde_json", "tessera-gpukit/ax8860"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
+tessera-gpukit = { workspace = true }
+tessera-mem = { workspace = true }

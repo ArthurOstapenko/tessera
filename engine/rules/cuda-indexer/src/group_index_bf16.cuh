@@ -335,7 +335,7 @@ static __device__ __forceinline__ void gi_score_mx8_body(
     u32 rg = lane >> 2u;
     u32 t = lane & 3u;
     u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
-    bool q_active = TREE ? (sm.j_begin < my_comp) : (my_comp >= group_topk && sm.j_begin < my_comp);
+    bool q_active = TREE ? (sm.j_begin < my_comp) : (gi_sparse(my_comp, group_topk) && sm.j_begin < my_comp);
     u32 qr[2][4][4];
     u32 q_sa[2] = {0u, 0u};
     float w0[2] = {}, w8[2] = {};

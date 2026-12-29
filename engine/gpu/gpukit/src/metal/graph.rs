@@ -40,6 +40,7 @@ pub(super) enum Op {
 }
 
 /// Immutable recorded Metal launches shared with command buffers.
+#[derive(Default)]
 pub(super) struct GraphData {
     pub(super) owner: u64,
     pub(super) initial_concurrent: bool,
@@ -78,12 +79,7 @@ impl Recording {
             data: GraphData {
                 owner,
                 initial_concurrent,
-                last_dispatch: None,
-                ops: Vec::new(),
-                bufs: Vec::new(),
-                host_bufs: Vec::new(),
-                bytes: Vec::new(),
-                byte_args: Vec::new(),
+                ..Default::default()
             },
             concurrent: initial_concurrent,
         }
@@ -118,14 +114,16 @@ impl Recording {
         args: &KernelArgs,
         mut resolve: impl FnMut(u64) -> Result<(Option<Buf>, usize), Error>,
     ) -> Result<(), Error> {
-        let bufs_len = self.data.bufs.len();
-        let bytes_len = self.data.bytes.len();
-        let byte_args_len = self.data.byte_args.len();
+        let (bufs_len, bytes_len, byte_args_len) = (
+            self.data.bufs.len(),
+            self.data.bytes.len(),
+            self.data.byte_args.len(),
+        );
+        let u32_of =
+            |n: usize, m: &'static str| u32::try_from(n).map_err(|_| Error::Metal(m.into()));
         let res = (|| -> Result<(Range<u32>, Range<u32>), Error> {
-            let bufs_start = u32::try_from(bufs_len)
-                .map_err(|_| Error::Metal("graph buffer binding overflow".into()))?;
-            let bytes_start = u32::try_from(byte_args_len)
-                .map_err(|_| Error::Metal("graph byte binding overflow".into()))?;
+            let bufs_start = u32_of(bufs_len, "graph buffer binding overflow")?;
+            let bytes_start = u32_of(byte_args_len, "graph byte binding overflow")?;
             for (index, arg) in args.bound().enumerate() {
                 let index = u16::try_from(index)
                     .map_err(|_| Error::Metal("kernel argument index overflow".into()))?;
@@ -135,8 +133,7 @@ impl Recording {
                         self.data.bufs.push(BufArg { buf, offset, index });
                     }
                     Bound::Bytes(slice) => {
-                        let start = u32::try_from(self.data.bytes.len())
-                            .map_err(|_| Error::Metal("graph inline bytes overflow".into()))?;
+                        let start = u32_of(self.data.bytes.len(), "graph inline bytes overflow")?;
                         let len = u16::try_from(slice.len())
                             .map_err(|_| Error::Metal("kernel byte arg exceeds 64 KiB".into()))?;
                         self.data.bytes.extend_from_slice(slice);
@@ -144,10 +141,8 @@ impl Recording {
                     }
                 }
             }
-            let bufs_end = u32::try_from(self.data.bufs.len())
-                .map_err(|_| Error::Metal("graph buffer binding overflow".into()))?;
-            let bytes_end = u32::try_from(self.data.byte_args.len())
-                .map_err(|_| Error::Metal("graph byte binding overflow".into()))?;
+            let bufs_end = u32_of(self.data.bufs.len(), "graph buffer binding overflow")?;
+            let bytes_end = u32_of(self.data.byte_args.len(), "graph byte binding overflow")?;
             Ok((bufs_start..bufs_end, bytes_start..bytes_end))
         })();
         let (bufs, bytes) = match res {

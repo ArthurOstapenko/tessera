@@ -1,4 +1,21 @@
 #if __METAL_VERSION__ >= 400
+static inline float4 mla_unpack4_int4(ushort v, float sc) {
+    ushort2 lo = ushort2(v & 0xFu, (v >> 4u) & 0xFu) | ushort2(0x6400u);
+    ushort2 hi = ushort2((v >> 8u) & 0xFu, v >> 12u) | ushort2(0x6400u);
+    return float4(half4(as_type<half2>(lo), as_type<half2>(hi)) - half4(1032.0h)) * sc;
+}
+
+template <uint FMT>
+static inline float4 mla_sg_load4_f32(device const uchar *base, uint kv_row, uint elem) {
+    if constexpr (FMT == KV_INT4) {
+        device const uchar *rp = base + ulong(kv_row) * 288ul;
+        float sc = float(*(device const half *)(rp + 256u + ((elem >> 5u) << 1u)));
+        return mla_unpack4_int4(*(device const ushort *)(rp + (elem >> 1u)), sc);
+    } else {
+        return kv_load4_f32<FMT>(base, ulong(kv_row) * 512ul + elem);
+    }
+}
+
 template <uint FMT>
 static inline bfloat4 mla_load4_bf16(device const uchar *base, ulong off) {
     if constexpr (FMT == KV_BF16) {
@@ -65,12 +82,11 @@ static inline void mla_sg_slow(
             uint j_id = mla_pick_id(c.ids, r.row, c.picks, r.from_list, r.from, r.to, p, r.p_end);
             if (j_id == 0xFFFFFFFFu) continue;
             uint kv_row = kv_kept_row(r.slot, j_id, r.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
-            ulong kb = ulong(kv_row) * 512ul;
             float dsum = 0.0f;
             float4 kv[4];
             #pragma unroll
             for (uint s = 0u; s < 4u; s++) {
-                kv[s] = kv_load4_f32<KV_FMT>(c.kv_buf, kb + s * 128u + lane * 4u);
+                kv[s] = mla_sg_load4_f32<KV_FMT>(c.kv_buf, kv_row, s * 128u + lane * 4u);
                 dsum += dot(qr[s], kv[s]);
             }
             float score = simd_sum(dsum);
@@ -212,13 +228,34 @@ static inline void mla_sg_body(
             for (uint16_t i = 0; i < 32; i++) qk[i] = 0.0f;
             device const uchar *kp[4];
             #pragma unroll
-            for (uint16_t j = 0; j < 4; j++) kp[j] = c.kv_buf + (ulong(kv[j]) * 512ul + x0) * EB;
+            for (uint16_t j = 0; j < 4; j++) {
+                if constexpr (KV_FMT == KV_INT4) {
+                    kp[j] = c.kv_buf + ulong(kv[j]) * 288ul;
+                } else {
+                    kp[j] = c.kv_buf + (ulong(kv[j]) * 512ul + x0) * EB;
+                }
+            }
             #pragma unroll
             for (uint d = 0u; d < 512u; d += 32u) {
-                #pragma unroll
-                for (uint16_t i = 0; i < 32; i += 4) {
-                    bfloat4 w = mla_load4_bf16<KV_FMT>(kp[(i >> 2) & 3], d + (i & 16));
-                    kb[i] = w.x; kb[i + 1] = w.y; kb[i + 2] = w.z; kb[i + 3] = w.w;
+                if constexpr (KV_FMT == KV_INT4) {
+                    float sc[4];
+                    #pragma unroll
+                    for (uint16_t j = 0; j < 4; j++) {
+                        sc[j] = float(*(device const half *)(kp[j] + 256u + (d >> 4u)));
+                    }
+                    #pragma unroll
+                    for (uint16_t i = 0; i < 32; i += 4) {
+                        uint16_t j = (i >> 2) & 3;
+                        uint elem = d + (i & 16) + x0;
+                        bfloat4 w = bfloat4(mla_unpack4_int4(*(device const ushort *)(kp[j] + (elem >> 1u)), sc[j]));
+                        kb[i] = w.x; kb[i + 1] = w.y; kb[i + 2] = w.z; kb[i + 3] = w.w;
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint16_t i = 0; i < 32; i += 4) {
+                        bfloat4 w = mla_load4_bf16<KV_FMT>(kp[(i >> 2) & 3], d + (i & 16));
+                        kb[i] = w.x; kb[i + 1] = w.y; kb[i + 2] = w.z; kb[i + 3] = w.w;
+                    }
                 }
                 DevT tq(q_half + d, ET(), array<int32_t, 2>({1, 512}));
                 qk_op.run(tq, kb, qk);
@@ -306,12 +343,28 @@ static inline void mla_sg_body(
             if (sm.tile_ok[(T_IDX)] != 0u) {                                                             \
                 uint4 vr = sm.kv_s[(T_IDX) * 8u + h];                                                    \
                 device const uchar *vp[4];                                                               \
-                _Pragma("unroll")                                                                        \
-                for (uint16_t j = 0; j < 4; j++) vp[j] = c.kv_buf + (ulong(vr[j]) * 512ul + simd * 32u + x0) * EB; \
-                _Pragma("unroll")                                                                        \
-                for (uint16_t i = 0; i < 32; i += 4) {                                                   \
-                    bfloat4 w = mla_load4_bf16<KV_FMT>(vp[(i >> 4) * 2 + ((i >> 2) & 1)], (i & 8) * 2);  \
-                    vb[i] = w.x; vb[i + 1] = w.y; vb[i + 2] = w.z; vb[i + 3] = w.w;                      \
+                if constexpr (KV_FMT == KV_INT4) {                                                       \
+                    float sc[4];                                                                         \
+                    _Pragma("unroll")                                                                    \
+                    for (uint16_t j = 0; j < 4; j++) {                                                   \
+                        vp[j] = c.kv_buf + ulong(vr[j]) * 288ul;                                         \
+                        sc[j] = float(*(device const half *)(vp[j] + 256u + simd * 2u));                 \
+                    }                                                                                    \
+                    _Pragma("unroll")                                                                    \
+                    for (uint16_t i = 0; i < 32; i += 4) {                                               \
+                        uint16_t j = (i >> 4) * 2 + ((i >> 2) & 1);                                      \
+                        uint elem = simd * 32u + x0 + (i & 8) * 2;                                       \
+                        bfloat4 w = bfloat4(mla_unpack4_int4(*(device const ushort *)(vp[j] + (elem >> 1u)), sc[j])); \
+                        vb[i] = w.x; vb[i + 1] = w.y; vb[i + 2] = w.z; vb[i + 3] = w.w;                  \
+                    }                                                                                    \
+                } else {                                                                                 \
+                    _Pragma("unroll")                                                                    \
+                    for (uint16_t j = 0; j < 4; j++) vp[j] = c.kv_buf + (ulong(vr[j]) * 512ul + simd * 32u + x0) * EB; \
+                    _Pragma("unroll")                                                                    \
+                    for (uint16_t i = 0; i < 32; i += 4) {                                               \
+                        bfloat4 w = mla_load4_bf16<KV_FMT>(vp[(i >> 4) * 2 + ((i >> 2) & 1)], (i & 8) * 2); \
+                        vb[i] = w.x; vb[i + 1] = w.y; vb[i + 2] = w.z; vb[i + 3] = w.w;                  \
+                    }                                                                                    \
                 }                                                                                        \
                 TgT tp0(sm.p_s + (P_COL), ET(), array<int32_t, 2>({1, int(MLA_SG_PS)}));                 \
                 TgT tp1(sm.p_s + 32u * MLA_SG_PS + (P_COL), ET(), array<int32_t, 2>({1, int(MLA_SG_PS)})); \
@@ -382,4 +435,5 @@ static inline void mla_sg_body(
 MLA_SG_ENTRY(mla_sg_nope_512_bf16, KV_BF16)
 MLA_SG_ENTRY(mla_sg_nope_512_f16, KV_F16)
 MLA_SG_ENTRY(mla_sg_nope_512_fp8, KV_FP8)
+MLA_SG_ENTRY(mla_sg_nope_512_int4, KV_INT4)
 #endif

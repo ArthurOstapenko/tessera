@@ -1,6 +1,7 @@
 //! Metal shared-KV split-K multi-row decode attention with sinks.
 
 use crate::sunk_metal::{peel_rel, sunk_kept_params, sunk_kv_fmt};
+use crate::{io_match, io_source, plain_io};
 use tessera_attention::listed::Sizes;
 use tessera_attention::listed::sunk::{GUESS, sited};
 use tessera_graph::Order;
@@ -8,6 +9,7 @@ use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+    define_prefix, prefixed,
 };
 
 tessera_lower::knob_table! {
@@ -73,7 +75,27 @@ impl Spec {
 
     fn smem(&self) -> usize {
         let bq = self.bq;
-        (bq * WIDTH + 32 * WIDTH + bq * 32) * 2 + (bq * 32 + bq * 16 + 48 * 16 + bq * 9 + 8) * 4
+        let rel = if self.rel_mode > 0 {
+            (bq * 16 + 48 * 16) * 4
+        } else {
+            32 * 4
+        };
+        (bq * WIDTH + 32 * WIDTH + bq * 32) * 2 + (bq * 32 + bq * 9 + 8) * 4 + rel
+    }
+
+    fn source(&self) -> Source {
+        let mut defs = Vec::new();
+        if self.q_bf16() {
+            defs.push(("X_BF16", "1"));
+        }
+        if self.emits_bf16() {
+            defs.push(("Y_BF16", "1"));
+        }
+        if self.rel_mode > 0 {
+            defs.push(("SD_HAS_REL", "1"));
+        }
+        let prefix = define_prefix(defs).expect("valid metal define");
+        Source::metal(prefixed(&prefix, SOURCE), self.entry())
     }
 
     fn entry(&self) -> &'static str {
@@ -82,6 +104,18 @@ impl Spec {
         } else {
             "sunk_dec_metal_q32"
         }
+    }
+
+    fn q_bf16(&self) -> bool {
+        self.sizes.q_form.name() == BF16_FORM.name()
+    }
+
+    fn out_bf16(&self) -> bool {
+        self.sizes.out_form.name() == BF16_FORM.name()
+    }
+
+    fn emits_bf16(&self) -> bool {
+        self.splits == 1 && self.out_bf16()
     }
 }
 
@@ -101,20 +135,42 @@ impl Spec {
     guess = GUESS,
     needs = dec_needs(&self.0),
     accepts = dec_accepts,
-    emits = f32_only,
-    source = Source::metal(SOURCE, self.0.entry()),
+    emits = dec_emits,
+    source = self.0.source(),
     launches = dec_launches,
     load = dec_load,
+    load_key = dec_load_key(&self.0),
 )]
 struct SunkDecMetal(Spec);
 
-fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
-    form.name() == F32_FORM.name()
+fn dec_load_key(s: &Spec) -> u64 {
+    let sz = &s.sizes;
+    tessera_lower::load_key((
+        [
+            sz.len,
+            sz.keys.most(),
+            sz.heads,
+            sz.kv_heads,
+            s.bq,
+            s.q_step,
+            s.passes,
+            s.splits,
+        ],
+        sz.window,
+        sz.k_form.name(),
+        sz.q_form.name(),
+        sz.out_form.name(),
+        (s.kv_fmt, s.rel_mode > 0, s.emu),
+    ))
+}
+
+fn dec_emits(k: &SunkDecMetal, form: &dyn Stored) -> bool {
+    io_match(k.0.emits_bf16(), form)
 }
 
 fn dec_accepts(k: &SunkDecMetal, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == F32_FORM.name(),
+        0 => form.name() == k.0.sizes.q_form.name(),
         1 => form.name() == k.0.sizes.k_form.name(),
         2 => form.name() == k.0.sizes.v_form.name(),
         5 if k.0.sizes.sink_mode == 0 => true,
@@ -179,8 +235,9 @@ fn dec_load(k: &SunkDecMetal, _: usize) -> Option<Load> {
     let groups = sz.kv_heads * s.q_blocks() * s.splits;
     let blocks = (s.q_blocks() * s.passes) as f64;
     let kv_bytes = 2.0 * kv_eb * keys * (sz.kv_heads * WIDTH) as f64 * blocks;
+    let q_bytes = (if s.q_bf16() { 2 } else { 4 } * sz.len) as f64;
     let out_bytes = if s.splits == 1 {
-        (4 * sz.len) as f64
+        (if s.out_bf16() { 2 } else { 4 } * sz.len) as f64
     } else {
         (4 * s.lists() * s.splits * PART_STRIDE) as f64
     };
@@ -190,7 +247,7 @@ fn dec_load(k: &SunkDecMetal, _: usize) -> Option<Load> {
         group: s.threads(),
         trips: s.passes as f64 * tiles,
         trip: tile_ops(s),
-        reads: vec![(4 * sz.len) as f64, kv_bytes],
+        reads: vec![q_bytes, kv_bytes],
         written: out_bytes,
         flight: 256.0,
         group_bytes: s.smem() as f64,
@@ -253,16 +310,22 @@ fn dec_launches(k: &SunkDecMetal, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     needs = reduce_needs(),
     accepts = reduce_accepts,
-    emits = f32_only,
-    source = Source::metal(SOURCE, "sunk_dec_metal_reduce"),
+    emits = reduce_emits,
+    source = io_source(SOURCE, "sunk_dec_metal_reduce", false, self.out_bf16),
     launches = reduce_launches,
     load = reduce_load,
+    load_key = tessera_lower::load_key((self.lists, self.splits, self.out_bf16)),
 )]
 struct SunkDecReduce {
     lists: usize,
     heads: usize,
     splits: usize,
     sink_mode: usize,
+    out_bf16: bool,
+}
+
+fn reduce_emits(k: &SunkDecReduce, form: &dyn Stored) -> bool {
+    io_match(k.out_bf16, form)
 }
 
 fn reduce_needs() -> Needs {
@@ -296,7 +359,7 @@ fn reduce_load(k: &SunkDecReduce, _: usize) -> Option<Load> {
             ..Ops::default()
         },
         reads: vec![(4 * k.lists * k.splits * PART_STRIDE) as f64],
-        written: (4 * k.lists * WIDTH) as f64,
+        written: (if k.out_bf16 { 2 } else { 4 } * k.lists * WIDTH) as f64,
         flight: 128.0,
         ..Load::default()
     })
@@ -333,7 +396,7 @@ fn fits(s: &Sizes, min_keys: usize) -> Option<u32> {
     if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || s.keys.most() < min_keys {
         return None;
     }
-    if s.q_form.name() != F32_FORM.name() || s.out_form.name() != F32_FORM.name() {
+    if !plain_io(s.q_form) || !plain_io(s.out_form) {
         return None;
     }
     if s.k_form.name() != s.v_form.name() {
@@ -409,6 +472,7 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     heads: sizes.heads,
                     splits,
                     sink_mode: sizes.sink_mode,
+                    out_bf16: spec.out_bf16(),
                 };
                 let dec = Draft::new(SunkDecMetal(spec), dec_reads, parts_len);
                 drafts.push(dec.choice(choice));

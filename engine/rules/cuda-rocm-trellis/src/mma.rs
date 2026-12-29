@@ -258,6 +258,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
             }
         }
     }
+    defs.extend((!t.dec_evict).then_some(("DTR_DEC_EVICT", 0)));
     defs.extend((t.epi != 0).then_some(("DTR_EPI", (t.epi & 15) as usize)));
     defs.extend(t.pre_rotated.then_some(("DTR_PRE_ROT", 1)));
     trellis_source_with(p.entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
@@ -400,6 +401,7 @@ dtr_mma_kernel! {
             m1f_db: bool,
             k4p5_tma: u8,
             dec_tma: bool,
+            dec_evict: bool,
             epi: u32,
             o_bf16: bool,
             pre_rotated: bool,
@@ -644,6 +646,9 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     defs.extend((t.swizzle != 16).then_some(("DTR_PRE_SWIZZLE", t.swizzle)));
     defs.extend((t.out_stream_mb != 8).then_some(("DTR_OUT_STREAM_MB", t.out_stream_mb)));
     defs.extend((t.w_keep_l2 != 0).then_some(("DTR_W_KEEP_L2", t.w_keep_l2)));
+    defs.extend(
+        (t.pre_tma && !t.mx8 && t.a8 == 0 && !is_q7x(t.book)).then_some(("DTR_PRE_TMA", 1)),
+    );
     defs.extend((t.a8 != 0).then_some(("DTR_A8", t.a8 as usize)));
     defs.extend((t.clamp_bits != 0).then_some(("DTR_CLAMP_BITS", t.clamp_bits as usize)));
     if !only_k4 {
@@ -684,7 +689,11 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
             32_768 + 1024 * w
         };
     }
+    let pre_tma = t.pre_tma && !t.mx8 && t.a8 == 0 && !is_q7x(t.book);
     if t.bits > 8 {
+        if pre_tma {
+            return [24_576, 28_800, 36_992, 45_184][ti];
+        }
         return [
             [40_960, 28_672, 36_864, 45_056],
             [33_280, 20_736, 26_128, 34_832],
@@ -692,7 +701,7 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
     }
     let pmcgx_fast = t.mx8 && t.ks == 1 && !t.rot_out && t.bits == 8 && t.book == 2;
     let small_k2 = is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4);
-    match (t.tile, t.mx8, small_k2) {
+    let base = match (t.tile, t.mx8, small_k2) {
         (32, true, _) => 20_736,
         (64, true, true) => (4352 + 512 * w) * 4,
         (64, true, false) if pmcgx_fast => 17_408,
@@ -709,7 +718,14 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
         (96, false, false) => 40_960,
         (_, false, true) => 32_768 + 2048 * w,
         (_, false, false) => 49_152,
+    };
+    if pre_tma {
+        if !small_k2 {
+            return [32_896, 24_704, 32_896, 41_088][ti];
+        }
+        return (base + 16).next_multiple_of(128);
     }
+    base
 }
 
 dtr_mma_kernel! {
@@ -737,6 +753,7 @@ dtr_mma_kernel! {
             a8: u32,
             out_stream_mb: usize,
             w_keep_l2: usize,
+            pre_tma: bool,
             clamp_bits: u32,
         }
     }

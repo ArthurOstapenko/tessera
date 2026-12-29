@@ -9,15 +9,6 @@ use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_lower::knob_table! {
-    kernel "mla_metal";
-    splits, knob 1..=32, unset;
-    split_goal, knob 1..=256, dynamic;
-    split_min_keys = 256, knob 64..=4096;
-    bk32_min_rows = 128, knob 1..=65536;
-    sg = 0, knob 0..=1;
-}
-
 const MMA_THREADS: usize = 512;
 const GEN_THREADS: usize = 256;
 const MLA_WIDTH: usize = 576;
@@ -104,6 +95,16 @@ fn select_entry(
         return Some((NAMES[fi], 8, GEN_THREADS, 17_408));
     }
     None
+}
+
+tessera_lower::knob_table! {
+    kernel "mla_metal";
+    splits, knob 1..=32, unset;
+    split_goal, knob 1..=256, dynamic;
+    split_min_keys = 256, knob 64..=4096;
+    bk32_min_rows = 128, knob 1..=65536;
+    sg = 1, knob 0..=1;
+    tx32_max_splits = 2, knob 1..=32;
 }
 
 fn split_kv(tune: Tune<'_>, rows: usize, hgroups: usize, seen: usize) -> usize {
@@ -581,7 +582,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && matches!(q_form.name(), "f32" | "bf16")
     {
         let tx_splits = split_kv(tune, rows, heads.div_ceil(tx_gh), seen);
-        if tx_gh > 32 || tx_splits <= 2 {
+        if tx_gh > 32 || tx_splits <= tune.tx32_max_splits() {
             let cast_q = q_form.name() == "f32" && (rows >= 8 || seen >= 1024);
             let tx_spec = Spec {
                 splits: tx_splits,

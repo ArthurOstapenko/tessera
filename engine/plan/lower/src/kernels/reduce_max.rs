@@ -133,4 +133,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, [node.args[0]], len)])
 }
 
-crate::rule!("reduce_max", propose);
+crate::rule!("reduce_max", propose, terms = crate::rule::TERM_REDUCE);

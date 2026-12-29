@@ -3,6 +3,7 @@
 mod propose;
 mod wg2;
 
+pub(crate) use self::propose::chain_is_mx8;
 use self::wg2::{
     COMMON_CUH, F16_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS,
     S8_CUH, S8_TOK_CUH, TMA_CUH, WG2_CUH, f16_dyn_needs, f16_tma_dyn_smem, pf_dyn_needs, pf_load,
@@ -115,9 +116,16 @@ tessera_lower::knob_table! {
     bm = 32, chip "sm_70";
     min_rows_per_expert = 1, chip "sm_120";
     min_rows_per_expert_f16 = 2, chip "sm_120";
+    down_swizzle = 1, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
     fuse_f16_max_rpe = 24, chip "sm_120";
+    down_pipe_w = 1, chip "sm_120";
+    down_btab_l1 = 1, chip "sm_120";
+    w_tma = 1, chip "sm_120";
+    fuse_q7x = 0, chip "sm_120";
+    q7x_smem_max_bm = 32, chip "sm_120";
+    q7x_fc1_blocks = 3, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     int8_min_rpe = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
@@ -371,7 +379,11 @@ fn pf_source(
         "PF_W_TMA",
         1,
     );
-    add(f16_tma && b.bm == 64, "PF_DYN_SMEM", 1);
+    add(
+        f16_tma && b.bm == 64 && wide_k2_def(codes).is_none(),
+        "PF_DYN_SMEM",
+        1,
+    );
     if kind > 1
         && (p.k2_gen || p.k2.is_none())
         && let Some((def, _, _)) = wide_k2_def(codes)
@@ -427,7 +439,7 @@ fn fc1_f16_tma(k: &PfFc1) -> bool {
     !k.b.mx8 && !k.tok_prep && k.fuse_prep == 0 && (k.b.down_opts & 16) != 0
 }
 fn fc1_needs(k: &PfFc1) -> Needs {
-    if fc1_f16_tma(k) && k.b.bm == 64 {
+    if fc1_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&k.codes).is_none() {
         return f16_dyn_needs(256, f16_tma_dyn_smem(0, &k.codes, k.b.bm));
     }
     let tma_pad = if k.b.wg2() && k.b.int8 && k.tok_prep && (k.b.down_opts & 16) != 0 {
@@ -568,7 +580,7 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let th = k.b.threads();
-    let smem = if fc1_f16_tma(k) && k.b.bm == 64 {
+    let smem = if fc1_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&k.codes).is_none() {
         256 + f16_tma_dyn_smem(0, &k.codes, k.b.bm)
     } else {
         fc1_entry(k).smem
@@ -627,8 +639,25 @@ fn down_threads(k: &PfDown) -> usize {
 fn down_f16_tma(k: &PfDown) -> bool {
     !k.b.mx8 && (k.b.down_opts & 16) != 0
 }
+fn down_smem_bytes(k: &PfDown) -> usize {
+    let tma = k.b.int8 && (k.b.down_opts & 16) != 0;
+    if tma
+        && !k.dual_ob
+        && !k.b.wg2()
+        && k.b.bm == 64
+        && k.code == (9, 3)
+        && k.dn1_blk.or(k.b.min_blocks).is_none_or(|b| b >= 3)
+    {
+        let ww = 256 * 9;
+        let stride = (k.b.bm / 8) * 264;
+        let k_bytes = (stride + 2 * ww) * 4;
+        let ep_bytes = k.b.bm.min(32) * 132 * 4 + 2 * k.b.bm * 4;
+        return k_bytes.max(ep_bytes) + 96 + 2 * k.b.bm * 4;
+    }
+    down_entry(k).smem
+}
 fn down_needs(k: &PfDown) -> Needs {
-    if down_f16_tma(k) && k.b.bm == 64 {
+    if down_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&[k.code]).is_none() {
         let slot = 3 + usize::from(k.dual_ob);
         return f16_dyn_needs(640, f16_tma_dyn_smem(slot, &[k.code], k.b.bm));
     }
@@ -637,7 +666,7 @@ fn down_needs(k: &PfDown) -> Needs {
     } else {
         0
     };
-    let bytes = down_entry(k).smem + tma_pad;
+    let bytes = down_smem_bytes(k) + tma_pad;
     if k.b.wg2() {
         pf_dyn_needs(down_threads(k), PF_WG2_DOWN_STATIC, bytes)
     } else {
@@ -775,10 +804,10 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
             across * tiles * th,
             th,
             k.ffn / BLOCK,
-            if down_f16_tma(k) && k.b.bm == 64 {
+            if down_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&[k.code]).is_none() {
                 640 + f16_tma_dyn_smem(3 + usize::from(k.dual_ob), &[k.code], k.b.bm)
             } else {
-                down_entry(k).smem + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC
+                down_smem_bytes(k) + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC
             },
             if k.dual_ob { 4 } else { 2 } * k.b.bm * BLOCK * BLOCK / th,
         ],

@@ -349,7 +349,12 @@ TESSERA_FN void g512_dec(const G512Args& a) {
                         if (lane == 0u) sm.dot[pair][buf][half][g] = s;
                     }
                 }
-                asm volatile("bar.sync %0, 64;" :: "r"(pair + 1u) : "memory");
+                switch (pair) {
+                    case 0u: asm volatile("bar.sync 1, 64;" ::: "memory"); break;
+                    case 1u: asm volatile("bar.sync 2, 64;" ::: "memory"); break;
+                    case 2u: asm volatile("bar.sync 3, 64;" ::: "memory"); break;
+                    default: asm volatile("bar.sync 4, 64;" ::: "memory"); break;
+                }
 #pragma unroll
                 for (u32 g = 0u; g < GC; g++) {
                     corr[g] = 1.0f; wt[g] = 0.0f;

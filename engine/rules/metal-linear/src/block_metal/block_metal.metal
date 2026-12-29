@@ -699,35 +699,51 @@ static inline void bm_g128_mma64_body(
     bm_mma64_store<MT>(acc0, acc1, ws, out, col0_tg, sg, lane, n, tg.y);
 }
 
+// Round-to-nearest-even float to bf16 bits.
+static inline ushort bm_to_bf16(float v) {
+    uint b = as_type<uint>(v);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return ushort((b >> 16u) | 0x0040u);
+    return ushort((b + 0x7FFFu + ((b >> 16u) & 1u)) >> 16u);
+}
+
 // Sums `splits` partial `[m, n]` slices into `out[m, n]`.
 kernel void bm_reduce(
     device const float *partials [[buffer(0)]],
-    device float *out [[buffer(1)]],
+    device uchar *out [[buffer(1)]],
     constant uint &total [[buffer(2)]],
     constant uint &splits [[buffer(3)]],
     constant uint &post [[buffer(4)]],
     constant float &cap [[buffer(5)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+    uint act = post & 3u;
+    bool out_bf16 = (post & 4u) != 0u;
     uint idx = (tg_x * BM_THREADS + tid) * 4u;
     if (idx + 3u < total) {
         float4 sum = float4(*(device const packed_float4 *)(partials + idx));
         for (uint s = 1u; s < splits; s++) {
             sum += float4(*(device const packed_float4 *)(partials + ulong(s) * ulong(total) + ulong(idx)));
         }
-        if (post != 0u) {
+        if (act != 0u) {
             sum = float4(
-                mx4_post(sum.x, post, cap), mx4_post(sum.y, post, cap),
-                mx4_post(sum.z, post, cap), mx4_post(sum.w, post, cap));
+                mx4_post(sum.x, act, cap), mx4_post(sum.y, act, cap),
+                mx4_post(sum.z, act, cap), mx4_post(sum.w, act, cap));
         }
-        *(device packed_float4 *)(out + idx) = packed_float4(sum);
+        if (out_bf16) {
+            *(device packed_ushort4 *)((device ushort *)out + idx) = packed_ushort4(
+                bm_to_bf16(sum.x), bm_to_bf16(sum.y), bm_to_bf16(sum.z), bm_to_bf16(sum.w));
+        } else {
+            *(device packed_float4 *)((device float *)out + idx) = packed_float4(sum);
+        }
     } else {
         for (uint j = 0u; j < 4u && idx + j < total; j++) {
             float sum = partials[idx + j];
             for (uint s = 1u; s < splits; s++) {
                 sum += partials[ulong(s) * ulong(total) + ulong(idx + j)];
             }
-            out[idx + j] = mx4_post(sum, post, cap);
+            float v = mx4_post(sum, act, cap);
+            if (out_bf16) ((device ushort *)out)[idx + j] = bm_to_bf16(v);
+            else ((device float *)out)[idx + j] = v;
         }
     }
 }

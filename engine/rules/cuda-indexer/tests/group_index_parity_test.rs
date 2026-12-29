@@ -101,30 +101,54 @@ fn group_index_cuda_parity() {
         (HEADS, FP8_FORM, 0.95),
         (32, FP8_FORM, 0.95),
     ] {
-        check_group_index_parity(heads, kept_form, min_overlap, 1e-6);
+        check_group_index_parity(heads, kept_form, min_overlap, 1e-6, None);
     }
 }
 
 #[test]
 fn group_pool_nonorm() {
-    check_group_index_parity(HEADS, BF16_FORM, 0.99, -1.0);
+    check_group_index_parity(HEADS, BF16_FORM, 0.99, -1.0, None);
 }
 
-fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overlap: f64, eps: f32) {
+#[test]
+fn ling33_cuda_parity() {
+    for bf16_scores in [false, true] {
+        check_group_index_parity(HEADS, BF16_FORM, 0.99, 1e-6, Some(bf16_scores));
+    }
+}
+
+fn check_group_index_parity(
+    heads: u64,
+    kept_form: &'static dyn Load,
+    min_overlap: f64,
+    eps: f32,
+    csa_scores: Option<bool>,
+) {
     if picked() != Some(Backend::Cuda) {
         return;
     }
     let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
-    let (seqs, ctx, group_topk, cand_topk) = (2u64, 384u64, 6u64, 24usize);
+    let csa = csa_scores.is_some();
+    let (seqs, ctx, group_topk) = (2u64, 384u64, 6u64);
+    let cand_topk = if csa { 27usize } else { 24 };
     let mut g = index_graph_heads(heads, seqs, ctx, group_topk, cand_topk as u64);
-    if eps < 0.0 {
-        for n in &mut g.nodes {
-            if let tessera_graph::Op::GroupIndex(c) = &mut n.op {
+    for n in &mut g.nodes {
+        if let tessera_graph::Op::GroupIndex(c) = &mut n.op {
+            if eps < 0.0 || csa {
                 c.eps = eps;
             }
+            c.layer_norm = csa;
+            c.rope_leading = csa;
+            c.include_complete_cur = csa;
         }
+        if csa && matches!(n.op, tessera_graph::Op::Input { port: 5, .. }) {
+            n.ty.shape.0.insert(0, 2.into());
+        }
+    }
+    if csa {
+        g.entries[0].inputs[5].ty.shape.0.insert(0, 2.into());
     }
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
 
@@ -135,11 +159,21 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     }
     let mut pins = Pins::default().kept(kept_form);
     pins.activations = BF16_FORM;
-    let dev = Device::guess(&settings).on(platform).pinned(pins);
+    let mut dev = Device::guess(&settings).on(platform).pinned(pins);
+    if let Some(bf16) = csa_scores {
+        dev.knobs
+            .parse(&format!("fast_group_index:bf16_scores={}", u8::from(bf16)))
+            .unwrap();
+    }
 
     let mut rng = Noise(9001);
     let ape = fill_bf16_exact(vec![RATIO as usize, DIM as usize], &mut rng, 0.25);
-    let kn = fill_bf16_exact(vec![DIM as usize], &mut rng, 0.5);
+    let kn_shape = if csa {
+        vec![2, DIM as usize]
+    } else {
+        vec![DIM as usize]
+    };
+    let kn = fill_bf16_exact(kn_shape, &mut rng, 0.5);
     let mut feeds = |slots: Vec<u32>, pos: Vec<u32>| {
         let rows = slots.len();
         vec![
@@ -190,7 +224,7 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
         let tag = format!("boundary_step_{step_i}");
         check(r.as_mut(), &mut store, &inputs, &tag);
     }
-    if eps < 0.0 {
+    if eps < 0.0 || csa {
         r.replan(&lower(&g, 0, &sizes(1), &dev).unwrap()).unwrap();
         for p in 66..70u32 {
             let inputs = feeds(vec![0], vec![p]);
@@ -282,6 +316,9 @@ fn tree_index_graph(heads: u64, ctx: u64, group_topk: u64, cand_topk: u64) -> Gr
     let raw = m.kept(TensorType::new([Seqs, ir, iraw], DType::F32));
     let grp = m.kept(TensorType::new([Seqs, Context, igrp], DType::F32));
     let cfg = GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
         ratio: RATIO as u32,
         rope: ROPE as u32,
         theta: 10_000.0,

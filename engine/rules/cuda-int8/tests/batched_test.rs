@@ -53,6 +53,7 @@ fn batched_lowering_and_knobs() {
         let steps = rule_steps(&p, "cuda_batched");
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].kernel.source().entry(), want);
+        assert!(steps[0].kernel.load(0).unwrap().trip.fresh > 0.0);
     }
     let g = batched_graph(15, 15, 16, 16, 6144, DType::F32);
     let ov = with_knobs(dev, "cuda_batched", &["warps=2", "cols=2", "max_mt=2"]);

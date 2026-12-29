@@ -19,7 +19,7 @@ const GLM_CONFIG: &str = r#"{
   "index_topk": 4, "index_topk_freq": 4
 }"#;
 
-struct MockOffer(Vec<Slice>);
+pub(crate) struct MockOffer(pub(crate) Vec<Slice>);
 
 impl Offer for MockOffer {
     fn slices(&self) -> Vec<Slice> {
@@ -278,7 +278,9 @@ fn dfly_needs_kv_layers() {
     let g = tessera_engine::hy4::dfly::stepper(&c);
     let r = crate::hy4_dfly::rules(1, c.post_proj_norm);
     let mut sl = rule_slices(&g, &r, Stored::BF16, |s| s.ends_with("sinks"));
-    let p = |s: &[Slice], h| crate::hy4_dfly::draft_pins(&g, &MockOffer(s.to_vec()), 1, &[&r], h);
+    let mx = tessera_engine::dflash::DraftQuant::MxFp8;
+    let p =
+        |s: &[Slice], h| crate::hy4_dfly::draft_pins(&g, &MockOffer(s.to_vec()), 1, &[&r], mx, h);
     let f = |s: &str| PathSeg::Field(s.into());
     let ls = |n| [f("layers"), PathSeg::Index(0), f(n)];
     let (hd, o, sk) = ([f("head")], ls("o"), ls("sinks"));
@@ -315,7 +317,7 @@ fn dfly_needs_kv_layers() {
             || s.ends_with("gate2")
             || s.ends_with("bias")
     });
-    let q21 = crate::hy4_dfly::draft_pins(&g21, &MockOffer(sl21), 1, &[&r21], None).unwrap();
+    let q21 = crate::hy4_dfly::draft_pins(&g21, &MockOffer(sl21), 1, &[&r21], mx, None).unwrap();
     assert_eq!(q21.form(&[f("head")]).name(), "mxfp8");
     assert_eq!(q21.form(&[f("lc_gate")]).name(), "mxfp8");
     assert_eq!(q21.form(&[f("lc_up")]).name(), "mxfp8");

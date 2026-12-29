@@ -184,77 +184,21 @@ static inline void tm_tx_body(
 #define TM_PICKTX_DYN_CALL(BOOK, ek, BM, H, LUT)                                                 \
     TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_CALL, BM, H, LUT)
 
-#define TM_PICKTX_BODY(BOOK, BM, LUT)                                                            \
-    TM_PICKTX_LADDER(TM_PICKTX_DYN_CALL, BOOK, ek, BM, LUT)
-
-#define TM_PICKTX_ONE(NAME, BOOK, BM)                                                            \
-    TM_PICKTX_KERNEL(NAME, BOOK, BM, TM_PICKTX_BODY(BOOK, BM, lut_p))
-
-#define TM_PICKTX_SET(TAG, BOOK)                                                                 \
-    TM_PICKTX_ONE(tm_picktx16_##TAG##_t, BOOK, 16u)                                              \
-    TM_PICKTX_ONE(tm_picktx32_##TAG##_t, BOOK, 32u)                                              \
-    TM_PICKTX_ONE(tm_picktx_##TAG##_t, BOOK, 64u)
-
-TM_EACH_PICKED_BOOK(TM_PICKTX_SET)
-
 #define TM_PICKTX_FIXED_BODY(K2, BOOK, BM, LUT)                                                  \
     TM_PICKTX_LADDER(TM_PICKTX_CALL, K2, BOOK, BM, LUT)
 
 #define TM_PICKTX_FIXED(NAME, K2, BOOK, BM)                                                      \
     TM_PICKTX_KERNEL(NAME, BOOK, BM, TM_PICKTX_FIXED_BODY(K2, BOOK, BM, lut_p))
 
-#define TM_PICKTX_FIXED_SET(TAG, KN, K2, BOOK)                                                   \
-    TM_PICKTX_FIXED(tm_picktx16_##TAG##_##KN##_t, K2, BOOK, 16u)                                 \
-    TM_PICKTX_FIXED(tm_picktx32_##TAG##_##KN##_t, K2, BOOK, 32u)                                 \
-    TM_PICKTX_FIXED(tm_picktx_##TAG##_##KN##_t, K2, BOOK, 64u)
-
 TM_PICKTX_FIXED(tm_picktx_mul1_k2_t, 4u, TM_BOOK_MUL1, 64u)
 TM_PICKTX_FIXED(tm_picktx_mul1_k3_t, 6u, TM_BOOK_MUL1, 64u)
 TM_PICKTX_FIXED(tm_picktx_mul1_k4_t, 8u, TM_BOOK_MUL1, 64u)
-TM_PICKTX_FIXED_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
-TM_PICKTX_FIXED_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
-TM_PICKTX_FIXED_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
-TM_PICKTX_FIXED_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
-TM_PICKTX_FIXED_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
-TM_PICKTX_FIXED_SET(q7x, k1, 4u, TM_BOOK_Q7X)
-TM_PICKTX_FIXED_SET(q7x, k1p25, 5u, TM_BOOK_Q7X)
 
 #define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
     tm_tx_body<K2, BOOK, false, BM>(                                                             \
         (device const half *)x + ulong(r0) * k, tm_walk<K2, BOOK>(w, n, k, ks, ob, p), svh, 0ull, \
         nullptr, out, n, k, 0u, 0.0f, turned, ob, r0, min(uint(BM), m - r0), tid,                \
         scratch.ws, scratch.os, nullptr, nullptr, m, ks, p)
-
-#define TM_DENSETX_ONE(NAME, BOOK, BM)                                                           \
-    kernel void NAME(TM_ARGS) {                                                                  \
-        (void)suh; (void)book; (void)bias;                                                       \
-        uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * uint(BM);            \
-        if (ob >= nblk || p >= ks || r0 >= m) return;                                            \
-        threadgroup union { half ws[128u * TM_TX_WS]; float os[TM_TX_OUT_ROWS * 128u]; } scratch;\
-        TM_DISPATCH_K2(BOOK, bits, TM_DENSETX_CALL, BM)                                          \
-    }
-
-#define TM_DENSETX_SET(TAG, BOOK)                                                                \
-    TM_DENSETX_ONE(tm_densetx16_##TAG, BOOK, 16u)                                                \
-    TM_DENSETX_ONE(tm_densetx32_##TAG, BOOK, 32u)                                                \
-    TM_DENSETX_ONE(tm_densetx_##TAG, BOOK, 64u)
-
-TM_EACH_BOOK(TM_DENSETX_SET)
-TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)
-
-#define TM_DENSETX_FIXED(NAME, K2, BOOK, BM)                                                     \
-    kernel void NAME(TM_ARGS) {                                                                  \
-        (void)suh; (void)book; (void)bias; (void)bits;                                           \
-        uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * uint(BM);            \
-        if (ob >= nblk || p >= ks || r0 >= m) return;                                            \
-        threadgroup union { half ws[128u * TM_TX_WS]; float os[TM_TX_OUT_ROWS * 128u]; } scratch;\
-        TM_DENSETX_CALL(K2, BOOK, BM);                                                           \
-    }
-
-#define TM_DENSETX_FIXED_SET(TAG, KN, K2, BOOK)                                                  \
-    TM_DENSETX_FIXED(tm_densetx16_##TAG##_##KN, K2, BOOK, 16u)                                   \
-    TM_DENSETX_FIXED(tm_densetx32_##TAG##_##KN, K2, BOOK, 32u)                                   \
-    TM_DENSETX_FIXED(tm_densetx_##TAG##_##KN, K2, BOOK, 64u)
 
 // Pipelined sub-16KB static-extents single-simdgroup matmul2d K-loop (1x8).
 constant constexpr uint TM_TX32_KC = 32u;
@@ -344,16 +288,36 @@ static inline void tm_tx_dense_pipe(
         turned, ob, r0, nr, tid, simd * 16u, os, nullptr, m, ks, p);
 }
 
+#define TM_DENSETX_PIPE_CALL(K2, BOOK, BM)                                                       \
+    tm_tx_dense_pipe<K2, BOOK, BM>(                                                              \
+        (device const half *)x + ulong(r0) * k, tm_walk<K2, BOOK>(w, n, k, ks, ob, p),           \
+        svh, out, n, k, turned, ob, r0, min(uint(BM), m - r0), tid,                              \
+        scratch.ws, scratch.os, m, ks, p)
+
+#define TM_DENSETX_ONE(NAME, BOOK, BM)                                                           \
+    kernel void NAME(TM_ARGS) {                                                                  \
+        (void)suh; (void)book; (void)bias;                                                       \
+        uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * uint(BM);            \
+        if (ob >= nblk || p >= ks || r0 >= m) return;                                            \
+        threadgroup union { half ws[128u * TM_TX_WS]; float os[TM_TX_OUT_ROWS * 128u]; } scratch;\
+        TM_DISPATCH_K2(BOOK, bits, TM_DENSETX_CALL, BM)                                          \
+    }
+
+#define TM_DENSETX_SET(TAG, BOOK)                                                                \
+    TM_DENSETX_ONE(tm_densetx16_##TAG, BOOK, 16u)                                                \
+    TM_DENSETX_ONE(tm_densetx32_##TAG, BOOK, 32u)                                                \
+    TM_DENSETX_ONE(tm_densetx_##TAG, BOOK, 64u)
+
+TM_EACH_BOOK(TM_DENSETX_SET)
+TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)
+
 #define TM_DENSETX_PIPE(NAME, K2, BOOK, BM)                                                      \
     kernel void NAME(TM_ARGS) {                                                                  \
         (void)suh; (void)book; (void)bias; (void)bits;                                           \
         uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * uint(BM);            \
         if (ob >= nblk || p >= ks || r0 >= m) return;                                            \
         threadgroup union { half ws[128u * TM_TX32_WS]; float os[16u * 128u]; } scratch;         \
-        tm_tx_dense_pipe<K2, BOOK, BM>(                                                          \
-            (device const half *)x + ulong(r0) * k, tm_walk<K2, BOOK>(w, n, k, ks, ob, p),       \
-            svh, out, n, k, turned, ob, r0, min(uint(BM), m - r0), tid,                          \
-            scratch.ws, scratch.os, m, ks, p);                                                   \
+        TM_DENSETX_PIPE_CALL(K2, BOOK, BM);                                                      \
     }
 
 #define TM_DENSETX_PIPE_SET(TAG, KN, K2, BOOK)                                                   \
@@ -362,9 +326,65 @@ static inline void tm_tx_dense_pipe(
     TM_DENSETX_PIPE(tm_densetx_##TAG##_##KN, K2, BOOK, 64u)                                      \
     TM_DENSETX_PIPE(tm_densetx128_##TAG##_##KN, K2, BOOK, 128u)
 
+TM_DENSETX_PIPE_SET(mul1f16, k5, 10u, TM_BOOK_MUL1_F16)
 TM_DENSETX_PIPE_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
-TM_DENSETX_FIXED_SET(pmcgx, k4, 8u, TM_BOOK_PMCGX)
-TM_DENSETX_FIXED_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
-TM_DENSETX_FIXED_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
-TM_DENSETX_FIXED_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
-TM_DENSETX_FIXED_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_PIPE_SET(pmcgx, k4, 8u, TM_BOOK_PMCGX)
+TM_DENSETX_PIPE_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_PIPE_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_PIPE_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_PIPE_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_PIPE_SET(pmul1xf16, k4p5, 9u, TM_BOOK_PMUL1X_F16)
+
+template <uint K2, uint BOOK, uint BM>
+static inline void tm_tx_pick_pipe(
+    device const half *xt, TmWalk walk, device const float *sv, ulong sv_off,
+    device const float *extra, device float *out, uint n, uint k, uint post, float cap,
+    uint turned, uint ob, uint nr, uint tid, threadgroup half *ws, threadgroup float *os,
+    threadgroup const uint *row_ids) {
+    uint simd = tid >> 5u;
+    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, TM_TX32_WS, BM, false, half, float>(
+        xt, 0u, walk, k, tid, ws);
+    tm_tx_store_ex<true, 16u>(
+        acc, acc, tm_book_scale<BOOK>(), sv, sv_off, extra, out, n, post, cap,
+        turned, ob, 0u, nr, tid, simd * 16u, os, row_ids);
+}
+
+#define TM_PICKTX_BODY(BOOK, BM, LUT)                                                            \
+    TM_PICKTX_LADDER(TM_PICKTX_DYN_CALL, BOOK, ek, BM, LUT)
+
+#define TM_PICKTX_ONE(NAME, BOOK, BM)                                                            \
+    TM_PICKTX_KERNEL(NAME, BOOK, BM, TM_PICKTX_BODY(BOOK, BM, lut_p))
+
+#define TM_PICKTX_SET(TAG, BOOK)                                                                 \
+    TM_PICKTX_ONE(tm_picktx16_##TAG##_t, BOOK, 16u)                                              \
+    TM_PICKTX_ONE(tm_picktx32_##TAG##_t, BOOK, 32u)                                              \
+    TM_PICKTX_ONE(tm_picktx_##TAG##_t, BOOK, 64u)
+
+TM_EACH_PICKED_BOOK(TM_PICKTX_SET)
+
+#define TM_PICKTX_PIPE_CALL(K2, BOOK, BM, H, UNUSED)                                             \
+    tm_tx_pick_pipe<K2, BOOK, H>(                                                                \
+        xh + ulong(t) * uint(BM) * k, tm_picked_walk<K2, BOOK>(w, mat, n, k, ob),                \
+        sv, ulong(e) * n, extra, out, n, k, post, cap, turned, ob, nr, tid,                      \
+        scratch.ws, scratch.os, row_ids)
+
+#define TM_PICKTX_PIPE(NAME, K2, BOOK, BM)                                                       \
+    kernel void NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {                  \
+        (void)x; (void)su; (void)repeat; (void)book;                                             \
+        threadgroup union { half ws[128u * TM_TX32_WS]; float os[16u * 128u]; } scratch;         \
+        TM_PICK_TILE_START(BM)                                                                   \
+        TM_PICKTX_LADDER(TM_PICKTX_PIPE_CALL, K2, BOOK, BM, nullptr)                             \
+    }
+
+#define TM_PICKTX_PIPE_SET(TAG, KN, K2, BOOK)                                                    \
+    TM_PICKTX_PIPE(tm_picktx16_##TAG##_##KN##_t, K2, BOOK, 16u)                                  \
+    TM_PICKTX_PIPE(tm_picktx32_##TAG##_##KN##_t, K2, BOOK, 32u)                                  \
+    TM_PICKTX_PIPE(tm_picktx_##TAG##_##KN##_t, K2, BOOK, 64u)
+
+TM_PICKTX_PIPE_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
+TM_PICKTX_PIPE_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
+TM_PICKTX_PIPE_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
+TM_PICKTX_PIPE_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
+TM_PICKTX_PIPE_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
+TM_PICKTX_PIPE_SET(q7x, k1, 4u, TM_BOOK_Q7X)
+TM_PICKTX_PIPE_SET(q7x, k1p25, 5u, TM_BOOK_Q7X)

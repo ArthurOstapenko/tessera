@@ -28,6 +28,8 @@ pub enum Mixing {
 
 #[derive(Clone)]
 pub struct Config {
+    /// Compressed sparse attention on MLA layers.
+    pub index: Option<crate::bailing_csa::Config>,
     /// Sizes the MLA layers and the MoE share.
     pub base: mla::Config,
     pub layers: Vec<Mixing>,
@@ -122,7 +124,36 @@ impl Config {
             tree_verify: false,
             looped: None,
         };
-        let every: u64 = k.read(&at, "layer_group_size");
+        let raw: serde_json::Value = k.read(&at, "layer_group_size");
+        let mixing = match raw {
+            serde_json::Value::Number(n) if n.as_u64().is_some_and(|v| v > 0) => {
+                schedule(layers, n.as_u64().expect("positive integer"))
+            }
+            serde_json::Value::Array(items) => {
+                if items.len() != layers as usize {
+                    k.misfit("layer_group_size", format!("needs {layers} entries"));
+                }
+                items
+                    .into_iter()
+                    .map(|v| match v.as_u64() {
+                        Some(0) => Mixing::Mla,
+                        Some(1) => Mixing::Kda,
+                        _ => {
+                            k.misfit("layer_group_size", "entries must be 0 or 1");
+                            Mixing::Mla
+                        }
+                    })
+                    .collect()
+            }
+            _ => {
+                k.misfit(
+                    "layer_group_size",
+                    "needs a positive integer or an array of 0 and 1",
+                );
+                Vec::new()
+            }
+        };
+        let index = crate::bailing_csa::Config::read(k, &at, base.rope);
         let routed: Vec<f32> = k.read(&at, "expert_swiglu_limit_list");
         let shared: Vec<f32> = k.read(&at, "share_expert_swiglu_limit_list");
         for (name, list) in [
@@ -135,7 +166,8 @@ impl Config {
         }
         Self {
             base,
-            layers: schedule(layers, every),
+            index,
+            layers: mixing,
             conv_window: k.read(&at, "short_conv_kernel_size"),
             gate_lower_bound: k.read(&at, "kda_lower_bound"),
             limits: limits(&routed),
@@ -148,6 +180,7 @@ impl Config {
         let sizes = [157_184, 4096, 72, 64, 128, 1280];
         let clamp = |l| (l >= 64).then_some(10.0);
         Self {
+            index: None,
             base: mla::Config {
                 stack: Stack::sized(sizes, max_seqs, max_context),
                 dense_layers: 4,
@@ -175,6 +208,34 @@ impl Config {
             limits: (0..72).map(clamp).collect(),
             shared_limits: (0..72).map(clamp).collect(),
         }
+    }
+
+    /// Ling-3.3-Flash text model at its released sizes.
+    pub fn ling33_flash(max_seqs: u64, max_context: u64) -> Self {
+        let mut c = Self::ling32_flash(max_seqs, max_context);
+        c.base.rope_theta = 20_000_000.0;
+        c.index = Some(crate::bailing_csa::Config {
+            heads: 32,
+            dim: 128,
+            ratio: 4,
+            budget: 512,
+            eps: 1e-6,
+        });
+        c
+    }
+
+    /// Small compressed-attention model for tracing and parity tests.
+    pub fn small_csa() -> Self {
+        let mut c = Self::small();
+        c.index = Some(crate::bailing_csa::Config {
+            heads: 2,
+            dim: 16,
+            ratio: 4,
+            budget: 2,
+            eps: 1e-6,
+        });
+        c.base.rope_theta = 20_000_000.0;
+        c
     }
 
     /// Four layers: both mixers, dense MLP, plain and clamped MoE.
@@ -214,12 +275,30 @@ impl Config {
     }
 
     pub fn dims(&self) -> Vec<Dim> {
-        self.base.dims_with(&[
+        let mut dims = self.base.dims_with(&[
             (WINDOW, self.conv_window),
             (KDA_HIST, self.conv_window.saturating_sub(1)),
             (KDA_LAYERS, self.count(Mixing::Kda)),
-            (MLA_LAYERS, self.count(Mixing::Mla)),
-        ])
+            (crate::bailing_csa::GATED_LAYERS, self.count(Mixing::Mla)),
+            (
+                MLA_LAYERS,
+                if self.index.is_none() {
+                    self.count(Mixing::Mla)
+                } else {
+                    0
+                },
+            ),
+            (
+                crate::bailing_csa::CSA_LAYERS,
+                if self.index.is_some() {
+                    self.count(Mixing::Mla)
+                } else {
+                    0
+                },
+            ),
+        ]);
+        crate::bailing_csa::dims(&mut dims, self.index.as_ref());
+        dims
     }
 }
 
@@ -266,8 +345,10 @@ struct Bailing<E: ExpertSet> {
     /// The MLA layers, with `norm` as their input norm.
     #[shape(MLA_LAYERS)]
     pub mla: Vec<Attention>,
+    #[shape(crate::bailing_csa::CSA_LAYERS)]
+    pub csa: Vec<crate::bailing_csa::Attention>,
     /// One sigmoid gate per head, for each MLA layer.
-    #[shape(MLA_LAYERS, Hidden, Heads)]
+    #[shape(crate::bailing_csa::GATED_LAYERS, Hidden, Heads)]
     pub gate: Vec<Linear>,
     #[shape(Layers, Hidden)]
     pub mlp_norm: Vec<Norm>,
@@ -315,7 +396,10 @@ pub(crate) fn apply_moe<E: ExpertSet>(
     let routed = match c.limits[l] {
         Some(lim) => {
             // vLLM `_swiglu_limit_torch`: `silu(min(gate, limit)) * clamp(up)`.
-            let join = |g, u| clamped_swiglu(g, u, Some(lim));
+            let join = |g, u| match c.index {
+                Some(_) => clamp_join(g, u, lim),
+                None => clamped_swiglu(g, u, Some(lim)),
+            };
             w.experts.apply_with(m, h, [ids, gates], &join).0
         }
         None => w.experts.apply(m, h, [ids, gates]),
@@ -342,6 +426,7 @@ struct Pass<'a> {
     tree_parents: Option<&'a Tensor>,
     /// When stepping: slots, KDA states, and MLA caches.
     step: Option<(&'a Tensor, &'a [KdaCache], &'a [mla::Cache])>,
+    csa_cache: Option<&'a [crate::bailing_csa::Cache]>,
 }
 
 impl Pass<'_> {
@@ -391,6 +476,17 @@ impl Pass<'_> {
             Mixing::Kda => {
                 let at = &w.kda[slot];
                 [self.kda(slot, at, &x.rms_norm(&at.norm, eps))]
+            }
+            Mixing::Mla if c.index.is_some() => {
+                let cache = self.csa_cache.map(|caches| &caches[slot]);
+                [crate::bailing_csa::attention(
+                    m,
+                    c,
+                    (&w.csa[slot], &w.gate[slot]),
+                    x,
+                    self.positions,
+                    slots.zip(cache),
+                )]
             }
             Mixing::Mla => {
                 let mla_cache = self.step.map(|(_, _, mc)| &mc[slot]);
@@ -466,6 +562,7 @@ pub fn program<E: ExpertSet>(c: &Config) -> Graph {
         tree_meta: None,
         tree_parents: None,
         step: None,
+        csa_cache: None,
     };
     let (logits, _) = pass.logits(&w, &tokens, &[]);
     m.finish([(Role::Logits, &logits)])
@@ -473,6 +570,10 @@ pub fn program<E: ExpertSet>(c: &Config) -> Graph {
 
 /// One step entry: ragged rows in, tokens and logits out.
 pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
+    assert!(
+        !(c.index.is_some() && c.base.tree_verify),
+        "compressed Ling tree verification is not supported"
+    );
     let mut dims = c.dims();
     dims.push(Dim {
         name: Rows,
@@ -494,8 +595,19 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
             state: m.kept(state_ty.clone()),
         });
     }
-    let mla_caches: Vec<mla::Cache> = (0..c.count(Mixing::Mla))
+    let mla_caches: Vec<mla::Cache> = (0..if c.index.is_none() {
+        c.count(Mixing::Mla)
+    } else {
+        0
+    })
         .map(|_| mla::mla_cache(&m))
+        .collect();
+    let csa_caches: Vec<_> = (0..if c.index.is_some() {
+        c.count(Mixing::Mla)
+    } else {
+        0
+    })
+        .map(|_| crate::bailing_csa::Cache::new(&m))
         .collect();
     let pass = Pass {
         m: &m,
@@ -505,6 +617,7 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         tree_meta: None,
         tree_parents: None,
         step: Some((&slots, &kda_caches, &mla_caches)),
+        csa_cache: Some(&csa_caches),
     };
     let (logits, taps) = pass.logits(&w, &tok, &c.base.stack.taps);
     let mut g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
@@ -531,6 +644,7 @@ pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
         tree_meta: Some(&tmeta),
         tree_parents: Some(&tparents),
         step: Some((&tslot, &kda_caches, &mla_caches)),
+        csa_cache: Some(&csa_caches),
     };
     let (tlogits, ttaps) = tpass.logits(&w, &ttok, &c.base.stack.taps);
     let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());

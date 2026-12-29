@@ -51,11 +51,7 @@ kernel void inc(constant ulong& dst_addr [[buffer(0)]],
         ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut args)
             .expect("launch");
         let graph = ctx
-            .capture(|| -> Result<(), crate::Error> {
-                let mut g_args = KernelArgs::new();
-                g_args.u64(buf.device_ptr()).device_ptr(reg);
-                ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut g_args)
-            })
+            .capture(|| ctx.launch(&kernel, (1, 1, 1), (4, 1, 1), 0, &mut args))
             .expect("capture");
         ctx.replay(&graph).expect("replay");
         ctx.finish().expect("finish");
@@ -65,7 +61,8 @@ kernel void inc(constant ulong& dst_addr [[buffer(0)]],
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| f32::from_le_bytes(*b))
+            .copied()
+            .map(f32::from_le_bytes)
             .collect();
         assert_eq!(out, [2.0, 5.0, 8.0, 11.0]);
         ctx.unregister(host.as_mut_ptr().cast());
@@ -75,20 +72,18 @@ kernel void inc(constant ulong& dst_addr [[buffer(0)]],
 /// Concurrent compiles share one set of pipelines.
 #[test]
 fn compile_race_free() {
+    use objc2::rc::Retained;
+
     with_metal(|ctx| {
         let a = ctx.compile_library(SRC).expect("first library compile");
         let b = ctx.compile_library(SRC).expect("cached library compile");
-        assert!(std::ptr::eq(
-            objc2::rc::Retained::as_ptr(&a),
-            objc2::rc::Retained::as_ptr(&b)
-        ));
-        let entries = ["pc_k0", "pc_k1", "pc_k2", "pc_k3"];
+        assert!(std::ptr::eq(Retained::as_ptr(&a), Retained::as_ptr(&b)));
         let handles: Vec<_> = (0..8)
             .map(|_| {
-                std::thread::spawn(move || {
+                std::thread::spawn(|| {
                     let ctx = Context::new().expect("device");
                     for _ in 0..4 {
-                        for e in entries {
+                        for e in ["pc_k0", "pc_k1", "pc_k2", "pc_k3"] {
                             ctx.compile_kernel(SRC, e).expect("pipeline compile");
                         }
                     }
@@ -113,15 +108,10 @@ kernel void add_one(
 ";
 
 /// One `add_one` launch that adds `step` to `x[0]`.
-fn add_step(
-    ctx: &Context,
-    kernel: &ComputePipeline,
-    ptr: u64,
-    step: f32,
-) -> Result<(), crate::Error> {
+fn add_step(ctx: &Context, k: &ComputePipeline, ptr: u64, step: f32) -> Result<(), crate::Error> {
     let mut args = KernelArgs::new();
     args.device_ptr(ptr).bytes(&step.to_le_bytes());
-    ctx.launch(kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)
+    ctx.launch(k, (1, 1, 1), (1, 1, 1), 0, &mut args)
 }
 
 fn read_f32(ctx: &Context, ptr: u64) -> f32 {
@@ -188,38 +178,32 @@ fn graph_capture_guards() {
     use crate::device::DeviceBuffer;
     use tessera_mem::Backing;
 
-    let Ok(ctx) = Context::new() else {
-        eprintln!("skip: no Metal device");
-        return;
-    };
+    let Ok(ctx) = Context::new() else { return };
     let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").expect("compile");
     let ptr = ctx.alloc(16).expect("alloc");
     let mut pinned = DeviceBuffer::pinned(&ctx, 16).expect("pin");
     pinned.upload(0, &[7u8; 4]).expect("init pinned");
-    let empty = ctx
-        .capture(|| -> Result<(), crate::Error> { Ok(()) })
-        .expect("empty");
+    let empty = ctx.capture(|| Ok::<_, crate::Error>(())).expect("empty");
     ctx.replay(&empty).expect("replay empty");
     ctx.finish().expect("finish empty");
 
     let g1 = ctx
         .capture(|| -> Result<(), crate::Error> {
-            assert!(
-                ctx.capture(|| -> Result<(), crate::Error> { Ok(()) })
-                    .is_err()
-            );
-            assert!(ctx.replay(&empty).is_err());
-            assert!(ctx.finish().is_err());
-            assert!(ctx.upload(ptr, &[0u8; 4]).is_err());
             let mut raw = [0u8; 4];
-            assert!(ctx.download(ptr, &mut raw).is_err());
-            assert!(ctx.zero(ptr, 4).is_err());
-            assert!(ctx.copy_d2d(ptr, ptr, 4).is_err());
-            assert!(ctx.mapped(ptr, 4).is_none());
-            assert!(pinned.mapped().is_none());
-            assert!(pinned.mapped_mut().is_none());
-            assert!(pinned.upload(0, &[9u8; 4]).is_err());
-            assert!(pinned.download(0, &mut raw).is_err());
+            assert!(
+                ctx.capture(|| Ok::<_, crate::Error>(())).is_err()
+                    && ctx.replay(&empty).is_err()
+                    && ctx.finish().is_err()
+                    && ctx.upload(ptr, &[0u8; 4]).is_err()
+                    && ctx.download(ptr, &mut raw).is_err()
+                    && ctx.zero(ptr, 4).is_err()
+                    && ctx.copy_d2d(ptr, ptr, 4).is_err()
+                    && ctx.mapped(ptr, 4).is_none()
+                    && pinned.mapped().is_none()
+                    && pinned.mapped_mut().is_none()
+                    && pinned.upload(0, &[9u8; 4]).is_err()
+                    && pinned.download(0, &mut raw).is_err()
+            );
 
             ctx.set_concurrent(true);
             add_step(&ctx, &kernel, ptr, 2.0)?;
@@ -259,36 +243,32 @@ fn graph_capture_guards() {
 fn disk_cache_round_trip() {
     use crate::cache::DiskCache;
 
-    let Ok(ctx) = Context::new() else {
-        eprintln!("skip: no Metal device");
-        return;
-    };
-    let dir = tessera_testkit::Scratch::new("metal-disk");
-    let disk = DiskCache::new(Some(dir.to_path_buf()), Vec::new());
-    let src = CHAIN_SRC.replace("add_one", "disk_add_one");
-    ctx.compile_cached(&disk, &src, "disk_add_one")
-        .expect("compile");
-    let mut stored = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&*dir) {
-        for entry in entries {
-            stored.push(entry.expect("entry").path());
+    with_metal(|ctx| {
+        let dir = tessera_testkit::Scratch::new("metal-disk");
+        let disk = DiskCache::new(Some(dir.to_path_buf()), Vec::new());
+        let src = CHAIN_SRC.replace("add_one", "disk_add_one");
+        ctx.compile_cached(&disk, &src, "disk_add_one")
+            .expect("compile");
+        let stored: Vec<_> = std::fs::read_dir(&*dir)
+            .into_iter()
+            .flatten()
+            .map(|e| e.expect("entry").path())
+            .collect();
+        if stored.is_empty() && ctx.name().contains("Paravirtual") {
+            return;
         }
-    }
-    if stored.is_empty() && ctx.name().contains("Paravirtual") {
-        eprintln!("skip: paravirtual Metal device cannot load stored archives");
-        return;
-    }
-    assert_eq!(stored.len(), 1);
-    let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("device");
-    let library = super::pipeline_cache::load(&device, &stored[0]).expect("stored library");
-    let kernel = ctx
-        .pipeline(&library, "disk_add_one", "disk_add_one#stored")
-        .expect("stored pipeline");
-    let ptr = ctx.alloc(16).expect("alloc");
-    add_step(&ctx, &kernel, ptr, 2.0).expect("launch");
-    ctx.finish().expect("finish");
-    assert_eq!(read_f32(&ctx, ptr), 2.0);
-    ctx.free(ptr);
+        assert_eq!(stored.len(), 1);
+        let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("device");
+        let library = super::pipeline_cache::load(&device, &stored[0]).expect("stored library");
+        let kernel = ctx
+            .pipeline(&library, "disk_add_one", "disk_add_one#stored")
+            .expect("stored pipeline");
+        let ptr = ctx.alloc(16).expect("alloc");
+        add_step(&ctx, &kernel, ptr, 2.0).expect("launch");
+        ctx.finish().expect("finish");
+        assert_eq!(read_f32(&ctx, ptr), 2.0);
+        ctx.free(ptr);
+    });
 }
 
 /// Tuned chunks honor barriers without exhausting the command queue.
@@ -357,5 +337,51 @@ fn max_buffer_error() {
     assert!(msg.contains("41887454464") && msg.contains("41750000000") && err.is_oom());
     with_metal(|ctx| {
         assert!(ctx.limits().max_buffer_bytes.is_some_and(|n| n > 0));
+    });
+}
+
+/// In-stream blit zero preserves ordering without draining.
+#[test]
+fn async_zero_ordering() {
+    with_metal(|ctx| {
+        let (k, p, mut out) = (
+            ctx.compile_kernel(CHAIN_SRC, "add_one").unwrap(),
+            ctx.alloc(32).unwrap(),
+            [0u8; 32],
+        );
+        // Idle, serial, tail, concurrent, and unretained zero.
+        ctx.upload(p, &[0xABu8; 32]).unwrap();
+        ctx.zero(p + 3, 7).unwrap();
+        assert!(ctx.finish().unwrap().is_none());
+        ctx.download(p, &mut out).unwrap();
+        assert!(out[..3] == [0xAB; 3] && out[3..10] == [0; 7] && out[10..] == [0xAB; 22]);
+        ctx.upload(p, &10.0f32.to_le_bytes()).unwrap();
+        add_step(&ctx, &k, p, 5.0).unwrap();
+        assert!(ctx.zero(p, 4).is_ok() && ctx.zero(p, 0).is_ok() && ctx.zero(p, 64).is_err());
+        add_step(&ctx, &k, p, 3.0).unwrap();
+        assert!(ctx.finish().unwrap().is_some() && read_f32(&ctx, p) == 3.0);
+        add_step(&ctx, &k, p, 1.0).unwrap();
+        ctx.zero(p, 4).unwrap();
+        assert!(ctx.finish().unwrap().is_some() && read_f32(&ctx, p) == 0.0);
+        ctx.upload(p, &[0xCDu8; 32]).unwrap();
+        ctx.set_concurrent(true);
+        add_step(&ctx, &k, p, 2.0).unwrap();
+        assert!(ctx.zero(p, 4).is_ok() && ctx.zero(p + 5, 9).is_ok());
+        add_step(&ctx, &k, p, 4.5).unwrap();
+        ctx.set_concurrent(false);
+        assert!(ctx.finish().unwrap().is_some());
+        ctx.download(p, &mut out).unwrap();
+        assert!(
+            f32::from_le_bytes(out[0..4].try_into().unwrap()) == 4.5
+                && out[4] == 0xCD
+                && out[5..14] == [0; 9]
+                && out[14..] == [0xCD; 18]
+        );
+        let (g, tmp) = (capture_chain(&ctx, p, 4), ctx.alloc(16).unwrap());
+        ctx.upload(tmp, &[0xEFu8; 16]).unwrap();
+        assert!(ctx.replay(&g).is_ok() && ctx.zero(tmp, 16).is_ok());
+        ctx.free(tmp);
+        assert!(ctx.finish().unwrap().is_some());
+        ctx.free(p);
     });
 }

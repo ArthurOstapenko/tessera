@@ -29,7 +29,7 @@ tessera_lower::knob_table! {
     min_blocks = 4, knob 1..=16;
     min_blocks = 2, chip "sm_120";
     max_rows = 32, knob 0..=u32::MAX as u64;
-    max_rows = 128, chip "sm_120";
+    max_rows = 512, chip "sm_120";
 }
 
 tessera_lower::knob_table! {

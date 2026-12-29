@@ -221,4 +221,18 @@ fn auction_wide_drift() {
         "got={} want={want}",
         cost.cost(128)
     );
+    let mut c = StepCost::new((20.0, 5.0, 12.0), Some((512, 16)));
+    (0..10).for_each(|_| c.observe(8, 65.0));
+    let n0 = c.observations();
+    c.observe(56, 650.0);
+    assert_eq!(c.observations(), n0);
+    (0..10).for_each(|_| c.observe(56, 620.0));
+    assert!(c.observations() > n0 + 5 && (c.cost(56) - 620.0).abs() < 40.0);
+    let mut b = BatchAdaptive::new(7, (24.0, 5.0, 14.0), Some((512, 16)));
+    let (sr, m5, b0) = (b.new_slot(), [0.50; 8], [0.05; 8]);
+    let a4 = [ask(&sr, &m5), ask(&sr, &m5), ask(&sr, &m5), ask(&sr, &b0)];
+    assert_eq!(b.alloc_drafts((0, 0, 0.0), &a4), [0; 4]);
+    b.set_sunk_draft(true);
+    let k = b.alloc_drafts((0, 0, 0.0), &a4);
+    assert!(k[..3].iter().all(|&x| x >= 1) && k[3] == 0);
 }

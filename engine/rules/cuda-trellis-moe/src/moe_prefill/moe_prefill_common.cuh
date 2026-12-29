@@ -83,7 +83,8 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u)
 #else
 #define PF_DN1_BLK 1
 #endif
-#elif (defined(PF_ONLY_K2) && PF_ONLY_K2 > 8 && (!PF_S8 || PF_BM >= 64u)) || \
+#elif (defined(PF_ONLY_K2) && PF_ONLY_K2 > 8 && (!PF_S8 || PF_BM >= 64u) && \
+    !(PF_S8 && PF_USE_TMA && PF_BM == 64u && PF_ONLY_K2 == 9 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3)) || \
     (!PF_S8 && defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 4 && defined(PF_ONLY_K2) && PF_ONLY_K2 >= 6)
 #define PF_DN1_BLK 2
 #else
@@ -98,7 +99,7 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u)
 #endif
 namespace {
 constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
-constexpr u32 PF_GSU_SHIFT = 4u, PF_USU_SHIFT = 6u;
+constexpr u32 PF_GSU_SHIFT = 4u, PF_USU_SHIFT = 6u, PF_PREP_KEEP_L2 = 1u << 8u;
 constexpr u32 PF_UP_SOFTCAP = 1u << 0u, PF_UP_Y_BF16 = 1u << 1u, PF_GATE_SOFTCAP = 1u << 2u, PF_INNER_BF16 = 1u << 3u, PF_UP_CLAMP = 1u << 4u, PF_GATE_CLAMP = 1u << 5u;
 constexpr u32 PF_GSV_SHIFT = 6u, PF_USV_SHIFT = 8u, PF_DSU_SHIFT = 10u, PF_STREAM_OUT = 1u << 12u;
 constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u, PF_DOWN_Y_BF16 = 1u << 2u, PF_W_BF16 = 1u << 3u, PF_DSV_SHIFT = 11u;
@@ -339,6 +340,33 @@ static __device__ __forceinline__ void pf_scale_rot(const float xv[4], const flo
     for (u32 i = 0u; i < 4u; i++) v[i] = xv[i] * su[i];
     pf_wht128(v);
 }
+static __device__ __forceinline__ void pf_prep_pair(
+    const void* x, u32 rid, u32 hidden, u32 col, bool x_bf16, bool has_sg, bool x_rnd,
+    bool both_b128, const float sg[4], const float gsu[4], const float usu[4],
+    u32* bt0, u32* bt1, u32 j, u32 lane, bool valid) {
+    float v0[4] = {}, v1[4] = {};
+    if (valid) {
+        float xv[4];
+        trellis::load_e4_as(x, u64(rid) * hidden + col, x_bf16, xv);
+        if (has_sg && (both_b128 || x_rnd)) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                xv[i] *= sg[i];
+                if (x_rnd) xv[i] = prim::round_bf16(xv[i]);
+            }
+        }
+        if (both_b128) {
+            pf_wht128(xv);
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) { v0[i] = xv[i] * gsu[0]; v1[i] = xv[i] * usu[0]; }
+        } else {
+            pf_scale_rot(xv, gsu, v0);
+            pf_scale_rot(xv, usu, v1);
+        }
+    }
+    pf_store_frag(bt0, j, lane, valid, v0);
+    pf_store_frag(bt1, j, lane, valid, v1);
+}
 #endif
 #if defined(PF_FUSE_PREP)
 static __device__ __forceinline__ void pf_prep_blk(
@@ -551,8 +579,19 @@ static __device__ __forceinline__ void pf_down_scatter(
 #if !PF_WG2
 constexpr u32 PF_DOWN_EP_ROWS = (PF_BM < 32u) ? PF_BM : 32u, PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
 template <u32 WW, bool DUAL = true>
-constexpr bool pf_dn_wt_db = (PF_MX8 != 0 && !DUAL && (!PF_S8 || PF_DN1_BLK >= 3) && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>;
-template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[2][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; PF_TMA_MBAR } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
+constexpr bool pf_dn_b1 = (PF_S8 != 0) && (PF_USE_TMA != 0) && !DUAL && (PF_DN1_BLK >= 3)
+#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 3 && defined(PF_ONLY_K2) && PF_ONLY_K2 == 9
+    && (PF_BM == 64u)
+    && ((2u * PF_STRIDE + 2u * WW) * 4u > 32768u)
+    && ((PF_STRIDE + 2u * WW) * 4u + 1024u <= 32768u);
+#else
+    && false;
+#endif
+template <u32 WW, bool DUAL = true>
+constexpr bool pf_dn_wt_db = pf_dn_b1<WW, DUAL>
+    ? true
+    : ((PF_MX8 != 0 && !DUAL && (!PF_S8 || PF_DN1_BLK >= 3) && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>);
+template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[pf_dn_b1<WW, DUAL> ? 1u : 2u][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; PF_TMA_MBAR } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 template <bool DUAL> union alignas(16) pf_down_smem<0u, DUAL> { struct { u32 btab[2][PF_STRIDE]; } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 #endif
 

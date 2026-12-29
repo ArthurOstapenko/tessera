@@ -305,11 +305,12 @@ fn layout(model: &Model, d: Decide) -> Result<(Vec<Question>, Laid), Refusal> {
     let system = system(&questions, text(d.instructions.as_ref()).as_deref());
     let said = |role: &str, content: String| Message::text(role, content);
     let failed = |e: tessera_tasks::Error| refuse(400, e.to_string(), None);
-    let prompt = model.render(&[said("system", system), said("user", state)]);
-    let mut tokens = model
-        .tokens
-        .encode_chat(&prompt.map_err(failed)?)
+    let mut prompt = model
+        .render(&[said("system", system), said("user", state)])
         .map_err(failed)?;
+    // Labels follow the thinking-off prefill, as in chat.
+    crate::skip_thinking(model, (true, false), &mut prompt, None);
+    let mut tokens = model.tokens.encode_chat(&prompt).map_err(failed)?;
     let input = tokens.len();
     let (answer, places) = template(&*model.tokens, &questions)?;
     let mut order: Vec<usize> = (0..places.len()).collect();
