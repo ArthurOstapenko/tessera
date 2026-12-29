@@ -22,6 +22,7 @@ static __device__ __forceinline__ bool gqa_f32_setup(
     u32 h_sub = (kg % per_kv) << 4u;
     c.h0 = c.kv_head * gqa + h_sub;
     c.nh = (gqa - h_sub < 16u) ? (gqa - h_sub) : 16u;
+    TESSERA_PDL_WAIT();
     c.slot = (ragged != 0u) ? slots[c.row] : (c.row / queries);
     u32 past = (keys > queries) ? (keys - queries) : 0u;
     u32 pos = (ragged != 0u) ? positions[c.row] : (past + (c.row % queries));
@@ -421,6 +422,7 @@ static __device__ __forceinline__ void gqa256_f32_body(
         p_cur += TK;
     }
     if (p_cur >= p_end) {
+        TESSERA_PDL_GO();
         mma::y_t* base = out + u64(row * heads + h0) * 256ull;
         for (u32 q4 = tid; q4 < nh * 64u; q4 += 256u)
             mma::store_y4(base + (q4 << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
@@ -607,6 +609,7 @@ static __device__ __forceinline__ void gqa256_f32_body(
         p_cur = p_next;
         vmask = next_mask;
     }
+    TESSERA_PDL_GO();
     if (has_a) gqa_f32_store_head(out, oa, scaled_a, ma, la, hit_a, row, heads, h0 + warp, d0, d1);
     if (has_b) gqa_f32_store_head(out, ob, scaled_b, mb, lb, hit_b, row, heads, h0 + warp + 8u, d0, d1);
 }

@@ -63,6 +63,7 @@ fn f512_entry(kv: &str, fp8_mma: bool, x_bf16: bool, y_bf16: bool) -> Option<&'s
     launches = pf_launches,
     load = pf_load,
     load_key = load_key(((self.rows, self.keys, self.heads, self.kv_heads, self.context), (self.kept.name(), self.is_index, self.sink_mode, self.scale.to_bits(), self.window), (self.fp8_mma, self.min_blocks, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
+    pdl,
 )]
 struct Flash512 {
     rows: Extent,

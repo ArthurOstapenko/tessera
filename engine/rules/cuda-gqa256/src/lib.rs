@@ -222,7 +222,7 @@ fn gqa256_fixed(
     launches = gqa256_launches,
     load = gqa256_load,
     load_key = tessera_lower::load_key(((self.exact, self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.has_sinks, self.scale.to_bits()), (self.window, self.splits, self.min_blocks, self.fp8_mma, self.fp8_predecode, self.kv_l1, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
-    unproven,
+    unproven, pdl,
 )]
 struct FastGqa256 {
     exact: bool,
@@ -413,7 +413,7 @@ fn gqa256_launches(k: &FastGqa256, step: &Step) -> Vec<Launch> {
     launches = gqa256_red_launches,
     load = gqa256_red_load,
     load_key = tessera_lower::load_key((self.lists, self.splits, self.min_blocks, self.y_bf16)),
-    unproven,
+    unproven, pdl,
 )]
 pub(crate) struct FastGqa256Reduce {
     pub(crate) lists: Extent,

@@ -290,6 +290,7 @@ TESSERA_FN void f512_body(const F512Args& a) {
     if (q0 >= a.rows || hq >= a.heads) return;
     u32 kvh = hq / (a.heads / a.kv_heads);
     u32 live_q = min(a.rows - q0, F512_BQ);
+    TESSERA_PDL_WAIT();
 
     if (tid < F512_BQ) {
         if (tid < live_q) {
@@ -521,6 +522,7 @@ TESSERA_FN void f512_body(const F512Args& a) {
             }
         }
 
+        if (ui + 1u == n_uniq) TESSERA_PDL_GO();
         if (r0 < a.rows && sm.slot_s[ql0] == slot) f512_store_row<USE_FP8>(a, o_acc, 0u, r0, hq, dw, t, m0, l0);
         if (r1 < a.rows && sm.slot_s[ql1] == slot) f512_store_row<USE_FP8>(a, o_acc, 2u, r1, hq, dw, t, m1, l1);
         if (ui + 1u < n_uniq) __syncthreads();

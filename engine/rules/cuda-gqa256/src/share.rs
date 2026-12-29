@@ -56,7 +56,7 @@ fn share_prep_entry(share_rows: usize) -> Option<&'static str> {
     launches = prep_launches,
     load = prep_load,
     load_key = load_key((self.rows, self.queries, self.keys, self.picks, self.ragged, self.window, self.share_rows, self.entries_off, self.group_cap)),
-    unproven,
+    unproven, pdl,
 )]
 struct FastGqa256SharePrep {
     rows: Extent,
@@ -151,7 +151,7 @@ fn prep_launches(k: &FastGqa256SharePrep, step: &Step) -> Vec<Launch> {
     launches = attend_launches,
     load = attend_load,
     load_key = load_key(((self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.scale.to_bits()), (self.share_rows, self.splits, self.entries_off, self.group_cap, self.min_blocks, self.x_bf16, self.y_bf16, self.entry))),
-    unproven,
+    unproven, pdl,
 )]
 struct FastGqa256ShareAttend {
     rows: Extent,

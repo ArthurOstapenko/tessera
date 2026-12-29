@@ -283,11 +283,14 @@ TESSERA_FN void g512_dec(const G512Args& a) {
     if (row >= a.rows) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 pair = DEC8 ? (warp >> 1u) : warp, half = DEC8 ? (warp & 1u) : 0u;
-    u32 gqa = a.heads / a.kv_heads, slot = a.slots[row], pos = a.positions[row];
+    u32 gqa = a.heads / a.kv_heads;
+    TESSERA_PDL_WAIT();
+    u32 slot = a.slots[row], pos = a.positions[row];
     u32 from, to, ks, ke;
     g512_win(a, pos, from, to);
     g512_span(from, to, a.splits, sp, ks, ke);
     if (ks >= ke) {
+        TESSERA_PDL_GO();
         g512_empty<THREADS>(a, row, kvh, gqa, sp, tid);
         return;
     }
@@ -395,6 +398,7 @@ TESSERA_FN void g512_dec(const G512Args& a) {
                 for (u32 i = 0u; i < CW; i++) sm.o[pair][d0 + i] = acc[g][c * CW + i];
             }
             if (half == 0u && lane == 0u) { sm.m[pair] = m_g[g]; sm.l[pair] = l_g[g]; }
+            if (g0 + GC >= gqa && g + 1u == gn) TESSERA_PDL_GO();
             g512_finish<THREADS>(a, row, kvh * gqa + g0 + g, sp, tid, sm.o, sm.m, sm.l);
         }
     }
@@ -510,6 +514,7 @@ TESSERA_FN void g512_verify(const G512Args& a) {
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 row = row0 + warp, rn = (a.rows - row0 < 4u) ? (a.rows - row0) : 4u;
     bool live = (warp < rn);
+    TESSERA_PDL_WAIT();
     if (lane == 0u) {
         sm_slot[warp] = live ? a.slots[row] : 0u;
         sm_pos[warp] = live ? a.positions[row] : 0u;
@@ -592,6 +597,7 @@ TESSERA_FN void g512_verify(const G512Args& a) {
                     gn, lane, qv, nullptr, nullptr, ks_p, vs_p, kb, m_g, l_g, acc);
             }
         }
+        if (g0 + 2u >= gqa) TESSERA_PDL_GO();
         if (live) {
             g512_wwrite<CW, NC>(a, row, kvh * gqa + g0, sp, lane, m_g[0], l_g[0], acc[0]);
             if (gn > 1u) g512_wwrite<CW, NC>(a, row, kvh * gqa + g0 + 1u, sp, lane, m_g[1], l_g[1], acc[1]);
@@ -611,7 +617,9 @@ TESSERA_FN void g512_dec16(const G512Args& a) {
     u32 kvh = rk % a.kv_heads, row = rk / a.kv_heads;
     if (row >= a.rows) return;
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    u32 gqa = a.heads / a.kv_heads, slot = a.slots[row], pos = a.positions[row];
+    u32 gqa = a.heads / a.kv_heads;
+    TESSERA_PDL_WAIT();
+    u32 slot = a.slots[row], pos = a.positions[row];
     u32 from, to, ks, ke;
     g512_win(a, pos, from, to);
     g512_span(from, to, a.splits, sp, ks, ke);
@@ -665,6 +673,7 @@ TESSERA_FN void g512_dec16(const G512Args& a) {
             }
             __syncthreads();
         }
+        if (g0 + 16u >= gqa) TESSERA_PDL_GO();
         if (gn > 0u) {
             g512_wwrite<CW, NC>(a, row, kvh * gqa + wg0, sp, lane, m_g[0], l_g[0], acc[0]);
             if (gn > 1u) g512_wwrite<CW, NC>(a, row, kvh * gqa + wg0 + 1u, sp, lane, m_g[1], l_g[1], acc[1]);
@@ -710,6 +719,7 @@ extern "C" __global__ __launch_bounds__(G512_MERGE_THREADS, G512_MERGE_MIN_BLOCK
     u32 lists, u32 heads, u32 splits, u32 sink_mode) {
     u32 list = blockIdx.x, d = threadIdx.x << 1u;
     if (list >= lists || d >= G512_D) return;
+    TESSERA_PDL_WAIT();
     u64 base = u64(list) * splits * u64(G512_STRIDE);
     float best = attn_neg_inf();
     bool any = false;
@@ -744,6 +754,7 @@ extern "C" __global__ __launch_bounds__(G512_MERGE_THREADS, G512_MERGE_MIN_BLOCK
         }
     }
     float inv = (any && g512_live(denom)) ? (1.0f / denom) : 0.0f;
+    TESSERA_PDL_GO();
     mma::store_y2(out + u64(list) * u64(G512_D) + d, s0 * inv, s1 * inv);
 }
 

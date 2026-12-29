@@ -329,6 +329,7 @@ static __device__ __forceinline__ void gqa256_fp8_body(
     u32 row = (rows - 1u) - rb;
     u32 kv_head = kg / per_kv, h_sub = (kg % per_kv) << 4u, h0 = kv_head * gqa + h_sub;
     u32 nh = (gqa - h_sub < 16u) ? (gqa - h_sub) : 16u;
+    TESSERA_PDL_WAIT();
     u32 slot = (ragged != 0u) ? slots[row] : (row / queries);
     u32 past = (keys > queries) ? (keys - queries) : 0u;
     u32 pos = (ragged != 0u) ? positions[row] : (past + (row % queries));
@@ -435,6 +436,7 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         t_cur++;
     }
     if (t_cur >= sm.total_tiles) {
+        TESSERA_PDL_GO();
         attn_store_empty<256u, 260u, 256u>(part, sinks, has_sinks, sm.row, heads, sm.h0, sm.nh, split, splits, tid);
         return;
     }
@@ -654,6 +656,7 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         prim::block_sync();
         t_cur = t_nxt; vmask = sm.vmask[t_cur & 7u];
     }
+    TESSERA_PDL_GO();
     u32 nh_out = sm.nh;
     if (splits > 1u && tid < nh_out) sm.m[tid] *= LN2;
     if constexpr (!NVFP4) {
@@ -733,6 +736,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
     u32 row = (rows - 1u) - rb;
     u32 kv_head = kg / per_kv, h_sub = (kg % per_kv) << 4u, h0 = kv_head * gqa + h_sub;
     u32 nh = (gqa - h_sub < 16u) ? (gqa - h_sub) : 16u;
+    TESSERA_PDL_WAIT();
     u32 slot = (ragged != 0u) ? slots[row] : (row / queries);
     u32 past = (keys > queries) ? (keys - queries) : 0u;
     u32 pos = (ragged != 0u) ? positions[row] : (past + (row % queries));
@@ -761,6 +765,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
         p_cur += 16u;
     }
     if (p_cur >= p_end) {
+        TESSERA_PDL_GO();
         attn_store_empty<256u, 260u, 256u>(part, sinks, has_sinks, row, heads, h0, nh, split, splits, tid);
         return;
     }
@@ -856,6 +861,7 @@ static __device__ __forceinline__ void gqa256_attend_body(
         vmask = next_mask;
     }
     gqa_unscale_acc(o);
+    TESSERA_PDL_GO();
     attn_store_partials<4u, 256u, 260u>(
         part, o, sm.m, sm.l, row, heads, h0, nh, split, splits, d_base, g, t, tid);
 }
@@ -899,6 +905,7 @@ extern "C" __global__ __launch_bounds__(GQA256_REDUCE_THREADS, GQA256_REDUCE_MIN
     const float* part, mma::y_t* out, u32 lists, u32 splits) {
     u32 list = blockIdx.x * 4u + (threadIdx.x >> 5u), lane = threadIdx.x & 31u;
     if (list >= lists) return;
+    TESSERA_PDL_WAIT();
     const float* base = part + u64(list) * splits * 260ull;
     float my_m = (lane < splits) ? base[u64(lane) * 260ull + 256ull] : attn_neg_inf();
     float my_l = (lane < splits) ? base[u64(lane) * 260ull + 257ull] : 0.0f;
@@ -923,6 +930,7 @@ extern "C" __global__ __launch_bounds__(GQA256_REDUCE_THREADS, GQA256_REDUCE_MIN
             attn_fma4(s1, ps + d1, w);
         }
     }
+    TESSERA_PDL_GO();
     mma::y_t* dst = out + u64(list) * 256ull;
     mma::store_y4(dst + d0, make_float4(s0.x * inv, s0.y * inv, s0.z * inv, s0.w * inv));
     mma::store_y4(dst + d1, make_float4(s1.x * inv, s1.y * inv, s1.z * inv, s1.w * inv));

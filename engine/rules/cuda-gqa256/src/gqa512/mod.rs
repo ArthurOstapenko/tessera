@@ -160,6 +160,7 @@ fn pick_splits(groups: usize, seen: usize, tune: Gqa512Tune<'_>) -> usize {
     launches = dec_launches,
     load = dec_load,
     load_key = load_key(((self.mode, self.rows, self.keys, self.heads, self.kv_heads, self.context), (self.kept.name(), self.is_index, self.sink_mode, self.scale.to_bits(), self.window, self.splits), (self.min_blocks, self.fast_exp2, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
+    pdl,
 )]
 struct Gqa512Decode {
     mode: Mode,
@@ -317,6 +318,7 @@ fn dec_launches(k: &Gqa512Decode, step: &Step) -> Vec<Launch> {
     launches = merge_launches,
     load = merge_load,
     load_key = load_key((self.lists, self.heads, self.splits, self.sink_mode, self.min_blocks, self.fast_exp2, self.y_bf16)),
+    pdl,
 )]
 struct Gqa512Merge {
     lists: Extent,

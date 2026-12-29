@@ -116,6 +116,7 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
     if (group >= n_groups) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 r_base = group * R;
+    TESSERA_PDL_WAIT();
 
     if (tid == 0u) {
         u32 past = (keys > queries) ? (keys - queries) : 0u;
@@ -350,6 +351,7 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
             prim::block_sync();
         }
     }
+    TESSERA_PDL_GO();
     if (tid == 0u) out[group] = out_cnt;
 }
 
@@ -876,6 +878,7 @@ static __device__ __forceinline__ void gqa256_fp8_share_body(
     }
 
     asm volatile("" ::: "memory");
+    TESSERA_PDL_GO();
     gqa_share_store_out_pair(
         out, acc[0], sm.m, sm.l, sm.r_base, rows, heads, sm.h0, sm.nh, splits,
         warp, g, t, tid);

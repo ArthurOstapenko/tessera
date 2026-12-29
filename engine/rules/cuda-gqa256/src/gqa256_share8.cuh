@@ -43,7 +43,7 @@ struct share8_args {
 // One row pair: the queries, and the running softmax.
 struct share8_state {
     u32 q[8][4];         // A operands of eight 32-column steps
-    float scale[4][2];   // slice scale over the next one, row
+    float scale[2];      // per-row FP8 query scale
     float acc[16][2][4]; // 16-column piece, row
     float m[2], l[2];
 };
@@ -62,13 +62,6 @@ static __device__ __forceinline__ void share8_copy(u32 dst, const void* src, u32
     } else {
         asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(dst), "l"(src), "r"(bytes) : "memory");
     }
-#endif
-}
-
-// Waits for all but the last two copy groups.
-static __device__ __forceinline__ void share8_wait2() {
-#if GQA_ARCH_FP8_MMA
-    asm volatile("cp.async.wait_group 2;" ::: "memory");
 #endif
 }
 
@@ -92,7 +85,7 @@ static __device__ __forceinline__ u32 share8_swizzle(u32 key) {
     return ((key & 7u) ^ ((key >> 1u) & 4u)) << 4u;
 }
 
-// Quantizes this lane's query columns, one scale per 64.
+// Quantizes this lane's query columns, one scale per row.
 static __device__ __forceinline__ void share8_load_q(
     const mma::x_t* q, u32 rows, u32 heads, float scale, share8_state& s,
     const gqa256_fp8_share8_smem& sm) {
@@ -107,22 +100,16 @@ static __device__ __forceinline__ void share8_load_q(
     }
 #pragma unroll
     for (u32 r = 0u; r < 2u; r++) {
-        float last = 1.0f;
+        float most = 0.0f;
 #pragma unroll
-        for (u32 j = 0u; j < 4u; j++) {
-            u32 w = 3u - j;
-            const float4* x = f[r] + (w << 2u);
-            float most = fmaxf(fmaxf(gqa_max4(x[0]), gqa_max4(x[1])), fmaxf(gqa_max4(x[2]), gqa_max4(x[3])));
-            most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 1u));
-            most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 2u));
-            float inv = (most > 0.0f) ? (448.0f / most) : 0.0f;
-            float own = ((most > 0.0f) ? (most * (1.0f / 448.0f)) : 1.0f) * scale;
-            s.scale[w][r] = own / last;
-            last = own;
+        for (u32 i = 0u; i < 16u; i++) most = fmaxf(most, gqa_max4(f[r][i]));
+        most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 1u));
+        most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 2u));
+        float inv = (most > 0.0f) ? (448.0f / most) : 0.0f;
+        s.scale[r] = ((most > 0.0f) ? (most * (1.0f / 448.0f)) : 1.0f) * scale;
 #pragma unroll
-            for (u32 i = 0u; i < 4u; i++) {
-                s.q[(w << 1u) + (i >> 1u)][((i & 1u) << 1u) + r] = gqa_pack_e4m3x4(x[i], inv);
-            }
+        for (u32 i = 0u; i < 16u; i++) {
+            s.q[i >> 1u][((i & 1u) << 1u) + r] = gqa_pack_e4m3x4(f[r][i], inv);
         }
     }
 }
@@ -206,32 +193,39 @@ static __device__ __forceinline__ void share8_fetch_paged(
     }
 }
 
-// Starts copying a tile. Unattended keys become zeros.
-template <u32 VALUES>
-static __device__ __forceinline__ void share8_fetch(const share8_args& a, u32 tile, gqa256_fp8_share8_smem& sm) {
+// Starts copying one K and V tile together.
+static __device__ __forceinline__ void share8_fetch_kv(
+    const share8_args& a, u32 tile, u32 par, gqa256_fp8_share8_smem& sm) {
     u32 tid = threadIdx.x, odd = (tid >> 4u) & 1u, piece = (tid & 15u) << 4u;
     u32 key = ((tid >> 5u) << 3u) + odd, stride = a.kv_heads << 8u;
-    u32 to = share8_addr(sm.kv) + (VALUES << 13u) + ((tile & 1u) << 14u) + (key << 8u) + (share8_swizzle(key) ^ piece);
+    u32 to_k = share8_addr(sm.kv) + (par << 14u) + (key << 8u) + (share8_swizzle(key) ^ piece);
+    u32 to_v = to_k + 8192u;
     uint4 b = *reinterpret_cast<const uint4*>(&sm.blk[tile & 7u][(tid >> 5u) << 1u]);
     u64 first = u64(odd * stride + piece);
     u64 x = ((u64(b.y) << 32u) | (b.x & ~255u)) + first, y = ((u64(b.w) << 32u) | (b.z & ~255u)) + first;
     if (__builtin_expect(((b.x | b.z) & 16u) != 0u, 0)) {
-        share8_fetch_paged(a, VALUES, to, b, x, y, sm);
+        share8_fetch_paged(a, 0u, to_k, b, x, y, sm);
+        share8_fetch_paged(a, 1u, to_v, b, x, y, sm);
         return;
     }
-    const u8* dev = (VALUES != 0u) ? a.v : a.k;
     u32 m = b.x >> odd, n = b.z >> odd;
-    share8_copy<16u>(to, dev + x, (m & 1u) << 4u);
-    share8_copy<16u>((to ^ 32u) + 512u, dev + x + (stride << 1u), (m & 4u) << 2u);
-    share8_copy<16u>((to ^ 64u) + 1024u, dev + y, (n & 1u) << 4u);
-    share8_copy<16u>((to ^ 96u) + 1536u, dev + y + (stride << 1u), (n & 4u) << 2u);
+    u32 b0 = (m & 1u) << 4u, b1 = (m & 4u) << 2u, b2 = (n & 1u) << 4u, b3 = (n & 4u) << 2u;
+    u64 x2 = x + (stride << 1u), y2 = y + (stride << 1u);
+    share8_copy<16u>(to_k, a.k + x, b0);
+    share8_copy<16u>((to_k ^ 32u) + 512u, a.k + x2, b1);
+    share8_copy<16u>((to_k ^ 64u) + 1024u, a.k + y, b2);
+    share8_copy<16u>((to_k ^ 96u) + 1536u, a.k + y2, b3);
+    share8_copy<16u>(to_v, a.v + x, b0);
+    share8_copy<16u>((to_v ^ 32u) + 512u, a.v + x2, b1);
+    share8_copy<16u>((to_v ^ 64u) + 1024u, a.v + y, b2);
+    share8_copy<16u>((to_v ^ 96u) + 1536u, a.v + y2, b3);
 }
 
 // Base-2 logits: s[h] holds keys 8h + 2t and the next.
 static __device__ __forceinline__ void share8_score(
-    u32 tile, const share8_state& st, float s[4][4], const gqa256_fp8_share8_smem& sm) {
+    u32 par, const share8_state& st, float s[4][4], const gqa256_fp8_share8_smem& sm) {
     u32 lane = threadIdx.x & 31u, r7 = lane & 7u;
-    u32 ka = share8_addr(sm.kv) + ((tile & 1u) << 14u) + (r7 << 8u) + (((lane >> 3u) ^ r7) << 4u);
+    u32 ka = share8_addr(sm.kv) + (par << 14u) + (r7 << 8u) + (((lane >> 3u) ^ r7) << 4u);
 #pragma unroll
     for (u32 h = 0u; h < 4u; h++) s[h][0] = s[h][1] = s[h][2] = s[h][3] = 0.0f;
 #pragma unroll
@@ -242,13 +236,14 @@ static __device__ __forceinline__ void share8_score(
 #pragma unroll
         for (u32 h = 0u; h < 4u; h++) gqa_mma_fp8(s[h], st.q[w << 1u], kf[h]);
 #pragma unroll
-        for (u32 h = 0u; h < 4u; h++) {
-            gqa_mma_fp8(s[h], st.q[(w << 1u) + 1u], kf[h] + 2u);
-            s[h][0] *= st.scale[w][0];
-            s[h][1] *= st.scale[w][0];
-            s[h][2] *= st.scale[w][1];
-            s[h][3] *= st.scale[w][1];
-        }
+        for (u32 h = 0u; h < 4u; h++) gqa_mma_fp8(s[h], st.q[(w << 1u) + 1u], kf[h] + 2u);
+    }
+#pragma unroll
+    for (u32 h = 0u; h < 4u; h++) {
+        s[h][0] *= st.scale[0];
+        s[h][1] *= st.scale[0];
+        s[h][2] *= st.scale[1];
+        s[h][3] *= st.scale[1];
     }
 }
 
@@ -260,51 +255,83 @@ static __device__ __forceinline__ float2 share8_heads(float x) {
 
 // Turns logits into FP8 weights, two words per row.
 static __device__ __forceinline__ void share8_weigh(
-    u32 tile, float s[4][4], share8_state& st, u32 p[2][2], const gqa256_fp8_share8_smem& sm) {
-    u32 tid = threadIdx.x, t = tid & 3u;
-    uint2 on = *reinterpret_cast<const uint2*>(&sm.row_mask[tile & 7u][(tid >> 5u) << 1u]);
-#pragma unroll
-    for (u32 r = 0u; r < 2u; r++) {
-        u32 bits = ((r == 0u) ? on.x : on.y) >> (t << 1u);
-        float top[4];
-#pragma unroll
-        for (u32 h = 0u; h < 4u; h++) {
-            float &x = s[h][r << 1u], &y = s[h][(r << 1u) + 1u];
-            if ((bits & (1u << (h << 3u))) == 0u) x = attn_neg_inf();
-            if ((bits & (2u << (h << 3u))) == 0u) y = attn_neg_inf();
-            top[h] = fmaxf(x, y);
-        }
-        float most = fmaxf(fmaxf(top[0], top[1]), fmaxf(top[2], top[3]));
-        most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 1u));
-        most = fmaxf(most, __shfl_xor_sync(0xFFFFFFFFu, most, 2u));
-        bool raise = most > st.m[r];
-        if (__any_sync(0xFFFFFFFFu, raise)) {
-            float c = 1.0f;
-            if (raise) {
-                c = gqa_exp2(st.m[r] - most);
-                st.m[r] = most;
-            }
-            st.l[r] *= c;
-            float2 by = share8_heads(c);
-#pragma unroll
-            for (u32 i = 0u; i < 16u; i++) {
-                st.acc[i][r][0] *= by.x;
-                st.acc[i][r][1] *= by.y;
-                st.acc[i][r][2] *= by.x;
-                st.acc[i][r][3] *= by.y;
-            }
-        }
-        float up = GQA_SHARE8_TOP - st.m[r];
-        u32 half[4];
+    uint2 on, float s[4][4], share8_state& st, u32 p[2][2]) {
+    u32 t = threadIdx.x & 3u;
+    float most0, most1;
+    if (__builtin_expect((on.x & on.y) == 0xFFFFFFFFu, 1)) {
+        float a0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
+        float b0 = fmaxf(fmaxf(s[2][0], s[2][1]), fmaxf(s[3][0], s[3][1]));
+        most0 = fmaxf(a0, b0);
+        float a1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
+        float b1 = fmaxf(fmaxf(s[2][2], s[2][3]), fmaxf(s[3][2], s[3][3]));
+        most1 = fmaxf(a1, b1);
+    } else {
+        u32 b0 = on.x >> (t << 1u), b1 = on.y >> (t << 1u);
+        float t0[4], t1[4];
 #pragma unroll
         for (u32 h = 0u; h < 4u; h++) {
-            float x = gqa_exp2(s[h][r << 1u] + up), y = gqa_exp2(s[h][(r << 1u) + 1u] + up);
-            st.l[r] += x + y;
-            half[h] = u32(gqa_e4m3x2(x, y));
+            if ((b0 & (1u << (h << 3u))) == 0u) s[h][0] = attn_neg_inf();
+            if ((b0 & (2u << (h << 3u))) == 0u) s[h][1] = attn_neg_inf();
+            if ((b1 & (1u << (h << 3u))) == 0u) s[h][2] = attn_neg_inf();
+            if ((b1 & (2u << (h << 3u))) == 0u) s[h][3] = attn_neg_inf();
+            t0[h] = fmaxf(s[h][0], s[h][1]);
+            t1[h] = fmaxf(s[h][2], s[h][3]);
         }
-        p[r][0] = half[0] | (half[1] << 16u);
-        p[r][1] = half[2] | (half[3] << 16u);
+        most0 = fmaxf(fmaxf(t0[0], t0[1]), fmaxf(t0[2], t0[3]));
+        most1 = fmaxf(fmaxf(t1[0], t1[1]), fmaxf(t1[2], t1[3]));
     }
+    most0 = fmaxf(most0, __shfl_xor_sync(0xFFFFFFFFu, most0, 1u));
+    most0 = fmaxf(most0, __shfl_xor_sync(0xFFFFFFFFu, most0, 2u));
+    most1 = fmaxf(most1, __shfl_xor_sync(0xFFFFFFFFu, most1, 1u));
+    most1 = fmaxf(most1, __shfl_xor_sync(0xFFFFFFFFu, most1, 2u));
+    bool r0 = most0 > st.m[0], r1 = most1 > st.m[1];
+    if (__any_sync(0xFFFFFFFFu, r0)) {
+        float c = 1.0f;
+        if (r0) {
+            c = gqa_exp2(st.m[0] - most0);
+            st.m[0] = most0;
+        }
+        st.l[0] *= c;
+        float2 by = share8_heads(c);
+#pragma unroll
+        for (u32 i = 0u; i < 16u; i++) {
+            st.acc[i][0][0] *= by.x;
+            st.acc[i][0][1] *= by.y;
+            st.acc[i][0][2] *= by.x;
+            st.acc[i][0][3] *= by.y;
+        }
+    }
+    if (__any_sync(0xFFFFFFFFu, r1)) {
+        float c = 1.0f;
+        if (r1) {
+            c = gqa_exp2(st.m[1] - most1);
+            st.m[1] = most1;
+        }
+        st.l[1] *= c;
+        float2 by = share8_heads(c);
+#pragma unroll
+        for (u32 i = 0u; i < 16u; i++) {
+            st.acc[i][1][0] *= by.x;
+            st.acc[i][1][1] *= by.y;
+            st.acc[i][1][2] *= by.x;
+            st.acc[i][1][3] *= by.y;
+        }
+    }
+    float up0 = GQA_SHARE8_TOP - st.m[0], up1 = GQA_SHARE8_TOP - st.m[1];
+    u32 h0[4], h1[4];
+#pragma unroll
+    for (u32 h = 0u; h < 4u; h++) {
+        float x0 = gqa_exp2(s[h][0] + up0), y0 = gqa_exp2(s[h][1] + up0);
+        float x1 = gqa_exp2(s[h][2] + up1), y1 = gqa_exp2(s[h][3] + up1);
+        st.l[0] += x0 + y0;
+        st.l[1] += x1 + y1;
+        h0[h] = u32(gqa_e4m3x2(x0, y0));
+        h1[h] = u32(gqa_e4m3x2(x1, y1));
+    }
+    p[0][0] = h0[0] | (h0[1] << 16u);
+    p[0][1] = h0[2] | (h0[3] << 16u);
+    p[1][0] = h1[0] | (h1[1] << 16u);
+    p[1][1] = h1[2] | (h1[3] << 16u);
 }
 
 // Byte mask of the keys this lane weighs, two words.
@@ -320,18 +347,18 @@ static __device__ __forceinline__ void share8_keep(u32 mask, u32 keep[2]) {
 // Adds one tile. LISTED keeps NaN to its own rows.
 template <bool LISTED>
 static __device__ __forceinline__ void share8_sum(
-    u32 tile, const u32 p[2][2], share8_state& st, const gqa256_fp8_share8_smem& sm) {
-    u32 tid = threadIdx.x, lane = tid & 31u;
+    u32 par, uint2 on, const u32 p[2][2], share8_state& st, const gqa256_fp8_share8_smem& sm) {
+    u32 lane = threadIdx.x & 31u;
 #if GQA256_FP8_SHARE8_LDM16
     u32 key = (lane & 17u) | ((lane & 2u) << 2u) | ((lane & 12u) >> 1u);
 #else
     u32 key = lane;
 #endif
-    u32 va = share8_addr(sm.kv) + 8192u + ((tile & 1u) << 14u) + (key << 8u) + share8_swizzle(key);
+    u32 va = share8_addr(sm.kv) + 8192u + (par << 14u) + (key << 8u) + share8_swizzle(key);
     u32 keep[2][2];
     if constexpr (LISTED) {
-        share8_keep(sm.row_mask[tile & 7u][(tid >> 5u) << 1u], keep[0]);
-        share8_keep(sm.row_mask[tile & 7u][((tid >> 5u) << 1u) + 1u], keep[1]);
+        share8_keep(on.x, keep[0]);
+        share8_keep(on.y, keep[1]);
     }
 #pragma unroll
     for (u32 i = 0u; i < 16u; i++) {
@@ -349,7 +376,36 @@ static __device__ __forceinline__ void share8_sum(
     }
 }
 
-// Scores, then sums each tile. Copies lead by three.
+// Runs one tile with fused prefetch and single barrier.
+template <bool LISTED, u32 PAR>
+static __device__ __forceinline__ bool share8_step(
+    const share8_args& a, u32 n, u32 tiles, share8_state& st, gqa256_fp8_share8_smem& sm) {
+    u32 warp = threadIdx.x >> 5u, batch = (n >> 2u) + 1u;
+    if (warp == 0u && batch > 1u && (batch << 2u) < tiles) {
+        if constexpr (PAR == 0u) {
+            if ((n & 2u) == 0u) share8_lookup_step<0u>(a, batch, sm);
+            else share8_lookup_step<2u>(a, batch, sm);
+        } else {
+            if ((n & 2u) == 0u) share8_lookup_step<1u>(a, batch, sm);
+        }
+    }
+    if (n + 1u < tiles) share8_fetch_kv(a, n + 1u, PAR ^ 1u, sm);
+    attn_cp_commit();
+    uint2 on = *reinterpret_cast<const uint2*>(&sm.row_mask[n & 7u][warp << 1u]);
+    if ((on.x | on.y) != 0u) {
+        float s[4][4];
+        u32 p[2][2];
+        share8_score(PAR, st, s, sm);
+        share8_weigh(on, s, st, p);
+        share8_sum<LISTED>(PAR, on, p, st, sm);
+    }
+    if (n + 1u == tiles) return true;
+    attn_cp_wait0();
+    prim::block_sync();
+    return false;
+}
+
+// Scores and sums each tile with one barrier per tile.
 template <bool LISTED>
 static __device__ __forceinline__ void share8_walk(
     const share8_args& a, share8_state& st, gqa256_fp8_share8_smem& sm) {
@@ -363,36 +419,39 @@ static __device__ __forceinline__ void share8_walk(
     u32 warp = threadIdx.x >> 5u, tiles = sm.split_tiles;
     if (warp < 2u && (warp << 2u) < tiles) share8_lookup(a, warp, sm);
     prim::block_sync();
-    share8_fetch<0u>(a, 0u, sm);
+    share8_fetch_kv(a, 0u, 0u, sm);
     attn_cp_commit();
-    share8_fetch<1u>(a, 0u, sm);
-    attn_cp_commit();
-    if (tiles > 1u) share8_fetch<0u>(a, 1u, sm);
-    attn_cp_commit();
-    share8_wait2();
+    attn_cp_wait0();
     prim::block_sync();
+    if constexpr (!LISTED) {
 #pragma unroll 1
-    for (u32 n = 0u;; n++) {
-        u32 batch = (n >> 2u) + 1u, part = n & 3u;
-        if (warp == 0u && part >= 2u) {
-            if (part == 2u && (batch << 2u) < tiles && batch > 1u) share8_lookup_step<2u>(a, batch, sm);
-            if (part == 3u && ((batch + 1u) << 2u) < tiles) share8_lookup_step<0u>(a, batch + 1u, sm);
+        for (u32 n = 0u;; n += 2u) {
+            if (share8_step<false, 0u>(a, n, tiles, st, sm)) break;
+            if (share8_step<false, 1u>(a, n + 1u, tiles, st, sm)) break;
         }
-        if (n + 1u < tiles) share8_fetch<1u>(a, n + 1u, sm);
-        attn_cp_commit();
-        float s[4][4];
-        u32 p[2][2];
-        share8_score(n, st, s, sm);
-        share8_weigh(n, s, st, p, sm);
-        share8_wait2();
-        prim::block_sync();
-        if (warp == 0u && part == 0u && (batch << 2u) < tiles && batch > 1u) share8_lookup_step<1u>(a, batch, sm);
-        if (n + 2u < tiles) share8_fetch<0u>(a, n + 2u, sm);
-        attn_cp_commit();
-        share8_sum<LISTED>(n, p, st, sm);
-        if (n + 1u == tiles) break;
-        share8_wait2();
-        prim::block_sync();
+    } else {
+#pragma unroll 1
+        for (u32 n = 0u;; n++) {
+            u32 batch = (n >> 2u) + 1u, part = n & 3u;
+            if (warp == 0u && batch > 1u && (batch << 2u) < tiles) {
+                if (part == 0u) share8_lookup_step<0u>(a, batch, sm);
+                if (part == 1u) share8_lookup_step<1u>(a, batch, sm);
+                if (part == 2u) share8_lookup_step<2u>(a, batch, sm);
+            }
+            if (n + 1u < tiles) share8_fetch_kv(a, n + 1u, (n + 1u) & 1u, sm);
+            attn_cp_commit();
+            uint2 on = *reinterpret_cast<const uint2*>(&sm.row_mask[n & 7u][warp << 1u]);
+            if ((on.x | on.y) != 0u) {
+                float s[4][4];
+                u32 p[2][2];
+                share8_score(n & 1u, st, s, sm);
+                share8_weigh(on, s, st, p);
+                share8_sum<true>(n & 1u, on, p, st, sm);
+            }
+            if (n + 1u == tiles) break;
+            attn_cp_wait0();
+            prim::block_sync();
+        }
     }
     attn_cp_wait0();
 }
@@ -458,6 +517,7 @@ static __device__ __forceinline__ void gqa256_fp8_share8_body(
     share8_load_q(q, rows, heads, scale * LOG2E, st, sm);
     share8_walk<false>(a, st, sm);
     if (__builtin_expect(__syncthreads_or(share8_has_nan(st)) != 0, 0)) share8_walk<true>(a, st, sm);
+    TESSERA_PDL_GO();
     share8_store(out, rows, heads, splits, st, sm);
 }
 

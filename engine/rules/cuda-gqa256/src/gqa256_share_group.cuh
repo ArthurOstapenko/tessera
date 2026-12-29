@@ -57,6 +57,7 @@ static __device__ __forceinline__ bool gqa_share_place(
     u32 r_base = group * R;
     u32 h0 = kv_head * gqa + h_sub;
     u32 nh = (gqa - h_sub < 8u) ? (gqa - h_sub) : 8u;
+    TESSERA_PDL_WAIT();
     u32 n_blks = prep_buf[group];
     u32 total_tiles = (n_blks + 7u) >> 3u;
     u32 per_split = (total_tiles + splits - 1u) / splits;
@@ -65,6 +66,7 @@ static __device__ __forceinline__ bool gqa_share_place(
         ? ((total_tiles - t_begin < per_split) ? (total_tiles - t_begin) : per_split)
         : 0u;
     if (split_tiles == 0u) {
+        TESSERA_PDL_GO();
 #pragma unroll
         for (u32 ri = 0u; ri < R; ri++) {
             u32 r = r_base + ri;
