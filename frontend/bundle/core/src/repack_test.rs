@@ -1,4 +1,5 @@
 use crate::repack::{self, MatrixDims, repack_bundle, repack_weights};
+use crate::testing::bundle_of;
 use crate::{Bundle, Stream, Weights};
 use std::sync::Barrier;
 use tessera_engine::decoder::{Config, stepper};
@@ -9,7 +10,6 @@ use tessera_engine::{
     shard_mode,
 };
 use tessera_testkit::{Noise, cosine_f32, weights};
-use tessera_tokenize::hf::Hf;
 
 fn pack_bytes(w: Weight, d: MatrixDims, s: Option<WeightShare>, to: &'static dyn Load) -> Vec<u8> {
     let Weight::Packed(_, b) = repack::repack_weight(w, Some(d), s, to).unwrap() else {
@@ -55,22 +55,6 @@ fn check_slices(wf: impl Fn() -> Weight, [r, c]: [usize; 2], v: &[f32]) -> (Vec<
         );
     }
     (full, r_mx)
-}
-
-fn bundle_of(graph: tessera_engine::Graph, weights: Weights) -> Bundle {
-    let tok = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0}}}"#;
-    Bundle {
-        graph,
-        weights,
-        pins: Some(Pins::all(BF16_FORM)),
-        tokenizer: Hf::from_json(tok.as_bytes()).unwrap(),
-        chat: None,
-        stop: Vec::new(),
-        config: None,
-        ple: None,
-        vision: None,
-        audio: None,
-    }
 }
 
 fn toy_sized(vocab: u64, hidden: u64, heads: u64, ffn: u64) -> Bundle {

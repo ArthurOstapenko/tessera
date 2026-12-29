@@ -3,7 +3,7 @@
 use std::error::Error;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys, push_routed_mlp, streamed};
 use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::parts::{Cut, Part, from_streamed};
+use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_engine::bailing::{Config, Mixing, Moe, RotatedMoe, program, stepper};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -57,11 +57,11 @@ const MLA: [(&str, &str); 7] = [
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     if is_step && ask.overrides.uses_tree_verify() {
-        cfg.base.tree_verify = true;
+        enable_tree_verify(&mut cfg)?;
     }
     let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     streamed(
-        offer,
+        Box::new(super::bailing_offer::SplitOffer::new(offer)?),
         ask,
         is_step,
         cfg,
@@ -79,16 +79,29 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
     if cut.overrides.uses_tree_verify() {
-        cfg.base.tree_verify = true;
+        enable_tree_verify(&mut cfg)?;
     }
     let layers = cfg.base.stack.layers;
-    from_streamed(
+    from_opened(
         cut,
         cfg,
         layers,
         rules,
         [stepper::<Moe>, stepper::<RotatedMoe>],
+        |dir, manifest| {
+            Ok(Box::new(super::bailing_offer::SplitOffer::new(
+                tessera_bundle_core::offer(dir, manifest)?,
+            )?))
+        },
     )
+}
+
+pub(super) fn enable_tree_verify(cfg: &mut Config) -> Result<()> {
+    if cfg.index.is_some() {
+        return Err("compressed Ling tree verification is not supported".into());
+    }
+    cfg.base.tree_verify = true;
+    Ok(())
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
@@ -118,11 +131,37 @@ pub(crate) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             Mixing::Kda => (format!("kda.{slot}"), &KDA[..]),
             Mixing::Mla => {
                 rules.push((format!("gate.{slot}"), format!("{attn}.g_proj")));
-                (format!("mla.{slot}"), &MLA[..])
+                if c.index.is_some() {
+                    let dst = format!("csa.{slot}");
+                    for name in ["w_kc", "w_vc"] {
+                        rules.push((format!("{dst}.{name}"), format!("{attn}.{name}")));
+                    }
+                    for (field, name) in [
+                        ("wq_b", "wq_b"),
+                        ("wk", "wk"),
+                        ("wk_gate", "wk_gate"),
+                        ("wk_gate_ape", "wk_gate_ape"),
+                        ("k_norm", "k_norm"),
+                        ("weights_proj", "weights_proj"),
+                    ] {
+                        rules.push((
+                            format!("{dst}.indexer.{field}"),
+                            format!("{attn}.indexer.{name}"),
+                        ));
+                    }
+                    (dst, &MLA[..])
+                } else {
+                    (format!("mla.{slot}"), &MLA[..])
+                }
             }
         };
         rules.push((format!("{dst}.norm"), format!("{at}.input_layernorm")));
-        push_table(&mut rules, (&dst, &attn), table);
+        let table: Vec<_> = table
+            .iter()
+            .copied()
+            .filter(|(field, _)| !(c.index.is_some() && kind == Mixing::Mla && *field == "kv_b"))
+            .collect();
+        push_table(&mut rules, (&dst, &attn), &table);
         rules.push((
             format!("mlp_norm.{l}"),
             format!("{at}.post_attention_layernorm"),

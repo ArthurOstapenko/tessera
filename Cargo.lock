@@ -3798,6 +3798,7 @@ name = "tessera-graph-passes"
 version = "0.1.0"
 dependencies = [
  "tessera-graph",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3976,6 +3977,7 @@ dependencies = [
  "tessera-graph",
  "tessera-graph-passes",
  "tessera-mem",
+ "tessera-testkit",
  "tessera-trace",
  "thiserror",
 ]

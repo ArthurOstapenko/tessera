@@ -199,6 +199,9 @@ impl CompressedIndexer {
         let kv = tk.matmul(&self.kv_proj);
         let kg = tk.matmul(&self.kg_proj);
         let cfg = GroupIndex {
+            layer_norm: false,
+            rope_leading: false,
+            include_complete_cur: false,
             ratio: ix.ratio as u32,
             rope: c.rope.min(ix.dim) as u32,
             theta: c.rope_theta_dsa,

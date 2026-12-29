@@ -51,6 +51,18 @@ pub(crate) fn gi_source(
     }
 }
 
+fn gi_flags(
+    layer_norm: bool,
+    rope_leading: bool,
+    include_complete_cur: bool,
+) -> [(&'static str, usize); 3] {
+    [
+        ("GI_LAYER_NORM", layer_norm as usize),
+        ("GI_ROPE_LEADING", rope_leading as usize),
+        ("GI_INCLUDE_COMPLETE_CUR", include_complete_cur as usize),
+    ]
+}
+
 fn gi_batch_defs(min_blocks: Option<u32>, bf16_scores: bool) -> Vec<(&'static str, usize)> {
     let mut defs = Vec::with_capacity(2);
     if let Some(v) = min_blocks {
@@ -96,11 +108,11 @@ pub(crate) fn g_bytes(fmt: u8) -> usize {
     emits = gpool_emits,
     needs = gpool_needs(),
     order = Order::PerConfig,
-    source = gi_source("tessera_group_pool", self.min_blocks.map(|v| ("GI_POOL_MIN_BLOCKS", v as usize))),
+    source = gi_source("tessera_group_pool", self.min_blocks.map(|v| ("GI_POOL_MIN_BLOCKS", v as usize)).into_iter().chain(gi_flags(self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur))),
     launches = gpool_launches,
     commit = gpool_commit,
     load = gpool_load,
-    load_key = tessera_lower::load_key(((self.p.seqs, self.p.rows, self.p.context, self.p.max_groups, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8), (self.p.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_fmt, self.min_blocks))),
+    load_key = tessera_lower::load_key(((self.p.seqs, self.p.rows, self.p.context, self.p.max_groups, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8), ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.kept.name(), self.kv_bf16, self.kg_bf16, self.ape_bf16, self.kn_bf16, self.g_fmt, self.min_blocks))),
     unproven,
 )]
 struct FastGroupPool {
@@ -188,11 +200,11 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     source = gi_source(
         if self.mx8 { "tessera_group_batch_mx8" } else { "tessera_group_batch" },
-        gi_batch_defs(self.min_blocks, self.bf16_scores),
+        gi_batch_defs(self.min_blocks, self.bf16_scores).into_iter().chain(gi_flags(self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur)),
     ),
     launches = gbatch_launches,
     load = gbatch_load,
-    load_key = tessera_lower::load_key(((self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.p.tile_groups), (self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc, self.mx8, self.bf16_scores, self.min_blocks))),
+    load_key = tessera_lower::load_key(((self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.p.tile_groups), (self.p.group_topk, self.p.cand_topk, (self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc, self.mx8, self.bf16_scores, self.min_blocks))),
     unproven,
 )]
 struct FastGroupBatch {

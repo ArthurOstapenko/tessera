@@ -225,3 +225,20 @@ pub fn written(dir: &Path, slices: &[Slice]) {
     }
     st.write(&dir.join("model.safetensors"));
 }
+
+/// A BF16 bundle with a minimal tokenizer.
+pub fn bundle_of(graph: tessera_engine::Graph, weights: crate::Weights) -> crate::Bundle {
+    let tok = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0}}}"#;
+    crate::Bundle {
+        graph,
+        weights,
+        pins: Some(Pins::all(tessera_engine::form::BF16_FORM)),
+        tokenizer: tessera_tokenize::hf::Hf::from_json(tok.as_bytes()).unwrap(),
+        chat: None,
+        stop: Vec::new(),
+        config: None,
+        ple: None,
+        vision: None,
+        audio: None,
+    }
+}
