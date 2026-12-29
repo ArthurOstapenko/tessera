@@ -140,6 +140,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         m1f_db: false,
         k4p5_tma: 0,
         dec_tma: false,
+        dec_evict: true,
         bits: d.k2,
         book: d.book,
         turned,

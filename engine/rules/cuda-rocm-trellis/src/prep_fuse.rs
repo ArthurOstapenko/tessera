@@ -560,26 +560,24 @@ pub(crate) fn rocm_dense_pick_pre(tree: &Tree, at: T) -> Option<Dense> {
 
 pub fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> Result<usize, String> {
     match crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule).prefill_tile() {
-        Some(32) => Ok(32),
-        Some(64) => Ok(64),
-        Some(96) => Ok(96),
-        Some(128) => Ok(128),
+        Some(v @ (32 | 64 | 96 | 128)) => Ok(v),
         Some(v) => Err(format!("prefill_tile={v} (requires 32, 64, 96, or 128)")),
         None => Ok(dtr_pre_tile(tree, rule, m, n)),
     }
 }
 
-pub(super) fn resolve_blk(tune: DtrTune<'_>, tile: usize, d: &Dense, rocm: bool) -> Option<u32> {
+pub(super) fn resolve_blk(tune: DtrTune<'_>, tile: usize, _d: &Dense, rocm: bool) -> Option<u32> {
     if rocm {
         return None;
     }
-    match (tile, d.bits, d.book, d.turned()) {
-        (128, 4, 0, true) | (128, 6, 5, true) => {
-            tune.t16_min_blocks().or_else(|| tune.min_blocks())
-        }
-        (64, 4, 0, true) | (64, 6, 5, true) => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
-        _ => tune.min_blocks(),
+    match tile {
+        32 => tune.t4_min_blocks(),
+        64 => tune.t8_min_blocks(),
+        96 => tune.t12_min_blocks(),
+        128 => tune.t16_min_blocks(),
+        _ => None,
     }
+    .or_else(|| tune.min_blocks())
     .map(|v| v as u32)
 }
 
@@ -597,7 +595,7 @@ fn append_trellis_drafts(
     rot_out: Option<T>,
     cfg: PrepCfg,
 ) -> Result<usize, String> {
-    let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
+    let (m, n, k, turned, cuda) = (d.m, d.n, d.k, d.turned(), !cfg.rocm.is_some());
     let rule = if turned {
         "trellis_turned"
     } else {
@@ -605,13 +603,13 @@ fn append_trellis_drafts(
     };
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let rocm_tune = RocmTune::at(&tree.knobs, plan_target(tree, m));
-    let mut tile = if cfg.rocm.is_some() {
+    let mut tile = if !cuda {
         rocm_pre_tile(rocm_tune, m, n)
     } else {
         resolve_tile(tree, rule, m, n)?
     };
     // Downshift tile on small-K narrow-N CUDA sites.
-    if !cfg.rocm.is_some() && k / BLOCK < tune.prefill_down_max_ibs() {
+    if cuda && k / BLOCK < tune.prefill_down_max_ibs() {
         let nblk = n / BLOCK;
         if tune.prefill_tile().is_none() {
             if tile == 128 && m.div_ceil(128) * nblk <= tune.prefill_t128_down_groups() {
@@ -622,14 +620,14 @@ fn append_trellis_drafts(
             }
         }
     }
-    let ks = if !cfg.rocm.is_some() {
+    let ks = if cuda {
         cuda_pre_ks(tree, rule, m, n, k, tile)?
     } else if turned && matches!((d.book, d.bits), (1 | 2, 2..=4) | (0, 4) | (3, _)) {
         rocm_pre_ks(rocm_tune, m, n, k)
     } else {
         1
     };
-    let pre_blk = resolve_blk(tune, tile, d, cfg.rocm.is_some());
+    let pre_blk = resolve_blk(tune, tile, d, !cuda);
     let svh = d.turn.map(|[_, v]| Read::Node(v));
     let out_len = if rot_out.is_some() {
         if cfg.a8 == 2 {
@@ -641,7 +639,8 @@ fn append_trellis_drafts(
         m * n
     };
     let slot_bits = xslot << EPI_SLOT_SHIFT;
-    let mx8 = !cfg.rocm.is_some() && cfg.mx8;
+    let mx8 = cuda && cfg.mx8;
+    let pre_tma = cuda && !mx8 && cfg.a8 == 0 && !crate::is_q7x(d.book) && tune.pre_tma() != 0;
     let split = TrellisPreMma {
         m,
         n,
@@ -662,6 +661,7 @@ fn append_trellis_drafts(
         a8: cfg.a8,
         out_stream_mb: tune.out_stream_mb(),
         w_keep_l2: tune.w_keep_l2(),
+        pre_tma,
         clamp_bits: 0,
         form: d.form,
     };

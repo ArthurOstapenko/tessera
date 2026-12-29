@@ -333,6 +333,7 @@ fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         a8,
         out_stream_mb: tune.out_stream_mb(),
         w_keep_l2: tune.w_keep_l2(),
+        pre_tma: !mx8 && a8 == 0 && !crate::is_q7x(d.book) && tune.pre_tma() != 0,
         clamp_bits: 0,
         form: d.form,
     };
