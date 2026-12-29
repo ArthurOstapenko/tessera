@@ -214,6 +214,7 @@ impl<'a, D: LiveDraft<'a>> Round<'a, D> {
         }
         self.core.target.clear_state_snaps_local(ad.slot, &[]);
         self.core.target.clear_slot_visual_local(ad.slot);
+        self.core.target.set_steering(ad.slot, Default::default());
         D::live_reset(self, ad.slot);
         let live = Live::default();
         let id = LiveId::new(ad.slot, live.epoch());
@@ -350,6 +351,9 @@ impl<'a, D: LiveDraft<'a>> Round<'a, D> {
         mut request: Request,
         mut sink: Sink,
     ) -> Result<(), Error> {
+        if request.steering != Default::default() {
+            return Err(Error::Live("cannot steer a stock live sequence"));
+        }
         if !(request.tokens.is_empty() && request.reads.is_empty() && request.visual.is_none()) {
             return Err(Error::Live("the request brings rows of its own"));
         }

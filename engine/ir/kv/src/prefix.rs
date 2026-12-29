@@ -1,6 +1,6 @@
 //! Which retained run a prompt continues.
 
-use crate::{Pool, RunId, Tag};
+use crate::{Pool, RunId, RunKey};
 use std::collections::HashMap;
 
 struct Entry {
@@ -189,13 +189,14 @@ impl Prefixes {
     pub fn find(
         &mut self,
         pool: &Pool,
-        tag: Tag,
+        key: impl Into<RunKey>,
         prompt: &[u128],
         limit: usize,
     ) -> Option<(RunId, usize)> {
         if self.kept.is_empty() {
             return None;
         }
+        let key = key.into();
         let mut stale = false;
         // Sample one retained run per query to reclaim quiet evictions.
         let check = self.probe % self.kept.len();
@@ -234,7 +235,7 @@ impl Prefixes {
         let mut found = None;
         for i in (0..self.path.len()).rev() {
             let (nid, matched) = self.path[i];
-            if let Some(idx) = self.newest_in(nid, skip_child, pool, tag, &mut stale) {
+            if let Some(idx) = self.newest_in(nid, skip_child, pool, key, &mut stale) {
                 found = Some((self.kept[idx].run, matched));
                 break;
             }
@@ -330,13 +331,13 @@ impl Prefixes {
         }
     }
 
-    /// Newest entry in `root` matching `tag`, skipping `exclude`.
+    /// Newest entry in `root` matching `key`, skipping `exclude`.
     fn newest_in(
         &mut self,
         root: usize,
         exclude: Option<usize>,
         pool: &Pool,
-        tag: Tag,
+        key: RunKey,
         stale: &mut bool,
     ) -> Option<usize> {
         self.stack.clear();
@@ -351,8 +352,8 @@ impl Prefixes {
                 if best.is_some_and(|b| idx <= b) {
                     break;
                 }
-                match pool.tag(self.kept[idx].run) {
-                    Ok(t) if t == tag => {
+                match pool.key(self.kept[idx].run) {
+                    Ok(t) if t == key => {
                         best = Some(idx);
                         break;
                     }

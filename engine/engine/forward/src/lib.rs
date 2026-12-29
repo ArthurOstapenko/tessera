@@ -30,6 +30,7 @@ mod scorer;
 #[cfg(test)]
 mod scorer_test;
 mod split;
+pub mod steer;
 #[cfg(test)]
 mod step_graph_test;
 pub mod variants;

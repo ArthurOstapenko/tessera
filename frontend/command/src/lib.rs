@@ -29,6 +29,7 @@ mod size;
 mod source;
 #[cfg(test)]
 mod source_test;
+mod steer;
 mod surface;
 #[cfg(test)]
 mod surface_test;

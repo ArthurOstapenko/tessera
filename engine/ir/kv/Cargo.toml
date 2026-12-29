@@ -8,3 +8,9 @@ description = "Pages of kept rows, shared between runs by refcount"
 
 [dependencies]
 thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

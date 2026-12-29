@@ -748,6 +748,7 @@ impl Engine {
         let perm = order.as_ref().map(|(p, _)| p.as_slice());
         for port in &self.graph.entries[entry].inputs {
             let feed = match port.role {
+                Role::Steer => self.control_feed(rows, filled, perm)?,
                 Role::Tokens => column(|r| r.token),
                 Role::Positions => column(|r| r.position),
                 Role::Slots => column(|r| r.slot),
@@ -838,5 +839,87 @@ impl Engine {
             },
             filled,
         ))
+    }
+}
+
+impl Engine {
+    pub fn load_steering(&mut self, first: u32, tables: Vec<Tensor>) -> Result<(), Error> {
+        if !tables.is_empty() {
+            self.controls = vec![[0; 2]; self.slots];
+            for (i, t) in tables.into_iter().enumerate() {
+                self.load_weight(first + i as u32, &crate::Weight::Floats(t))?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn control_feed(
+        &self,
+        rows: &[Row],
+        filled: usize,
+        order: Option<&[usize]>,
+    ) -> Result<Tensor, Error> {
+        let mut words = vec![0; filled * 2];
+        for (i, pair) in words
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(rows.len())
+            .enumerate()
+        {
+            let at = order.map_or(i, |o| o[i]);
+            let slot = rows[at].slot as usize;
+            pair.copy_from_slice(self.controls.get(slot).ok_or(Error::Rows)?);
+        }
+        Ok(Tensor::u32(vec![filled, 2], words))
+    }
+}
+
+impl Engine {
+    pub(crate) fn steer_slot(
+        &mut self,
+        slot: u32,
+        sel: crate::SteerSelection,
+    ) -> Result<(), Error> {
+        if self.controls.is_empty() {
+            return Ok(());
+        }
+        if self.is_lead() {
+            let mut w = tessera_engine_comm::Writer::default();
+            w.u32(crate::ranks::SET_STEER)
+                .u32(slot)
+                .u32(sel.slot)
+                .u32(sel.scale_bits);
+            self.round(&w.0)?;
+        }
+        crate::Hooks::set_steering(self, slot, sel);
+        Ok(())
+    }
+
+    pub(crate) fn apply_steer(&mut self, rest: &[u8]) -> Result<(), Error> {
+        let mut r = tessera_engine_comm::Reader(rest);
+        let at = r.u32().ok_or(Error::Wire)? as usize;
+        *self.controls.get_mut(at).ok_or(Error::Wire)? =
+            [r.u32().ok_or(Error::Wire)?, r.u32().ok_or(Error::Wire)?];
+        r.is_empty().then_some(()).ok_or(Error::Wire)
+    }
+
+    /// Loads `count` KV pages past `vram` into `pages`.
+    pub(crate) fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        if self.kv_store.is_none() {
+            return Ok(0);
+        }
+        self.ensure_kept_plan()?;
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        store.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
+            run.upload_kept_pages(p, g, b)?
+                .then_some(())
+                .ok_or(Error::RowPlace)
+        })
     }
 }

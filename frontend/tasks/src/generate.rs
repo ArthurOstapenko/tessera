@@ -438,6 +438,7 @@ impl Generate {
             min_tokens: params.min_tokens.saturating_sub(made),
             stop: self.stop.clone(),
             guide,
+            steering: params.steering,
             sampling: params.sampling,
             logprobs: params.logprobs,
             prompt_logprobs: params.prompt_logprobs,

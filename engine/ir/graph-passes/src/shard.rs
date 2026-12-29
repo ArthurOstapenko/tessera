@@ -417,6 +417,7 @@ fn summed_walk(g: &Graph, uses: &[u32], id: NodeId, seen: &mut Vec<NodeId>) -> b
                             | Stage::Rms { .. }
                             | Stage::RmsNorm { .. }
                             | Stage::L2Clip { .. }
+                            | Stage::Steer
                     )
                 }) && summed_walk(g, uses, reader, seen) =>
             {
@@ -791,19 +792,18 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
             pending.push(node.args[0]);
             let mut arg_at = 1usize;
             for s in &r.0 {
-                let operand = s.facts().operand;
-                if operand != tessera_graph::Takes::Nothing {
-                    if operand != tessera_graph::Takes::RowWeight
-                        && let Some(&arg) = node.args.get(arg_at)
-                    {
-                        if g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]) {
-                            pending.push(arg);
-                        } else if whole_weight(g, arg, 1) && row_chain(g, head_in, n) {
-                            head_scales.push(weight_idx(arg));
-                        }
+                let n_ops = s.operands();
+                if n_ops == 1
+                    && s.facts().operand != tessera_graph::Takes::RowWeight
+                    && let Some(&arg) = node.args.get(arg_at)
+                {
+                    if g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]) {
+                        pending.push(arg);
+                    } else if whole_weight(g, arg, 1) && row_chain(g, head_in, n) {
+                        head_scales.push(weight_idx(arg));
                     }
-                    arg_at += 1;
                 }
+                arg_at += n_ops;
             }
             continue;
         }

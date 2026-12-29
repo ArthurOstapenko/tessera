@@ -15,6 +15,54 @@ pub struct RunId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tag(pub u64);
 
+/// Full steering identity, including the canonical scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SteerNamespace(pub [u8; 70]);
+
+impl Default for SteerNamespace {
+    fn default() -> Self {
+        Self([0; 70])
+    }
+}
+
+impl SteerNamespace {
+    /// Stable lookup tag. Equality also requires the full namespace.
+    pub fn tag(&self) -> Tag {
+        if *self == Self::default() {
+            return Tag(0);
+        }
+        let hash = self.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        Tag(hash.max(1))
+    }
+}
+
+/// Disambiguates lookup tags across steering profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunKey {
+    tag: Tag,
+    namespace: SteerNamespace,
+}
+
+impl From<Tag> for RunKey {
+    fn from(tag: Tag) -> Self {
+        Self {
+            tag,
+            namespace: SteerNamespace::default(),
+        }
+    }
+}
+
+impl From<SteerNamespace> for RunKey {
+    fn from(namespace: SteerNamespace) -> Self {
+        Self {
+            tag: namespace.tag(),
+            namespace,
+        }
+    }
+}
+
 /// Rows to copy between pages before the launch writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageCopy {
@@ -44,7 +92,7 @@ pub enum Error {
 
 #[derive(Clone)]
 struct Run {
-    tag: Tag,
+    key: RunKey,
     pages: Vec<u32>,
     rows: usize,
     worst: usize,
@@ -130,7 +178,15 @@ impl Pool {
     }
 
     pub fn tag(&self, run: RunId) -> Result<Tag, Error> {
-        Ok(self.run(run)?.tag)
+        Ok(self.run(run)?.key.tag)
+    }
+
+    pub fn namespace(&self, run: RunId) -> Result<SteerNamespace, Error> {
+        Ok(self.run(run)?.key.namespace)
+    }
+
+    pub(crate) fn key(&self, run: RunId) -> Result<RunKey, Error> {
+        Ok(self.run(run)?.key)
     }
 
     /// Physical pages currently in the pool.
@@ -209,14 +265,19 @@ impl Pool {
     }
 
     /// A live run of `rows` that may grow to `worst`.
-    pub fn reserve(&mut self, tag: Tag, rows: usize, worst: usize) -> Result<RunId, Error> {
+    pub fn reserve(
+        &mut self,
+        key: impl Into<RunKey>,
+        rows: usize,
+        worst: usize,
+    ) -> Result<RunId, Error> {
         if rows > worst {
             return Err(Error::PastWorst { rows, worst });
         }
         self.fits(self.span(worst), 0)?;
         let pages = (0..self.span(rows)).map(|_| self.take()).collect();
         let run = Run {
-            tag,
+            key: key.into(),
             pages,
             rows,
             worst,
@@ -247,12 +308,12 @@ impl Pool {
             && shared.last().is_some_and(|p| self.holders(*p) == 1);
         let need = self.span(worst) - shared.len() + mine as usize + theirs as usize;
         self.fits(need, lost)?;
-        let (tag, pages, kept) = (src.tag, shared.to_vec(), src.retained);
+        let (key, pages, kept) = (src.key, shared.to_vec(), src.retained);
         for &p in &pages {
             self.hold_live(p);
         }
         let run = Run {
-            tag,
+            key,
             pages,
             rows,
             worst,
@@ -456,7 +517,7 @@ impl Pool {
         for slot in &self.slots {
             eat(u64::from(slot.generation));
             let Some(r) = &slot.run else { continue };
-            for x in [r.tag.0, r.rows as u64, r.worst as u64] {
+            for x in [r.key.tag.0, r.rows as u64, r.worst as u64] {
                 eat(x);
             }
             eat(u64::from(r.retained));

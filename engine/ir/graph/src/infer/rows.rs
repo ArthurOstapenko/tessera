@@ -1,7 +1,7 @@
 //! Typing of row stages.
 
 use crate::dims::{Dim, DimExpr, Shape};
-use crate::infer::{ErrorKind, TypeError, finite, front, need, poly, same_shape, side};
+use crate::infer::{ErrorKind, TypeError, finite, front, need, poly, same, same_shape, side};
 use crate::stages::{Check, Lower, Place, Stage, Takes};
 use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 
@@ -127,6 +127,47 @@ fn tree_meta(
     })
 }
 
+fn steering(
+    dims: &[Dim],
+    x: &TensorType,
+    p: Placement,
+    [controls, dirs, params]: [&TensorType; 3],
+) -> Result<(), TypeError> {
+    side(
+        "steering controls",
+        controls,
+        DType::U32,
+        Placement::Replicated,
+    )?;
+    side("directions", dirs, DType::F32, Placement::Replicated)?;
+    side(
+        "layer parameters",
+        params,
+        DType::F32,
+        Placement::Replicated,
+    )?;
+    need(x.dtype == DType::F32, ErrorKind::DType, || {
+        "steering requires F32 writer rows".into()
+    })?;
+    need(
+        matches!(p, Placement::Replicated | Placement::Owned { axis: 0 }),
+        ErrorKind::Placement,
+        || format!("steering cannot read {p:?} rows"),
+    )?;
+    let fits = [x, controls, dirs, params].iter().all(|t| t.rank() == 2)
+        && same(dims, &x.shape.0[0], &controls.shape.0[0])?
+        && same(dims, &x.shape.0[1], &dirs.shape.0[1])?
+        && same(dims, &dirs.shape.0[0], &params.shape.0[0])?
+        && poly(dims, &dirs.shape.0[0])?
+            .as_const()
+            .is_some_and(|n| (1..=u64::from(u32::MAX)).contains(&n))
+        && poly(dims, &controls.shape.0[1])?.as_const() == Some(2)
+        && poly(dims, &params.shape.0[1])?.as_const() == Some(2);
+    need(fits, ErrorKind::Shape, || {
+        "steering needs [rows,hidden], [rows,2], [profiles,hidden], [profiles,2]".into()
+    })
+}
+
 pub(crate) fn row(
     dims: &[Dim],
     stages: &[Stage],
@@ -143,7 +184,7 @@ pub(crate) fn row(
     let last = x.rank() as u32 - 1;
     let width = x.shape.0.last().expect("rank checked");
     let mut p = x.placement;
-    let mut rest = args[1..].iter();
+    let mut rest = &args[1..];
     let mut crossed = false;
     for s in stages {
         let f = s.facts();
@@ -167,9 +208,11 @@ pub(crate) fn row(
             Stage::LogScale { alpha, .. } => finite(alpha, "log scale alpha")?,
             _ => {}
         }
-        let operand = (f.operand != Takes::Nothing).then(|| *rest.next().expect("arity checked"));
-        if let Some(o) = operand {
-            takes(dims, f.operand, s, x, o, p)?;
+        let (operands, tail) = rest.split_at(s.operands());
+        rest = tail;
+        let operand = operands.first().copied();
+        if operand.is_some() {
+            takes(dims, f.operand, s, x, operands, p)?;
         }
         if f.blocks > 1 {
             need(blocks(dims, width, f.blocks)?, ErrorKind::Shape, || {
@@ -203,17 +246,19 @@ impl Check {
     }
 }
 
-/// Checks operand `o` of stage `s` against row input `x`.
+/// Checks stage operands against row input `x`.
 fn takes(
     dims: &[Dim],
     kind: Takes,
     s: &Stage,
     x: &TensorType,
-    o: &TensorType,
+    operands: &[&TensorType],
     p: Placement,
 ) -> Result<(), TypeError> {
+    let o = operands[0];
     match kind {
         Takes::Nothing => Ok(()),
+        Takes::Steering => steering(dims, x, p, [o, operands[1], operands[2]]),
         Takes::Broadcast => {
             broadcast(dims, &x.shape, &o.shape)?;
             need(o.dtype == x.dtype, ErrorKind::DType, || {

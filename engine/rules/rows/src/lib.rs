@@ -26,6 +26,7 @@ pub mod mean;
 mod norm;
 mod softmax;
 mod softmax_lanes;
+mod steer;
 
 pub use norm::rms_norm::RmsNorm;
 pub use norm::{RowCfg, slice_under};
@@ -91,15 +92,18 @@ macro_rules! stage_rule {
         $crate::stage_rule!($name, $kernel, |site| site.reads());
     };
     ($name:literal, knobs: $kernel:expr) => {
+        $crate::stage_rule!($name, tree: |tree, _, site| $crate::at_stage(tree, site, $kernel));
+    };
+    ($name:literal, tree: $kernel:expr) => {
         fn propose(
             tree: &tessera_lower::Tree,
             at: tessera_lower::T,
         ) -> Option<Vec<tessera_lower::Draft>> {
             let site: tessera_lower::sites::Stage = tree.site(at)?;
-            let kernel = $crate::at_stage(tree, &site, $kernel)?;
+            let kernel = ($kernel)(tree, at, &site)?;
             Some(vec![tessera_lower::Draft::new(
                 kernel,
-                site.reads(),
+                tree.node(at).args.clone(),
                 site.len,
             )])
         }

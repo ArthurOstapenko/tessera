@@ -12,7 +12,6 @@ use tessera_codec_qwen35 as _;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::mpsc;
 use std::time::Instant;
 pub(crate) use tessera_engine_batch::ends;
 use tessera_engine_forward::owned::{Ranked, stage_ranked};
@@ -106,6 +105,7 @@ macro_rules! metric {
         $crate::settings::declare_metric!($($tt)*);
     };
 }
+pub use tessera_engine_forward::steer;
 pub use tessera_graph as graph;
 pub use tessera_graph::{
     Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, Op, Outer, Parts, PathSeg, Placement,
@@ -115,6 +115,7 @@ pub use tessera_graph_passes as graph_passes;
 pub use tessera_graph_passes::{MoeShard, shard_mode};
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
+pub use tessera_kv::steering::{SteerSelection, SteeringPlan};
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
@@ -217,6 +218,7 @@ pub struct Engine {
     ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
+    controls: Vec<[u32; 2]>,
     kv_store: Option<tessera_kv::KvStore>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
@@ -454,6 +456,7 @@ impl Engine {
             ranks: None,
             ple: None,
             ple_guard: None,
+            controls: Vec::new(),
             slot_visual: vec![None; slots],
             kv_store: None,
             pending_copies: Vec::new(),
@@ -982,17 +985,5 @@ impl Engine {
     /// Rejects control exchanges after an earlier failed visual round.
     pub(crate) fn check_control(&self) -> Result<(), Error> {
         (!self.control_broken).then_some(()).ok_or(Error::Wire)
-    }
-
-    /// Decodes greedily after `request.tokens`, one event per token.
-    pub fn generate(&mut self, request: Request, emit: &mut dyn FnMut(Event)) -> Result<(), Error> {
-        let (events, taken) = mpsc::channel();
-        let mut batch = Batch::new(self, Box::new(Fair));
-        batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
-        while batch.step()? {
-            taken.try_iter().for_each(&mut *emit);
-        }
-        taken.try_iter().for_each(emit);
-        Ok(())
     }
 }

@@ -41,11 +41,16 @@ impl<H: Host> Batch<'_, H> {
         let Some(marks) = &mut self.marks else {
             return Ok((skip, restored));
         };
+        let ns = self
+            .kept
+            .as_ref()
+            .and_then(|k| k.namespace(slot))
+            .ok_or(Error::RowPlace)?;
         // Copy the tail out before a mark overwrites the slot.
         let mut tail = None;
-        if let Some((from, held)) = evicted
+        if let Some((from, held, prior)) = evicted
             && !held.is_empty()
-            && !marks.holds(&held)
+            && !marks.holds(&held, prior)
             && let Some(size) = self.engine.mark_size(held.len())
             && marks.fits(held.len(), size)
         {
@@ -54,19 +59,19 @@ impl<H: Host> Batch<'_, H> {
                 .engine
                 .copy_slot_mark(from, held.len(), &mut bytes, true)?
             {
-                tail = Some((held, bytes));
+                tail = Some((held, bytes, prior));
             }
         }
         let mut out = (skip, restored);
-        if let Some(at) = marks.best(tokens, skip, tokens.len()) {
+        if let Some(at) = marks.best(tokens, skip, ns) {
             let (n, bytes) = marks.entry_mut(at);
             if self.engine.copy_slot_mark(slot, n, bytes, false)? {
                 marks.hit(at);
                 out = (n, None);
             }
         }
-        if let Some((held, bytes)) = tail {
-            marks.keep(held, bytes, true);
+        if let Some((held, bytes, prior)) = tail {
+            marks.keep(held, bytes, true, prior);
         }
         Ok(out)
     }
@@ -83,7 +88,7 @@ impl<H: Host> Batch<'_, H> {
         };
         // State past an image depends on more than tokens.
         let text = &tokens[..visual_cut(request.visual.as_ref(), tokens.len())];
-        let mut wanted = marks.wanted(text, skip);
+        let mut wanted = marks.wanted(text, skip, request.steering.namespace);
         // Charges grow with the boundary: keep those that fit.
         let fit = wanted.partition_point(|&b| {
             let size = self.engine.mark_size(b);
@@ -203,7 +208,7 @@ impl<H: Host> Batch<'_, H> {
             return Ok(());
         }
         seq.marks.pop();
-        if seq.fed > b || marks.holds(&seq.history[..b]) {
+        if seq.fed > b || marks.holds(&seq.history[..b], seq.request.steering.namespace) {
             return Ok(());
         }
         let Some(size) = self.engine.mark_size(b).filter(|&s| marks.fits(b, s)) else {
@@ -211,7 +216,12 @@ impl<H: Host> Batch<'_, H> {
         };
         let mut bytes = vec![0u8; size];
         if self.engine.copy_slot_mark(seq.slot, b, &mut bytes, true)? {
-            marks.keep(seq.history[..b].to_vec(), bytes, false);
+            marks.keep(
+                seq.history[..b].to_vec(),
+                bytes,
+                false,
+                seq.request.steering.namespace,
+            );
         }
         Ok(())
     }

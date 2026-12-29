@@ -60,7 +60,6 @@ pub type Packed<P> = PackedSlice<Prefill<P>>;
 /// Draft jobs and timing inputs after a verify.
 pub struct RoundEnd<'r, J> {
     pub rows: usize,
-    pub started: Instant,
     pub verify_ms: f64,
     pub verify_cold: bool,
     pub jobs: Vec<J>,
@@ -307,6 +306,9 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     }
 
     pub(crate) fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
+        for a in &admitted {
+            self.core.target.set_steering(a.slot, a.request.steering);
+        }
         D::admit(self, admitted, follower)?;
         D::interleave(self)?;
         self.active.sort_by_key(|s| s.seq.slot);
@@ -788,7 +790,6 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         }
         let end = RoundEnd {
             rows: rows.len(),
-            started,
             verify_ms,
             verify_cold,
             jobs,

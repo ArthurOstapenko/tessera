@@ -71,7 +71,9 @@ impl MtpDrafter {
         if n == 0 {
             return;
         }
-        let (Some(disk), Some(kept)) = (self.core.disk.as_mut(), kept) else {
+        let (Some(disk), Some(kept)) =
+            (self.core.disk.as_mut(), kept.filter(|k| k.can_store(slot)))
+        else {
             return;
         };
         if let Some(pages) = kept.pages(slot) {

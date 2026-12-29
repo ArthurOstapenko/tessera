@@ -75,7 +75,7 @@ fn evicted_tails() {
     kept.admit_exact_snap(&[5; 20], 19).unwrap();
     let d = kept.admit_exact_snap(&short(4), 17).unwrap();
     assert_eq!((d.slot, d.skip, d.restored), (a, 6, Some(0)));
-    let gone = kept.take_evicted().map(|(s, t)| (s, t.len()));
+    let gone = kept.take_evicted().map(|(s, t, _)| (s, t.len()));
     assert_eq!(gone, Some((a, 40)));
     assert_eq!(plain.admit_exact_snap(&short(3), 17).unwrap().slot, p);
     let (n, mut tr) = (131_072usize, crate::SnapTrack::default());

@@ -205,7 +205,7 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "prompt"));
     }
-    let sampling = sampling!(model, common)?;
+    let (sampling, steering) = (sampling!(model, common)?, common.steering(model));
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
@@ -230,6 +230,7 @@ fn start(
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
     }
     let params = Params {
+        steering: steering.map_err(|(msg, field)| bad(msg, field))?,
         max_tokens,
         min_tokens,
         stop: common.stop.map(wire::Strings::list).unwrap_or_default(),

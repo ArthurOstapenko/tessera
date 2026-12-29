@@ -42,7 +42,7 @@ impl BatchCore<'_> {
         tokens: &[u32],
         skip: usize,
     ) -> Result<usize, Error> {
-        if self.kept.is_none() || !self.target.has_kv_store() {
+        if !self.target.has_kv_store() || !self.kept.as_ref().is_some_and(|k| k.can_store(slot)) {
             return Ok(skip);
         }
         if self.target.rank().is_none() {

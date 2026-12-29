@@ -318,6 +318,7 @@ impl Engine {
                         self.set_slot_visual_local(slot, vis);
                     }
                 }
+                SET_STEER => self.apply_steer(rest)?,
                 BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
                 KV_MOVES => self.apply_kv_moves(rest)?,
@@ -868,6 +869,9 @@ impl Engine {
         let Some(d) = self.kv_store.as_ref() else {
             return Ok(skip);
         };
+        if !kept.as_ref().is_some_and(|k| k.can_store(slot)) {
+            return Ok(skip);
+        }
         let (page, (vram, keys)) = (d.page, d.missing_keys(tokens, skip));
         let hit = self.kv_exec(KvMsg::Prefix(keys.clone()), lead)?;
         let Some(kept) = kept.filter(|_| hit > 0) else {
@@ -955,29 +959,10 @@ impl Engine {
             },
         }
     }
-
-    /// Loads `count` KV pages past `vram` into `pages`.
-    pub(crate) fn load_kv_pages(
-        &mut self,
-        pages: &[u32],
-        tokens: &[u32],
-        vram: usize,
-        count: usize,
-    ) -> Result<usize, Error> {
-        if self.kv_store.is_none() {
-            return Ok(0);
-        }
-        self.ensure_kept_plan()?;
-        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
-        store.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
-            run.upload_kept_pages(p, g, b)?
-                .then_some(())
-                .ok_or(Error::RowPlace)
-        })
-    }
 }
 
 /// Tags on rank 0's control messages.
+pub(crate) const SET_STEER: u32 = 9;
 const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;

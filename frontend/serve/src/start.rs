@@ -5,7 +5,6 @@ use crate::task::SamplingSource;
 use crate::task::{self, Load};
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -18,7 +17,6 @@ use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
-use tessera_frontend_comm::mentat::ClusterSession;
 use tessera_loopguard::Spec as LoopGuard;
 use tessera_routes::{Fault, Models, Slot};
 use tessera_tasks::api::Info;
@@ -110,6 +108,9 @@ pub fn help() -> String {
 }
 
 pub struct Options {
+    /// Wait for additional profiles before binding.
+    pub defer_bind: bool,
+    pub steering: OnceLock<tessera_engine::SteeringPlan>,
     pub model: PathBuf,
     pub host: String,
     pub port: u16,
@@ -250,6 +251,8 @@ impl Default for Options {
             sampling_source: SamplingSource::Auto,
             name: None,
             task: "generate",
+            defer_bind: false,
+            steering: OnceLock::new(),
             given: BTreeMap::new(),
             strict: false,
             require_favored: false,
@@ -665,259 +668,10 @@ fn spawn_all(
     ))
 }
 
-/// Stops the active mentat session when `run` exits.
-struct SessionGuard(Option<Arc<ClusterSession>>);
-
-impl Drop for SessionGuard {
-    fn drop(&mut self) {
-        if let Some(session) = &self.0 {
-            session.stop();
-        }
-    }
-}
-
-/// Loads the models, then answers requests until SIGTERM or SIGINT.
-pub fn run(mut options: Options) -> Result<(), String> {
-    let mut probe = Options {
-        host: options.host.clone(),
-        port: options.port,
-        port_file: options.port_file.take(),
-        max_connections: options.max_connections,
-        max_body: options.max_body,
-        cors_origin: options.cors_origin.clone(),
-        api_key: options.api_key.take(),
-        ranks: std::mem::take(&mut options.ranks),
-        progress: options.progress.clone(),
-        ..Options::default()
-    };
-    probe.also = options
-        .also
-        .iter_mut()
-        .map(|o| Options {
-            ranks: std::mem::take(&mut o.ranks),
-            ..Options::default()
-        })
-        .collect();
-    run_preparing_inner(probe, move |ranks, also_ranks, _| {
-        options.ranks = ranks;
-        for (o, r) in options.also.iter_mut().zip(also_ranks) {
-            o.ranks = r;
-        }
-        Ok(options)
-    })
-}
-
-/// Binds `/health` before running `prepare` to report fetch progress.
-pub fn run_preparing<F>(probe: Options, prepare: F) -> Result<(), String>
-where
-    F: FnOnce(crate::ranks::Ranks, Option<Arc<Open>>) -> Result<Options, String> + Send + 'static,
-{
-    run_preparing_inner(probe, move |ranks, _, open| prepare(ranks, open))
-}
-
-fn run_preparing_inner<F>(mut probe: Options, prepare: F) -> Result<(), String>
-where
-    F: FnOnce(
-            crate::ranks::Ranks,
-            Vec<crate::ranks::Ranks>,
-            Option<Arc<Open>>,
-        ) -> Result<Options, String>
-        + Send
-        + 'static,
-{
-    let mentat_env = tessera_frontend_settings::mentat();
-    probe.ranks.apply_mentat(&mentat_env)?;
-    for more in &mut probe.also {
-        more.ranks.validate_mentat()?;
-    }
-    let alone = probe.ranks.alone() && probe.also.iter().all(|o| o.ranks.alone());
-    if !probe.also.is_empty() && !alone {
-        return Err("--also cannot combine with ranks".into());
-    }
-    let probe_follows = probe.ranks.follows();
-    let probe_ranks = std::mem::take(&mut probe.ranks);
-    let probe_also_ranks: Vec<crate::ranks::Ranks> = probe
-        .also
-        .iter_mut()
-        .map(|o| std::mem::take(&mut o.ranks))
-        .collect();
-    if probe_follows {
-        let mut options = prepare(probe_ranks, probe_also_ranks, None)?;
-        options.ranks.apply_mentat(&mentat_env)?;
-        let settings = tessera_frontend_settings::read();
-        let served = options.served();
-        let session = SessionGuard(options.ranks.start_mentat(
-            &served,
-            &settings,
-            &options.progress,
-        )?);
-        let turns = Turns::new(options.seating());
-        let followed = load(options, Slot::default(), &turns);
-        drop(session);
-        return followed.and(tessera_engine::close_gpu(&settings));
-    }
-
-    let (host, port) = (probe.host.clone(), probe.port);
-    let port_file = probe.port_file.take();
-    let limits = http_limits(&probe);
-    let key = probe.api_key.take();
-    let progress = probe.progress.clone();
-    let max_connections = probe.max_connections;
-    let drain = limits.drain.clone();
-
-    tessera_http::Drain::catch_stop();
-    let open = Arc::new(Open::default());
-    let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
-    let prep_fault: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
-
-    let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
-    let bound = listener.local_addr().map_err(|e| e.to_string())?;
-    tessera_tasks::api::watch::bound(bound, max_connections);
-    if let Some(path) = &port_file {
-        write_port(path, bound.port()).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    note!(progress, "listening on {bound}");
-    let serving = {
-        let open = open.clone();
-        let ready_models = ready_models.clone();
-        let prep_fault = prep_fault.clone();
-        std::thread::Builder::new()
-            .name("serve-http".into())
-            .spawn(move || {
-                tessera_http::run(listener, limits, move |request| {
-                    if let Some(expected) = key.as_deref()
-                        && let Some(denied) = check_auth(expected, request)
-                    {
-                        return denied;
-                    }
-                    match ready_models.get() {
-                        Some(models) => models.route(Some(&open), request),
-                        None => tessera_routes::loading_route(
-                            Some(&open),
-                            prep_fault.get().map(String::as_str),
-                            request,
-                        ),
-                    }
-                })
-            })
-            .map_err(|e| format!("spawn serve-http: {e}"))?
-    };
-
-    let (prep_tx, prep_rx) = channel();
-    {
-        let open = open.clone();
-        std::thread::Builder::new()
-            .name("serve-prepare".into())
-            .stack_size(8 << 20)
-            .spawn(move || {
-                let outcome = match catch_unwind(AssertUnwindSafe(move || {
-                    prepare(probe_ranks, probe_also_ranks, Some(open))
-                })) {
-                    Ok(res) => res,
-                    Err(p) => Err(format!(
-                        "worker serve-prepare panicked: {}",
-                        panic_message(p.as_ref())
-                    )),
-                };
-                let _ = prep_tx.send(outcome);
-            })
-            .map_err(|e| format!("spawn serve-prepare: {e}"))?;
-    }
-
-    let mut options = loop {
-        if tessera_http::Drain::stopped() {
-            drain.close();
-            return Ok(());
-        }
-        match prep_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Ok(opts)) => break opts,
-            Ok(Err(e)) => {
-                let _ = prep_fault.set(e.clone());
-                drain.close();
-                return Err(e);
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if serving.is_finished() {
-                    return Err("serve-http exited during preparation".into());
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                drain.close();
-                return Err("serve-prepare exited without a result".into());
-            }
-        }
-    };
-
-    options.ranks.apply_mentat(&mentat_env)?;
-    for more in &mut options.also {
-        more.ranks.validate_mentat()?;
-    }
-    let alone = options.ranks.alone() && options.also.iter().all(|o| o.ranks.alone());
-    if !options.also.is_empty() && !alone {
-        drain.close();
-        return Err("--also cannot combine with ranks".into());
-    }
-    options.progress = options.progress.also(open.clone());
-    for more in &mut options.also {
-        more.progress = more.progress.also(open.clone());
-    }
-    let settings = tessera_frontend_settings::read();
-    let served = options.served();
-    let session = match options
-        .ranks
-        .start_mentat(&served, &settings, &options.progress)
-    {
-        Ok(s) => SessionGuard(s),
-        Err(e) => {
-            let _ = prep_fault.set(e.clone());
-            drain.close();
-            return Err(e);
-        }
-    };
-    if options.ranks.follows() {
-        let turns = Turns::new(options.seating());
-        let followed = load(options, Slot::default(), &turns);
-        drain.close();
-        drop(session);
-        return followed.and(tessera_engine::close_gpu(&settings));
-    }
-    let (models, failed) = match spawn_all(options, SamplingSource::Auto) {
-        Ok(pair) => pair,
-        Err(e) => {
-            let _ = prep_fault.set(e.clone());
-            drain.close();
-            return Err(e);
-        }
-    };
-    let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
-    let _ = ready_models.set(models);
-
-    if let Some(res) = drain.wait_stop(
-        Duration::from_millis(20),
-        &failed,
-        || {
-            if let Some(s) = &session.0
-                && slots.iter().all(|slot| slot.get().is_some())
-            {
-                s.announce_serving(bound.port());
-            }
-            !serving.is_finished()
-        },
-        || slots.iter().all(|s| s.get().is_some()),
-        || {
-            if let Some(s) = &session.0 {
-                s.stop();
-            }
-            tessera_engine::close_gpu(&settings)
-        },
-    ) {
-        return res;
-    }
-    drop(session);
-    serving
-        .join()
-        .map_err(|p| format!("worker serve-http panicked: {}", panic_message(p.as_ref())))
-}
+mod http;
+#[cfg(test)]
+mod http_test;
+pub use http::{run, run_preparing};
 
 /// Writes `port` to `path` by rename, never in part.
 fn write_port(path: &Path, port: u16) -> std::io::Result<()> {
