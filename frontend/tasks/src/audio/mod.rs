@@ -12,6 +12,7 @@ use crate::Error;
 use crate::api::{channel, collect};
 use std::f64::consts::PI;
 use std::io::Cursor;
+use std::panic::catch_unwind;
 use std::time::Instant;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -65,11 +66,17 @@ struct AudioClip {
     sample_rate: u32,
 }
 
+/// Turns symphonia panics on malformed files into errors.
 fn decode_audio(
     bytes: &[u8],
     ext: Option<&str>,
     max_secs: Option<f64>,
 ) -> Result<AudioClip, Error> {
+    let tried = catch_unwind(|| decode_clip(bytes, ext, max_secs));
+    tried.map_err(|_| "audio file is malformed")?
+}
+
+fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result<AudioClip, Error> {
     let cursor = Cursor::new(bytes.to_vec());
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut hint = Hint::new();

@@ -111,8 +111,8 @@ pub struct Tree<'a> {
     pub(crate) early_outputs: Vec<bool>,
     /// Gather stages whose wire stays f32 for masked top-k.
     f32_wires: Vec<T>,
-    /// Elements, shape and type of each input port.
-    pub ports: Vec<(usize, Vec<usize>, DType)>,
+    /// Elements, shape and storage form of each input port.
+    pub ports: Vec<(usize, Vec<usize>, &'static dyn Load)>,
     /// The sizes this tree was viewed at.
     pub(crate) sizes: Vec<(DimName, u64)>,
     /// Where kept rows lie.
@@ -176,6 +176,8 @@ pub struct Tree<'a> {
     screens: Vec<(T, T)>,
     /// Sole logits matmul node lowered to screened bounds.
     screen_node: Option<T>,
+    /// Per node: Bent/Semi-Bent sign-flip flag for KV Hadamard.
+    kv_rad: Vec<bool>,
 }
 
 /// Rows that lower to `Map`. Other stages lower unfused.
@@ -235,7 +237,13 @@ impl<'a> Tree<'a> {
         self.elements.push(node.shape.iter().product());
         self.nodes.push(node);
         self.shares.push(share);
+        self.kv_rad.push(false);
         T(self.nodes.len() as u32 - 1)
+    }
+
+    /// Whether node `t` uses Bent/Semi-Bent KV sign flips.
+    pub fn is_kv_rad(&self, t: T) -> bool {
+        self.kv_rad.get(t.0 as usize).copied().unwrap_or(false)
     }
 
     /// Whether `t` reuses its input buffer without copying.
@@ -408,7 +416,9 @@ impl<'a> Tree<'a> {
     /// A weight's bytes, at its exact span when mixed.
     pub fn weight_span(&self, t: T, pins: &Pins) -> usize {
         let n = self.node(t);
-        if let Term::Leaf(Home::Weight(w)) = n.term {
+        if !pins.mixed.is_empty()
+            && let Term::Leaf(Home::Weight(w)) = n.term
+        {
             let p = tessera_graph::PathSeg::dotted(&self.g.weights[w as usize].path);
             if let Some(b) = pins.mixed_bytes(&p, self.share(t), &n.shape) {
                 return b;
@@ -495,6 +505,9 @@ impl<'a> Tree<'a> {
     }
     /// Graph region indices anchored at `t`.
     pub fn regions_at(&self, t: T) -> &[usize] {
+        if self.regions_at.is_empty() {
+            return &[];
+        }
         self.regions_at.get(&t).map_or(&[], Vec::as_slice)
     }
     /// The tree node holding graph node `id`'s value.

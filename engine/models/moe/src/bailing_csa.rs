@@ -114,7 +114,7 @@ impl std::ops::Deref for Raw {
 #[derive(Weights)]
 pub struct Attention {
     #[flatten]
-    base: mla::Attention<()>,
+    pub(crate) base: mla::Attention<()>,
     #[shape(Heads * NOPE, LATENT)]
     w_kc: Raw,
     #[shape(Heads * LATENT, HeadDim)]
@@ -220,11 +220,22 @@ pub fn attention(
     positions: &Tensor,
     step: Option<(&Tensor, &Cache)>,
 ) -> Tensor {
+    let h = x.rms_norm(&w.base.norm, c.base.eps);
+    attention_normed(m, c, (w, gate), &h, positions, step)
+}
+
+pub(crate) fn attention_normed(
+    m: &Model,
+    c: &crate::bailing::Config,
+    (w, gate): (&Attention, &Linear),
+    h: &Tensor,
+    positions: &Tensor,
+    step: Option<(&Tensor, &Cache)>,
+) -> Tensor {
     let base = &c.base;
     let a = &w.base;
-    let h = x.rms_norm(&a.norm, base.eps);
     let qr = h.matmul(&a.q_a).rms_norm(&a.q_norm, base.eps);
-    let picked = w.indexer.pick(m, c, &h, &qr, positions, step);
+    let picked = w.indexer.pick(m, c, h, &qr, positions, step);
     let lead = if step.is_some() {
         vec![Rows.into()]
     } else {

@@ -661,13 +661,17 @@ impl<'a> Tree<'a> {
         Some(shape)
     }
 
-    /// Appends a 128-wide Walsh-Hadamard transform on `t`.
-    pub(crate) fn add_hadamard(&mut self, t: T, from: NodeId) -> T {
+    /// Appends a KV Hadamard stage of width `block`.
+    pub(crate) fn add_hadamard_kv(&mut self, t: T, from: NodeId, block: u32, rad: bool) -> T {
         let src = self.node(t);
         let dims = (src.shape.clone(), src.extents.clone());
         let form = writable(src.form);
-        let term = Term::Stage(Stage::Hadamard { block: 128 });
-        self.add(Node::new(term, vec![t], dims, form, from), None)
+        let term = Term::Stage(Stage::Hadamard { block });
+        let id = self.add(Node::new(term, vec![t], dims, form, from), None);
+        if rad {
+            self.kv_rad[id.0 as usize] = true;
+        }
+        id
     }
 
     /// Rotates the 512-dim latent prefix of a 576-dim tensor.
@@ -684,7 +688,7 @@ impl<'a> Tree<'a> {
         };
         let lat = slice(0, MLA_LATENT);
         let rope = slice(MLA_LATENT, MLA_ROPE);
-        let rot = self.add_hadamard(lat, from);
+        let rot = self.add_hadamard_kv(lat, from, 128, false);
         let term = Term::Op(Op::View(View::Concat));
         let dims = (src.shape, src.extents);
         self.add(Node::new(term, vec![rot, rope], dims, form, from), None)

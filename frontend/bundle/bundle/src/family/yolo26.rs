@@ -105,6 +105,7 @@ struct Source {
     shapes: HashMap<String, Vec<usize>>,
     bn_eps: HashMap<String, f64>,
     yaml_scale: Option<Scale>,
+    yaml_kpts: Option<(u64, u64)>,
     labels: BTreeMap<usize, String>,
     cfg_json: Option<serde_json::Value>,
 }
@@ -159,12 +160,15 @@ impl Source {
             }
         }
         let yaml_scale = torch.string("yaml.scale").and_then(Scale::parse);
+        let kpt = |i| torch.scalar(&format!("yaml.kpt_shape.{i}"));
+        let yaml_kpts = kpt(0).zip(kpt(1)).map(|(k, d)| (k as u64, d as u64));
         let labels = torch.labels().clone();
         Ok(Self {
             offer: Box::new(torch),
             shapes,
             bn_eps,
             yaml_scale,
+            yaml_kpts,
             labels,
             cfg_json,
         })
@@ -185,6 +189,7 @@ impl Source {
             shapes,
             bn_eps: HashMap::new(),
             yaml_scale: None,
+            yaml_kpts: None,
             labels,
             cfg_json,
         }
@@ -608,8 +613,8 @@ fn pose_config(src: &Source, base: &Config) -> Result<PoseConfig> {
         .and_then(|v| v.get("kpt_shape"))
         .and_then(serde_json::Value::as_array)
         .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)));
-    let (kpts, kpt_dim) = match from_json {
-        Some((k, d)) if k > 0 && (d == 2 || d == 3) && k * d == nk => (k, d),
+    let (kpts, kpt_dim) = match from_json.or(src.yaml_kpts) {
+        Some((k, d)) if k > 0 && (d == 2 || d == 3) && k.checked_mul(d) == Some(nk) => (k, d),
         Some((k, d)) => {
             return Err(format!("invalid Pose26 kpt_shape [{k}, {d}] for nk={nk}").into());
         }

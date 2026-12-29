@@ -310,8 +310,10 @@ impl StepRunner {
             .max(need)
             .clamp(self.min_pool_pages, self.max_pool_pages);
         let old = self.device.clone();
-        self.device = old.clone().with_kept_alloc(Some(target * page));
-        self.plans.clear();
+        let new_rows = target * page;
+        self.device = old.clone().with_kept_alloc(Some(new_rows));
+        self.plans
+            .rebind_kept_alloc(old.generation(), self.device.generation(), new_rows);
         let first = init_sizes(&self.graph, self.slots);
         let res = self
             .plans
@@ -320,8 +322,14 @@ impl StepRunner {
             .map_err(Error::from)
             .and_then(|p| Ok(self.runner.replan_shared(p)?));
         if let Err(e) = res {
+            let failed_gen = self.device.generation();
             self.device = old;
-            self.plans.clear();
+            if let Some(old_rows) = self.device.kept_alloc_rows {
+                self.plans
+                    .rebind_kept_alloc(failed_gen, self.device.generation(), old_rows);
+            } else {
+                self.plans.clear();
+            }
             return Err(e);
         }
         if let Some(lanes) = &mut self.lanes {

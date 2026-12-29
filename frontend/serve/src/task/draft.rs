@@ -177,7 +177,12 @@ pub(super) fn open_engine(
             o.ranks
                 .open_bounded(links, graph.clone(), max, (recipe, settings), bounded)
         })?;
-        if let Some(cfg) = ple {
+        let ple_cfg = ple.map(|cfg| {
+            let mut sized = cfg.clone();
+            e.size_ple(&mut sized);
+            sized
+        });
+        if let Some(cfg) = &ple_cfg {
             e.reserve_ple(cfg.host_bytes())
                 .map_err(|err| err.to_string())?;
         }
@@ -185,7 +190,7 @@ pub(super) fn open_engine(
             e.ready().map_err(|err| err.to_string())?;
         }
         load_weights!(e, weights, progress, n, "target weights")?;
-        if let Some(store) = open_ple(ple, &e.device())? {
+        if let Some(store) = open_ple(ple_cfg.as_ref(), &e.device())? {
             e.try_set_ple(store).map_err(|err| err.to_string())?;
         }
         Ok(e)

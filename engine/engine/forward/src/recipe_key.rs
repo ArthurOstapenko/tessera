@@ -32,6 +32,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         kept: kept_form,
         kept_mode,
         outputs,
+        ple,
         sites,
         named,
         spots,
@@ -157,6 +158,10 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
                 (in_a >> 32) as u32,
             ]);
         }
+    }
+    if let Some(ple) = ple {
+        out.push(4);
+        push_str(&mut out, ple.name());
     }
     Some(out)
 }

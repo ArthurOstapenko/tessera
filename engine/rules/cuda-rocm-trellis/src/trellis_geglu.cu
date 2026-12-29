@@ -112,6 +112,7 @@ constexpr u32 GEGLU_STRIDE = 8u * GEGLU_TILE;
 // Fused GeGLU activation and trellis prefill activation prep.
 extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_geglu(
     const u8* gate, const u8* up, const float* suh, float* out, u32 m, u32 k, u32 phase) {
+    TESSERA_PDL();
     const u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     const u32 c0 = blockIdx.x, nblk = k >> 7u;
 #if GEGLU_FMT == 0

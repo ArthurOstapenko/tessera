@@ -161,6 +161,7 @@ fn fused_defs(p: &A8PrepFused) -> Vec<(&'static str, usize)> {
     )),
     shared,
     unproven,
+    pdl,
 )]
 struct A8PrepFused {
     m: usize,

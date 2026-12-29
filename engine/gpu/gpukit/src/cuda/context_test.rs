@@ -382,22 +382,21 @@ fn ws128_layout_rejects_unknown() {
     assert!(mx4_tma_layout("ds41_mx4_guq_tma"));
     assert!(!mx4_tma_layout("ds41_mx4_guq_bn96p"));
     assert_eq!(ws128_layout("cuda_mxfp8p_128_plain").unwrap(), None);
-    for (name, want) in [
-        ("cuda_mxfp8p_ws128_plain", (1, 5, 4, 0)),
-        ("cuda_mxfp8p_ws128_epi", (1, 7, 6, 0)),
-        ("cuda_mxfp8p_ws128_sk", (1, 5, 4, 0)),
-        ("cuda_mxfp8p_ws128_m2", (2, 8, 6, 0)),
-        ("cuda_mxfp8p_ws128_m3", (3, 11, 8, 0)),
-        ("cuda_mxfp8p_ws128_m2_sk", (2, 7, 5, 0)),
-        ("cuda_mxfp8p_ws128_m3_sk", (3, 9, 6, 0)),
-        ("cuda_mxfp8p_ws128_m2_flat", (2, 8, 6, 1)),
-        ("cuda_mxfp8p_ws128_m3_flat", (3, 11, 8, 1)),
-        ("cuda_mxfp8p_ws128_m2_flatr", (2, 8, 6, 2)),
-        ("cuda_mxfp8p_ws128_m3_flatr", (3, 11, 8, 2)),
-        ("cuda_mxfp8p_ws128_stk", (1, 6, 5, 3)),
-        ("cuda_mxfp8p_ws128_stk_prep", (1, 6, 5, 3)),
+    let got = |s: &str| ws128_layout(&format!("cuda_mxfp8p_ws128_{s}")).unwrap();
+    for (s, w) in [
+        ("plain", (1, 5, 4, 0)),
+        ("epi", (1, 7, 6, 0)),
+        ("sk", (1, 5, 4, 0)),
+        ("stk", (1, 6, 5, 3)),
+        ("stk_prep", (1, 6, 5, 3)),
     ] {
-        assert_eq!(ws128_layout(name).unwrap(), Some(want));
+        assert_eq!(got(s), Some(w));
+    }
+    for (c, k, n, sk, sn) in [(2, 8, 6, 7, 5), (3, 11, 8, 9, 6), (4, 14, 10, 11, 7)] {
+        assert_eq!(got(&format!("m{c}")), Some((c, k, n, 0)));
+        assert_eq!(got(&format!("m{c}_sk")), Some((c, sk, sn, 0)));
+        assert_eq!(got(&format!("m{c}_flat")), Some((c, k, n, 1)));
+        assert_eq!(got(&format!("m{c}_flatr")), Some((c, k, n, 2)));
     }
     assert!(ws128_layout("cuda_mxfp8p_ws128_bogus").is_err());
 }

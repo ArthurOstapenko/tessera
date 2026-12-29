@@ -1,8 +1,9 @@
 //! IR kernel for norm, RoPE, and KV scatter.
 
 use tessera_codegen::prelude::*;
-use tessera_kernels::{spin, spin_inline};
+use tessera_kernels::{bent_flip, bent_flip_inline, spin, spin_inline};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::{dequant_e2m1_mag, dequant_e2m1_mag_inline, q4_sq, q4_sq_inline};
 
 pub(super) const WIDE: u32 = 4;
 pub(super) const ROPE_NONE: u32 = 0;
@@ -64,6 +65,10 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     #[build] rope_xor: u32,
     #[build] out_quant: u32,
     #[build] hadamard: bool,
+    #[build] v_hadamard: bool,
+    #[build] wht_block: u32,
+    #[build] wht_rad: bool,
+    #[build] mse_scale: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -105,7 +110,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             } else {
                 (tok * heads + vh) as u64 * head_width as u64
             };
-            if out_quant != 0u32 {
+            if out_quant != 0u32 || v_hadamard {
                 is_v = true;
                 h = vh;
                 for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
@@ -388,13 +393,71 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
             }
         }
         if hadamard {
-            for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
-                let b = (c * 4u32) as usize;
-                let hs = spin(o[b], o[b + 1], o[b + 2], o[b + 3]);
-                o[b] = hs.a;
-                o[b + 1] = hs.b;
-                o[b + 2] = hs.c;
-                o[b + 3] = hs.d;
+            if !is_v || v_hadamard {
+                if wht_block == 256u32 && CHUNKS == 2u32 {
+                    if wht_rad {
+                        let idx0 = l * 4u32;
+                        let idx1 = idx0 + 128u32;
+                        o[0] = bent_flip(o[0], idx0, 256u32);
+                        o[1] = bent_flip(o[1], idx0 + 1u32, 256u32);
+                        o[2] = bent_flip(o[2], idx0 + 2u32, 256u32);
+                        o[3] = bent_flip(o[3], idx0 + 3u32, 256u32);
+                        o[4] = bent_flip(o[4], idx1, 256u32);
+                        o[5] = bent_flip(o[5], idx1 + 1u32, 256u32);
+                        o[6] = bent_flip(o[6], idx1 + 2u32, 256u32);
+                        o[7] = bent_flip(o[7], idx1 + 3u32, 256u32);
+                    }
+                    let h0 = spin(o[0], o[1], o[2], o[3]);
+                    let h1 = spin(o[4], o[5], o[6], o[7]);
+                    let r2 = rsqrt(2.0f32);
+                    o[0] = (h0.a + h1.a) * r2;
+                    o[1] = (h0.b + h1.b) * r2;
+                    o[2] = (h0.c + h1.c) * r2;
+                    o[3] = (h0.d + h1.d) * r2;
+                    o[4] = (h0.a - h1.a) * r2;
+                    o[5] = (h0.b - h1.b) * r2;
+                    o[6] = (h0.c - h1.c) * r2;
+                    o[7] = (h0.d - h1.d) * r2;
+                    if wht_rad {
+                        let idx0 = l * 4u32;
+                        let idx1 = idx0 + 128u32;
+                        o[0] = bent_flip(o[0], idx0, 256u32);
+                        o[1] = bent_flip(o[1], idx0 + 1u32, 256u32);
+                        o[2] = bent_flip(o[2], idx0 + 2u32, 256u32);
+                        o[3] = bent_flip(o[3], idx0 + 3u32, 256u32);
+                        o[4] = bent_flip(o[4], idx1, 256u32);
+                        o[5] = bent_flip(o[5], idx1 + 1u32, 256u32);
+                        o[6] = bent_flip(o[6], idx1 + 2u32, 256u32);
+                        o[7] = bent_flip(o[7], idx1 + 3u32, 256u32);
+                    }
+                } else {
+                    for c in (0u32..CHUNKS).unroll(MAX_CHUNKS) {
+                        let b = (c * 4u32) as usize;
+                        if wht_rad {
+                            let idx = l * 4u32;
+                            o[b] = bent_flip(o[b], idx, 128u32);
+                            o[b + 1] = bent_flip(o[b + 1], idx + 1u32, 128u32);
+                            o[b + 2] = bent_flip(o[b + 2], idx + 2u32, 128u32);
+                            o[b + 3] = bent_flip(o[b + 3], idx + 3u32, 128u32);
+                        }
+                        let hs = spin(o[b], o[b + 1], o[b + 2], o[b + 3]);
+                        let mut oa = hs.a;
+                        let mut ob = hs.b;
+                        let mut oc = hs.c;
+                        let mut od = hs.d;
+                        if wht_rad {
+                            let idx = l * 4u32;
+                            oa = bent_flip(oa, idx, 128u32);
+                            ob = bent_flip(ob, idx + 1u32, 128u32);
+                            oc = bent_flip(oc, idx + 2u32, 128u32);
+                            od = bent_flip(od, idx + 3u32, 128u32);
+                        }
+                        o[b] = oa;
+                        o[b + 1] = ob;
+                        o[b + 2] = oc;
+                        o[b + 3] = od;
+                    }
+                }
             }
         }
         if out_quant != 0u32 {
@@ -448,9 +511,71 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                             -max(hi / 8.0f32, neg_lo / 7.0f32)
                         };
                         s_bits = to_f16(raw);
+                        if mse_scale != 0u32 {
+                            let has_r = raw != 0.0f32;
+                            let r_safe = if has_r { raw } else { 1.0f32 };
+                            let n_cand = if mse_scale == 1u32 { 4u32 } else { 6u32 };
+                            let step_m = if mse_scale == 1u32 { 0.075f32 } else { 0.06f32 };
+                            let mut best_s = s_bits;
+                            let mut best_err = 1e30f32;
+                            for step in 0..n_cand {
+                                let cs_bits = to_f16(r_safe * (1.0f32 - step_m * step as f32));
+                                let csc = cs_bits.f16(0u32);
+                                let ok = csc != 0.0f32;
+                                let cinv = if ok { 1.0f32 / csc } else { 0.0f32 };
+                                let mut err = (q4_sq(a0, cinv, csc) + q4_sq(a1, cinv, csc))
+                                    + (q4_sq(a2, cinv, csc) + q4_sq(a3, cinv, csc));
+                                err = err + shfl_xor(err, 1u32);
+                                err = err + shfl_xor(err, 2u32);
+                                err = err + shfl_xor(err, 4u32);
+                                if ok && err < best_err {
+                                    best_err = err;
+                                    best_s = cs_bits;
+                                }
+                            }
+                            if has_r {
+                                s_bits = best_s;
+                            }
+                        }
                         sc = s_bits.f16(0u32);
                     } else {
                         s_bits = to_e4m3(max(neg_lo, hi) / 6.0f32);
+                        if mse_scale != 0u32 {
+                            let has_s = s_bits > 0u32;
+                            let s0 = if has_s { s_bits } else { 1u32 };
+                            let n_cand = if mse_scale == 1u32 { 5u32 } else { 7u32 };
+                            let top = if mse_scale == 1u32 { 1u32 } else { 2u32 };
+                            let aa0 = max(a0, -a0);
+                            let aa1 = max(a1, -a1);
+                            let aa2 = max(a2, -a2);
+                            let aa3 = max(a3, -a3);
+                            let mut best_s = s0;
+                            let mut best_err = 1e30f32;
+                            for step in 0..n_cand {
+                                let raw_c = if s0 + top > step {
+                                    s0 + top - step
+                                } else {
+                                    1u32
+                                };
+                                let cand = if raw_c > 126u32 { 126u32 } else { raw_c };
+                                let csc = cand.e4m3(0u32);
+                                let cinv = 1.0f32 / csc;
+                                let d0 = aa0 - dequant_e2m1_mag(to_e2m1(aa0 * cinv)) * csc;
+                                let d1 = aa1 - dequant_e2m1_mag(to_e2m1(aa1 * cinv)) * csc;
+                                let d2 = aa2 - dequant_e2m1_mag(to_e2m1(aa2 * cinv)) * csc;
+                                let d3 = aa3 - dequant_e2m1_mag(to_e2m1(aa3 * cinv)) * csc;
+                                let mut err = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+                                err = err + shfl_xor(err, 1u32);
+                                err = err + shfl_xor(err, 2u32);
+                                if err < best_err {
+                                    best_err = err;
+                                    best_s = cand;
+                                }
+                            }
+                            if has_s {
+                                s_bits = best_s;
+                            }
+                        }
                         sc = s_bits.e4m3(0u32);
                     }
                     let inv = if sc == 0.0f32 { 0.0f32 } else { 1.0f32 / sc };
@@ -503,8 +628,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                             if is_q {
                                 q_out.store4(q_out_at + col_c as u64, res);
                             } else {
-                                if !dup {
-                                    k_out.store4(out_at + col_c as u64, res);
+                                if is_v {
+                                    if !dup {
+                                        out.store4(out_at + col_c as u64, res);
+                                    }
+                                } else {
+                                    if !dup {
+                                        k_out.store4(out_at + col_c as u64, res);
+                                    }
                                 }
                             }
                         }

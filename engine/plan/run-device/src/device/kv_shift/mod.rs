@@ -36,7 +36,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> KvShifter<D> {
     ) -> Result<u64, Error> {
         if slot.as_ref().is_none_or(|b| b.size() < need.max(16)) {
             pause_grid(sum)?;
-            ctx.finish()?;
+            slot.is_some().then(|| ctx.finish()).transpose()?;
             *slot = Some(DeviceBuffer::alloc(ctx, need.max(16).next_power_of_two())?);
         }
         Ok(slot.as_ref().expect("allocated").device_ptr())

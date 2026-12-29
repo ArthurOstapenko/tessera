@@ -138,6 +138,7 @@ impl RopeTailCore {
     load_key = load_key(self.0.key()),
     overwrites,
     unproven,
+    pdl,
 )]
 struct Ds41RopeTailInPlace(RopeTailCore);
 
@@ -171,6 +172,7 @@ fn rti_load(k: &Ds41RopeTailInPlace, _: usize) -> Option<Load> {
     load = rtc_load,
     load_key = load_key((self.core.key(), self.out_bf16)),
     unproven,
+    pdl,
 )]
 struct Ds41RopeTailCopy {
     core: RopeTailCore,

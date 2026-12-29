@@ -77,28 +77,7 @@ impl PleConfig {
     }
 }
 
-pub(super) fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x03ff) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = 1u32;
-        let mut m = mant;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e += 1;
-        }
-        let f_exp = 127 - 15 - (e - 1);
-        return f32::from_bits(sign | (f_exp << 23) | ((m & 0x03ff) << 13));
-    }
-    if exp == 31 {
-        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
-    }
-    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
-}
+pub(super) use crate::selector::f16_to_f32;
 
 pub(super) fn f32_to_bf16_le(v: f32) -> [u8; 2] {
     let bits = v.to_bits();
@@ -148,4 +127,149 @@ pub(super) fn encode_chat_prompt(req: &serde_json::Value, vocab: &Vocab) -> Vec<
     }
     let raw = req.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
     vocab.encode(raw)
+}
+
+pub(super) fn load_selector(
+    explicit: Option<&std::path::Path>,
+    pack_val: Option<&serde_json::Value>,
+    pack_dir: &std::path::Path,
+    banks_dir: Option<&std::path::Path>,
+    model_rank: Option<usize>,
+) -> Result<Option<crate::selector::Selector>, Box<dyn std::error::Error>> {
+    use crate::selector::{CodebookOrder, Selector, parse_order};
+    use std::path::PathBuf;
+
+    let sel_meta = pack_val.and_then(|v| v.get("selector"));
+    let meta_rank = sel_meta
+        .and_then(|s| s.get("rank"))
+        .and_then(|v| v.as_u64())
+        .map(|r| r as usize);
+    let meta_order = if let Some(arr) = sel_meta
+        .and_then(|s| s.get("order"))
+        .and_then(|v| v.as_array())
+    {
+        if arr.len() != 2 {
+            return Err("selector order in dflash_pack.json must have 2 entries".into());
+        }
+        let a = arr[0].as_str().ok_or("selector order[0] must be string")?;
+        let b = arr[1].as_str().ok_or("selector order[1] must be string")?;
+        parse_order(a, b)?
+    } else {
+        CodebookOrder::PredFirst
+    };
+
+    struct Target {
+        path: PathBuf,
+        off: u64,
+        rows: Option<usize>,
+        rank: usize,
+        order: CodebookOrder,
+        tag: &'static str,
+    }
+    let target = if let Some(path) = explicit {
+        let rank = meta_rank
+            .or(model_rank)
+            .ok_or("cannot determine selector rank for --dflash-selector")?;
+        Some(Target {
+            path: path.to_path_buf(),
+            off: 0,
+            rows: None,
+            rank,
+            order: meta_order,
+            tag: "",
+        })
+    } else if let Some(meta) = sel_meta
+        && let Some(raw_file) = meta.get("file").and_then(|v| v.as_str())
+    {
+        if let Some(dt) = meta.get("dtype").and_then(|v| v.as_str())
+            && dt != "f16"
+        {
+            return Err(format!("unsupported selector dtype {dt} (expected f16)").into());
+        }
+        let p = PathBuf::from(raw_file);
+        let resolved = if p.is_absolute() {
+            p
+        } else if pack_dir.join(&p).exists() {
+            pack_dir.join(&p)
+        } else if let Some(bdir) = banks_dir
+            && bdir.join(&p).exists()
+        {
+            bdir.join(&p)
+        } else {
+            pack_dir.join(&p)
+        };
+        if !resolved.exists() {
+            eprintln!(
+                "  [init] dflash_selector missing at {}, falling back to dfl_out[05] argmax",
+                resolved.display()
+            );
+            return Ok(None);
+        }
+        let off = meta.get("off").and_then(|v| v.as_u64()).unwrap_or(0);
+        let rows = meta
+            .get("rows")
+            .and_then(|v| v.as_u64())
+            .map(|r| r as usize);
+        let rank = meta_rank
+            .or(model_rank)
+            .ok_or("missing selector rank in dflash_pack.json")?;
+        Some(Target {
+            path: resolved,
+            off,
+            rows,
+            rank,
+            order: meta_order,
+            tag: "",
+        })
+    } else {
+        let mut found = None;
+        for dir in banks_dir.into_iter().chain(std::iter::once(pack_dir)) {
+            let candidate = dir.join("dflash2-selector-f16.bin");
+            if candidate.exists() {
+                let rank = model_rank
+                    .ok_or("cannot determine selector rank from dfl_step output[03] shape")?;
+                found = Some(Target {
+                    path: candidate,
+                    off: 0,
+                    rows: None,
+                    rank,
+                    order: CodebookOrder::PredFirst,
+                    tag: " auto-discovered",
+                });
+                break;
+            }
+        }
+        found
+    };
+
+    let Some(Target {
+        path,
+        off,
+        rows,
+        rank,
+        order,
+        tag,
+    }) = target
+    else {
+        eprintln!("  [init] dflash_selector not found, falling back to dfl_out[05] argmax");
+        return Ok(None);
+    };
+    let sel = Selector::from_file(&path, off, rows, rank, order)?;
+    if let Some(mr) = model_rank
+        && sel.rank() != mr
+    {
+        return Err(format!(
+            "selector rank {} does not match model output[03] rank {mr}",
+            sel.rank()
+        )
+        .into());
+    }
+    eprintln!(
+        "  [init] dflash_selector{tag}={} rows={} rank={} order={:?}",
+        path.display(),
+        sel.vocab(),
+        sel.rank(),
+        sel.order()
+    );
+    Ok(Some(sel))
 }

@@ -219,7 +219,7 @@ fn deep_warm_fails_offline() {
         let seen = spy.take();
         let starts = seen.iter().filter(|e| e.state == State::Start);
         let got: Vec<_> = starts.map(|e| &*e.name).collect();
-        let expected = ["check lowering", "warm plans", "warm prefill 4", decode];
+        let expected = ["check lowering", "warm plans", decode, "warm prefill 4"];
         assert_eq!(got, expected);
         let ends = |e: &&Event| e.state == State::Done && &*e.name == "warm plans";
         let warm = seen.iter().rfind(ends).unwrap();

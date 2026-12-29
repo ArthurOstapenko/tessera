@@ -298,6 +298,11 @@ pub fn set_pool_pages(engine: &mut Engine, min: usize, max: usize) -> usize {
     engine.resize_kv_pool(min).unwrap()
 }
 
+/// Returns `(cached plans, cache hits)` for `engine`.
+pub fn plan_cache_stats(engine: &Engine) -> (usize, usize) {
+    (engine.plans.len(), engine.plans.hits)
+}
+
 /// Marks `engine`'s slots as holding state a prefix cannot restore.
 pub fn set_stateful(engine: &mut Engine, on: bool) {
     engine.stateful = on;

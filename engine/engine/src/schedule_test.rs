@@ -5,7 +5,7 @@ use tessera_lower::Plan;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_run::run::Base;
-use tessera_run::{Error as RunError, Run};
+use tessera_run::{CacheTrim, Error as RunError, Run};
 use tessera_trace::Norm;
 
 #[test]
@@ -33,13 +33,15 @@ fn runtime_knob_scopes() {
 
 #[test]
 fn fine_rows_one_rank() {
-    let mut eng = toy_knobs(2, &[]);
-    eng.device.platform.arch = "sm_121".into();
-    let b = eng.row_bucket_ctx();
-    assert!(eng.fine_prompt_rows());
-    assert_eq!([257, 769, 2049].map(|n| b.fill(n, 1)), [384, 896, 3072]);
-    eng.device = eng.device.clone().ranked(vec![0; 2]);
-    assert_eq!((b.fill(769, 769), eng.fine_prompt_rows()), (1024, false));
+    for chip in ["sm_120", "sm_121"] {
+        let mut eng = toy_knobs(2, &[]);
+        eng.device.platform.arch = chip.into();
+        let b = eng.row_bucket_ctx();
+        assert!(eng.fine_prompt_rows(), "{chip}");
+        assert_eq!([257, 769, 2049].map(|n| b.fill(n, 1)), [384, 896, 3072]);
+        eng.device = eng.device.clone().ranked(vec![0; 2]);
+        assert_eq!((b.fill(769, 769), eng.fine_prompt_rows()), (1024, false));
+    }
 }
 
 #[test]
@@ -88,6 +90,8 @@ fn warm_multi_prefill_floor() {
         eng.multi_prefill_dims(256, 256),
         vec![(256, 2, 4), (256, 4, 4), (256, 8, 8), (256, 16, 16)]
     );
+    assert_eq!(eng.multi_prefill_dims(64, 4096), [(64, 2, 4), (64, 4, 4)]);
+    assert_eq!(toy_knobs(2, &["spec:suffix_min=0"]).warm_per_slot(), 1);
 }
 
 struct BudgetSpy(Box<dyn Run>);
@@ -106,11 +110,14 @@ impl Run for BudgetSpy {
             budget: 0,
         })
     }
+    fn check_memory_pressure(&mut self, _: usize, _: usize) -> Result<CacheTrim, RunError> {
+        Ok(CacheTrim::Full)
+    }
 }
 
 #[test]
 fn prompt_budget_delegates() {
-    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 64));
+    let g = stepper::<Norm, Swiglu>(&Config::toy(4, 64));
     let w = float_weights(&g, 19);
     let s = Settings {
         memory: tessera_engine_settings::Memory::Bytes(1 << 30),
@@ -127,4 +134,9 @@ fn prompt_budget_delegates() {
             budget: 0
         })
     ));
+    for n in 1..=4 {
+        e.warm_minimal(n, false).unwrap();
+    }
+    assert_eq!((e.trim_pressure().is_ok(), e.plans.len()), (true, 2));
+    assert_eq!((e.trim_pressure().is_ok(), e.plans.len()), (true, 0));
 }

@@ -59,6 +59,7 @@ static __device__ __forceinline__ void af_apply_norm(float v[4], const u8* w_nor
 extern "C" __global__ __launch_bounds__(A8F_THREADS, A8_PREP_BLK) void a8_prep_fused(
     const trellis::x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
     const float* suh2, const float* suh3, u32* out, u32 m, u32 k, float eps, u32 flags) {
+    TESSERA_PDL();
     u32 r0 = blockIdx.y << 3u;
     if (r0 >= m) return;
     u32 rt = blockIdx.y >> 3u, sub = blockIdx.y & 7u, nblk = k >> 7u;

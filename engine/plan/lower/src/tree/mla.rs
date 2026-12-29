@@ -3,7 +3,7 @@
 use tessera_graph::{DimExpr, DimName, Graph, Op, View};
 use tessera_mem::form::{MLA_LATENT, MLA_ROPE, MLA_WIDTH};
 
-/// Precomputed INT4 MLA/GQA caches and Hadamard rotation sites.
+/// Precomputed INT4/NVFP4/FP8 MLA/GQA caches and Hadamard rotation sites.
 #[derive(Default)]
 pub(crate) struct MlaInt4Plan {
     pub mla_kept: Vec<u16>,
@@ -16,14 +16,19 @@ pub(crate) struct MlaInt4Plan {
     pub rot_prefix_arg0: Vec<bool>,
     pub rot_out: Vec<bool>,
     pub rot_prefix_out: Vec<bool>,
+    /// Per node: GQA head width (`128`/`256`), or `0` for MLA.
+    pub rot_arg0_gqa_w: Vec<u16>,
+    pub rot_out_gqa_w: Vec<u16>,
 }
 
-/// Finds MLA/GQA caches and Hadamard sites for INT4 KV.
+/// Finds MLA/GQA caches and Hadamard sites for KV rotation.
 pub(crate) fn mla_int4_plan(
     g: &Graph,
     sizes: &[(DimName, u64)],
     entry: usize,
     needed: &[bool],
+    k_only: bool,
+    want_mla: bool,
 ) -> MlaInt4Plan {
     let n_kept = g.kept.len();
     let n_nodes = g.nodes.len();
@@ -63,6 +68,8 @@ pub(crate) fn mla_int4_plan(
     let mut kept_of: Vec<Option<u32>> = vec![None; n_nodes];
     let mut found = vec![false; n_kept];
     let mut gqa_found = vec![false; n_kept];
+    let mut gqa_k = vec![false; n_kept];
+    let mut gqa_v = vec![false; n_kept];
     let mut bad = vec![false; n_kept];
     let mut no_rot = vec![false; n_kept];
     for (i, n) in g.nodes.iter().enumerate() {
@@ -80,7 +87,9 @@ pub(crate) fn mla_int4_plan(
                         if n.args[1] == n.args[2] {
                             found[ku] = true
                         } else {
-                            gqa_found[ku] = true
+                            gqa_found[ku] = true;
+                            gqa_k[ku] |= pos == 1;
+                            gqa_v[ku] |= pos != 1;
                         }
                     }
                     Op::DualAttend(d) if d.ragged && matches!(pos, 1 | 2) => {
@@ -121,7 +130,9 @@ pub(crate) fn mla_int4_plan(
     let mut gqa_rot: Vec<bool> = gqa_kept
         .iter()
         .enumerate()
-        .map(|(k, &w)| !no_rot[k] && w >= 128 && w.is_multiple_of(128))
+        .map(|(k, &w)| {
+            !no_rot[k] && (!k_only || (gqa_k[k] && !gqa_v[k])) && w >= 128 && w.is_multiple_of(128)
+        })
         .collect();
     for (i, n) in g.nodes.iter().enumerate() {
         let Op::Attend(att) = &n.op else {
@@ -182,19 +193,21 @@ pub(crate) fn mla_int4_plan(
     let mut rot_prefix_arg0 = vec![false; n_nodes];
     let mut rot_out = vec![false; n_nodes];
     let mut rot_prefix_out = vec![false; n_nodes];
+    let mut rot_arg0_gqa_w = vec![0u16; n_nodes];
+    let mut rot_out_gqa_w = vec![0u16; n_nodes];
     let att_width = |n: &tessera_graph::Node| match &n.op {
-        Op::Attend(a) if a.ragged && n.args.len() >= 3 && n.args[1] == n.args[2] => {
+        Op::Attend(a) if want_mla && a.ragged && n.args.len() >= 3 && n.args[1] == n.args[2] => {
             kept_of[n.args[1].0 as usize].map_or(0, width_of)
         }
-        Op::DualAttend(d) if d.ragged && d.no_sinks && d.ratio == 1 => {
+        Op::DualAttend(d) if want_mla && d.ragged && d.no_sinks && d.ratio == 1 => {
             kept_of[n.args[1].0 as usize].map_or(0, width_of)
         }
         _ => 0,
     };
     for (i, n) in g.nodes.iter().enumerate().filter(|&(i, _)| needed[i]) {
         match (&n.op, att_width(n)) {
-            (Op::Append(k), _) if width_of(*k) == MLA_LATENT => rot_arg0[i] = true,
-            (Op::Append(k), _) if width_of(*k) == MLA_WIDTH => {
+            (Op::Append(k), _) if want_mla && width_of(*k) == MLA_LATENT => rot_arg0[i] = true,
+            (Op::Append(k), _) if want_mla && width_of(*k) == MLA_WIDTH => {
                 let raw = n.args[0].0 as usize;
                 let cat = match &g.nodes[raw].op {
                     Op::View(View::Reshape(_)) if readers[raw] == 1 => {
@@ -247,22 +260,29 @@ pub(crate) fn mla_int4_plan(
                     rot_prefix_out[i] = true;
                 }
             }
-            (Op::Append(k), _) if gqa_rot[*k as usize] => rot_arg0[i] = true,
+            (Op::Append(k), _) if gqa_rot[*k as usize] => {
+                rot_arg0[i] = true;
+                rot_arg0_gqa_w[i] = gqa_kept[*k as usize];
+            }
             (Op::Attend(a), 0) if a.ragged && n.args.len() >= 3 && n.args[1] != n.args[2] => {
                 if let Some(kk) = kept_of[n.args[1].0 as usize]
                     && gqa_rot[kk as usize]
                 {
+                    let w = gqa_kept[kk as usize];
                     let q = n.args[0].0 as usize;
                     if !is_out[q] && readers[q] == 1 && !rot_out[q] {
                         rot_out[q] = true;
+                        rot_out_gqa_w[q] = w;
                     } else {
                         rot_arg0[i] = true;
+                        rot_arg0_gqa_w[i] = w;
                     }
                 }
                 if let Some(vk) = kept_of[n.args[2].0 as usize]
                     && gqa_rot[vk as usize]
                 {
                     rot_out[i] = true;
+                    rot_out_gqa_w[i] = gqa_kept[vk as usize];
                 }
             }
             _ => {}
@@ -279,5 +299,7 @@ pub(crate) fn mla_int4_plan(
         rot_prefix_arg0,
         rot_out,
         rot_prefix_out,
+        rot_arg0_gqa_w,
+        rot_out_gqa_w,
     }
 }

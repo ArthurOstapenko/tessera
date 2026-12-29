@@ -1,38 +1,33 @@
 use super::*;
-use tessera_bundle_core::testing::{St, rule_slices};
+use tessera_bundle_core::names;
+use tessera_bundle_core::testing::{St, rule_slices, slice};
+use tessera_checkpoint::Stored;
 
 const HY4: &str = r#"{"model_type":"hy_v4_flash","architectures":["HYV4FlashForConditionalGeneration"],"text_config":{"vocab_size":120832,"hidden_size":3072,"num_hidden_layers":4,"num_attention_heads":32,"swa_num_attention_heads":64,"v_head_dim":256,"qk_nope_head_dim":192,"qk_rope_head_dim":64,"q_lora_rank":1024,"kv_lora_rank":512,"intermediate_size":13824,"moe_intermediate_size":1536,"routed_expert_hidden_size":1536,"n_routed_experts":512,"num_experts_per_tok":16,"routed_scaling_factor":3.998,"swiglu_limit":10.0,"first_k_dense_replace":1,"sliding_window":512,"swa_pattern":[0,0,1,1],"hc_mult":4,"hc_eps":1e-6,"hc_magnitude":2.0,"rms_norm_eps":1e-5,"hidden_act":"silu","attention_bias":false,"rope_parameters":{"deepseek_sparse_attention":{"rope_theta":10000000},"sliding_attention":{"rope_theta":10000}}}}"#;
 
 #[test]
 fn parses_hy4_config() {
-    let json = HY4;
-    let cfg = parse_config(json, [1, 16]).unwrap();
-    assert_eq!(
-        (cfg.stack.vocab, cfg.stack.heads, cfg.swa_heads),
-        (120_832, 32, 64)
-    );
-    assert_eq!(
-        (cfg.swa_pattern, cfg.swiglu_limit),
-        (vec![false, false, true, true], Some(10.0))
-    );
+    let cfg = parse_config(HY4, [1, 16]).unwrap();
+    let head = (cfg.stack.vocab, cfg.stack.heads, cfg.swa_heads);
+    assert_eq!(head, (120_832, 32, 64));
+    let swa = (cfg.swa_pattern, cfg.swiglu_limit);
+    assert_eq!(swa, (vec![false, false, true, true], Some(10.0)));
     assert!(tessera_bundle_core::arch::find("hy4").is_some());
     let full = r#"{"model_type":"hy_v4_vl","architectures":["HYV4VLForConditionalGeneration"],"vocab_size":32,"hidden_size":256,"num_hidden_layers":3,"num_attention_heads":4,"v_head_dim":8,"qk_nope_head_dim":4,"qk_rope_head_dim":4,"q_lora_rank":8,"kv_lora_rank":8,"intermediate_size":256,"moe_intermediate_size":128,"n_routed_experts":4,"num_experts_per_tok":2,"routed_scaling_factor":2.827,"swiglu_limit":10.0,"first_k_dense_replace":1,"hc_mult":4,"hc_eps":1e-6,"hc_magnitude":2.0,"rms_norm_eps":1e-5,"hidden_act":"silu","attention_bias":false,"index_n_heads":2,"index_head_dim":8,"index_topk":4,"indexer_types":["full","full","shared"],"rope_parameters":{"rope_theta":10000000,"mrope_section":[12,10,10]}}"#;
     assert_eq!(tessera_bundle_core::arch::spot(full).unwrap().name, "hy4");
     let fcfg = parse_config(full, [2, 16]).unwrap();
     assert!(!fcfg.latent_moe && !fcfg.post_proj_norm && !fcfg.post_fc2_norm);
     let (g, r) = (program::<RotatedLatent>(&fcfg), rules(&fcfg, true));
-    assert_eq!(
-        tessera_bundle_core::names::resolve(&g, &slices_for(&g, &r), &[&r])
-            .unwrap()
-            .len(),
-        g.weights.len()
-    );
+    let n = names::resolve(&g, &slices_for(&g, &r), &[&r])
+        .unwrap()
+        .len();
+    assert_eq!(n, g.weights.len());
 }
 
 fn slices_for(g: &tessera_engine::Graph, r: &[Rule]) -> Vec<tessera_checkpoint::Slice> {
     const BARE: &str = "bias .su .sv signs_in signs_out hc_base hc_scale sink_param intra_group_ape pre_gamma hc_scales lookup_table";
-    rule_slices(g, r, tessera_checkpoint::Stored::F32, |stem| {
-        BARE.split_whitespace().any(|b| stem.ends_with(b)) || stem.contains("unified_per_hc_scales")
+    rule_slices(g, r, Stored::F32, |s| {
+        BARE.split_whitespace().any(|b| s.ends_with(b)) || s.contains("unified_per_hc_scales")
     })
 }
 
@@ -44,15 +39,19 @@ fn sparse_rules_resolve() {
         layers: vec![1],
         heads: 2,
         head_dim: 4,
-        tables: Default::default(),
+        tables: <_>::default(),
     });
     let (g, r) = (program::<RotatedLatent>(&cfg), rules(&cfg, true));
-    assert_eq!(
-        tessera_bundle_core::names::resolve(&g, &slices_for(&g, &r), &[&r])
-            .unwrap()
-            .len(),
-        g.weights.len()
-    );
+    let mut slices = slices_for(&g, &r);
+    slices.retain(|s| !s.name.contains(".key_projs.") || s.name.ends_with(".bias"));
+    for e in 0..4usize {
+        let n = format!("model.layers.1.engram_layer.key_projs.{e}.weight");
+        slices.push(slice(n, [256, 8], Stored::F32));
+    }
+    let claims = names::resolve(&g, &slices, &[&r]).unwrap();
+    let is_kw = |c: &names::Claim| c.parts.first().is_some_and(|p| p.contains("key_projs.0.w"));
+    let ki = claims.iter().position(is_kw).unwrap();
+    assert_eq!((claims.len(), claims[ki].parts.len()), (g.weights.len(), 4));
 }
 
 #[test]

@@ -78,19 +78,26 @@ mod tests {
 
     #[test]
     fn cache_canonicalizes_unused_upto() {
-        let g = scale_add_chain(2);
-        let dev = scale_add_device();
+        let (g, dev) = (scale_add_chain(2), scale_add_device());
         let mut cache = Cache::default();
         cache.set_unified(true);
+        assert_eq!(
+            [0, 64 << 30, 128 << 30, 256 << 30].map(crate::cache::unified_steps_for),
+            [131_072, 131_072, 262_144, 524_288]
+        );
+        assert_eq!(
+            cache.max_steps(),
+            crate::cache::unified_steps_for(tessera_platform::platform::host_memory())
+        );
         let upto = [Context, Segments];
         let s1 = [(Rows, 4), (Context, 256), (Segments, 1)];
         let s2 = [(Rows, 4), (Context, 2048), (Segments, 4)];
-        let (p1, b1) = cache
-            .wanting_shared(&g, 0, Wants::ALL, &s1, &upto, &dev)
-            .unwrap();
-        let (p2, b2) = cache
-            .wanting_shared(&g, 0, Wants::ALL, &s2, &upto, &dev)
-            .unwrap();
+        let mut get = |s| {
+            cache
+                .wanting_shared(&g, 0, Wants::ALL, s, &upto, &dev)
+                .unwrap()
+        };
+        let ((p1, b1), (p2, b2)) = (get(&s1), get(&s2));
         assert!(Arc::ptr_eq(&p1, &p2));
         assert_eq!(b1, vec![(Context, 256), (Segments, 1)]);
         assert_eq!(b2, vec![(Context, 2048), (Segments, 4)]);
@@ -98,8 +105,7 @@ mod tests {
 
     #[test]
     fn assign_skips_multirank_live() {
-        let g = scale_add_chain(3);
-        let dev = scale_add_device();
+        let (g, dev) = (scale_add_chain(3), scale_add_device());
         let mut selected = select(&g, 0, &[(Rows, 4)], &dev).unwrap();
         for (i, op) in selected.ops.iter_mut().enumerate() {
             op.site = Some(format!("layer.{i}.op"));

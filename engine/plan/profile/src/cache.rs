@@ -32,10 +32,19 @@ pub(crate) const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
 /// Critical host headroom floor for full cache wipe (1 GiB).
 pub(crate) const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
 
+/// Scales unified graph `(cap, max_steps)` proportionally from a byte budget.
+fn unified_graph_budget(bytes: u64) -> (usize, usize) {
+    let graph_steps =
+        (bytes / 2048).clamp(UNIFIED_GRAPH_STEPS as u64, LARGE_GRAPH_STEPS as u64) as usize;
+    let per_graph = UNIFIED_GRAPH_STEPS / UNIFIED_MAX_GRAPHS;
+    let graphs = (graph_steps / per_graph).clamp(UNIFIED_MAX_GRAPHS, LARGE_MAX_GRAPHS);
+    (graphs, graph_steps)
+}
+
 /// Graph cache `(cap, max_steps)` scaled for device memory.
 pub fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
     if unified {
-        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
+        unified_graph_budget(memory / 128)
     } else if memory >= LARGE_MEM_BYTES {
         (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
     } else {
@@ -86,10 +95,7 @@ pub fn unified_budget(excess: u64) -> (usize, usize, usize) {
     let plan_steps = ((excess / 4).saturating_mul(3) / 2048)
         .clamp(UNIFIED_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64)
         as usize;
-    let graph_steps =
-        ((excess / 8) / 2048).clamp(UNIFIED_GRAPH_STEPS as u64, MAX_GRAPH_STEPS as u64) as usize;
-    let per_graph = UNIFIED_GRAPH_STEPS / UNIFIED_MAX_GRAPHS;
-    let graphs = (graph_steps / per_graph).clamp(UNIFIED_MAX_GRAPHS, MAX_GRAPHS);
+    let (graphs, graph_steps) = unified_graph_budget(excess / 8);
     (graphs, graph_steps, plan_steps)
 }
 

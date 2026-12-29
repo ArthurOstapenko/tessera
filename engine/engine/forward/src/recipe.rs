@@ -31,8 +31,8 @@ fn kv_pin(kv_dtype: Option<&str>, pins: Pins) -> Pins {
     }
 }
 
-/// Default host RAM cap for index-tier spilling (64 GiB).
-pub const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
+/// Fallback host RAM cap when offline or unknown.
+const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
 
 /// Layers `over` onto `base`, dropping redundant entries.
 pub fn layer_knobs(base: &Knobs, over: &Knobs) -> Knobs {
@@ -161,7 +161,17 @@ pub fn host_tier_split(
         None => (tokens / 2).max(256),
     };
     let vram_cap = budget_w.saturating_sub(min_kv.saturating_mul(kv_w)) / idx_w;
-    let ram_bytes = explicit_ram.unwrap_or(DEFAULT_RAM_CAP);
+    let ram_bytes = explicit_ram.unwrap_or_else(|| {
+        if tessera_run::check::active() {
+            return DEFAULT_RAM_CAP;
+        }
+        let [total, avail] = sizer::host();
+        if total == 0 {
+            return DEFAULT_RAM_CAP;
+        }
+        let floor = (8u64 << 30).min(total / 4);
+        avail.saturating_sub(floor)
+    });
     let native_bf16 = sizer::platform(settings).lower().native_bf16();
     let row_bytes = recipe.pins.estimated_kept(native_bf16).bytes(kv_w).max(1) as u64;
     let ram_cap = (ram_bytes / row_bytes).min(usize::MAX as u64) as usize;

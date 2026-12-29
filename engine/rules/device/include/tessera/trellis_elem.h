@@ -217,18 +217,28 @@ TESSERA_FN void store_bfrag_mx8(u32* tile, u32 row, u32 lane, const float v[4]) 
     if (sub == 0u) reinterpret_cast<u8*>(tile + 256u)[ks32 * 8u + row] = u8(sb);
 }
 
-// Quantizes one 128-vector into permuted-K MXFP4 B-fragments.
+// Blackwell NVFP4 UE4M3 scale with 2^-5 A-scale headroom (0x10).
+constexpr u32 NVF4_SA_SHIFT = 5u;
+constexpr u32 NVF4_SA_WORD = (0x38u - (NVF4_SA_SHIFT << 3u)) * 0x01010101u;
+TESSERA_FN u32 nvf4_scale(float amax, float& inv) {
+    constexpr float k = float(1u << NVF4_SA_SHIFT);
+    u32 sb = min(u32(f2_e4m3x2(amax * (k * (1.0f / 6.0f)), 0.0f) & 0x7Fu), 0x7Eu);
+    inv = (sb != 0u) ? (k / e4m3_to_f32(sb)) : 0.0f;
+    return sb;
+}
+
+// Quantizes one 128-vector into permuted-K NVFP4 B-fragments (16-K UE4M3 scales).
 TESSERA_FN void store_bfrag_mx4(u32* tile, u32 row, u32 lane, const float v[4]) {
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), inv;
-#pragma unroll
-    for (u32 off = 4u; off > 0u; off >>= 1u) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 8));
-    u32 sb = mx4_scale(amax, inv), ks32 = lane >> 3u, sub = lane & 7u;
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4u, 8));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u, 8));
+    u32 sb = nvf4_scale(amax, inv), ks32 = lane >> 3u, sub = lane & 7u;
     u8 q0 = f2_e2m1x2(v[0] * inv, v[1] * inv), q1 = f2_e2m1x2(v[2] * inv, v[3] * inv);
     u32 p_idx = ks32 >> 1u, k_reg = ks32 & 1u, reg = sub >> 2u, hi_half = (sub >> 1u) & 1u, t0 = (sub & 1u) << 1u;
     u8* bp = reinterpret_cast<u8*>(tile + ((p_idx * 32u + row * 4u + t0) * 2u + k_reg));
     bp[reg * 2u + hi_half] = q0;
     bp[8u + reg * 2u + hi_half] = q1;
-    if (sub == 0u) reinterpret_cast<u8*>(tile + 256u)[ks32 * 8u + row] = u8(sb);
+    if (sub < 2u) reinterpret_cast<u8*>(tile + 256u)[(p_idx * 8u + row) * 4u + ((k_reg << 1u) | sub)] = u8(sb);
 }
 
 // Converts two floats to packed signed INT8 bytes.
@@ -251,9 +261,14 @@ TESSERA_FN void store_bfrag_s8(u32* tile, u32 row, u32 lane, const float v[4]) {
     if (sub == 0u) reinterpret_cast<u16*>(tile + 256u)[ks32 * 8u + row] = f32_to_bf16(sc);
 }
 
-// Blackwell m16n8k64 MXFP4 MMA, bid is 0 or 2.
-TESSERA_FN void mma_mxf4_k64_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid, u16 tid) {
-    mma::mma_mxf4_k64(d, a, b, sa, sb, 0u, 0u, bid, tid);
+// Blackwell m16n8k64 NVFP4 MMA with 4X UE4M3 scale selectors.
+TESSERA_FN void mma_nvf4_k64_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 tid) {
+    const u16 z = 0u;
+    asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(z), "h"(tid));
 }
 
 // Signed INT8 m16n8k32 tensor core MMA.

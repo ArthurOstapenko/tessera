@@ -391,7 +391,6 @@ pub(crate) fn apply_moe<E: ExpertSet>(
     h: &Tensor,
 ) -> Tensor {
     let picks = crate::mla_route::route(&c.base, &w.router, &w.router_bias, h);
-    let shared = shared_mlp(&w.shared, h, c.shared_limits[l]);
     let [ids, gates] = &picks;
     let routed = match c.limits[l] {
         Some(lim) => {
@@ -404,6 +403,7 @@ pub(crate) fn apply_moe<E: ExpertSet>(
         }
         None => w.experts.apply(m, h, [ids, gates]),
     };
+    let shared = shared_mlp(&w.shared, h, c.shared_limits[l]);
     routed.add(&shared)
 }
 
@@ -472,18 +472,20 @@ impl Pass<'_> {
         let (m, c) = (self.m, self.c);
         let (slot, eps) = (c.slot(l), c.base.eps);
         let slots = self.step.map(|(s, _, _)| s);
+        let h = match c.layers[l] {
+            Mixing::Kda => x.rms_norm(&w.kda[slot].norm, eps),
+            Mixing::Mla if c.index.is_some() => x.rms_norm(&w.csa[slot].base.norm, eps),
+            Mixing::Mla => x.rms_norm(&w.mla[slot].norm, eps),
+        };
         let [attn] = m.composite(Composite::Attention, || match c.layers[l] {
-            Mixing::Kda => {
-                let at = &w.kda[slot];
-                [self.kda(slot, at, &x.rms_norm(&at.norm, eps))]
-            }
+            Mixing::Kda => [self.kda(slot, &w.kda[slot], &h)],
             Mixing::Mla if c.index.is_some() => {
                 let cache = self.csa_cache.map(|caches| &caches[slot]);
-                [crate::bailing_csa::attention(
+                [crate::bailing_csa::attention_normed(
                     m,
                     c,
                     (&w.csa[slot], &w.gate[slot]),
-                    x,
+                    &h,
                     self.positions,
                     slots.zip(cache),
                 )]
@@ -491,7 +493,6 @@ impl Pass<'_> {
             Mixing::Mla => {
                 let mla_cache = self.step.map(|(_, _, mc)| &mc[slot]);
                 let at = (&w.mla[slot], &w.gate[slot]);
-                let h = x.rms_norm(&at.0.norm, eps);
                 [mla::gated_attention_with(
                     m,
                     &c.base,

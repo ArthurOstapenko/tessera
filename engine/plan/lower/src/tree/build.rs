@@ -9,8 +9,20 @@ use crate::{Error, Size, Unsupported};
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
-    Composite, DimName, Graph, NodeId, Op, Parts, Placement, Role, Select, Shape, Stage, View,
+    Composite, DimName, Graph, NodeId, Op, Parts, Placement, Port, Role, Select, Shape, Stage, View,
 };
+
+/// Input port storage form, honoring `pins.ple` on aligned PLE ports.
+fn input_form(port: &Port, shape: &[usize], pins: &Pins) -> &'static dyn Load {
+    if port.role == Role::Ple
+        && port.ty.dtype.is_float()
+        && let Some(f) = pins.ple
+        && shape.last().is_some_and(|&d| d.is_multiple_of(f.align()))
+    {
+        return f;
+    }
+    tessera_codegen::form::of(port.ty.dtype)
+}
 
 /// Which graph nodes lie inside a MoE region.
 fn moe_nodes(g: &Graph) -> Vec<bool> {
@@ -120,6 +132,24 @@ impl<'a> Tree<'a> {
         parts: &Parts,
         rank: u32,
     ) -> Result<Self, Error> {
+        let d = Knobs::default();
+        Self::upto_with_knobs(g, entry, wants, sizes, upto, pins, kept, parts, rank, &d)
+    }
+
+    /// The same, honoring `knobs` for KV rotation planning.
+    #[allow(clippy::too_many_arguments, reason = "one view, every way it varies")]
+    pub(crate) fn upto_with_knobs(
+        g: &'a Graph,
+        entry: usize,
+        wants: Wants,
+        sizes: &[(DimName, u64)],
+        upto: &[DimName],
+        pins: &Pins,
+        kept: &'static dyn Layout,
+        parts: &Parts,
+        rank: u32,
+        knobs: &Knobs,
+    ) -> Result<Self, Error> {
         let Some(e) = g.entries.get(entry) else {
             return Err(Unsupported::Entry(entry).into());
         };
@@ -156,11 +186,21 @@ impl<'a> Tree<'a> {
         let in_moe = moe_nodes(g);
         let exact = pin::exact_f32(g);
         let masked_topk = pin::masked_topk_f32(g, &full, parts.ranks());
-        let is_quant = |f: &'static dyn Load| matches!(f.name(), "int4" | "nvfp4");
+        let kv_rot_mode = crate::kv_rot(knobs);
+        let kv_wht_block = crate::kv_wht_block(knobs);
+        let kv_rad_on = crate::kv_rad(knobs);
+        let is_quant = |f: &'static dyn Load| {
+            matches!(f.name(), "int4" | "nvfp4")
+                || (matches!(kv_rot_mode, 3 | 4) && f.name() == "fp8")
+        };
         let wants_int4 =
             is_quant(pins.kept) || pins.spots.iter().any(|s| s.kept.is_some_and(is_quant));
+        let k_only = (pins.kept.name() == "nvfp4" && kv_rot_mode == 1)
+            || (pins.kept.name() == "fp8" && kv_rot_mode == 4);
+        let want_mla =
+            pins.kept.name() == "int4" || (pins.kept.name() == "fp8" && kv_rot_mode == 3);
         let mla_int4 = if wants_int4 {
-            mla::mla_int4_plan(g, sizes, entry, &needed)
+            mla::mla_int4_plan(g, sizes, entry, &needed, k_only, want_mla)
         } else {
             mla::MlaInt4Plan::default()
         };
@@ -215,12 +255,14 @@ impl<'a> Tree<'a> {
             kept_rings: Vec::new(),
             screens: Vec::new(),
             screen_node: None,
+            kv_rad: Vec::with_capacity(g.nodes.len()),
         };
         for port in &e.inputs {
             let extents = sized(g, sizes, upto, &port.ty.shape)?;
             let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
             let len = shape.iter().product();
-            tree.ports.push((len, shape, port.ty.dtype));
+            let form = input_form(port, &shape, base_pins);
+            tree.ports.push((len, shape, form));
         }
         // Each graph node's value, as a view node.
         let mut at: Vec<Option<T>> = vec![None; g.nodes.len()];
@@ -252,6 +294,9 @@ impl<'a> Tree<'a> {
             own::slice_bias_heads(&mut tree, g, n, &mut args);
             let form = match &n.op {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
+                Op::Input { entry: en, port } if *en as usize == entry => {
+                    tree.ports[*port as usize].2
+                }
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
                 Op::View(View::Reshape(_)) => tree.node(args[0]).form,
                 _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
@@ -305,11 +350,30 @@ impl<'a> Tree<'a> {
                 at[i] = Some(tree.turn(args[0], parts, (&shape, &extents), form, from));
                 continue;
             }
-            let int4_active =
-                (mla_int4.has_mla_kept || mla_int4.has_gqa_rot) && pins.kept.name() == "int4";
+            let int4_active = match pins.kept.name() {
+                "int4" => mla_int4.has_mla_kept || mla_int4.has_gqa_rot,
+                "nvfp4" => matches!(kv_rot_mode, 1 | 2) && mla_int4.has_gqa_rot,
+                "fp8" => {
+                    matches!(kv_rot_mode, 3 | 4) && (mla_int4.has_mla_kept || mla_int4.has_gqa_rot)
+                }
+                _ => false,
+            };
+            let gqa_wht = |gqa_w: u16| {
+                let blk = if kv_wht_block == 256 && gqa_w == 256 {
+                    256
+                } else {
+                    128
+                };
+                if gqa_w == 0 {
+                    (128, false)
+                } else {
+                    (blk, kv_rad_on)
+                }
+            };
             if int4_active {
                 if mla_int4.rot_arg0[i] {
-                    args[0] = tree.add_hadamard(args[0], from);
+                    let (blk, rad) = gqa_wht(mla_int4.rot_arg0_gqa_w[i]);
+                    args[0] = tree.add_hadamard_kv(args[0], from, blk, rad);
                 } else if mla_int4.rot_prefix_arg0[i] {
                     args[0] = tree.rotate_mla(args[0], from);
                 }
@@ -361,7 +425,8 @@ impl<'a> Tree<'a> {
             };
             if int4_active {
                 if mla_int4.rot_out[i] {
-                    built = tree.add_hadamard(built, from);
+                    let (blk, rad) = gqa_wht(mla_int4.rot_out_gqa_w[i]);
+                    built = tree.add_hadamard_kv(built, from, blk, rad);
                 } else if mla_int4.rot_prefix_out[i] {
                     built = tree.rotate_mla(built, from);
                 }

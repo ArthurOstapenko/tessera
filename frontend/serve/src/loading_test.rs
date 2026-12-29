@@ -60,7 +60,7 @@ fn api_key_auth() {
 }
 #[test]
 fn warm_rows_buckets() {
-    use crate::task::{warm_prefill_rows, warm_rows};
+    use crate::task::{warm, warm_rows};
     assert_eq!(warm_rows(1, None), vec![1]);
     assert_eq!(warm_rows(8, Some(4)), vec![1, 2, 4, 8, 3]);
     assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 8, 9, 12]);
@@ -70,7 +70,7 @@ fn warm_rows_buckets() {
         1, 2, 4, 8, 16, 32, 3, 5, 6, 7, 9, 12, 24, 40, 48, 56, 64, 96, 128, 160, 192, 224, 256,
     ];
     assert_eq!(warm_rows(32, Some(256)), many);
-    let wp = warm_prefill_rows;
+    let wp = warm::warm_prefill_rows;
     assert!(wp(1, false).is_empty() && wp(4, false) == [4]);
     assert_eq!(wp(64, false), [64, 56, 48, 40, 32, 24, 16]);
     let base = [
@@ -93,6 +93,16 @@ fn warm_rows_buckets() {
     assert_eq!(crate::task::mtp_warm_rows(16, 3, 64, 256), 64);
     assert_eq!(crate::task::mtp_warm_rows(16, 3, 0, 256), 64);
     assert_eq!(crate::task::mtp_warm_rows(128, 3, 0, 256), 256);
+    let ord = warm::warm_plan_buckets(2048, false, &many);
+    let mut exp: Vec<_> = base.iter().map(|&r| (true, r)).collect();
+    exp.extend(many.iter().map(|&r| (false, r)));
+    let mut got: Vec<_> = ord.iter().map(|&(_, r, p, _)| (p, r)).collect();
+    exp.sort_unstable();
+    got.sort_unstable();
+    let tail: Vec<_> = ord[ord.len() - 6..].iter().map(|x| x.1).collect();
+    assert_eq!((got, tail), (exp, vec![16, 8, 4, 2, 1, 2048]));
+    assert_eq!(ord[0], ("decode", 256, false, 1));
+    assert_eq!(ord[ord.len() - 1], ("prefill", 2048, true, 2048));
 }
 /// A plain batch for a speculative one. Fails once stopped.
 struct Plain<'a>(Batch<'a>, &'a AtomicBool, bool);

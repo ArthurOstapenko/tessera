@@ -12,7 +12,7 @@ const THREADS: u32 = 256;
 const TILE: usize = 256;
 const WARPS: usize = 8;
 const CAP: usize = 65_536;
-const MAX_REQ: usize = 32;
+const MAX_REQ: usize = 64;
 const SCR_PARAM: usize = 32;
 
 /// Device pointers and geometry of one `cuda_dh_screen_ab` launch.

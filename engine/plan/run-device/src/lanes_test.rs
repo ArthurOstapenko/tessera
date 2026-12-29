@@ -38,10 +38,9 @@ fn leading_comm_forks() {
 }
 #[test]
 fn collectives_serialize() {
-    let ar = |lane, r, w| {
-        let mut s = ar_step(r, w);
-        s.lane = lane;
-        s
+    let ar = |lane, r, w| Step {
+        lane,
+        ..ar_step(r, w)
     };
     let [s0, s1, s2, s3] = [0, 1, 2, 3].map(|b| Slot::floats(b, 4));
     let steps = vec![ar(1, s0, s1), ar(0, s2, s3)];
@@ -86,6 +85,7 @@ fn kept(index: u32, len: usize) -> Value {
         index,
         room: len,
         info,
+        pool_max_pages: 0,
     };
     val(len, h)
 }
