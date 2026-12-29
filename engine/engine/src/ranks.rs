@@ -157,7 +157,11 @@ impl Engine {
                 if let Some(b) = &mut self.bounded {
                     b.active_frame_pos.clear();
                 }
-                return Err(e);
+                // Rank 0 fails one request on a budget error.
+                match e {
+                    Error::Run(r) if r.is_oom() => continue,
+                    e => return Err(e),
+                }
             }
             self.commit_bounded(&t.rows);
             self.report();
