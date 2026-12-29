@@ -19,3 +19,4 @@ tessera is brought to you by the following contributors:
 - y0r-agent (@y0r-agent, X: @y0r_com)
 - AgentSparko (@AgentSparko)
 - ProprietaryLegal (@ProprietaryLegal)
+- Yuki (@Yuki638)

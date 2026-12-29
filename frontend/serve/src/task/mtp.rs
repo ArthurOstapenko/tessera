@@ -247,8 +247,14 @@ pub(super) fn open_mtp(
 impl_spec_run!(DflySpeculate<'_>, MtpSpeculate<'_>, DualSpeculate<'_>);
 impl_spec_batch!(BatchMtp<'_>, BatchDfly<'_>);
 
+/// Whether DFly or dual speculative decoding uses its batched loop.
+pub(super) fn spec_batched(o: &Options) -> bool {
+    let on = |flag| o.given.contains_key(flag);
+    o.slots > 1 || o.live() || (on("--reuse-prefix") && !on("--guided"))
+}
+
 fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), String> {
-    let (o, batched) = (load.options, load.options.slots > 1 || load.options.live());
+    let (o, batched) = (load.options, spec_batched(load.options));
     let b = begin(load, &settings, (batched, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
@@ -278,9 +284,9 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         load_weights!(d, pair.weights, progress, count, "DFly2 weights")?;
         Ok(d)
     })?;
-    let (o, s) = (load.options, &settings);
+    let (o, s, dk, slots) = (load.options, &settings, pair.draft_k, load.options.slots);
     let res = (
-        o.slots * (pair.draft_k + 1),
+        slots * (dk + 1),
         drafter.held_bytes(),
         drafter.attic_bytes(),
         |p| drafter.peak_bytes(p),
@@ -294,12 +300,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         res,
         None,
     )?;
-    let (secs, dev, dk, slots) = (
-        b.start.elapsed().as_secs_f64(),
-        engine.device(),
-        pair.draft_k,
-        o.slots,
-    );
+    let (secs, dev) = (b.start.elapsed().as_secs_f64(), engine.device());
     note!(
         o.progress,
         "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
@@ -308,25 +309,14 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let max_decode = warm_spec_cap(o, &engine, dk, own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_dfly(o, &engine, &mut drafter)?;
-    let (served, tuner) = serving(
-        load,
-        b.mode,
-        &mut engine,
-        (target, &recipe),
-        None,
-        s,
-        (batched, Some(ReloadMode::LiveOnly)),
-    )?;
+    let mode = (batched, Some(ReloadMode::LiveOnly));
+    let (served, tuner) = serving(load, b.mode, &mut engine, (target, &recipe), None, s, mode)?;
     if let Some(t) = &tuner {
         t.set_draft_k(load.count("--spec-len", dk).min(dk));
     }
-    let adp = auto_dflash_adaptive(
-        slots,
-        load.on("--spec-len"),
-        engine.moe_shape(),
-        drafter.has_conf(),
-    );
-    let cost = if drafter.has_conf() {
+    let conf = drafter.has_conf();
+    let adp = auto_dflash_adaptive(slots, load.on("--spec-len"), engine.moe_shape(), conf);
+    let cost = if conf {
         CostModel::dflash()
     } else {
         CostModel::mtp()
@@ -369,6 +359,9 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
             }
         }
     } else {
+        if load.on("--reuse-prefix") {
+            eprintln!("warning: prefix reuse is off for one slot with --guided");
+        }
         let mut spec = DflySpeculate::new(&mut engine, &mut drafter)
             .map_err(err)?
             .with_spec_len(sl)
@@ -425,8 +418,8 @@ fn batch_options<'a>(load: &Load, mut batch: BatchMtp<'a>) -> BatchMtp<'a> {
     if let Some(rows) = load.options.max_batch_rows {
         batch = batch.with_prefill_chunk(rows);
     }
-    if load.on("--reuse-prefix") {
-        batch.reuse();
+    if load.on("--reuse-prefix") && !batch.reuse() {
+        eprintln!("warning: prefix reuse is off on this target");
     }
     let marks = prefix_marks(load.options);
     if marks > 0 {
@@ -480,6 +473,11 @@ fn mtp_solo<'a>(
     Ok(spec)
 }
 
+/// Whether native MTP runs through `BatchMtp` instead of solo `MtpSpeculate`.
+pub(super) fn mtp_batched(o: &Options) -> bool {
+    o.slots > 1 || o.given.contains_key("--reuse-prefix") || prefix_marks(o) > 0 || o.live()
+}
+
 fn serve_mtp(
     load: &Load,
     settings: &Settings,
@@ -488,10 +486,7 @@ fn serve_mtp(
     (depth, max_mtp): (usize, usize),
     mut kept: Option<Kept<'_>>,
 ) -> Result<(), String> {
-    let (o, batched) = (
-        load.options,
-        load.options.slots > 1 || prefix_marks(load.options) > 0 || load.options.live(),
-    );
+    let (o, batched) = (load.options, mtp_batched(load.options));
     let cap = if batched {
         load.count("--spec-len", depth).min(depth)
     } else {
@@ -705,7 +700,7 @@ pub(super) fn ready_mtp_peer(
     cfg: Option<KvConfig>,
     p: &Progress,
 ) -> Result<Option<KvConfig>, String> {
-    let mtp_cfg = cfg.filter(|_| o.slots > 1 && engine.host_tier_info().is_none());
+    let mtp_cfg = cfg.filter(|_| mtp_batched(o) && engine.host_tier_info().is_none());
     let want = u8::from(mtp_cfg.is_some());
     let said = engine.exchange(&[want]).map_err(|e| e.to_string())?;
     let wants: Vec<u8> = said
@@ -818,10 +813,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let max_decode = warm_spec_cap(o, &engine, depth, own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_mtp)?;
-    let (batched, tuned) = (
-        slots > 1 || prefix_marks(o) > 0 || o.live(),
-        load.on("--tune") && !o.ranks.follows(),
-    );
+    let (batched, tuned) = (mtp_batched(o), load.on("--tune") && !o.ranks.follows());
     let graph = tuned.then(|| target.graph.clone());
     let draft_init = tuned.then(|| (Probe::for_draft(drafter.probe_parts()), &draft_recipe));
     let draft_custom = o.draft_lower.is_some() || !o.draft_shapes.is_empty();
@@ -885,7 +877,7 @@ pub(super) fn open_dual_at(
     draft_dir: &std::path::Path,
 ) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
-    let batched = o.slots > 1 || o.live();
+    let batched = spec_batched(load.options);
     let b = begin(load, &settings, (batched, false))?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
@@ -958,7 +950,7 @@ pub(super) fn open_dual_at(
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_mtp)?;
-    let batched = o.slots > 1 || o.live();
+    let batched = spec_batched(load.options);
     let (served, _) = serving(
         load,
         b.mode,
@@ -986,6 +978,9 @@ pub(super) fn open_dual_at(
         let mut batch = batch_options(load, batch);
         drive_batch(load, &mut batch, served)?;
     } else {
+        if load.on("--reuse-prefix") {
+            eprintln!("warning: prefix reuse is off for one slot with --guided");
+        }
         let mut spec = DualSpeculate::new(&mut engine, &mut drafter, &mut mtp, depth)
             .map_err(|e| e.to_string())?
             .with_selector(selector);
