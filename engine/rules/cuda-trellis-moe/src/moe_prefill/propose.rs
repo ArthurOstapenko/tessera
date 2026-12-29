@@ -49,7 +49,7 @@ fn chain_mode(
         && (compatible || s8_pair_gu);
     let allow_f16 = (tune.mx8_f16() != 0 || int8)
         && (!matches!(gbook, 3 | 5) && !matches!(ubook, 3 | 5) || compatible || int8);
-    let mx8 = fp8_cost && !clamped_post9 && pf_mx8_codes(&codes, allow_f16, int8);
+    let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16, int8);
     (fp8_cost, mixed, int8, mx8)
 }
 

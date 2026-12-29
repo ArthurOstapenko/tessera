@@ -9,8 +9,8 @@ use tessera_graph::{
     Act, DType, Dim, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Pins, Plan, Settings, Site, Weight, lower};
+use tessera_lower::form::{ActDtype, BF16_FORM, named};
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, Site, Source, Weight, lower};
 use tessera_mem::trellis;
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, picked_trellis, push_node, with_bf16_x};
@@ -357,7 +357,7 @@ fn moe_inputs(rows: usize, spec: MoeSpec, rng: &mut Noise, prefill: bool) -> [Te
     [a, Tensor::u32(sh.clone(), ix), Tensor::f32(sh, wt)]
 }
 
-/// Checks post=9 fallback and live CUDA decode/prefill parity.
+/// Checks post=9 MX8/FP16 selection, INT8 lock, and live CUDA parity.
 pub fn check_clamp_post9() {
     let (k4, k2) = ("trellis_k4_pmcgx", "trellis_k2p5_pmul1x_f16");
     let mut ps = MoeSpec::default();
@@ -372,6 +372,68 @@ pub fn check_clamp_post9() {
             .any(|s| s.kernel.name() == "picked_trellis_prep2_f16")
     };
     assert!(has_prep2(&pg7) && !has_prep2(&pg9));
+    let pf_entries =
+        |d: &Device| entries(&low(&pg9, 256, d), |r| r == "picked_trellis_moe_prefill");
+    let has_s8 = |es: &[&str]| es.iter().any(|e| e.ends_with("_s8"));
+    let has_f16 = |es: &[&str]| es.iter().any(|e| e.ends_with("_f16"));
+    let k4d = moe_dev(&gb10(), Compute::Bf16, k4, false);
+    let k4_es = pf_entries(&k4d);
+    assert!(
+        k4_es.contains(&"pf_prep2")
+            && k4_es.iter().any(|e| e.starts_with("pf_fc1_k4"))
+            && !has_f16(&k4_es)
+            && !has_s8(&k4_es),
+        "k4 default post==9 should use mx8: {k4_es:?}"
+    );
+    let mut k4_f16 = k4d.clone();
+    k4_f16.pins.act_dtypes.moe = ActDtype::Fp16;
+    let k4_f16_es = pf_entries(&k4_f16);
+    assert!(
+        k4_f16_es.contains(&"pf_prep2_f16") && !has_s8(&k4_f16_es),
+        "k4 with ActDtype::Fp16 post==9 should stay fp16: {k4_f16_es:?}"
+    );
+    let k2d = moe_dev(&gb10(), Compute::Bf16, k2, false);
+    let k2_def = pf_entries(&k2d);
+    assert!(
+        k2_def.contains(&"pf_prep2_f16") && !has_s8(&k2_def),
+        "k2p5 default post==9 should stay fp16: {k2_def:?}"
+    );
+    let mut k2_mx8 = k2d.clone();
+    k2_mx8
+        .knobs
+        .set("picked_trellis_moe_prefill:mx8_f16", 1)
+        .unwrap();
+    let k2_mx8_es = pf_entries(&k2_mx8);
+    assert!(
+        k2_mx8_es.contains(&"pf_prep2")
+            && k2_mx8_es.contains(&"pf_fc1_k2p5_pmul1xf")
+            && !has_f16(&k2_mx8_es)
+            && !has_s8(&k2_mx8_es),
+        "k2p5 mx8_f16=1 post==9 should use mx8: {k2_mx8_es:?}"
+    );
+    let mut k2_i8 = k2d.clone();
+    k2_i8
+        .knobs
+        .set("picked_trellis_moe_prefill:int8_f16", 1)
+        .unwrap();
+    let k2_i8_es = pf_entries(&k2_i8);
+    assert!(
+        k2_i8_es.contains(&"pf_prep2_f16") && !has_s8(&k2_i8_es),
+        "k2p5 int8_f16=1 post==9 must keep int8=false: {k2_i8_es:?}"
+    );
+    let mut k2_both = k2_mx8;
+    k2_both
+        .knobs
+        .set("picked_trellis_moe_prefill:int8_f16", 1)
+        .unwrap();
+    k2_both.pins.act_dtypes.moe = ActDtype::Int8;
+    let k2_both_es = pf_entries(&k2_both);
+    assert!(
+        k2_both_es.contains(&"pf_prep2")
+            && k2_both_es.contains(&"pf_fc1_k2p5_pmul1xf")
+            && !has_s8(&k2_both_es),
+        "k2p5 mx8_f16=1 + int8_f16=1 + ActDtype::Int8 post==9 must use mx8 and keep int8=false: {k2_both_es:?}"
+    );
     if let Some((set, plat)) = live_cuda() {
         let mut rng = Noise(0xC1A9_0009);
         let mut c = moe_spec([16, 4, 256, 256], [true, true], None, false);
@@ -407,12 +469,60 @@ pub fn check_clamp_post9() {
     }
     if let Some((set, plat)) = live_fp16_cuda() {
         let (mut rng, r) = (Noise(0xC1A9_0019), 73usize);
-        let dev = moe_dev(&plat, Compute::Bf16, k4, ps.bf16_io);
+        let mut dev = moe_dev(&plat, Compute::Bf16, k4, ps.bf16_io);
+        dev.pins.act_dtypes.moe = ActDtype::Fp16;
         let (p7, p9) = (low(&pg7, r as u64, &dev), low(&pg9, r as u64, &dev));
-        let pf = |p: &Plan| p.steps.iter().any(|s| s.rule.ends_with("moe_prefill"));
-        assert!(pf(&p7) && pf(&p9));
-        let w = MoeFix::make(ps, k4, 1, false, [1.0, 0.25, 1.0], &mut rng);
+        let f16_es = entries(&p9, |rule| rule == "picked_trellis_moe_prefill");
+        assert!(
+            f16_es.contains(&"pf_prep2_f16") && !f16_es.iter().any(|e| e.ends_with("_s8")),
+            "expected fp16 post=9 prefill entries, got {f16_es:?}"
+        );
+        let w4 = MoeFix::make(ps, k4, 1, false, [1.0, 0.25, 1.0], &mut rng);
         let x = moe_inputs(r, ps, &mut rng, true);
-        check_moe_pair((&pg7, &pg9), (p7, p9), &w, &x, &set, 0.998);
+        check_moe_pair((&pg7, &pg9), (p7, p9), &w4, &x, &set, 0.998);
+        if plat
+            .row
+            .as_ref()
+            .is_some_and(|row| row.mxfp8_tile.is_some())
+        {
+            let k4_mx = moe_dev(&plat, Compute::Bf16, k4, ps.bf16_io);
+            let mut k4_wg2 = k4_mx.clone();
+            k4_wg2
+                .knobs
+                .set("picked_trellis_moe_prefill:bm", 128)
+                .unwrap();
+            let mut k2_mx = moe_dev(&plat, Compute::Bf16, k2, ps.bf16_io);
+            k2_mx
+                .knobs
+                .set("picked_trellis_moe_prefill:mx8_f16", 1)
+                .unwrap();
+            let w2 = MoeFix::make(ps, k2, 1, false, [1.0, 0.25, 1.0], &mut rng);
+            let is_wg2 = |p: &Plan| {
+                p.steps.iter().any(|s| {
+                    s.kernel.name() == "picked_trellis_pf_fc1"
+                        && matches!(
+                            s.kernel.source(),
+                            Source::Fixed { text, .. }
+                                if text.0.iter().any(|t| t.contains("PF_BM 128"))
+                                    && text.0.iter().any(|t| t.contains("PF_THREADS 512"))
+                        )
+                })
+            };
+            for (tag, d, w, need_wg2) in [
+                ("k4_mx8", &k4_mx, &w4, false),
+                ("k2p5_mx8", &k2_mx, &w2, false),
+                ("k4_wg2", &k4_wg2, &w4, true),
+            ] {
+                let (p7m, p9m) = (low(&pg7, r as u64, d), low(&pg9, r as u64, d));
+                let es = entries(&p9m, |rule| rule == "picked_trellis_moe_prefill");
+                assert!(
+                    es.contains(&"pf_prep2")
+                        && !es.iter().any(|e| e.ends_with("_f16") || e.ends_with("_s8")),
+                    "{tag} post=9 should use mx8 without f16/s8: {es:?}"
+                );
+                assert!(!need_wg2 || is_wg2(&p9m), "{tag} did not select WG2 bm=128");
+                check_moe_pair((&pg7, &pg9), (p7m, p9m), w, &x, &set, 0.99);
+            }
+        }
     }
 }
