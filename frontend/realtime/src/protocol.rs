@@ -422,12 +422,14 @@ pub(crate) fn session_event(event_id: &str, created: bool, state: &SessionState)
         "lookahead": state.asr.lookahead,
         "speaker_diarization": state.speaker_diarization,
     });
+    let (session_type, object) = match state.intent {
+        SessionIntent::Transcription => ("transcription", "realtime.transcription_session"),
+        SessionIntent::Conversation => ("realtime", "realtime.session"),
+    };
     let session = json!({
         "id": state.id,
-        "object": match state.intent {
-            SessionIntent::Transcription => "realtime.transcription_session",
-            SessionIntent::Conversation => "realtime.session",
-        },
+        "type": session_type,
+        "object": object,
         "input_audio_format": state.format.beta_name(),
         "input_audio_transcription": transcription,
         "turn_detection": td,
