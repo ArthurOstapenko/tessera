@@ -23,7 +23,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_DEBUG: 0
   RUSTFLAGS: -D warnings
   # One toy decoder through the engine on the host, checked against the
   # interpreter, and one plan lowered for the native CPU kernels.
@@ -175,6 +175,9 @@ jobs:
       _RJEM_MALLOC_CONF: dirty_decay_ms:0,muzzy_decay_ms:0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Free unused SDKs on hosted runners so --workspace tests fit on disk.
+      - if: runner.environment != 'self-hosted'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
