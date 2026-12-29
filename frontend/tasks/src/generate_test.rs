@@ -80,7 +80,7 @@ fn collect_needs_done() {
         let _ = ends && sink(done(1, 0));
         drop(sink);
         let got = collect(steps, &mut |_| {}).map_err(|e| e.to_string());
-        let want = (vec![3], "a".to_string());
+        let want = (vec![3], "a".to_string(), Finish::Stop);
         assert_eq!(got, ends.then_some(want).ok_or("the engine stopped".into()));
     }
 }

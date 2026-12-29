@@ -237,9 +237,19 @@ impl Diarize for Queued {
             .as_ref()
             .ok_or("the model does not diarize audio")?;
         aud.diarize_with(&self.generate.tokenizer, req, |prompt, vis, params| {
+            let n = prompt.len();
             let (sink, steps) = channel();
             self.generate_visual(prompt, Some(vis), params, sink)?;
-            Ok(collect(steps, &mut |_| {})?.0)
+            let (ids, _, finish) = collect(steps, &mut |_| {})?;
+            // No tokens at length: the prompt exceeds the context.
+            if ids.is_empty() && finish == Finish::Length {
+                let why = format!(
+                    "the audio and prompt take {n} tokens, more than this model's maximum \
+                     context length"
+                );
+                return Err(Refused(why, "file").into());
+            }
+            Ok(ids)
         })
     }
 }

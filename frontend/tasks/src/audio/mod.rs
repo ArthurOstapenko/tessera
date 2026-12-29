@@ -485,6 +485,14 @@ pub(crate) fn transcribe_pcm(
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
         drop(prep_guard);
         let rem = model.info.context.saturating_sub(expanded.len());
+        if rem == 0 {
+            let (context, n) = (model.info.context, expanded.len());
+            let why = format!(
+                "This model's maximum context length is {context} tokens. However, the audio \
+                 and prompt take {n} tokens, and the transcript needs at least 1 more."
+            );
+            return Err(TranscribeError::bad(why, "file"));
+        }
         let max_tokens = match profile.max_tokens {
             Some(most) => rem.min(most),
             None => rem,
