@@ -68,14 +68,6 @@ fn check_missing_mtp() {
         .write(&dir.join("dense/exlr8-vocab.safetensors"));
     let absent = load_err(&dir);
     let dstr = dir.display().to_string();
-    for want in [
-        "MTP layer 78",
-        &dstr,
-        "model.layers.78.eh_proj.weight",
-        "Drop --mtp",
-    ] {
-        assert!(absent.contains(want), "{absent}");
-    }
     // Present MTP dense shard and expert index, missing expert codes.
     let target = config(GLM_CONFIG, 1, 8).unwrap();
     let g = mtp_model::headless_stepper::<Moe>(&mtp_model::config(&target, false));
@@ -94,15 +86,14 @@ fn check_missing_mtp() {
         .zeros("signs.in", "I8", &[128])
         .zeros("k3.gate.svh", "F16", &[2, 128])
         .write(&dir.join("experts/exlr8-layer-078.index.safetensors"));
-    let err = load_err(&dir);
-    for want in [
-        "MTP layer 78",
-        &dstr,
-        "moe.gate (expected model.layers.78.mlp.experts.{}.gate_proj): in no slice",
-        "experts/exlr8-layer-078.index.safetensors has no experts/exlr8-layer-078.k3.safetensors",
-        "Drop --mtp",
-    ] {
-        assert!(err.contains(want), "{err}");
+    let gate = "moe.gate (expected model.layers.78.mlp.experts.{}.gate_proj): in no slice";
+    let codes =
+        "experts/exlr8-layer-078.index.safetensors has no experts/exlr8-layer-078.k3.safetensors";
+    let eh = ["model.layers.78.eh_proj.weight"];
+    for (err, own) in [(absent, &eh[..]), (load_err(&dir), &[gate, codes][..])] {
+        for want in ["MTP layer 78", &dstr, "Drop --mtp"].iter().chain(own) {
+            assert!(err.contains(want), "{err}");
+        }
     }
 }
 

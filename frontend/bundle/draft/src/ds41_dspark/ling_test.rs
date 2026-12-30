@@ -34,8 +34,7 @@ fn ling_config() {
     let parse = |r: &Value| ling::config(&r.to_string(), &target, [2, 4096]);
     let c = parse(&root).unwrap();
     assert_eq!(c.taps, [56, 64, 72]);
-    let b = c.base;
-    assert_eq!((b.experts, b.top_k, b.groups), (128, 4, 1));
+    assert_eq!((c.base.experts, c.base.top_k, c.base.groups), (128, 4, 1));
     assert_eq!((c.block, c.mask, c.rank, c.window), (5, 156894, 256, 2048));
     root["dspark_wide_block_size"] = 7.into();
     root["dspark_markov_shortlist"] = 64.into();
@@ -93,17 +92,15 @@ fn pack(dir: &Path, dense: &St) {
 
 fn small() -> String {
     let mut root = sample();
-    let t = &mut root["text_config"];
-    t["hidden_size"] = 128.into();
-    t["vocab_size"] = 64.into();
-    t["moe_intermediate_size"] = 128.into();
-    t["moe_shared_expert_intermediate_size"] = 128.into();
-    let d = &mut root["dspark_config"];
-    d["mask_token_id"] = 63.into();
-    d["num_experts"] = 4.into();
-    d["num_hidden_layers"] = 1.into();
-    d["num_attention_heads"] = 2.into();
-    d["num_key_value_heads"] = 2.into();
+    let text = json!({"hidden_size":128,"vocab_size":64,"moe_intermediate_size":128,
+        "moe_shared_expert_intermediate_size":128});
+    let draft = json!({"mask_token_id":63,"num_experts":4,"num_hidden_layers":1,
+        "num_attention_heads":2,"num_key_value_heads":2});
+    for (part, small) in [("text_config", text), ("dspark_config", draft)] {
+        for (k, v) in small.as_object().unwrap() {
+            root[part][k] = v.clone();
+        }
+    }
     root.to_string()
 }
 
