@@ -83,7 +83,7 @@ crate_test_limits = [
     { path = "engine/plan/sim/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/plan/steps/", max = 8, reason = "Frozen at measured 8. Target 15." },
     { path = "engine/rules/attention/", max = 24, reason = "Measured 24. Target 10." },
-    { path = "engine/rules/cpu/", max = 25, reason = "Measured 25. Target 10." },
+    { path = "engine/rules/cpu/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/cuda-attention/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/cuda-conv/", max = 31, reason = "Measured 31 with tests moved from engine/rules/cuda-delta. Target 10." },
     { path = "engine/rules/cuda-delta/", max = 21, reason = "Measured 21. Target 10." },

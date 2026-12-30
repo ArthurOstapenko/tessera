@@ -1,13 +1,21 @@
 //! CPU JIT and lockstep near and 1x1 conv parity tests.
 
+#[allow(dead_code)]
+mod common;
+
 use tessera_cpu as _;
-use tessera_graph::{Act, DType, Dim, DimName::Rows, Graph, Op, PathSeg, Port, Row, Stage};
+
+use common::{both, cpu, lowered};
+use tessera_graph::{
+    Act, DType, Dim, DimName, DimName::Rows, Graph, Op, PathSeg, Port, Row, Stage,
+};
 use tessera_graph::{TensorType, Weight as GraphWeight};
 use tessera_interp::Tensor;
 use tessera_lower::form::{F16_FORM, F32_FORM, Load as Stored, Weight};
-use tessera_lower::{Device, Pick, Pins, Settings, lower};
+use tessera_lower::{Device, Pins};
+use tessera_rule_cases::testing::logits;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::{Near, linear, near, push_node};
-use tessera_testkit::{Noise, max_abs_diff};
 
 fn draw(noise: &mut Noise, n: usize) -> Vec<f32> {
     (0..n).map(|_| noise.draw() * 0.35).collect()
@@ -58,52 +66,29 @@ fn verify(
     ins: &[Tensor],
     tol: f32,
 ) {
-    let settings = Settings {
-        backend: Pick::Cpu,
-        ..tessera_run_device::testing::host()
-    };
     let pins = if form.name() == "f32" {
         Pins::default()
     } else {
         Pins::default().pin("w", form)
     };
-    let plan = lower(
-        g,
-        0,
-        &[(Rows, rows)],
-        &Device::guess(&settings).pinned(pins),
-    )
-    .unwrap();
-    assert!(plan.steps.iter().any(|s| s.rule == "cpu_near_tiled"));
-    let want = tessera_interp::run(g, ws, 0, ins).unwrap().pop().unwrap();
-    let feeds: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let packed = (form.name() != "f32").then(|| form.pack(ws[wi].floats().unwrap()));
-    for mut r in [
-        tessera_run::open(plan.clone(), &settings).unwrap(),
-        tessera_run_device::testing::lockstep(plan, &settings).unwrap(),
-    ] {
-        for (at, w) in ws.iter().enumerate() {
-            if at == wi
-                && let Some(ref p) = packed
-            {
-                r.load_weight(at as u32, &Weight::Packed(form, p.clone()))
-                    .unwrap();
-            } else {
-                r.load(at as u32, w.view()).unwrap();
-            }
-        }
-        let got = r.run(&feeds).unwrap().pop().unwrap();
-        let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-        assert!(off < tol, "cpu_near_tiled {}: off={off:e}", form.name());
+    let dev = Device::guess(&cpu()).pinned(pins);
+    let plan = lowered(g, &[(Rows, rows)], &dev, "cpu_near_tiled");
+    let want = tessera_interp::run(g, ws, 0, ins).unwrap();
+    let mut loads: Vec<_> = ws.iter().cloned().map(Weight::Floats).collect();
+    if form.name() != "f32" {
+        loads[wi] = Weight::Packed(form, form.pack(ws[wi].floats().unwrap()));
     }
+    both(plan, &loads, ins, &want, tol, form.name());
 }
 
 #[test]
 fn cpu_conv_parity() {
     let mut noise = Noise(421);
-    for (w, resid, form, tol) in [
-        (3usize, false, F32_FORM, 1e-4f32),
-        (16, true, F16_FORM, 2e-2),
+    // Width 64 is the zero-copy K-blocked near path (k=576).
+    for (w, resid, form, tol, every) in [
+        (3usize, false, F32_FORM, 1e-4f32, 144),
+        (16, true, F16_FORM, 2e-2, 144),
+        (64, false, F32_FORM, 2e-4, 17),
     ] {
         let spec = Near {
             max_rows: 4,
@@ -115,7 +100,13 @@ fn cpu_conv_parity() {
         };
         let g = add_epi(near(&spec), Act::Silu, resid);
         let id_v = (0..144)
-            .map(|i| if i == 0 { 20.0 } else { (i % 16) as f32 })
+            .map(|i| {
+                if i % every == 0 {
+                    20.0
+                } else {
+                    (i % 16) as f32
+                }
+            })
             .collect();
         let wp = form.pack(&draw(&mut noise, w * 9 * w));
         let ws = vec![
@@ -130,107 +121,39 @@ fn cpu_conv_parity() {
         }
         verify(&g, 2, 1, form, &ws, &ins, tol);
     }
-    let g1 = add_epi(linear(&[Dim::bounded(Rows, 32)], 32, 16), Act::Silu, false);
-    let ws1 = vec![
-        Tensor::f32(vec![16, 32], draw(&mut noise, 512)),
-        Tensor::f32(vec![16], draw(&mut noise, 16)),
-    ];
-    let in1 = vec![Tensor::f32(vec![19, 32], draw(&mut noise, 608))];
-    verify(&g1, 19, 0, F32_FORM, &ws1, &in1, 1e-4);
-
-    // Narrow N=8 pass and Bias + Sigmoid fusion (one2one_cv3.*.2).
-    let g8 = add_epi(linear(&[Dim::bounded(Rows, 32)], 32, 8), Act::Silu, false);
-    let ws8 = vec![
-        Tensor::f32(vec![8, 32], draw(&mut noise, 256)),
-        Tensor::f32(vec![8], draw(&mut noise, 8)),
-    ];
-    verify(&g8, 19, 0, F32_FORM, &ws8, &in1, 1e-4);
-
-    let gsig = add_epi(
-        linear(&[Dim::bounded(Rows, 32)], 32, 80),
-        Act::Sigmoid,
-        false,
-    );
-    let ws_sig = vec![
-        Tensor::f32(vec![80, 32], draw(&mut noise, 80 * 32)),
-        Tensor::f32(vec![80], draw(&mut noise, 80)),
-    ];
-    verify(&gsig, 19, 0, F32_FORM, &ws_sig, &in1, 1e-4);
-
-    // Zero-copy K-blocked near (cin=64, k=576) and dense (k=512, m=300 > ROW_TILE).
-    let spec64 = Near {
-        max_rows: 4,
-        pixels: 16,
-        taps: 9,
-        width: 64,
-        pre_pixels: 0,
-        bf16_y: false,
-    };
-    let g64 = add_epi(near(&spec64), Act::Silu, false);
-    let id64 = (0..144)
-        .map(|i| if i % 17 == 0 { 20.0 } else { (i % 16) as f32 })
-        .collect();
-    let ws64 = vec![
-        Tensor::f32(vec![16, 9], id64),
-        Tensor::f32(vec![64, 576], draw(&mut noise, 64 * 576)),
-        Tensor::f32(vec![64], draw(&mut noise, 64)),
-    ];
-    let x64 = Tensor::f32(vec![2, 16, 64], draw(&mut noise, 2 * 16 * 64));
-    verify(&g64, 2, 1, F32_FORM, &ws64, &[x64.clone(), x64], 2e-4);
-
-    let gd = add_epi(
-        linear(&[Dim::bounded(Rows, 320)], 512, 48),
-        Act::Silu,
-        false,
-    );
-    let wsd = vec![
-        Tensor::f32(vec![48, 512], draw(&mut noise, 48 * 512)),
-        Tensor::f32(vec![48], draw(&mut noise, 48)),
-    ];
-    let ind = vec![Tensor::f32(vec![300, 512], draw(&mut noise, 300 * 512))];
-    verify(&gd, 300, 0, F32_FORM, &wsd, &ind, 2e-4);
+    // Narrow N=8, Bias + Sigmoid fusion (one2one_cv3.*.2) and m=300 > ROW_TILE.
+    for (bound, k, n, act, m, tol) in [
+        (32u64, 32usize, 16usize, Act::Silu, 19usize, 1e-4f32),
+        (32, 32, 8, Act::Silu, 19, 1e-4),
+        (32, 32, 80, Act::Sigmoid, 19, 1e-4),
+        (320, 512, 48, Act::Silu, 300, 2e-4),
+    ] {
+        let g = add_epi(
+            linear(&[Dim::bounded(Rows, bound)], k as u64, n as u64),
+            act,
+            false,
+        );
+        let ws = vec![
+            Tensor::f32(vec![n, k], draw(&mut noise, n * k)),
+            Tensor::f32(vec![n], draw(&mut noise, n)),
+        ];
+        let ins = [Tensor::f32(vec![m, k], draw(&mut noise, m * k))];
+        verify(&g, m as u64, 0, F32_FORM, &ws, &ins, tol);
+    }
 }
 
 #[test]
 fn cpu_ops_parity() {
     use tessera_graph::{DimExpr, Entry, EntryKind, Output, Role, View};
-    let settings = Settings {
-        backend: Pick::Cpu,
-        ..tessera_run_device::testing::host()
-    };
-    let dev = Device::guess(&settings);
+    let dev = Device::guess(&cpu());
     let mut noise = Noise(913);
-    let run_both = |g: &Graph,
-                    sizes: &[(tessera_graph::DimName, u64)],
-                    rule: &str,
-                    ins: &[Tensor],
-                    tol: f32| {
-        let plan = lower(g, 0, sizes, &dev).unwrap();
-        assert!(
-            plan.steps.iter().any(|s| s.rule == rule),
-            "missing {rule}: {:?}",
-            plan.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
-        );
-        let want = tessera_interp::run(g, &[], 0, ins).unwrap().pop().unwrap();
-        let feeds: Vec<_> = ins.iter().map(Tensor::view).collect();
-        for mut r in [
-            tessera_run::open(plan.clone(), &settings).unwrap(),
-            tessera_run_device::testing::lockstep(plan, &settings).unwrap(),
-        ] {
-            let got = r.run(&feeds).unwrap().pop().unwrap();
-            let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-            assert!(off < tol, "{rule}: off={off:e}");
-        }
+    let run_both = |g: &Graph, sizes: &[(DimName, u64)], rule: &str, ins: &[Tensor], tol: f32| {
+        let want = tessera_interp::run(g, &[], 0, ins).unwrap();
+        both(lowered(g, sizes, &dev, rule), &[], ins, &want, tol, rule);
     };
 
     let wrap = |g: &mut Graph, ins: Vec<TensorType>, node| {
-        let inputs = ins
-            .into_iter()
-            .map(|ty| Port {
-                role: Role::Logits,
-                ty,
-            })
-            .collect();
+        let inputs = ins.into_iter().map(logits).collect();
         let outputs = vec![Output {
             role: Role::Logits,
             node,

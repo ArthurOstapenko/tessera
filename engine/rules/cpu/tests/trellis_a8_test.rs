@@ -1,19 +1,21 @@
 //! Parity tests for fused CPU `pmul1x-f16` trellis A8 GEMM.
 
+#[allow(dead_code)]
+mod common;
+
 use tessera_cpu as _;
+
+use common::{cpu, lowered};
 
 use tessera_codegen::form::named;
 use tessera_graph::{Dim, DimName::Rows, F16};
 use tessera_interp::Tensor;
-use tessera_lower::{Device, Pick, Pins, Settings, form::Weight};
+use tessera_lower::{Device, Pins, form::Weight};
 use tessera_testkit::{Noise, cosine_f32};
 
 #[test]
 fn cpu_trellis_a8_parity() {
-    let cfg = Settings {
-        backend: Pick::Cpu,
-        ..tessera_run_device::testing::host()
-    };
+    let cfg = cpu();
     let cases = [
         ("trellis_k4_pmul1x_f16_rot", 16usize, 0u32, true, 1u64),
         ("trellis_k4_pmul1x_f16_rot", 16, 2, true, 19),
@@ -53,8 +55,7 @@ fn cpu_trellis_a8_parity() {
             dev.stored_pins(&g, &sizes).form(&g.weights[0].path).name(),
             name
         );
-        let plan = tessera_lower::lower(&g, 0, &sizes, &dev).unwrap();
-        assert!(plan.steps.iter().any(|s| s.rule == "cpu_trellis_a8"));
+        let plan = lowered(&g, &sizes, &dev, "cpu_trellis_a8");
         let w = Weight::Packed(form, packed);
         for mut r in [
             tessera_run::open(plan.clone(), &cfg).unwrap(),

@@ -5,8 +5,6 @@ use std::sync::OnceLock;
 mod attend;
 mod batched;
 mod dense;
-#[cfg(test)]
-mod dense_test;
 mod dwconv;
 mod elemwise;
 mod gated_act;
