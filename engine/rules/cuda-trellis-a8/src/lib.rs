@@ -13,7 +13,7 @@ mod fused;
 pub use fused::{FusedSpec, fused_prep_draft, norm_accepts, norm_input_slots};
 
 /// Device code that `prefill.cu` includes for `DTR_A8` entries.
-pub const A8_CUH: &str = include_str!("a8.cuh");
+pub const A8_CUH: &str = concat!(include_str!("a8.cuh"), "\n", include_str!("a8_dense.cuh"));
 
 /// The pmul1x-f16 and mul1-f16 codebook indices.
 const PMUL1X_F16: u32 = 3;

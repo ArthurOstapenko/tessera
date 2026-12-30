@@ -96,6 +96,8 @@ fn a8_turned_parity() {
         &[
             ("trellis_k3_pmul1x_f16", p, K, 0, 37, 128),
             ("trellis_k2p5_pmul1x_f16", p, K, 1, 130, 128),
+            ("trellis_k4_pmul1x_f16", p, 128, 0, 128, 128),
+            ("trellis_k4_pmul1x_f16", p, 256, 0, 128, 128),
             ("trellis_k4_pmul1x_f16", p, K, 0, 200, 128),
             ("trellis_k4_pmul1x_f16", p, K, 0, 200, 96),
             ("trellis_k4_pmul1x_f16", p, 1024, 0, 129, 128),
