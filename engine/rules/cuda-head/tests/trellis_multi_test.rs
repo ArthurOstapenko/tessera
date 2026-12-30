@@ -83,22 +83,21 @@ fn trellis_multi_evict_knobs() {
             assert!(k0 != ku && k1 != ku && k1 != k0);
         }
     }
-    let mut wide = base.clone();
-    wide.knobs.set(&format!("{RULE}:max_rows"), 40).unwrap();
     let has = |h: &str, k: &str, v| h.contains(&format!("#define {k} {v}"));
     for (r, nt, db, ch, ds, d) in [
         (1, 1, 0, 4, 0, &base),
         (16, 2, 1, 2, 0, &base),
         (24, 3, 1, 2, 1, &base),
-        (32, 4, 1, 2, 1, &wide),
-        (40, 5, 1, 1, 1, &wide),
+        (32, 4, 1, 2, 1, &base),
+        (40, 5, 1, 1, 1, &base),
+        (48, 6, 0, 1, 1, &base),
     ] {
         let h = probe(&g3, r, d, "tm_multi").0;
         assert!(has(h, "TM_NT", nt) && has(h, "TM_DB", db));
         assert!(has(h, "TM_CHUNK", ch) && has(h, "TM_DUAL_STAGE", ds));
     }
-    let p25 = lower(&g3, 0, &[(Rows, 25)], &base).unwrap();
-    assert!(!p25.steps.iter().any(|s| s.rule == RULE));
+    let p49 = lower(&g3, 0, &[(Rows, 49)], &base).unwrap();
+    assert!(!p49.steps.iter().any(|s| s.rule == RULE));
     let sm120 = base.clone().on(Platform::preset("cuda", "sm_120").unwrap());
     for (ns, k, swi, r, a) in [
         (&[12_288u64][..], 4096, true, 1, 768),
@@ -189,6 +188,10 @@ fn trellis_multi_cuda() {
         ("trellis_k6_mul1_f16", 12, n1, 7.0, 4, true, 2, None),
         ("trellis_k6_mul1_f16", 12, n3, -1.0, 16, true, 2, None),
         ("trellis_k5_mul1_f16", 10, n1, 0.0, 1, false, 4, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 16, true, 1, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 24, true, 1, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 32, true, 1, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 48, true, 1, None),
         ("trellis_k4p5_pmul1x_f16", 9, n1, 0.0, 4, true, 2, None),
         ("trellis_k4_pmul1x_f16", 8, n3, -1.0, 4, true, 2, None),
     ];
@@ -200,7 +203,7 @@ fn trellis_multi_cuda() {
         let pins = if bf16 { p.activations(BF16_FORM) } else { p };
         let comp = [Exact, Bf16][usize::from(fname.ends_with("_f16") || !k2.is_multiple_of(2))];
         let mut dev = Device::guess(&s).pinned(pins).with_compute(comp);
-        let def_max = [16u64, 24][usize::from(!swi && dev.platform.arch == "sm_121")];
+        let def_max = [16u64, 48][usize::from(!swi && dev.platform.arch == "sm_121")];
         let max_r = (rows as u64).max(def_max);
         dev.knobs.set(&format!("{RULE}:splits"), ks as u64).unwrap();
         dev.knobs.set(&format!("{RULE}:max_rows"), max_r).unwrap();

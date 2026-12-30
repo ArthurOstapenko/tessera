@@ -30,14 +30,14 @@ tessera_lower::knob_table! {
     deep_groups = 752, chip "sm_120";
     min_k_blocks = 4, knob 1..=64;
     max_rows = 16, knob 0..=64;
-    max_rows = 24, chip "sm_121";
+    max_rows = 48, chip "sm_121";
     swiglu_max_rows = 16, knob 0..=64;
     splits, knob 1..=64, unset;
     max_splits = 16, knob 1..=64;
     max_splits = 28, chip "sm_120";
     min_blocks, knob 1..=16, unset;
     min_blocks = 4, rows 9..=16, chip "sm_121";
-    min_blocks = 2, rows 17..=40, chip "sm_121";
+    min_blocks = 2, rows 17..=48, chip "sm_121";
     evict, knob 0..=1, unset;
     db = 0, knob 0..=1;
     db = 1, rows 9..=40, chip "sm_121";
@@ -45,7 +45,7 @@ tessera_lower::knob_table! {
     tma = 1, chip "sm_121";
     chunk, knob 1..=8, unset;
     dual_stage = 0, knob 0..=1;
-    dual_stage = 1, rows 17..=40, chip "sm_121";
+    dual_stage = 1, rows 17..=48, chip "sm_121";
 }
 
 /// Fused sibling or SwiGLU rotated trellis decode kernel.

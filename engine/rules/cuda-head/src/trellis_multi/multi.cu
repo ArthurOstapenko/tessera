@@ -287,35 +287,79 @@ static __device__ __forceinline__ u32 tm_k5_st(u32 hi, u32 lo) {
     else return (lo >> (48u - 5u * S)) & 0xFFFFu;
 }
 
+template <u32 P>
+static __device__ __forceinline__ u32 tm_k5_pair(u32 hi, u32 lo) {
+    return trellis::decode_mul1_f16_int_f16x2(tm_k5_st<2u * P>(hi, lo), tm_k5_st<2u * P + 1u>(hi, lo));
+}
+
 static __device__ __forceinline__ void tm_k5_unpack(u32 hi, u32 lo, u32 fa[4]) {
-    fa[0] = trellis::decode_mul1_f16_int_f16x2(tm_k5_st<0u>(hi, lo), tm_k5_st<1u>(hi, lo));
-    fa[2] = trellis::decode_mul1_f16_int_f16x2(tm_k5_st<2u>(hi, lo), tm_k5_st<3u>(hi, lo));
-    fa[1] = trellis::decode_mul1_f16_int_f16x2(tm_k5_st<4u>(hi, lo), tm_k5_st<5u>(hi, lo));
-    fa[3] = trellis::decode_mul1_f16_int_f16x2(tm_k5_st<6u>(hi, lo), tm_k5_st<7u>(hi, lo));
+    fa[0] = tm_k5_pair<0u>(hi, lo);
+    fa[2] = tm_k5_pair<1u>(hi, lo);
+    fa[1] = tm_k5_pair<2u>(hi, lo);
+    fa[3] = tm_k5_pair<3u>(hi, lo);
 }
 
 template <u32 NT, u32 U>
 static __device__ __forceinline__ void tm_k5_step(
     u32 wp2, u32 wp1, u32 mode, u32 sh, u32 ba, u32 bstep,
-    u32 a, u32 b, u32 c, float (*acc)[4]) {
+    u32& a, u32& b, u32& c, u32 fa[4], float (*acc)[4]) {
     constexpr bool NEXT = (U < 7u);
     constexpr u32 NOFF = (U + 1u) * 1280u, BO = U * 256u;
-    u32 hi = trellis::shf_l(b, a, sh), lo = trellis::shf_l(c, b, sh);
-    u32 an = 0u, bn = 0u, cn = 0u, fa[4];
-    if constexpr (NEXT) tm_k5_fetch<NOFF>(wp2, wp1, mode, an, bn, cn);
-    tm_k5_unpack(hi, lo, fa);
+    if constexpr (NT == 1u) {
+        uint2 b2 = lds_v2_u32<BO>(ba);
+        u32 hi = trellis::shf_l(b, a, sh), lo = trellis::shf_l(c, b, sh);
+        u32 an = 0u, bn = 0u, cn = 0u;
+        if constexpr (NEXT) tm_k5_fetch<NOFF>(wp2, wp1, mode, an, bn, cn);
+        tm_k5_unpack(hi, lo, fa);
+        u32 fb[2] = {b2.x, b2.y};
+        trellis::mma_m16n8k16(acc[0], fa, fb);
+        if constexpr (NEXT) { a = an; b = bn; c = cn; }
+    } else if constexpr (NT == 2u) {
+        tm_mma_one<BO>(ba, fa, acc[0]);
+        u32 an = 0u, bn = 0u, cn = 0u;
+        if constexpr (NEXT) tm_k5_fetch<NOFF>(wp2, wp1, mode, an, bn, cn);
+        tm_mma_one<BO>(ba + bstep, fa, acc[1]);
+        if constexpr (NEXT) {
+            u32 hi = trellis::shf_l(bn, an, sh), lo = trellis::shf_l(cn, bn, sh);
+            tm_k5_unpack(hi, lo, fa);
+        }
+    } else {
+        u32 an = 0u, bn = 0u, cn = 0u, hi = 0u, lo = 0u, fn[4] = {};
 #pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) tm_mma_one<BO>(ba + ti * bstep, fa, acc[ti]);
-    if constexpr (NEXT) tm_k5_step<NT, U + 1u>(wp2, wp1, mode, sh, ba, bstep, an, bn, cn, acc);
+        for (u32 ti = 0u; ti < NT; ti++) {
+            tm_mma_one<BO>(ba + ti * bstep, fa, acc[ti]);
+            if constexpr (NEXT) {
+                if (ti == 0u) tm_k5_fetch<NOFF>(wp2, wp1, mode, an, bn, cn);
+                if (ti == 1u) {
+                    hi = trellis::shf_l(bn, an, sh);
+                    lo = trellis::shf_l(cn, bn, sh);
+                    fn[0] = tm_k5_pair<0u>(hi, lo);
+                    fn[2] = tm_k5_pair<1u>(hi, lo);
+                }
+                if (ti == 2u) {
+                    fn[1] = tm_k5_pair<2u>(hi, lo);
+                    fn[3] = tm_k5_pair<3u>(hi, lo);
+                }
+            }
+        }
+        if constexpr (NEXT) {
+            fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3];
+        }
+    }
+    if constexpr (NEXT) tm_k5_step<NT, U + 1u>(wp2, wp1, mode, sh, ba, bstep, a, b, c, fa, acc);
 }
 
 template <u32 NT>
 static __device__ __forceinline__ void tm_k5_mma(
     const tm_k5_map& m, u32 w_off, const u32* xb, u32 xts, float (*acc)[4]) {
     u32 wp2 = m.wp2 + w_off, wp1 = m.wp1 + w_off;
-    u32 ba = smem_addr(xb), bstep = xts << 2u, a, b, c;
+    u32 ba = smem_addr(xb), bstep = xts << 2u, a = 0u, b = 0u, c = 0u, fa[4] = {};
     tm_k5_fetch<0u>(wp2, wp1, m.mode, a, b, c);
-    tm_k5_step<NT, 0u>(wp2, wp1, m.mode, m.sh, ba, bstep, a, b, c, acc);
+    if constexpr (NT >= 2u) {
+        u32 hi = trellis::shf_l(b, a, m.sh), lo = trellis::shf_l(c, b, m.sh);
+        tm_k5_unpack(hi, lo, fa);
+    }
+    tm_k5_step<NT, 0u>(wp2, wp1, m.mode, m.sh, ba, bstep, a, b, c, fa, acc);
 }
 #endif
 
@@ -546,8 +590,8 @@ static __device__ __forceinline__ void tm_mma_tile(
             static_assert((sizeof(sm.k.btab) & 127u) == 0u, "TMA wtiles[0] must be 128B-aligned");
             static_assert((sizeof(sm.k.wtiles[0]) & 127u) == 0u, "TMA wtiles[1] must be 128B-aligned");
             static_assert(BLK_BYTES == sizeof(sm.k.wtiles[0]), "TMA burst size mismatch");
+            u64 pol = tm_tma_pol(EVICT);
             if (tid == 0u) {
-                u64 pol = tm_tma_pol(EVICT);
                 tm_tma_init(sm.k.mbar);
                 tm_tma_load(sm.k.wtiles[0], gb, BLK_BYTES, &sm.k.mbar[0], pol);
                 if (blk_per > 1u) tm_tma_load(sm.k.wtiles[1], gb + sG, BLK_BYTES, &sm.k.mbar[1], pol);
@@ -587,8 +631,7 @@ static __device__ __forceinline__ void tm_mma_tile(
                     if (ki + 2u < blk_per) {
                         prim::block_sync();
                         if (j == 0u && tm_elect_one()) {
-                            tm_tma_load(sm.k.wtiles[slot], gb_next, BLK_BYTES, &sm.k.mbar[slot],
-                                        tm_tma_pol(EVICT));
+                            tm_tma_load(sm.k.wtiles[slot], gb_next, BLK_BYTES, &sm.k.mbar[slot], pol);
                         }
                         gb_next += sG;
                     }
