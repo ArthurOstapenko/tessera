@@ -4,7 +4,8 @@ use super::{Backend, store::write_atomic};
 use crate::machine::{fabric_flag, peers_count, v2_ask, v2_machine};
 use crate::source::{Source, Stop};
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tessera_recipe::Recipe;
 
 /// Where `save` writes, and the recipe it completes.
 #[derive(Clone, Debug, Default)]
@@ -84,9 +85,18 @@ pub(crate) fn save_recipe(
     let toml = output
         .and_then(|p| p.extension())
         .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    let existing = match output.map(std::fs::read_to_string) {
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        found => found.and_then(Result::ok),
+    };
     let text = if toml {
         // Daemons read TOML. Drop with them.
-        tessera_recipe::tuned_toml(save.base.as_deref(), &body).map_err(|e| e.to_string())?
+        let is_recipe = |t: &&str| Recipe::parse(t, Path::new("recipe.toml")).is_ok();
+        let base = match &save.base {
+            Some(base) => Some(base.as_str()),
+            None => existing.as_deref().filter(is_recipe),
+        };
+        tessera_recipe::tuned_toml(base, &body).map_err(|e| e.to_string())?
     } else {
         let schema = backend.schema()?;
         let field = |key: &str| {
@@ -109,10 +119,6 @@ pub(crate) fn save_recipe(
             arch: crate::source::kindling_arch(kind, chip),
             variant: save.variant.as_deref(),
             stated: &save.stated,
-        };
-        let existing = match output.map(std::fs::read_to_string) {
-            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-            found => found.and_then(Result::ok),
         };
         let note = format!("tesserax tune {}", crate::version::build());
         tessera_recipe::tuned_overlay(existing.as_deref(), &at, &body, &note)

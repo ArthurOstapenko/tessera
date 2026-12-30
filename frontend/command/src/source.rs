@@ -914,20 +914,20 @@ impl Source {
         options.progress = self.progress.clone();
         options.build = crate::version::build();
         let resolved = self.resolved(rest)?;
-        // A given `--draft auto` needs the bundled drafter.
         let resolved = resolved.map(|mut r| {
-            if rest.windows(2).any(|w| w[0] == "--draft" && w[1] == "auto") {
-                r.serve.insert("draft".into(), "auto".into());
-            }
             if let Some(m) = manifest_flag(rest).or(self.manifest.as_deref()) {
                 r.serve.insert("manifest".into(), m.into());
             }
-            // A given manifest picks the companion files to fetch.
+            // A given flag replaces its companion and picks the files.
             for w in rest.windows(2) {
-                if matches!(w[0].as_str(), "--asr-manifest" | "--tts-manifest") {
-                    let key = w[0].trim_start_matches("--");
-                    r.serve.remove(key);
-                    r.serve.insert(key.replace('-', "_"), w[1].clone().into());
+                if let Some(flag) = w[0].strip_prefix("--") {
+                    let kept = |k: &String, _: &mut String| k.replace('_', "-") != flag;
+                    r.weights.extra.retain(kept);
+                    r.weights.extra_magnets.retain(kept);
+                    if matches!(flag, "draft" | "asr-manifest" | "tts-manifest") {
+                        r.serve.remove(flag);
+                        r.serve.insert(flag.replace('-', "_"), w[1].clone().into());
+                    }
                 }
             }
             r

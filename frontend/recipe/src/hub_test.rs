@@ -343,6 +343,7 @@ fn exlr8_safe_manifest() {
 enum RangeFault {
     None,
     HeadOnly,
+    Busy,
     Short(u64, usize),
     WrongRange(u64),
     MissingRange(u64),
@@ -352,20 +353,17 @@ enum RangeFault {
 
 /// Serves one synthetic safetensors file with optional 206 fault injection.
 fn serve_range(data: Vec<u8>, size: u64, fault: RangeFault) -> (String, JoinHandle<()>) {
+    let busy = std::cell::Cell::new(true);
     let (base, server) = tessera_testkit::http_serve(move |_, range| {
         let (a, b) = range.unwrap().split_once('-').unwrap();
         let start: u64 = a.parse().unwrap();
         let end: u64 = b.parse().unwrap();
-        if matches!(fault, RangeFault::HeadOnly) && start > 0 {
-            return tessera_testkit::HttpReply {
-                status: "500 Internal Server Error",
-                headers: Vec::new(),
-                body: Vec::new(),
-            };
-        }
+        let mut status = "206 Partial Content";
         let mut take = (end - start + 1) as usize;
         let mut headers = vec![format!("Content-Range: bytes {start}-{end}/{size}")];
         match fault {
+            RangeFault::HeadOnly if start > 0 => status = "500 Internal Server Error",
+            RangeFault::Busy if busy.replace(!busy.get()) => status = "429 Too Many Requests",
             RangeFault::Short(from, short_len) if start == from => take = short_len,
             RangeFault::WrongRange(from) if start == from => {
                 headers = vec![format!("Content-Range: bytes 0-{}/{size}", end - start)];
@@ -385,7 +383,7 @@ fn serve_range(data: Vec<u8>, size: u64, fault: RangeFault) -> (String, JoinHand
             body[..avail].copy_from_slice(&data[s_idx..s_idx + avail]);
         }
         tessera_testkit::HttpReply {
-            status: "206 Partial Content",
+            status,
             headers,
             body,
         }
@@ -424,8 +422,8 @@ fn check_sparse_ranges() {
     let dir = tessera_testkit::scratch(&format!("{}-recipe-206", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Valid sparse fetch publishes exact header and scale span.
-    let (url, srv) = serve_range(raw.clone(), size, RangeFault::None);
+    // Sparse fetch retries 429s, publishes exact header and scale span.
+    let (url, srv) = serve_range(raw.clone(), size, RangeFault::Busy);
     let ok_path = dir.join("ok.safetensors");
     fetch_header(&url, &ok_path, None, size).unwrap();
     assert!(ok_path.is_file());

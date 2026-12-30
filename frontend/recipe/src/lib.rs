@@ -489,7 +489,6 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "kv_keep",
     "kv_system_after",
     "layers",
-    "loop_guard",
     "manifest",
     "max_batch_rows",
     "max_connections",
@@ -530,6 +529,7 @@ pub const REMOTE_CHECKED: &[&str] = &[
     "draft",
     "kv_store",
     "live_tts_ahead_ms",
+    "loop_guard",
     "tts_context",
     "tts_manifest",
     "tts_slots",
@@ -584,6 +584,15 @@ fn safe_kv_store(value: &toml::Value) -> bool {
     }
 }
 
+/// Refuses `@FILE` items for remote `--loop-guard`.
+fn safe_loop_guard(value: &toml::Value) -> bool {
+    let file = |v: &toml::Value| v.as_str().is_some_and(|s| s.trim_start().starts_with('@'));
+    match value {
+        toml::Value::Array(items) => !items.iter().any(file),
+        other => !file(other),
+    }
+}
+
 /// Whether one `[serve]` entry is safe for remote recipes.
 pub(crate) fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
     let norm = key.replace('-', "_");
@@ -591,6 +600,7 @@ pub(crate) fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
         "draft" => safe_draft(value),
         "vision_path" => safe_vision(value),
         "kv_store" => safe_kv_store(value),
+        "loop_guard" => safe_loop_guard(value),
         other => live::knob(other, value).unwrap_or_else(|| REMOTE_ALLOW.contains(&other)),
     }
 }
@@ -609,7 +619,7 @@ pub(crate) fn safe_extra_magnets(extra_magnets: &BTreeMap<String, String>) -> bo
     })
 }
 
-/// Rejects disallowed scripts, serve, config, or extra weights remotely.
+/// Rejects disallowed scripts, files, serve, config, or weights remotely.
 pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
     let allowed = |table: &toml::Table| table.iter().all(|(k, v)| safe_serve_entry(k, v));
     let safe_cfg = |table: &toml::Table| table.keys().all(|k| safe_path(k));
@@ -630,12 +640,49 @@ pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
     {
         return Err(Error::Source(source.into(), UNSAFE_SERVE));
     }
-    live::check(recipe).map_err(|why| Error::Source(source.into(), why))?;
+    let check = |r: &Recipe| live::check(r).and_then(|()| own_files(r));
+    check(recipe).map_err(|why| Error::Source(source.into(), why))?;
     for (name, prof) in &recipe.profile {
         let flat = profile::apply(recipe, name, prof)?;
-        live::check(&flat).map_err(|why| Error::Source(source.into(), why))?;
+        check(&flat).map_err(|why| Error::Source(source.into(), why))?;
     }
     Ok(())
+}
+
+/// Checks a flat remote recipe's hf repository and own files.
+fn own_files(r: &Recipe) -> Result<(), &'static str> {
+    if !r.weights.hf.as_deref().is_none_or(live::pin) {
+        return Err("remote recipe hf weights are owner/name@<commit>");
+    }
+    for path in [&r.names, &r.module, &r.weights.path].into_iter().flatten() {
+        let root = r.dir.canonicalize();
+        if !root.is_ok_and(|root| inside(&root, &r.dir.join(path), &mut BTreeSet::new())) {
+            return Err("remote recipe names, module, or weights.path is not in its folder");
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` and all under it resolve inside `root`.
+fn inside(root: &Path, path: &Path, seen: &mut BTreeSet<PathBuf>) -> bool {
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    if !real.starts_with(root) {
+        return false;
+    }
+    if !real.is_dir() || !seen.insert(real.clone()) {
+        return true;
+    }
+    let Ok(list) = std::fs::read_dir(&real) else {
+        return false;
+    };
+    for entry in list {
+        if !entry.is_ok_and(|e| inside(root, &e.path(), seen)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Tags an IO failure with its path.

@@ -1,6 +1,9 @@
 use crate::state::State;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tern_sdk::{Input, keys::Decoder};
 use tessera_engine::progress::{Event, State as Step, Unit};
 
 const NOW: Duration = Duration::ZERO;
@@ -68,4 +71,16 @@ fn note_opens_group() {
     state.note("backend: metal", NOW);
     state.report(&start(1), NOW);
     assert_eq!(kinds(&mut state), [json!("card")]);
+}
+
+#[test]
+fn interrupt_stops_first() {
+    let mut state = State::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    state.stop = Some(stop.clone());
+    let keys = Decoder::new().feed(b"\x03\x03");
+    state.input(Input::Key(keys[0].clone()), NOW);
+    assert!(stop.load(Ordering::Acquire) && !state.quit);
+    state.input(Input::Key(keys[1].clone()), NOW);
+    assert!(state.quit);
 }

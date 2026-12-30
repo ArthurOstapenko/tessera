@@ -154,7 +154,7 @@ function regimesOf(config, schema) {
 
 function spanKey(key, regime, ctx) {
   if (ctx.regimes.length > 1) return `${key},rows=${regime.rows[0]}..${regime.rows[1]}`;
-  return spotKey(key, ctx.config, ctx.schema);
+  return spotKey(key, Object.assign({}, regime, { scope_rows: ctx.config.scope_rows }), ctx.schema);
 }
 
 // Natural prompts for drafted decode. Filler text drafts too easily.
@@ -686,7 +686,7 @@ function explainAsk(ctx) {
   if (!(ctx.schema && ctx.schema.explain_phase === true) || ctx.regimes.length !== 1) return ctx.lowerAsk;
   const r = ctx.regimes[0];
   if (r.target === "prefill") return { phase: "prefill", prefill_rows: r.prompt_tokens };
-  return { phase: "decode", rows: [r.streams] };
+  return { phase: "decode", rows: Array.from(new Set([r.streams, verifyRowsOf(r.streams, ctx.schema)])) };
 }
 
 function lowerAsk(ctx, cand, full) {

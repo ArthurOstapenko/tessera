@@ -489,6 +489,8 @@ impl Run<Option<Origin>> for Tune {
         };
         tessera_http::Drain::catch_stop();
         let cancel = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "tern")]
+        tessera_tern::catch_stop(cancel.clone());
         let (save, journal) = (&save, &journal);
         let result = drive(
             &guest,
