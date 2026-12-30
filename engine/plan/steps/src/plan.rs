@@ -308,7 +308,7 @@ pub struct Loaded {
     pub share: Option<Share>,
     /// This slot's part of a split file.
     pub part: Option<u8>,
-    /// Exact byte span when tighter than `slot.bytes()`.
+    /// Byte span when it differs from `slot.bytes()`.
     pub bytes: Option<usize>,
 }
 

@@ -279,7 +279,10 @@ pub(crate) fn select_with(
                     let stored = device.pins.form(weight).name() == n.form.name();
                     let path = tessera_graph::PathSeg::dotted(weight);
                     let mixed = device.pins.mixed_bytes(&path, share, &n.shape);
-                    e.out.values[val.0 as usize].bytes = mixed.filter(|_| stored);
+                    // Plain8 experts make a `fitq_mix` set larger than `bytes(len)`.
+                    let most = n.form.bytes_shape(&n.shape);
+                    let over = (most > n.form.bytes(len)).then_some(most);
+                    e.out.values[val.0 as usize].bytes = mixed.or(over).filter(|_| stored);
                 }
                 val
             }
