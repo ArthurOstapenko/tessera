@@ -123,6 +123,11 @@ impl Report {
     }
 }
 
+/// Assistant item of the reply `id`.
+pub(crate) fn reply_item(id: &str) -> String {
+    format!("item_{id}")
+}
+
 pub(crate) struct Spoken {
     pub item: String,
     pub history: usize,

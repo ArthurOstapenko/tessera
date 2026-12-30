@@ -753,7 +753,7 @@ impl Worker {
             let visual = visual.as_deref().cloned();
             self.generator.generate_visual(ids, visual, params, sink)?;
         }
-        let item = format!("item_{id}");
+        let item = crate::output::reply_item(id);
         let mut voice: Option<Voice> = None;
         let mut held = Vec::new();
         let mut staged = None;
@@ -800,6 +800,7 @@ impl Worker {
                             if !current {
                                 continue;
                             }
+                            self.spans.interrupted();
                             spoken_text = played
                                 .strip_suffix(" [interrupted]")
                                 .unwrap_or(&played)

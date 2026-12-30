@@ -164,6 +164,10 @@ impl Wire for LiveWire {
                 out.playout.reply(id);
                 out.turn[1] = true;
             }
+            "response.done" => {
+                let id = event["response"]["id"].as_str().unwrap_or_default();
+                out.playout.done(id);
+            }
             "response.output_audio_transcript.delta" => {
                 out.playout.text(text("response_id"), text("delta"));
             }

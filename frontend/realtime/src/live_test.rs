@@ -207,21 +207,21 @@ fn live_call() {
 
 #[test]
 fn cut_reports_played() {
-    let mut out = Playout::default();
-    let mut pcm = [0; FRAME];
-    out.reply("r1");
-    out.text("r1", "one");
+    let (mut out, mut pcm) = (Playout::default(), [0; FRAME]);
+    let cut = |o: &mut Playout| Vec::from_iter(o.cut().into_iter().map(|r| (r.item, r.end)));
+    out.reply("a");
+    out.text("a", "one");
     assert!(out.frame(&mut pcm).is_empty());
-    out.audio("r1", "i1", vec![7; RATE as usize / 10]);
-    out.text("r1", "two");
+    out.audio("a", "item_a", vec![7; RATE as usize / 10]);
+    out.text("a", "two");
     let captions = out.frame(&mut pcm);
     assert_eq!((captions[0].text.as_str(), captions[0].ms), ("one", 100));
     assert_eq!(pcm, [7; FRAME]);
-    out.reply("r2");
-    out.audio("r2", "i2", vec![9; FRAME]);
-    let cut: Vec<_> = out.cut().into_iter().map(|r| (r.item, r.end)).collect();
-    assert_eq!(cut, [("i1".into(), 20), ("i2".into(), 0)]);
-    out.audio("r2", "i2", vec![9; FRAME]);
+    out.reply("b");
+    assert_eq!(cut(&mut out), [("item_a".into(), 20), ("item_b".into(), 0)]);
+    out.audio("b", "item_b", vec![9; FRAME]);
+    out.reply("c");
+    out.audio("c", "item_c", vec![5; FRAME - 10]);
     out.frame(&mut pcm);
-    assert_eq!(pcm, [0; FRAME]);
+    assert_eq!(cut(&mut out), [("item_c".into(), 20)]);
 }
