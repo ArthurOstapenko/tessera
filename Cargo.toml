@@ -101,6 +101,7 @@ tessera-loopguard = { path = "frontend/loopguard" }
 tessera-graph = { path = "engine/ir/graph" }
 tessera-graph-passes = { path = "engine/ir/graph-passes" }
 tessera-guest = { path = "engine/rules/guest" }
+tessera-ibv = { path = "engine/ir/ibv" }
 tessera-interp = { path = "engine/ir/interp" }
 tessera-host = { path = "engine/plan/host" }
 tessera-jit = { path = "engine/plan/jit" }

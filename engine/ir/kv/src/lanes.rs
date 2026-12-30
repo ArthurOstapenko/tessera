@@ -1,7 +1,8 @@
 //! Host page tables and two-tier sparse KV mapping.
 
 use crate::Error;
-use crate::flight::{Flights, Move};
+use crate::Move;
+use crate::flight::Flights;
 use crate::tiering::{EVICT_COLD, Load, Room, Spot, Tiering};
 use std::ops::Range;
 

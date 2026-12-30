@@ -4,13 +4,12 @@ use crate::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut
 use std::{ops::Range, sync::Arc, time::Instant};
 use tessera_engine_comm::Transport;
 use tessera_gpukit::Platform;
-use tessera_kv::Move;
 use tessera_lower::Precision;
 use tessera_lower::{
     Launching, Plan, Step,
     kernels::{AllGather, GatherRows, ReduceScatter},
 };
-use tessera_mem::{DType, Tensor};
+use tessera_mem::{DType, Move, Tensor};
 const VOTE_HEAD: [u8; 6] = [0xFE, 0x54, 0x53, 0x56, 0x4F, 0x54];
 pub(super) fn vote_frame(tag: u8) -> [u8; 7] {
     let [a, b, c, d, e, f] = VOTE_HEAD;

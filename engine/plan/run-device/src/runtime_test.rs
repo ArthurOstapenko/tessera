@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use tessera_engine_settings::ByBackend;
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{self, Context};
-use tessera_kv::Move;
 use tessera_lower::ir::Body;
 use tessera_lower::{
     Arg, COMMIT, Extent, KeptInfo, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape,
     Slot, Source, Step,
 };
+use tessera_mem::Move;
 use tessera_run::testing::all_reduce;
 use tessera_run::{
     Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,

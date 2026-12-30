@@ -1,17 +1,16 @@
 //! Remote KV store client for the `kvman-remote` wire protocol.
 
-pub mod ibv;
 pub mod verbs;
 
 use crate::spec::GroupSpec;
 use crate::store::{LruClock, PageKey, StoreStats};
-use ibv::{SendWr, Sge, Wc};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tessera_ibv::{self as ibv, SendWr, Sge, Wc};
 use verbs::{Cq, Device, Mr, Pd, Qp, QpEnd};
 
 const MAGIC_VER: u32 = 0x5653_3647 ^ 1;

@@ -3,8 +3,8 @@
 use std::ffi::c_void;
 
 pub const QPT_RC: u32 = 2;
-pub(crate) const WR_RDMA_WRITE: u32 = 0;
-pub(crate) const WR_RDMA_READ: u32 = 4;
+pub const WR_RDMA_WRITE: u32 = 0;
+pub const WR_RDMA_READ: u32 = 4;
 pub const SEND_SIGNALED: u32 = 2;
 pub const SEND_INLINE: u32 = 8;
 pub const QPS_RESET: u32 = 0;

@@ -1,5 +1,6 @@
 //! A pool of pages that runs of kept rows share.
 
+use crate::PageCopy;
 use crate::evict::Evict;
 use std::collections::BTreeSet;
 use thiserror::Error;
@@ -61,14 +62,6 @@ impl From<SteerNamespace> for RunKey {
             namespace,
         }
     }
-}
-
-/// Rows to copy between pages before the launch writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageCopy {
-    pub from: u32,
-    pub to: u32,
-    pub rows: usize,
 }
 
 /// Every error leaves the pool as it was.

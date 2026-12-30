@@ -3,8 +3,8 @@
 use crate::paged::bound;
 use std::collections::HashMap;
 use tessera_gpukit::device::{COPY_LANE, Device};
-use tessera_kv::Move;
 use tessera_lower::{Plan, Slot};
+use tessera_mem::{Move, pair_runs};
 use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_run::host_layout::host_layout;
@@ -166,7 +166,7 @@ impl<D: Device> HostKv<D> {
         plan: &Plan,
         pairs: &[(u32, u32)],
     ) -> Option<Vec<(u64, *mut u8, usize)>> {
-        let runs = tessera_kv::pair_runs(pairs);
+        let runs = pair_runs(pairs);
         let mut out = Vec::new();
         for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
             let Some(&(off, pbytes)) = self.by_index.get(&index) else {

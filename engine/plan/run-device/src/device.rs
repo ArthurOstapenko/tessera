@@ -712,7 +712,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> { self.check_ready()?; self.kv.upload(self.ctx, &mut self.base, p, g, src) };
             take_host_kv() -> Option<SavedKv> { self.kv.take() };
             stash_host_kv(pool: Option<SavedKv>) -> () { self.kv.stash(pool); };
-            move_kv_pages(kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };
+            move_kv_pages(kind: tessera_mem::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };
             copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error> { self.copy_state_dev(slot, snap, save) };
             clear_state_snaps(slot: u32, keep: &[u32]) -> () { crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps); };
             tap_stage(op: TapStageOp<'_>) -> Result<TapStageOut, Error> { self.run_tap_stage(op) };

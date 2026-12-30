@@ -3646,7 +3646,7 @@ name = "tessera-engine-comm"
 version = "0.1.0"
 dependencies = [
  "tessera-dl",
- "tessera-kv",
+ "tessera-ibv",
  "tessera-mem",
  "tessera-testkit",
  "thiserror",
@@ -3929,6 +3929,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ibv"
+version = "0.1.0"
+
+[[package]]
 name = "tessera-images"
 version = "0.1.0"
 dependencies = [
@@ -4108,6 +4112,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tessera-ibv",
+ "tessera-mem",
  "tessera-testkit",
  "thiserror",
 ]
@@ -4927,7 +4933,6 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-jit",
- "tessera-kv",
  "tessera-lower",
  "tessera-mem",
  "tessera-profile",
@@ -4949,7 +4954,6 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
- "tessera-kv",
  "tessera-lower",
  "tessera-mem",
  "tessera-registry",

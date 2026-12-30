@@ -2,7 +2,8 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
-use tessera_kv::remote::{self, ibv, verbs};
+use tessera_ibv as ibv;
+use tessera_kv::remote::{self, verbs};
 use tessera_kv::{
     GroupSpec, Keep, KvConfig, KvMsg, KvStore, PageStore, RamStore, StoreKind, TierSpec,
     TieredStore, Transport, page_keys,

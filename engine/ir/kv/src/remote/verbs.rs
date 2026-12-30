@@ -75,15 +75,15 @@ pub fn roce_addrs(root: &str) -> Vec<(Ipv4Addr, String, u32)> {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::super::ibv::{
-        self, AhAttr, Context, Gid, GlobalRoute, PortAttr, QpAttr, QpCap, QpInitAttr, SendWr, Wc,
-        mask,
-    };
     use super::{PORT, QpEnd, roce_addrs};
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::io;
     use std::net::Ipv4Addr;
     use std::sync::{Arc, OnceLock};
+    use tessera_ibv::{
+        self as ibv, AhAttr, Context, Gid, GlobalRoute, PortAttr, QpAttr, QpCap, QpInitAttr,
+        SendWr, Wc, mask,
+    };
 
     const SYSFS: &str = "/sys/class/infiniband";
     const RTLD_NOW: c_int = 2;
@@ -586,11 +586,11 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::super::ibv::{SendWr, Wc};
     use super::QpEnd;
     use std::io;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
+    use tessera_ibv::{SendWr, Wc};
 
     pub(crate) fn wc_status(status: u32) -> String {
         format!("status {status}")

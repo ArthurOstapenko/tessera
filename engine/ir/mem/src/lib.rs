@@ -93,7 +93,7 @@ pub use layout::Layout;
 pub use reads::Reads;
 pub use tensor::Tensor;
 pub use tessera_graph::DType;
-pub use view::{View, ViewMut, copy};
+pub use view::{Move, PageCopy, View, ViewMut, copy, pair_runs};
 pub use words::{Reader, Writer};
 
 use std::fmt;

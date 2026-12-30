@@ -11,11 +11,10 @@ use tessera_gpukit::Platform;
 mod budget;
 pub use budget::{device_budget, device_reserve, reserve_charge};
 use tessera_graph::DimName;
-use tessera_kv::{Move, PageCopy};
 use tessera_lower::{
     Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Precision, Shape, Slot, Weight,
 };
-use tessera_mem::{DType, Tensor, View, copy};
+use tessera_mem::{DType, Move, PageCopy, Tensor, View, copy};
 use tessera_profile::Profile;
 pub use tessera_profile::overrides::{Outcome, Reload};
 /// State every runner keeps: a plan, its buffers and sizes.

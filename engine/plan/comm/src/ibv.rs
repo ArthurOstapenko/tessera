@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::io;
 use std::sync::OnceLock;
 use tessera_dl::message;
-pub(crate) use tessera_kv::ibv::*;
+pub(crate) use tessera_ibv::*;
 
 /// The completion status when a peer never answers.
 const RETRY_EXCEEDED: u32 = 12;
