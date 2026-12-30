@@ -190,6 +190,19 @@ fn book_entries() {
             }
         }
     }
+    for (book, btag, k2s) in [
+        (2u32, "pmcgx", &[(3u32, "k1p5"), (4, "k2"), (5, "k2p5")][..]),
+        (4, "pmul1x", &[(3, "k1p5"), (5, "k2p5")][..]),
+    ] {
+        for &(k2, tag) in k2s {
+            let dec_k = k2.is_multiple_of(2).then_some((k2 / 2) as usize);
+            chk_dec(book, k2, &format!("{tag}_{btag}"), dec_k);
+            let gu = fused_gu_pick(k2, book, k2, book, false, true).unwrap();
+            let want_gu = format!("dec_fc1_gu_{tag}_{btag}_v3");
+            chk_prune(gu, &want_gu, (push_dec_prune, "DEC"), [book, k2], dec_k);
+            assert_eq!(gu.smem, (2048 + 2 * 256 * k2 as usize) * 4);
+        }
+    }
     for (codes, want) in [
         (&[(12, 5), (10, 5)][..], "dec_fc1_k6_gen_v3"),
         (&[(10, 5), (8, 3)], "dec_fc1_k5_gen_v3"),

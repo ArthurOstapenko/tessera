@@ -166,17 +166,41 @@ static __device__ __forceinline__ void dec_load_scale4(const void* p, u64 off, u
 #define DEC_WT(K2) (((DEC_USE_REG8 && (K2) == 8u) || (DEC_USE_REG12 && (K2) == 12u)) ? 0u : (256u * (K2)))
 #define DEC_FC1_WT(K2) ((DEC_USE_REG_FC1 && DEC_REG_K2(K2)) ? 0u : (256u * (K2)))
 #define DEC_GU_WT(K2) ((DEC_USE_REG_GU && (K2) == 8u) ? 0u : (256u * (K2)))
-// Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v3`.
+// Names a hand entry from `DEC_ONLY_BOOK` and `DEC_ONLY_K2`.
+#define DEC_CAT2(a, b) a##b
+#define DEC_NAME2(a, b) DEC_CAT2(a, b)
 #define DEC_CAT3(a, b, c) a##b##c
 #define DEC_NAME3(a, b, c) DEC_CAT3(a, b, c)
-#define DEC_DN_EMITX(S, K2, B, W) DEC_DN_EMIT(S, K2, B, W)
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
-#if DEC_ONLY_K2 == 3
-#define DEC_Q7X_TAG k0p75
-#elif DEC_ONLY_K2 == 4
-#define DEC_Q7X_TAG k1
-#else
-#define DEC_Q7X_TAG k1p25
+#if defined(DEC_ONLY_BOOK) && defined(DEC_ONLY_K2)
+#if DEC_ONLY_BOOK == 6 && DEC_ONLY_K2 == 3
+#define DEC_K_TAG k0p75
+#elif DEC_ONLY_BOOK == 6 && DEC_ONLY_K2 == 4
+#define DEC_K_TAG k1
+#elif DEC_ONLY_BOOK == 6
+#define DEC_K_TAG k1p25
+#elif defined(DEC_ONLY_K)
+#define DEC_K_TAG DEC_NAME2(k, DEC_ONLY_K)
+#elif DEC_ONLY_K2 == 3
+#define DEC_K_TAG k1p5
+#elif DEC_ONLY_K2 == 5
+#define DEC_K_TAG k2p5
+#elif DEC_ONLY_K2 == 9
+#define DEC_K_TAG k4p5
+#endif
+#if DEC_ONLY_BOOK == 0
+#define DEC_FAST_APPLY(F) F(_mcg_v3, trellis::BOOK_MCG)
+#elif DEC_ONLY_BOOK == 1
+#define DEC_FAST_APPLY(F) F(_mul1_v3, trellis::BOOK_MUL1)
+#elif DEC_ONLY_BOOK == 2
+#define DEC_FAST_APPLY(F) F(_pmcgx_v3, trellis::BOOK_PMCGX)
+#elif DEC_ONLY_BOOK == 3
+#define DEC_FAST_APPLY(F) F(_pmul1x_f16_v3, trellis::BOOK_PMUL1X_F16)
+#elif DEC_ONLY_BOOK == 4
+#define DEC_FAST_APPLY(F) F(_pmul1x_v3, trellis::BOOK_PMUL1X)
+#elif DEC_ONLY_BOOK == 5
+#define DEC_FAST_APPLY(F) F(_mul1_f16_v3, trellis::BOOK_MUL1_F16)
+#elif DEC_ONLY_BOOK == 6
+#define DEC_FAST_APPLY(F) F(_q7x_v3, trellis::BOOK_Q7X)
 #endif
 #endif
 

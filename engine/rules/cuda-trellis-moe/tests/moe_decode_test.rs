@@ -112,10 +112,10 @@ fn decode_moe_selection() {
         ["dec_fc1_k4_pmcgx_v3", "dec_down_s_k4_pmcgx_v3"]
     );
     // Dispatch variants: `form:tag`, or a form equal to its tag.
-    let variants = "k2:k2_mcg k3:k3_mcg k4:k4_mcg mix:gen k4_pmcgx mix_pmcgx:pmcgx k3_mul1 \
-        k4_mul1 mix_mul1:mul1 k1p5_pmul1x_f16 k2_pmul1x_f16 k3_pmul1x_f16 k4_pmul1x_f16 \
-        k4p5_pmul1x_f16 k2p5_pmcgx:k2_gen k2p5_pmul1x_f16 k4_pmul1x mix_pmul1x:pmul1x \
-        k2_mul1_f16 k3_mul1_f16 k4_mul1_f16 k5_mul1_f16 k6_mul1_f16";
+    let variants = "k2:k2_mcg k3:k3_mcg k4:k4_mcg mix:gen k1p5_pmcgx k2_pmcgx k2p5_pmcgx \
+        k4_pmcgx mix_pmcgx:pmcgx k3_mul1 k4_mul1 mix_mul1:mul1 k1p5_pmul1x_f16 k2_pmul1x_f16 \
+        k3_pmul1x_f16 k4_pmul1x_f16 k4p5_pmul1x_f16 k2p5_pmul1x_f16 k1p5_pmul1x k2p5_pmul1x \
+        k4_pmul1x mix_pmul1x:pmul1x k2_mul1_f16 k3_mul1_f16 k4_mul1_f16 k5_mul1_f16 k6_mul1_f16";
     for item in variants.split_whitespace() {
         let (form, tag) = item.split_once(':').unwrap_or((item, item));
         let fname = format!("trellis_{form}");
@@ -331,6 +331,9 @@ fn decode_moe_cuda_parity() {
     };
     // Flags: 1=sin, 2=sout, 4=softcap, 8=clamp, 16=bf16, 32=side2, 64=128 experts.
     let cases: &[(&str, usize, u8, &[usize])] = &[
+        ("k1p5_pmcgx", 256, 3, &[1, 4]),
+        ("k2_pmcgx", 256, 17, &[1, 4]),
+        ("k2p5_pmcgx", 256, 35, &[1, 6]),
         ("k3_pmcgx", 512, 3, &[1, 2, 4, 8]),
         ("k3_pmcgx", 512, 67, &[9, 32]),
         ("k3_pmcgx", 512, 19, &[1, 4, 8]),
@@ -358,6 +361,8 @@ fn decode_moe_cuda_parity() {
         ("k2_pmul1x", 256, 17, &[1, 8]),
         ("mix_pmul1x", 256, 35, &[1, 6]),
         ("k1p5_pmul1x", 256, 3, &[1, 6]),
+        ("k2p5_pmul1x", 256, 3, &[1, 6]),
+        ("k0p75_q7x", 512, 19, &[1, 2, 4, 8]),
         ("k0p75_q7x", 256, 3, &[1, 4]),
         ("k1_q7x", 512, 19, &[1, 2, 4, 8]),
         ("k1p25_q7x", 256, 35, &[1, 6]),
@@ -407,13 +412,19 @@ fn decode_moe_cuda_parity() {
     for &(tag, ffn, bits, row_list) in cases {
         run_case(tag, ffn, bits, row_list, "");
     }
-    // Explicit reg8/reg12 pre==false and TMA >16-chunk compact cases.
+    // Explicit reg8/reg12 pre==false, TMA >16-chunk, and fused-GU parity cases.
     let r8 = "reg8=1 reg_down_min_rows=1 tma=0";
     let r12 = "reg12=1 reg_down_min_rows=1 tma=0";
+    let gu = "fc1_split_k=1 fused_gu_min_rows=2 fused_gu_min_ctas=0 fused_gu_books=1";
     for (tag, ffn, rows, extra) in [
         ("k4_pmul1x_f16", 1024, &[4, 8][..], r8),
         ("k6_mul1_f16", 1024, &[4, 8][..], r12),
         ("k6_mul1_f16", 2560, &[1][..], "tma=1 reg8=0 reg12=0"),
+        ("k0p75_q7x", 512, &[2, 8][..], gu),
+        ("k1p5_pmcgx", 256, &[2, 4][..], gu),
+        ("k2_pmcgx", 256, &[2, 4][..], gu),
+        ("k2p5_pmcgx", 256, &[2, 4][..], gu),
+        ("k1p5_pmul1x", 256, &[2, 4][..], gu),
     ] {
         run_case(tag, ffn, 19, rows, extra);
     }
@@ -632,8 +643,13 @@ fn decode_fused_gu_cuda() {
         ("trellis_mix_mul1", "mul1"),
         ("trellis_k2p5_pmul1x_f16", "k2p5_pmul1x_f16"),
         ("trellis_k4p5_pmul1x_f16", "k4p5_pmul1x_f16"),
+        ("trellis_k1p5_pmcgx", "k1p5_pmcgx"),
+        ("trellis_k2_pmcgx", "k2_pmcgx"),
+        ("trellis_k2p5_pmcgx", "k2p5_pmcgx"),
         ("trellis_k3_pmcgx", "k3_pmcgx"),
         ("trellis_mix_pmcgx", "pmcgx"),
+        ("trellis_k1p5_pmul1x", "k1p5_pmul1x"),
+        ("trellis_k2p5_pmul1x", "k2p5_pmul1x"),
         ("trellis_k4_pmul1x", "k4_pmul1x"),
         ("trellis_mix_pmul1x", "pmul1x"),
     ] {

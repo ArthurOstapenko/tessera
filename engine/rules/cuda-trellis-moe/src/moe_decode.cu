@@ -459,39 +459,24 @@ static __device__ __forceinline__ bool dec_fc1_setup(
                    (dec_fc1_body<K2, BOOK, WT_WORDS>(DEC_FC1_CALL_ARGS)))
 
 // Fused decode split-K gate, up, and activation prep.
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 0 && defined(DEC_ONLY_K2)
-DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _mcg_v3), DEC_ONLY_K2, trellis::BOOK_MCG, DEC_FC1_WT(DEC_ONLY_K2), (DEC_ONLY_K2 == 8 && !DEC_TMA && !DEC_USE_REG_FC1 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 1 && defined(DEC_ONLY_K2)
-DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _mul1_v3), DEC_ONLY_K2, trellis::BOOK_MUL1, DEC_FC1_WT(DEC_ONLY_K2), (DEC_ONLY_K2 == 8 && !DEC_TMA && !DEC_USE_REG_FC1 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 2 && defined(DEC_ONLY_K2)
-DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmcgx_v3), DEC_ONLY_K2, trellis::BOOK_PMCGX, DEC_FC1_WT(DEC_ONLY_K2), (DEC_ONLY_K2 == 8 && !DEC_TMA && !DEC_USE_REG_FC1 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
-#endif
-#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 3))
-DEC_FC1_FAST(dec_fc1_k1p5_pmul1x_f16_v3, 3u, trellis::BOOK_PMUL1X_F16, 768u, DEC_FC1_K3_BLK)
-#endif
-#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 5))
-DEC_FC1_FAST(dec_fc1_k2p5_pmul1x_f16_v3, 5u, trellis::BOOK_PMUL1X_F16, 1280u, DEC_FC1_K3_BLK)
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 3 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
-DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_f16_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X_F16,
-             DEC_FC1_WT(DEC_ONLY_K2), DEC_FC1_K3_BLK)
-#endif
-#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 9))
-DEC_FC1_FAST(dec_fc1_k4p5_pmul1x_f16_v3, 9u, trellis::BOOK_PMUL1X_F16, 2304u, DEC_WIDE_BLK)
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4 && defined(DEC_ONLY_K2)
-DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X,
-             DEC_FC1_WT(DEC_ONLY_K2), (DEC_ONLY_K2 == 8 && !DEC_TMA && !DEC_USE_REG_FC1 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 5 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
-DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _mul1_f16_v3), DEC_ONLY_K2, trellis::BOOK_MUL1_F16,
-             DEC_FC1_WT(DEC_ONLY_K2), (DEC_ONLY_K2 >= 10 ? DEC_WIDE_BLK : DEC_FC1_K3_BLK))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
-DEC_FC1_FAST(DEC_NAME3(dec_fc1_, DEC_Q7X_TAG, _q7x_v3), DEC_ONLY_K2, trellis::BOOK_Q7X,
-             DEC_Q7X_WT(DEC_ONLY_K2), DEC_FC1_K3_BLK)
+#if defined(DEC_K_TAG) && defined(DEC_FAST_APPLY)
+#define DEC_FC1_W(B) ((B) == trellis::BOOK_Q7X ? DEC_Q7X_WT(DEC_ONLY_K2) : DEC_FC1_WT(DEC_ONLY_K2))
+#define DEC_FC1_B(B)                                                                              \
+    (((B) == trellis::BOOK_PMUL1X_F16 && DEC_ONLY_K2 == 9) ||                                     \
+             ((B) == trellis::BOOK_MUL1_F16 && DEC_ONLY_K2 >= 10)                                 \
+         ? DEC_WIDE_BLK                                                                           \
+         : (((B) == trellis::BOOK_MCG || (B) == trellis::BOOK_MUL1 ||                             \
+             (B) == trellis::BOOK_PMCGX || (B) == trellis::BOOK_PMUL1X) &&                        \
+                    DEC_ONLY_K2 == 8 && !DEC_TMA && !DEC_USE_REG_FC1                              \
+                ? DEC_PMCGX_BLK                                                                   \
+                : DEC_FC1_K3_BLK))
+#define DEC_FC1_ONE(TAG, BOOK)                                                                    \
+    DEC_FC1_FAST(DEC_NAME3(dec_fc1_, DEC_K_TAG, TAG), DEC_ONLY_K2, BOOK, DEC_FC1_W(BOOK),         \
+                 DEC_FC1_B(BOOK))
+DEC_FAST_APPLY(DEC_FC1_ONE)
+#undef DEC_FC1_ONE
+#undef DEC_FC1_B
+#undef DEC_FC1_W
 #endif
 #undef DEC_FC1_FAST
 
@@ -880,38 +865,17 @@ static __device__ __forceinline__ bool dec_down_setup(
 #define DEC_DN_D(...)
 #endif
 #if !defined(DEC_ONLY_K2_GEN)
-#define DEC_DN_EMIT(S, K2, B, W) DEC_DN_S(DEC_DOWN_FAST(dec_down_s_##S, K2, B, false, W)) DEC_DN_D(DEC_DOWN_FAST(dec_down_d_##S, K2, B, true, W))
 #define DEC_DN_BOOK2(T, B, SBLK, DBLK) DEC_DN_S(DEC_DOWN_BOOK(dec_down_s_##T##_v3, B, false, SBLK)) DEC_DN_D(DEC_DOWN_BOOK(dec_down_d_##T##_v3, B, true, DBLK))
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 0 && defined(DEC_ONLY_K2)
-DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _mcg_v3), DEC_ONLY_K2, trellis::BOOK_MCG, DEC_WT(DEC_ONLY_K2))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 1 && defined(DEC_ONLY_K2)
-DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _mul1_v3), DEC_ONLY_K2, trellis::BOOK_MUL1, DEC_WT(DEC_ONLY_K2))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 2 && defined(DEC_ONLY_K2)
-DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmcgx_v3), DEC_ONLY_K2, trellis::BOOK_PMCGX, DEC_WT(DEC_ONLY_K2))
-#endif
-#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 3))
-DEC_DN_EMIT(k1p5_pmul1x_f16_v3, 3u, trellis::BOOK_PMUL1X_F16, 768u)
-#endif
-#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 5))
-DEC_DN_EMIT(k2p5_pmul1x_f16_v3, 5u, trellis::BOOK_PMUL1X_F16, 1280u)
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 3 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
-DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_f16_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X_F16, DEC_WT(DEC_ONLY_K2))
-#endif
-#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 3 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 9))
-DEC_DN_EMIT(k4p5_pmul1x_f16_v3, 9u, trellis::BOOK_PMUL1X_F16, 2304u)
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4 && defined(DEC_ONLY_K2)
-DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis::BOOK_PMUL1X, DEC_WT(DEC_ONLY_K2))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 5 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)
-DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _mul1_f16_v3), DEC_ONLY_K2, trellis::BOOK_MUL1_F16, DEC_WT(DEC_ONLY_K2))
-#endif
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
-DEC_DN_EMITX(DEC_NAME3(DEC_Q7X_TAG, _q7x, _v3), DEC_ONLY_K2, trellis::BOOK_Q7X,
-             DEC_Q7X_WT(DEC_ONLY_K2))
+#if defined(DEC_K_TAG) && defined(DEC_FAST_APPLY)
+#define DEC_DN_W(B) ((B) == trellis::BOOK_Q7X ? DEC_Q7X_WT(DEC_ONLY_K2) : DEC_WT(DEC_ONLY_K2))
+#define DEC_DN_ONE(TAG, BOOK)                                                                     \
+    DEC_DN_S(DEC_DOWN_FAST(DEC_NAME3(dec_down_s_, DEC_K_TAG, TAG), DEC_ONLY_K2, BOOK, false,      \
+                           DEC_DN_W(BOOK)))                                                       \
+    DEC_DN_D(DEC_DOWN_FAST(DEC_NAME3(dec_down_d_, DEC_K_TAG, TAG), DEC_ONLY_K2, BOOK, true,       \
+                           DEC_DN_W(BOOK)))
+DEC_FAST_APPLY(DEC_DN_ONE)
+#undef DEC_DN_ONE
+#undef DEC_DN_W
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && !defined(DEC_ONLY_K2))
 DEC_DN_BOOK2(mul1, trellis::BOOK_MUL1, DEC_PMUL1X_BLK, DEC_PMUL1X_BLK)

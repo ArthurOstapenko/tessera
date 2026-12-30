@@ -282,7 +282,7 @@ impl DecKnobs {
         let q7x_par = q7x
             && self.q7x_smem
             && ((kind == 4 && self.gu_par && p.k2.is_some_and(|k2| k2 <= 4))
-                || (kind == 2 && self.down_par && p.k2 == Some(4))
+                || (kind == 2 && self.down_par && p.k2.is_some_and(|k2| k2 <= 4))
                 || (kind == 1 && self.fc1_par && p.k2.is_some_and(|k2| k2 <= 4)));
         !q7x_par
     }
@@ -361,7 +361,7 @@ impl DecKnobs {
         if self.gu_par && kind == 4 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {
             defs.push(("DEC_GU_PAR", 1));
         }
-        if self.down_par && kind == 2 && q7x && p.k2 == Some(4) {
+        if self.down_par && kind == 2 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {
             defs.push(("DEC_DOWN_PAR", 1));
         }
         if self.fc1_par && kind == 1 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {
@@ -369,7 +369,7 @@ impl DecKnobs {
         }
         if self.wide_par
             && q7x
-            && p.k2 == Some(4)
+            && p.k2.is_some_and(|k2| k2 <= 4)
             && ((kind == 4 && self.gu_par) || (kind == 2 && self.down_par))
         {
             defs.push(("DEC_WIDE_PAR", 1));
@@ -462,13 +462,16 @@ macro_rules! dec_fast {
     };
 }
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
-const DEC_FAST: [DecFast; 25] = dec_fast![
+const DEC_FAST: [DecFast; 30] = dec_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
     (1, 4, "k2_mul1", 1024),
     (1, 6, "k3_mul1", 1536),
     (1, 8, "k4_mul1", 2048),
+    (2, 3, "k1p5_pmcgx", 768),
+    (2, 4, "k2_pmcgx", 1024),
+    (2, 5, "k2p5_pmcgx", 1280),
     (2, 6, "k3_pmcgx", 1536),
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
@@ -477,7 +480,9 @@ const DEC_FAST: [DecFast; 25] = dec_fast![
     (3, 6, "k3_pmul1x_f16", 1536),
     (3, 8, "k4_pmul1x_f16", 2048),
     (3, 9, "k4p5_pmul1x_f16", 2304),
+    (4, 3, "k1p5_pmul1x", 768),
     (4, 4, "k2_pmul1x", 1024),
+    (4, 5, "k2p5_pmul1x", 1280),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048),
     (5, 4, "k2_mul1_f16", 1024),
@@ -587,13 +592,16 @@ macro_rules! dec_gu_fast {
         [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), (2048 + 2 * $wt) * 4)),*]
     };
 }
-const DEC_GU_FAST: [((u32, u32), &str, usize); 23] = dec_gu_fast![
+const DEC_GU_FAST: [((u32, u32), &str, usize); 28] = dec_gu_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
     (1, 4, "k2_mul1", 1024),
     (1, 6, "k3_mul1", 1536),
     (1, 8, "k4_mul1", 2048),
+    (2, 3, "k1p5_pmcgx", 768),
+    (2, 4, "k2_pmcgx", 1024),
+    (2, 5, "k2p5_pmcgx", 1280),
     (2, 6, "k3_pmcgx", 1536),
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
@@ -602,7 +610,9 @@ const DEC_GU_FAST: [((u32, u32), &str, usize); 23] = dec_gu_fast![
     (3, 6, "k3_pmul1x_f16", 1536),
     (3, 8, "k4_pmul1x_f16", 2048),
     (3, 9, "k4p5_pmul1x_f16", 2304),
+    (4, 3, "k1p5_pmul1x", 768),
     (4, 4, "k2_pmul1x", 1024),
+    (4, 5, "k2p5_pmul1x", 1280),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048),
     (5, 4, "k2_mul1_f16", 1024),

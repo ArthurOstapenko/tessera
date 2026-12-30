@@ -35,8 +35,8 @@ fn fc1_pick(k: &DecFc1) -> Pick {
             k.knobs.fused_gu_all,
         )
     {
-        if p.book == 6 && k.knobs.gu_par && k.gk2 <= 4 {
-            let mult = if k.knobs.wide_par && k.gk2 == 4 { 4 } else { 2 };
+        if p.book == 6 && k.knobs.gu_par && matches!(k.gk2, 3 | 4) {
+            let mult = if k.knobs.wide_par { 4 } else { 2 };
             p.smem = (2048 + 2 * mult * 128 * k.gk2 as usize) * 4;
         } else if k.knobs.eff_reg_gu(4, p) {
             p.smem = (2048 + 16) * 4;
@@ -270,7 +270,7 @@ fn down_pick(k: &DecDown) -> Pick {
     let kind = if k.dual_ob { 3 } else { 2 };
     let codes = [(k.dk2, k.dbook)];
     let mut p = dec_pick(slot, &codes);
-    if !k.dual_ob && k.knobs.down_par && k.knobs.q7x_smem && p.book == 6 && k.dk2 == 4 {
+    if !k.dual_ob && k.knobs.down_par && k.knobs.q7x_smem && p.book == 6 && matches!(k.dk2, 3 | 4) {
         let mult = if k.knobs.wide_par { 4 } else { 2 };
         let wt = mult * 128 * k.dk2 as usize;
         p.smem = (2 * wt + 2 * mult * 512) * 4;

@@ -128,24 +128,52 @@ TESSERA_FN u32 swar3_counts(u32 x) {
     return (s + (s >> 3u)) & 0x07070707u;
 }
 
+// Forced IMAD helpers for Blackwell INT32/IMAD balance.
+TESSERA_FN u32 q7x_mad_lo(u32 a, u32 b, u32 c) {
+    u32 out;
+    asm("mad.lo.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+}
+TESSERA_FN u32 q7x_mad_hi(u32 a, u32 b, u32 c) {
+    u32 out;
+    asm("mad.hi.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+}
+
 // POPC-based 6-bit popcounts into two f16x2 pairs.
 TESSERA_FN void decode_q7x_popc(u32 x, u32& h01, u32& h23) {
     u32 w1 = __umulhi(x, PMUL1X_1), w2 = __umulhi(x, PMUL1X_2);
     u32 c0 = __popc(w1 & 0x3Fu), c1 = __popc(w1 & 0x3F00u);
     u32 c2 = __popc(w2 & 0x3Fu), c3 = __popc(w2 & 0x3F00u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    h01 = q7x_mad_lo(c1, 0x10000u, c0 | 0x64006400u);
+    h23 = q7x_mad_lo(c3, 0x10000u, c2 | 0x64006400u);
+#else
     h01 = (c0 + (c1 << 16u)) | 0x64006400u;
     h23 = (c2 + (c3 << 16u)) | 0x64006400u;
+#endif
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h01) : "r"(h01), "r"(0x64036403u));
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h23) : "r"(h23), "r"(0x64036403u));
 }
 
 // Decodes one shifted q7x state into two f16x2 pairs.
 TESSERA_FN void decode_q7x_f16(u32 x, u32& h01, u32& h23) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    u32 w1 = __umulhi(x, PMUL1X_1), w2 = __umulhi(x, PMUL1X_2);
+    u32 r = prmt(w1, w2, 0x5410u);
+    u32 s4 = q7x_mad_lo(r & 0x09090909u, 4u, q7x_mad_lo(r & 0x12121212u, 2u, r & 0x24242424u));
+    u32 c4 = q7x_mad_hi(s4, 0x20000000u, s4) & 0x1C1C1C1Cu;
+    h01 = prmt(c4, 0x64646464u, 0x4140u);
+    h23 = prmt(c4, 0x64646464u, 0x4342u);
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(h01) : "r"(h01), "r"(0x34003400u), "r"(0xDC0CDC0Cu));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(h23) : "r"(h23), "r"(0x34003400u), "r"(0xDC0CDC0Cu));
+#else
     u32 c = swar3_counts(x);
     h01 = prmt(c, 0x64646464u, 0x4140u);
     h23 = prmt(c, 0x64646464u, 0x4342u);
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h01) : "r"(h01), "r"(0x64036403u));
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h23) : "r"(h23), "r"(0x64036403u));
+#endif
 }
 
 // Decodes one staged q7x tile into four f16x2 pairs.
@@ -158,7 +186,12 @@ TESSERA_FN void decode_tile_q7x(const u32* tw, const word_map& wm, u32 frag[4]) 
 #else
     decode_q7x_f16(hi & 0xFFFFF000u, frag[0], frag[2]);
 #endif
-    decode_q7x_f16((hi << K4) & 0xFFFFF000u, frag[1], frag[3]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    u32 x1 = q7x_mad_lo(hi, 1u << K4, 0u) & 0xFFFFF000u;
+#else
+    u32 x1 = (hi << K4) & 0xFFFFF000u;
+#endif
+    decode_q7x_f16(x1, frag[1], frag[3]);
 }
 
 template <u32 K, u32 BOOK>
@@ -312,7 +345,12 @@ TESSERA_FN void decode_tile_q7x_reg(const u32 raw[], u32 u, const word_map& wm, 
 #else
     decode_q7x_f16(hi & 0xFFFFF000u, frag[0], frag[2]);
 #endif
-    decode_q7x_f16((hi << K4) & 0xFFFFF000u, frag[1], frag[3]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    u32 x1 = q7x_mad_lo(hi, 1u << K4, 0u) & 0xFFFFF000u;
+#else
+    u32 x1 = (hi << K4) & 0xFFFFF000u;
+#endif
+    decode_q7x_f16(x1, frag[1], frag[3]);
 }
 
 // Direct warp-register q7x FP16 MMA with interleaved next-block prefetch.

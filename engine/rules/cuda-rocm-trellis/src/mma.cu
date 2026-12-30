@@ -362,7 +362,7 @@ static __device__ __forceinline__ void mma_tile(
             }
         }
 #endif
-        constexpr bool Q7X = (BOOK == trellis::BOOK_Q7X), EV = (DTR_DEC_EVICT != 0);
+        constexpr bool Q7X = (BOOK == trellis::BOOK_Q7X) && (DTR_ARCH != 1210), EV = (DTR_DEC_EVICT != 0);
         u32 nw[Q7X ? 1u : trellis::blk_regs_b<K2, BOOK>], buf = 0u, raw[Q7X ? trellis::q7x_reg_count<K2> : 1u];
         const u8* wg = nullptr; u64 pol = 0ull;
         if constexpr (Q7X) { wg = trellis::q7x_warp_ptr<K2>(gb, j, lane); pol = trellis::q7x_wpol(!EV); if (blk_per > 0u) trellis::q7x_load_blk<K2>(wg, lane, pol, raw); }
