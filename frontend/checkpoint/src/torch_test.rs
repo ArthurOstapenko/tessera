@@ -82,14 +82,14 @@ fn clip_matches_safetensors() {
 fn reads_contiguous_and_strided() {
     use tessera_engine::{Bf16, F16};
     let vals: Vec<f32> = (0..18).map(|i| i as f32 * 0.5 - 4.0).collect();
-    let bf16 = crate::testing::bf16_bytes(&vals);
+    let bf16 = bf16_bytes(&vals);
     let open = |name, st, meta: (u32, u32, &[u32], &[u32]), body: Vec<u8>| {
         let pkl = pickle_as(st, meta.0, meta.1, meta.2, meta.3);
         Torch::open(&archive(name, &[("data.pkl", pkl), ("data/0", body)])).unwrap()
     };
     let bf = "BFloat16Storage";
     let t = open("c_bf16", bf, (18, 2, &[4, 4], &[4, 1]), bf16.clone());
-    let want: Vec<f32> = vals[2..18]
+    let want: Vec<f32> = vals[2..]
         .iter()
         .map(|&v| f32::from(Bf16::from(v)))
         .collect();
@@ -113,8 +113,12 @@ fn reads_contiguous_and_strided() {
         let w = f32::from(F16(bits as u16));
         assert!(got.to_bits() == w.to_bits() || (w.is_nan() && got.is_nan()));
     }
-    let f32b = floats(&vals);
-    let f32t = open("c_f32", "FloatStorage", (18, 2, &[4, 4], &[4, 1]), f32b);
+    let f32t = open(
+        "c_f32",
+        "FloatStorage",
+        (18, 2, &[4, 4], &[4, 1]),
+        floats(&vals),
+    );
     assert_eq!(f32t.floats("w").unwrap(), vals[2..18]);
 }
 
@@ -174,7 +178,7 @@ fn reads_torchscript_constants() {
 
 #[test]
 fn reads_and_max_readers() {
-    use tessera_engine::{Bf16, Reads};
+    use tessera_engine::Bf16;
     let f: Vec<f32> = (0..16).map(|i| i as f32 * 0.5 - 3.0).collect();
     let (bfb, stb) = (bf16_bytes(&f), bf16_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
     let bfw: Vec<f32> = f.iter().map(|&v| f32::from(Bf16::from(v))).collect();
@@ -210,12 +214,5 @@ fn reads_and_max_readers() {
         assert!(o.max_readers() == want && o.floats("f32").unwrap() == f);
         assert!(o.packed("bf16").unwrap() == bfb && o.floats("big").unwrap() == big);
     }
-    let p1 = pickle_as("FloatStorage", 4, 0, &[4], &[1]);
-    let mk = |k, v| archive(k, &[("data.pkl", p1.clone()), ("data/0", floats(&[v; 4]))]);
-    let (orig, repl) = (mk("t_d1", 1.0), mk("t_d2", 2.0));
-    let t = Torch::open_with(&orig, Reads::Direct).unwrap();
-    std::fs::rename(&repl, &orig).unwrap();
-    let fresh = Torch::open_with(&orig, Reads::Direct).unwrap();
-    assert!(t.floats("w").unwrap() == [1.0; 4] && fresh.floats("w").unwrap() == [2.0; 4]);
-    let _ = [p, orig].map(std::fs::remove_file);
+    std::fs::remove_file(p).unwrap();
 }

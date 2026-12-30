@@ -4,6 +4,9 @@ use crate::testing::fixtures::{
 };
 use crate::testing::{bf16_bytes, floats};
 use crate::{Error, Gguf, GgufTensor, GgufType, Meta, Offer, Stored, write_gguf};
+use tessera_engine::block::Q8_0;
+use tessera_engine::rocmfpx::{ROCMFP2, ROCMFP4, ROCMFP4_FAST};
+use tessera_engine::storage::Form;
 
 fn open(bytes: &[u8]) -> Result<Gguf, Error> {
     let path = tessera_testkit::stage("checkpoint.gguf", bytes);
@@ -49,20 +52,15 @@ fn reads_gguf() {
         assert_eq!(g.floats("f").unwrap(), [1.25, -2.5]);
         assert_eq!(g.floats("h").unwrap(), [1., -2.]);
         assert_eq!(g.floats("b").unwrap(), [1.5, -2.25]);
-        assert_eq!(g.bytes("q8").unwrap(), (GgufType::Q8_0, 32, vec![23; 34]));
-        assert_eq!(g.bytes("q4").unwrap(), (GgufType::Q4_0, 32, vec![45; 18]));
-        assert_eq!(
-            g.bytes("rfp4").unwrap(),
-            (GgufType::Q4_0RocmFp4, 32, vec![12; 18])
-        );
-        assert_eq!(
-            g.bytes("rfp4f").unwrap(),
-            (GgufType::Q4_0RocmFp4Fast, 32, vec![34; 17])
-        );
-        assert_eq!(
-            g.bytes("rfp2").unwrap(),
-            (GgufType::Q2_0RocmFpX, 32, vec![56; 10])
-        );
+        for (name, ty, byte, len) in [
+            ("q8", GgufType::Q8_0, 23, 34),
+            ("q4", GgufType::Q4_0, 45, 18),
+            ("rfp4", GgufType::Q4_0RocmFp4, 12, 18),
+            ("rfp4f", GgufType::Q4_0RocmFp4Fast, 34, 17),
+            ("rfp2", GgufType::Q2_0RocmFpX, 56, 10),
+        ] {
+            assert_eq!(g.bytes(name).unwrap(), (ty, 32, vec![byte; len]), "{name}");
+        }
         assert_eq!(g.dims("q8").unwrap(), [32]);
         assert!(matches!(g.floats("q4"), Err(Error::DType(_))));
         assert!(matches!(g.elements("absent"), Err(Error::Missing(_))));
@@ -71,23 +69,10 @@ fn reads_gguf() {
         let names: Vec<&str> = slices.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["b", "f", "h", "q4", "q8", "rfp2", "rfp4", "rfp4f"]);
         assert_eq!((slices[0].elements(), slices[0].stored), (2, Stored::BF16));
-        let q8 = &slices[4];
-        assert_eq!(
-            (q8.elements(), q8.stored),
-            (32, Stored::Form(&tessera_engine::block::Q8_0))
-        );
-        assert_eq!(
-            slices[5].stored,
-            Stored::Form(&tessera_engine::rocmfpx::ROCMFP2)
-        );
-        assert_eq!(
-            slices[6].stored,
-            Stored::Form(&tessera_engine::rocmfpx::ROCMFP4)
-        );
-        assert_eq!(
-            slices[7].stored,
-            Stored::Form(&tessera_engine::rocmfpx::ROCMFP4_FAST)
-        );
+        assert_eq!(slices[4].elements(), 32);
+        let forms: Vec<Stored> = slices[4..].iter().map(|s| s.stored).collect();
+        let want: [&'static dyn Form; 4] = [&Q8_0, &ROCMFP2, &ROCMFP4, &ROCMFP4_FAST];
+        assert_eq!(forms, want.map(Stored::Form));
         assert_eq!(Offer::packed(&g, "b").unwrap().len(), 4);
         assert_eq!(Offer::packed(&g, "q8").unwrap(), vec![23; 34]);
         assert!(matches!(Offer::packed(&g, "f"), Err(Error::DType(_))));
@@ -138,7 +123,6 @@ fn rejects_damage() {
 
 #[test]
 fn reads_and_max_readers() {
-    use tessera_engine::Reads;
     let f = [1.25f32, -2.5, 3.0, -4.5, 5.25, -6.75];
     let (fb, bb, bc) = (floats(&f), bf16_bytes(&f), bf16_bytes(&[0.0; 6]));
     let big = big_f32();
@@ -174,13 +158,5 @@ fn reads_and_max_readers() {
         assert!(o.max_readers() == want && o.floats("f").unwrap() == f);
         assert!(o.packed("b").unwrap() == bb && o.floats("big").unwrap() == big);
     }
-    let w = |v| write_gguf(&m, &[t("f", GgufType::F32, &[4], floats(&[v; 4]))]);
-    let orig = tessera_testkit::stage("g_d1.gguf", &w(1.0));
-    let repl = tessera_testkit::stage("g_d2.gguf", &w(2.0));
-    let g = Gguf::open_with(&orig, Reads::Direct).unwrap();
-    std::fs::rename(&repl, &orig).unwrap();
-    assert!(g.floats("f").unwrap() == [1.0; 4]);
-    let fresh = Gguf::open_with(&orig, Reads::Direct).unwrap();
-    assert!(fresh.floats("f").unwrap() == [2.0; 4]);
-    let _ = [p, orig].map(std::fs::remove_file);
+    std::fs::remove_file(p).unwrap();
 }

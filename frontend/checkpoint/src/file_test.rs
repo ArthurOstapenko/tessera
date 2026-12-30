@@ -68,13 +68,9 @@ fn refuses_short_files() {
 #[test]
 fn reads_filed_spans() {
     // Two reader threads, starting off a block boundary.
-    let bytes = 10 << 20;
-    let header = format!(
-        r#"{{"w":{{"dtype":"BF16","shape":[{}],"data_offsets":[2,{}]}}}}"#,
-        bytes / 2,
-        2 + bytes
-    );
-    let data: Vec<u8> = (0..2 + bytes).map(|i| (i % 251) as u8).collect();
+    let (n, end) = (5 << 20, 2 + (10 << 20));
+    let header = format!(r#"{{"w":{{"dtype":"BF16","shape":[{n}],"data_offsets":[2,{end}]}}}}"#);
+    let data: Vec<u8> = (0..end).map(|i| (i % 251) as u8).collect();
     let path = write("filed", &header, &data);
     let raw = std::fs::File::open(&path).unwrap();
     assert!(tessera_pagecache::is_local(&raw));
