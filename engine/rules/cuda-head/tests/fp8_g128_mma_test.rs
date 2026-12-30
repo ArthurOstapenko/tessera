@@ -12,6 +12,8 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, graphs::linear};
 
+const MMA: &str = "cuda_fp8_g128_mma";
+
 #[test]
 fn fp8_mma_guards() {
     let f = form::named("fp8_g128").unwrap();
@@ -21,7 +23,7 @@ fn fp8_mma_guards() {
         let p = Platform::preset("cuda", arch).unwrap();
         let d = Device::default().on(p).pinned(pf.clone());
         let steps = lower(&g, 0, &[(Rows, m)], &d).unwrap().steps;
-        assert!(steps.iter().all(|s| s.kernel.name() != "cuda_fp8_g128_mma"));
+        assert!(steps.iter().all(|s| s.kernel.name() != MMA));
     }
     tessera_gpukit::testing::require_gpu();
     if picked() != Some(Backend::Cuda) {
@@ -68,11 +70,7 @@ fn fp8_mma_guards() {
             dev.knobs.set("cuda_fp8_g128_mma:wide_min_ctas", 0).unwrap();
         }
         let plan = lower(&g2, 0, &[(Rows, m as u64)], &dev).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "cuda_fp8_g128_mma")
-        );
+        assert!(plan.steps.iter().any(|s| s.kernel.name() == MMA));
         let mut r = open(plan, &s).unwrap();
         r.load_weight(0, &form::Weight::Packed(f, packed)).unwrap();
         let got = r.run(&[xt.view()]).unwrap()[0].view().to_f32().unwrap();

@@ -1,22 +1,18 @@
 //! Knob, plan-`Rows` and SiTU fusion checks.
 mod common;
 use common::{assert_close, bad, bf16_io, cuda, exec, freeze, gb10_host, scope, smlp};
-use common::{to_f32, tuned, typed};
-use tessera_cuda_kernels as _;
+use common::{logits, names, to_f32, tuned, typed};
 use tessera_cuda_mhc as _;
 use tessera_cuda_smlp::{PLAIN_BODIES, SITU_BODIES};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{Act, DType, Dim, DimExpr, DimName::Rows, Graph, PathSeg, TensorType};
+use tessera_graph::{Act, DType, Dim, DimName::Rows, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::module::{MODULES, Target};
 use tessera_lower::{Device, Pins, Settings, explain, lower};
-use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
-use tessera_rule_cases::testing::names;
 use tessera_testkit::{Noise, graphs::MlpPart, weights_with};
-use tessera_trace::{EntryKind, Linear, Model, Port, Role};
+use tessera_trace::{EntryKind, Linear, Model, Role};
 #[test]
 fn smlp_groups_knobs() {
     let s1 = "min_groups=0,min_groups=17,down_min_groups=0,down_min_groups=17";
@@ -49,10 +45,6 @@ fn smlp_groups_knobs() {
     let (rows, chip) = (1, "sm_121");
     let tgt = Target { rows, chip };
     assert_eq!(m.value(d_mg, &db.knobs, &tgt), Some((14, true)));
-}
-fn port(shape: Vec<DimExpr>, dt: DType) -> Port {
-    let (role, ty) = (Role::Logits, TensorType::new(shape, dt));
-    Port { role, ty }
 }
 fn situ_inner(
     m: &Model,
@@ -105,7 +97,8 @@ fn situ_inner(
 }
 fn situ_graph(k: u64, n: u64, beta: f32, lb: f32, split: bool, expose: bool, dt: DType) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 16)]);
-    let [x] = m.entry(EntryKind::Forward, [port(vec![Rows.into(), k.into()], dt)]);
+    let x_ty = TensorType::new(vec![Rows.into(), k.into()], dt);
+    let [x] = m.entry(EntryKind::Forward, [logits(x_ty)]);
     let (out, gate) = situ_inner(&m, &x, [k, n], beta, lb, [split, !expose], dt);
     if expose {
         m.finish([(Role::Logits, &out), (Role::Logits, &gate)])
@@ -115,8 +108,8 @@ fn situ_graph(k: u64, n: u64, beta: f32, lb: f32, split: bool, expose: bool, dt:
 }
 fn down_add_graph(k: u64, n: u64, dt: DType) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 16)]);
-    let ph = port(vec![Rows.into(), 32u64.into()], dt);
-    let pr = port(vec![Rows.into(), n.into()], dt);
+    let ph = logits(TensorType::new(vec![Rows.into(), 32u64.into()], dt));
+    let pr = logits(TensorType::new(vec![Rows.into(), n.into()], dt));
     let [h, res] = m.entry(EntryKind::Forward, [ph, pr]);
     let (inner, _) = situ_inner(&m, &h, [32, k], 1.0, 0.0, [false, true], dt);
     let w_ty = TensorType::new(vec![n.into(), k.into()], dt);
@@ -251,15 +244,10 @@ fn situ_parity() {
     (wg[1536], wu[1536]) = (1.75, 2f32.powi(-8));
     (xv[0], xv[512], xv[1024], xv[1536]) =
         (-40.0, f32::INFINITY, f32::NAN, f32::from_bits(0x7f00_0000));
-    let ws = vec![
-        Tensor::f32(vec![4, 512], mx.roundtrip(&wg)),
-        Tensor::f32(vec![4, 512], mx.roundtrip(&wu)),
-    ];
+    let ws = [wg, wu].map(|w| Tensor::f32(vec![4, 512], mx.roundtrip(&w)));
     let xe = Tensor::f32(vec![4, 512], xv);
-    let p_on = lower(&g_e, 0, &[(Rows, 4)], &dev).unwrap();
-    let p_off = lower(&g_e, 0, &[(Rows, 4)], &off).unwrap();
-    let got = to_f32(&exec(p_on, &ws, std::slice::from_ref(&xe), &s)[0]);
-    let want = to_f32(&exec(p_off, &ws, &[xe], &s)[0]);
+    let out = |d| to_f32(&exec(lower(&g_e, 0, &[(Rows, 4)], d).unwrap(), &ws, &[&xe], &s)[0]);
+    let (got, want) = (out(&dev), out(&off));
     assert_close(&got, &want, 2e-4, "situ edge");
     assert!(got[15].is_finite(), "aligned finite range");
 }
@@ -299,15 +287,8 @@ fn down_add_parity() {
     (wg[0], wg[32], wu[1], wu[33]) = (1.0, 1.0, 1.0, 2f32.powi(-8));
     (wd[0], wd[1], hv[0], hv[1]) = (1.0, 1.0, 20.0, 1.0);
     let t = |sh, v: &[f32]| typed(sh, dt, form.roundtrip(v));
-    let ws = [
-        t(vec![32, 32], &wg),
-        t(vec![32, 32], &wu),
-        t(vec![1, 32], &wd),
-    ];
-    let ins = [
-        typed(vec![1, 32], dt, hv),
-        typed(vec![1, 1], dt, vec![-1.0]),
-    ];
+    let ws = [(32, &wg), (32, &wu), (1, &wd)].map(|(n, v)| t(vec![n, 32], v));
+    let ins = [(32, hv), (1, vec![-1.0])].map(|(n, v)| typed(vec![1, n], dt, v));
     let got = exec(lower(&g, 0, &[(Rows, 1)], &dev).unwrap(), &ws, &ins, &s);
     assert_eq!(to_f32(&got[0])[0], 0.0, "down_add bf16 mid round");
 }

@@ -2,15 +2,17 @@
 
 use tessera_cuda_mhc as _;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, TensorType};
+use tessera_graph::{Act, Dim, DimName, EntryKind, Graph, Role};
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
-use tessera_trace::{Linear, Model, Port, Vector, Weights};
+use tessera_testkit::graphs::floats;
+use tessera_trace::{Linear, Model, Vector, Weights};
 
 use DimName::{Hidden, Rows};
 const GDP_HEADS: DimName = DimName::named("GdpHeads");
 const HOUSEHOLDER: DimName = DimName::named("Householder");
+const GATES: &str = "cuda_gdp_decay_beta";
 
 #[derive(Weights)]
 struct GdpGateW {
@@ -33,11 +35,7 @@ fn gates(rows: u64, decay_lower: Option<f32>, row_bias: bool) -> Graph {
     ];
     let m = Model::new(dims);
     let w: GdpGateW = tessera_trace::declare(&m);
-    let p_x = Port {
-        role: Role::Logits,
-        ty: TensorType::new([Rows, Hidden], DType::F32),
-    };
-    let [x] = m.entry(EntryKind::Forward, [p_x]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
     let h = x.scale(1.0);
     let beta = h.matmul(&w.w_beta).act(Act::Sigmoid);
     let beta = beta.reshape([Rows, GDP_HEADS, HOUSEHOLDER]);
@@ -87,10 +85,7 @@ fn gdp_gates_lower() {
             let g = gates(rows, lb, row_bias);
             let p = lower(&g, 0, &[], &dev).unwrap();
             let names: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
-            let count = names
-                .iter()
-                .filter(|n| **n == "cuda_gdp_decay_beta")
-                .count();
+            let count = names.iter().filter(|n| **n == GATES).count();
             assert_eq!(count, usize::from(want), "{names:?}");
             if want {
                 assert!(names.len() <= 3 && !names.iter().any(|n| n.contains("lanes")));

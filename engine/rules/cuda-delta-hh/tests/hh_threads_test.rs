@@ -9,15 +9,25 @@ use tessera_lower::{
     Backend, COMMIT, Compute, Device, PEEK, Pins, Settings, Shape, Step, form::BF16_FORM, lower,
 };
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
-use tessera_rule_cases::testing::delta::{cuda_plat, delta_io, hh_graph};
-use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, to_f32, tuned, visible};
+use tessera_rule_cases::testing::delta::{cuda_plat, delta_io, hh_graph, row_entry};
+use tessera_rule_cases::testing::live::bf16_io;
+use tessera_rule_cases::testing::{
+    assert_bad_knobs, bits, diff_cos, gpu_runs, grid, retyped, run_step, to_f32, tuned, visible,
+};
 use tessera_run::{Run, open};
 
 const SPLIT: &str = "cuda_delta_hh_wy:wy_threads=384";
 const SMALL: &str = "cuda_delta_hh_dec:cdh_threads=32";
 const NARROW: &str = "cuda_delta_hh_dec:cdh_n16_threads=32";
+const CO_OFF: &str = "cuda_delta_hh_co:enabled=0";
+const CO_ON: [&str; 4] = ["enabled=1", "evict=2", "fast_exp=1", "lds4=1"];
 
-fn check(s: &Step, entry: &str, grid: (usize, usize), threads: usize, name: &str) {
+fn check(s: &Step, entry: &str, grid: (usize, usize), threads: usize) {
+    let name = match entry {
+        e if e.contains("_n16") => "CDH_N16_THREADS",
+        e if e.contains("_wy_") => "WY_THREADS",
+        _ => "CDH_THREADS",
+    };
     assert_eq!(step_entry(s), entry);
     assert_eq!(s.kernel.needs().group_threads, threads);
     assert_eq!(s.kernel.launches(s)[0].shape, Shape::grid(grid, threads));
@@ -41,20 +51,8 @@ fn cuda_hh_thread_knobs() {
     let split = tuned(&v16, &[SPLIT]);
     let p = plan(2048, &split);
     let base = plan(2048, &v16);
-    check(
-        &p.steps[1],
-        "cuda_delta_hh_wy_prep_t384",
-        (116, 24),
-        384,
-        "WY_THREADS",
-    );
-    check(
-        &p.steps[2],
-        "cuda_delta_hh_wy_v16_t384_v2",
-        (4, 24),
-        384,
-        "WY_THREADS",
-    );
+    check(&p.steps[1], "cuda_delta_hh_wy_prep_t384", (116, 24), 384);
+    check(&p.steps[2], "cuda_delta_hh_wy_v16_t384_v2", (4, 24), 384);
     for i in [1, 2] {
         let s = &p.steps[i];
         assert_eq!(s.kernel.load(0).unwrap().group, 384);
@@ -69,72 +67,33 @@ fn cuda_hh_thread_knobs() {
     for (plan, held) in [(&v8, 99.0), (&base, 104.0), (&p, 122.0)] {
         assert_eq!(plan.steps[2].kernel.load(0).unwrap().trip.held, held);
     }
-    check(
-        &v8.steps[2],
-        "cuda_delta_hh_wy_v8_v2",
-        (8, 24),
-        256,
-        "WY_THREADS",
-    );
+    check(&v8.steps[2], "cuda_delta_hh_wy_v8_v2", (8, 24), 256);
     for dev in [
         split.clone().with_compute(Compute::Exact),
         split.on(cuda_plat("sm_75", 64)),
     ] {
         let p = plan(2048, &dev);
         assert_eq!(p.steps.len(), 1);
-        check(
-            &p.steps[0],
-            "cuda_delta_hh_128",
-            (48, 1),
-            128,
-            "CDH_THREADS",
-        );
+        check(&p.steps[0], "cuda_delta_hh_128", (48, 1), 128);
     }
-    let d_no_co = tuned(&d, &["cuda_delta_hh_co:enabled=0"]);
+    let d_no_co = tuned(&d, &[CO_OFF]);
     let wide = tuned(&d_no_co, &["cuda_delta_hh_dec:dec_narrow=0"]);
     let small = tuned(&wide, &[SMALL]);
     for (r, mode, blocks) in [(1, "one128", 96), (8, "dec128", 96), (128, "128", 192)] {
-        let p = plan(r, &small);
-        check(
-            &p.steps[0],
-            &format!("cuda_delta_hh_{mode}_t32"),
-            (blocks, 1),
-            32,
-            "CDH_THREADS",
-        );
-        assert_ne!(
-            p.steps[0].kernel.load_key(),
-            plan(r, &wide).steps[0].kernel.load_key()
-        );
+        let (p, entry) = (plan(r, &small), format!("cuda_delta_hh_{mode}_t32"));
+        check(&p.steps[0], &entry, (blocks, 1), 32);
+        let wide_key = plan(r, &wide).steps[0].kernel.load_key();
+        assert_ne!(p.steps[0].kernel.load_key(), wide_key);
     }
     let src = step_text(&plan(4, &d_no_co).steps[0]);
-    for def in [
-        "CDH_DEC_GROUPS 2",
-        "CDH_C128_GROUPS 3",
-        "CDH_C64_GROUPS 4",
-        "CDH_N16_GROUPS 6",
-    ] {
-        assert!(src.contains(&format!("#define {def}\n")), "{def}");
+    for (k, n) in [("DEC", 2), ("C128", 3), ("C64", 4), ("N16", 6)] {
+        let def = format!("#define CDH_{k}_GROUPS {n}\n");
+        assert!(src.contains(&def), "{def}");
     }
-    let mid = tuned(&wide, &["cuda_delta_hh_dec:cdh_threads=49"]);
-    check(
-        &plan(4, &mid).steps[0],
-        "cuda_delta_hh_dec128_t64",
-        (48, 1),
-        64,
-        "CDH_THREADS",
-    );
-    let narrow = tuned(
-        &d.on(cuda_plat("sm_121", 99)),
-        &[NARROW, "cuda_delta_hh_co:enabled=0"],
-    );
-    check(
-        &plan(4, &narrow).steps[0],
-        "cuda_delta_hh_dec128_n16_t32",
-        (192, 1),
-        32,
-        "CDH_N16_THREADS",
-    );
+    let p = plan(4, &tuned(&wide, &["cuda_delta_hh_dec:cdh_threads=49"]));
+    check(&p.steps[0], "cuda_delta_hh_dec128_t64", (48, 1), 64);
+    let p = plan(4, &tuned(&d.on(cuda_plat("sm_121", 99)), &[NARROW, CO_OFF]));
+    check(&p.steps[0], "cuda_delta_hh_dec128_n16_t32", (192, 1), 32);
 }
 
 fn co_dev(d: &Device, xs: &[&str]) -> Device {
@@ -149,13 +108,7 @@ fn cuda_hh_co_lowering() {
         .on(cuda_plat("sm_121", 48))
         .with_compute(Compute::Bf16);
     for bad in ["warps=1", "warps=5", "evict=3", "groups=0", "groups=13"] {
-        assert!(
-            sm121
-                .knobs
-                .clone()
-                .parse(&format!("cuda_delta_hh_co:{bad}"))
-                .is_err()
-        );
+        assert_bad_knobs(&sm121, &[format!("cuda_delta_hh_co:{bad}").as_str()]);
     }
     let g = hh_graph(16, [20, 20, 128, 64], 3);
     let plan = |r, d: &Device| lower(&g, 0, &[(Rows, r)], d).unwrap();
@@ -166,27 +119,16 @@ fn cuda_hh_co_lowering() {
             let p = plan(r, dev);
             let s = &p.steps[0];
             assert_eq!(step_entry(s), "cuda_delta_hh_co128");
-            assert_eq!(
-                s.kernel.launches(s)[0].shape,
-                Shape::grid((want_grid, 1), 128)
-            );
+            assert_eq!(grid(s), (want_grid, 1, 128));
             assert_eq!(s.kernel.needs().group_bytes, 3584);
             let txt = step_text(s);
-            for def in [
-                "CDH_CO_FAST_EXP 1",
-                "CDH_CO_EVICT 2",
-                "CDH_CO_LDS4 1",
-                "CDH_CO_HH 3",
-            ] {
-                assert!(txt.contains(&format!("#define {def}\n")), "{def}");
+            for def in ["FAST_EXP 1", "EVICT 2", "LDS4 1", "HH 3"] {
+                assert!(txt.contains(&format!("#define CDH_CO_{def}\n")), "{def}");
             }
         }
     }
     // Prefill >= 256 still uses WY pipeline.
-    assert_eq!(
-        step_entry(&plan(256, &sm121).steps[0]),
-        "cuda_delta_hh_wy_scan_v2"
-    );
+    assert_eq!(row_entry(&g, 256, &sm121), "cuda_delta_hh_wy_scan_v2");
     // Peeks -> Commits twin specializes entry and shrinks SMEM.
     let pk = lower(&g, 0, &[(Rows, 8), (PEEK, 1)], &sm121).unwrap();
     let s = &pk.steps[0];
@@ -205,9 +147,8 @@ fn cuda_hh_co_lowering() {
     let sw2 = &plan(8, &w2).steps[0];
     assert_eq!(step_entry(sw2), "cuda_delta_hh_co128_w2");
     assert_eq!(sw2.kernel.needs().group_bytes, 2816);
-    assert_eq!(sw2.kernel.launches(sw2)[0].shape, Shape::grid((320, 1), 64));
-    let f = BF16_FORM;
-    let dbf = sm121.clone().pinned(Pins::all(f).activations(f).outputs(f));
+    assert_eq!(grid(sw2), (320, 1, 64));
+    let dbf = sm121.clone().pinned(bf16_io(Pins::all(BF16_FORM)));
     let gbf = retyped(g.clone(), Bf, Bf);
     let sbf = &lower(&gbf, 0, &[(Rows, 8), (PEEK, 1)], &dbf).unwrap().steps[0];
     assert_eq!(step_entry(sbf), "cuda_delta_hh_co128_bf16");
@@ -225,10 +166,7 @@ fn cuda_hh_co_lowering() {
     assert_eq!(s5.kernel.needs().group_bytes, 4096);
     assert!(!step_text(s5).contains("#define CDH_CO_HH 5\n"));
     let g48 = hh_graph(2, [4, 2, 128, 48], 3);
-    assert_eq!(
-        step_entry(&lower(&g48, 0, &[(Rows, 4)], &sm121).unwrap().steps[0]),
-        "cuda_delta_hh_dec128_n16"
-    );
+    assert_eq!(row_entry(&g48, 4, &sm121), "cuda_delta_hh_dec128_n16");
 }
 
 #[test]
@@ -237,32 +175,14 @@ fn cuda_hh_co_parity() {
         return;
     };
     let base = Device::guess(&settings);
-    let f = BF16_FORM;
-    let bp = Pins::all(f).activations(f).outputs(f);
+    let bp = bf16_io(Pins::all(BF16_FORM));
     let (s16, p16): ([u32; 16], [u32; 16]) = (
         [0, 0, 1, 9, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1],
         [0, 0, 0, 1, 1, 1, 0, 1, 2, 2, 3, 3, 2, 2, 0, 4],
     );
     for warps in [4usize, 2] {
-        let kn = if warps == 2 {
-            [
-                "enabled=1",
-                "warps=2",
-                "groups=8",
-                "evict=2",
-                "fast_exp=1",
-                "lds4=1",
-            ]
-        } else {
-            [
-                "enabled=1",
-                "warps=4",
-                "groups=4",
-                "evict=2",
-                "fast_exp=1",
-                "lds4=1",
-            ]
-        };
+        let (w, gk) = (format!("warps={warps}"), format!("groups={}", 16 / warps));
+        let kn = [&CO_ON[..], &[w.as_str(), gk.as_str()][..]].concat();
         for (hh, width, seqs) in [(3u32, 64usize, 16u64), (2, 32, 4), (5, 32, 48)] {
             for bf in [false, true] {
                 let gr = hh_graph(seqs, [4, 2, 128, width as u64], hh);
@@ -301,10 +221,8 @@ fn cuda_hh_co_parity() {
     // Peek + Commit round-trip parity on Mistral 5 Flash TP=2 geometry.
     let gr = hh_graph(16, [20, 20, 128, 64], 3);
     let g = retyped(gr.clone(), Bf, Bf);
-    let dev = co_dev(
-        &base.clone().pinned(bp),
-        &["enabled=1", "warps=4", "evict=2", "fast_exp=1", "lds4=1"],
-    );
+    let kn = [&CO_ON[..], &["warps=4"][..]].concat();
+    let dev = co_dev(&base.clone().pinned(bp), &kn);
     let pp = lower(&g, 0, &[(Rows, 8), (PEEK, 1)], &dev).unwrap();
     let cm = pp.commit();
     let mut run = open(pp, &settings).unwrap();
@@ -329,10 +247,7 @@ fn cuda_hh_co_parity() {
         .unwrap();
     let (sl2, po2) = ([0u32, 1, 2, 3], [2u32, 2, 2, 0]);
     let (di2, ri2) = delta_io(dm, [&sl2, &po2], true, 901);
-    let out2 = run
-        .run(&di2.each_ref().map(Tensor::view))
-        .unwrap()
-        .remove(0);
+    let out2 = run_step(run.as_mut(), &di2);
     let want2 = run_kept(&gr, &[], &mut st, 0, &ri2).unwrap().remove(0);
     let (d2, c2) = diff_cos(&to_f32(&out2), want2.floats().unwrap());
     assert!(d2 < 2e-2 && c2 >= 0.99, "after commit: {d2:.3e} {c2:.6}");
@@ -352,15 +267,11 @@ fn cuda_hh_thread_parity() {
         let mut dev = d.clone();
         if bf {
             g = retyped(g, Bf, Bf);
-            let f = BF16_FORM;
-            dev = dev.pinned(Pins::all(f).activations(f).outputs(f));
+            dev = dev.pinned(bf16_io(Pins::all(BF16_FORM)));
         }
         let plan = |r, d: &Device| lower(&g, 0, &[(Rows, r)], d).unwrap();
-        for narrow in [
-            "cuda_delta_hh_dec:dec_narrow=0",
-            "cuda_delta_hh_dec:dec_narrow=1",
-        ] {
-            let base = tuned(&dev, &[narrow, "cuda_delta_hh_co:enabled=0"]);
+        for narrow in [0, 1].map(|n| format!("cuda_delta_hh_dec:dec_narrow={n}")) {
+            let base = tuned(&dev, &[narrow.as_str(), CO_OFF]);
             let test = tuned(&base, &[SPLIT, SMALL, NARROW]);
             let mut a = open(plan(257, &base), &settings).unwrap();
             let mut b = open(plan(257, &test), &settings).unwrap();

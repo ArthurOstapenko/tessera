@@ -14,10 +14,13 @@ use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_rule_cases::testing::delta::{
     cuda_plat, delta_io, hh_graph, hh_graph_bounded, row_entry,
 };
-use tessera_rule_cases::testing::visible;
-use tessera_rule_cases::testing::{diff_cos, gpu_runs, retyped, to_f32, tuned};
+use tessera_rule_cases::testing::live::bf16_io;
+use tessera_rule_cases::testing::{diff_cos, gpu_runs, grid, retyped, to_f32, tuned, visible};
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::ragged_delta;
+
+const S16: [u32; 16] = [0, 0, 0, 1, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1];
+const P16: [u32; 16] = [u32::MAX, u32::MAX, 0, 0, 1, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4];
 
 #[test]
 fn rocm_hh_parity() {
@@ -39,8 +42,6 @@ fn rocm_hh_parity() {
     assert!(lw(&hh_graph(2, [4, 2, 128, 64], 1 << 24), &rd).steps[0].rule != "rocm_delta_hh");
     if let Some(s) = gpu_runs(Backend::Rocm) {
         let (base, p132) = (Device::guess(&s), Vec::from_iter(0..132u32));
-        let s16 = [0, 0, 0, 1, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1];
-        let p16 = [u32::MAX, u32::MAX, 0, 0, 1, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4];
         let (s64, p64): (Vec<_>, Vec<_>) = (0..64).map(|i| (i % 3, 5 + i / 3)).unzip();
         let c0 = [(3, 128, 0u8), (3, 128, 1), (3, 128, 2)];
         for (hh, dk, m) in c0.into_iter().chain([(2, 128, 3), (2, 64, 0), (2, 64, 1)]) {
@@ -64,7 +65,7 @@ fn rocm_hh_parity() {
                 eq(&got, &run_kept(&gr, &[], st, 0, &ri).unwrap().remove(0));
             };
             let _ = [0u32, 1].map(|p| chk(run.as_mut(), &mut st, [&[0], &[p]], 700 + p as u64));
-            chk(run.as_mut(), &mut st, [&s16, &p16], 702);
+            chk(run.as_mut(), &mut st, [&S16, &P16], 702);
             chk(run.as_mut(), &mut st, [&s64, &p64], 703);
             chk(run.as_mut(), &mut st, [&[0; 132], &p132], 704);
             let pk = lower(&g, 0, &[(Rows, 4), (PEEK, 1)], &dev).unwrap();
@@ -82,6 +83,19 @@ fn rocm_hh_parity() {
             chk(run.as_mut(), &mut st, [&[0], &[134]], 901);
         }
     }
+}
+
+fn hh_pack(n: usize, start: u32, [kh, h]: [usize; 2], x: [&[f32]; 5]) -> [Tensor; 7] {
+    let bf = |shape, xs: &[f32]| Tensor::from_bytes(shape, Bf, &BF16_FORM.pack(xs));
+    [
+        bf(vec![n, kh, 128], x[0]),
+        bf(vec![n, kh, 3, 128], x[1]),
+        bf(vec![n, h, 3, 64], x[2]),
+        bf(vec![n, h], x[3]),
+        bf(vec![n, h, 3], x[4]),
+        Tensor::u32(vec![n], vec![0; n]),
+        Tensor::u32(vec![n], (start..start + n as u32).collect()),
+    ]
 }
 
 fn hh_sparse_input(
@@ -128,27 +142,18 @@ fn hh_sparse_input(
             }
         }
     }
-    let bf = |shape, xs: &[f32]| Tensor::from_bytes(shape, Bf, &BF16_FORM.pack(xs));
-    [
-        bf(vec![n, 2, 128], &q),
-        bf(vec![n, 2, 3, 128], &k),
-        bf(vec![n, 4, 3, 64], &v),
-        bf(vec![n, 4], &g),
-        bf(vec![n, 4, 3], &rate),
-        Tensor::u32(vec![n], vec![0; n]),
-        Tensor::u32(vec![n], (start..start + n as u32).collect()),
-    ]
+    hh_pack(n, start, [2, 4], [&q, &k, &v, &g, &rate])
 }
 
-fn hh_range_input(n: usize, start: u32) -> [Tensor; 7] {
+fn hh_range_input(n: usize, start: u32, split: usize) -> [Tensor; 7] {
     // Huge-scale chunks fall back before chunk 2 cancels RHS.
     let ws = [
         (0, -0.75 * 2_f32.powi(63), 1.0),
         (21, 0.75 * 2_f32.powi(64), 1.0),
-        (42, 0.0, 1.0),
-        (43, 1.0, 1.0),
+        (split - 1, 0.0, 1.0),
+        (split, 1.0, 1.0),
     ];
-    hh_sparse_input(n, start, 43, &ws, &[], &[1.0], &[])
+    hh_sparse_input(n, start, split, &ws, &[], &[1.0], &[])
 }
 
 fn hh_drift_input(n: usize, start: u32, h: usize, kh: usize, read_only: bool) -> [Tensor; 7] {
@@ -163,26 +168,11 @@ fn hh_drift_input(n: usize, start: u32, h: usize, kh: usize, read_only: bool) ->
         row[0] = 1.;
     }
     if !read_only {
-        let vals = [1.0f32, -1.0, 3.0 / 1024.0];
-        for i in 0..n {
-            for head in 0..h {
-                for (step, &val) in vals.iter().enumerate() {
-                    let j = (i * h + head) * 3 + step;
-                    v[j * 64..][..64].fill(val);
-                }
-            }
+        for (j, row) in v.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            row.fill([1.0, -1.0, 3.0 / 1024.0][j % 3]);
         }
     }
-    let bf = |shape, xs: &[f32]| Tensor::from_bytes(shape, Bf, &BF16_FORM.pack(xs));
-    [
-        bf(vec![n, kh, 128], &q),
-        bf(vec![n, kh, 3, 128], &k),
-        bf(vec![n, h, 3, 64], &v),
-        bf(vec![n, h], &vec![0.; n * h]),
-        bf(vec![n, h, 3], &rate),
-        Tensor::u32(vec![n], vec![0; n]),
-        Tensor::u32(vec![n], (start..start + n as u32).collect()),
-    ]
+    hh_pack(n, start, [kh, h], [&q, &k, &v, &vec![0.; n * h], &rate])
 }
 
 #[test]
@@ -192,62 +182,31 @@ fn cuda_hh_wy_prefill() {
         .on(cuda_plat("sm_121", 99))
         .with_compute(Compute::Bf16);
     let (scan, prep) = ("cuda_delta_hh_wy_scan_v2", "cuda_delta_hh_wy_prep");
-    let (wy, wy8, old) = (
-        "cuda_delta_hh_wy_v16_v2",
-        "cuda_delta_hh_wy_v8_v2",
-        "cuda_delta_hh_128",
-    );
+    let (wy, wy8) = ("cuda_delta_hh_wy_v16_v2", "cuda_delta_hh_wy_v8_v2");
+    let old = "cuda_delta_hh_128";
     let ents = |gr: &Graph, r: u64, d: &Device| {
-        lower(gr, 0, &[(Rows, r)], d)
-            .unwrap()
-            .steps
-            .iter()
-            .map(step_entry)
-            .collect::<Vec<_>>()
+        let p = lower(gr, 0, &[(Rows, r)], d).unwrap();
+        Vec::from_iter(p.steps.iter().map(step_entry))
     };
-    assert_eq!(ents(&g, 256, &dev), vec![scan, prep, wy]);
-    assert_eq!(row_entry(&g, 224, &dev), old);
-    assert_eq!(
-        row_entry(&g, 256, &dev.clone().with_compute(Compute::Exact)),
-        old
-    );
-    assert_eq!(
-        row_entry(&g, 256, &dev.clone().on(cuda_plat("sm_75", 64))),
-        old
-    );
-    assert_eq!(
-        ents(&g, 256, &dev.clone().on(cuda_plat("sm_70", 96))),
-        vec![scan, prep, wy8]
-    );
+    let pipe = |gr: &Graph, d: &Device, rec| assert_eq!(ents(gr, 256, d), [scan, prep, rec]);
+    let fell = |gr: &Graph, r, d: &Device| assert_eq!(row_entry(gr, r, d), old);
+    let tile = |d: &Device, t: u32| tuned(d, &[format!("cuda_delta_hh_wy:rec_v_tile={t}")]);
+    pipe(&g, &dev, wy);
+    fell(&g, 224, &dev);
+    fell(&g, 256, &dev.clone().with_compute(Compute::Exact));
+    fell(&g, 256, &dev.clone().on(cuda_plat("sm_75", 64)));
+    pipe(&g, &dev.clone().on(cuda_plat("sm_70", 96)), wy8);
     // On sm_121, TP=1 uses v16 and TP=2 single-seq uses v8.
-    let (g_tp1, g_tp2) = (
-        hh_graph(1, [24, 24, 128, 64], 3),
-        hh_graph(1, [12, 12, 128, 64], 3),
-    );
-    let g_tp2_m = hh_graph(16, [12, 12, 128, 64], 3);
-    assert_eq!(ents(&g_tp1, 256, &dev), vec![scan, prep, wy]);
-    assert_eq!(ents(&g_tp2, 256, &dev), vec![scan, prep, wy8]);
-    assert_eq!(ents(&g_tp2_m, 256, &dev), vec![scan, prep, wy]);
-    assert_eq!(
-        ents(
-            &g_tp1,
-            256,
-            &tuned(&dev, &["cuda_delta_hh_wy:rec_v_tile=1"])
-        ),
-        vec![scan, prep, wy8]
-    );
-    assert_eq!(
-        ents(
-            &g_tp2,
-            256,
-            &tuned(&dev, &["cuda_delta_hh_wy:rec_v_tile=2"])
-        ),
-        vec![scan, prep, wy]
-    );
+    let g_tp1 = hh_graph(1, [24, 24, 128, 64], 3);
+    let g_tp2 = hh_graph(1, [12, 12, 128, 64], 3);
+    pipe(&g_tp1, &dev, wy);
+    pipe(&g_tp2, &dev, wy8);
+    pipe(&hh_graph(16, [12, 12, 128, 64], 3), &dev, wy);
+    pipe(&g_tp1, &tile(&dev, 1), wy8);
+    pipe(&g_tp2, &tile(&dev, 2), wy);
     let sm120 = dev.clone().on(cuda_plat("sm_120", 99));
-    assert_eq!(ents(&g_tp1, 256, &sm120), vec![scan, prep, wy8]);
-    let full = hh_graph(1, [24, 24, 128, 128], 3);
-    assert_eq!(ents(&full, 256, &sm120), vec![scan, prep, wy]);
+    pipe(&g_tp1, &sm120, wy8);
+    pipe(&hh_graph(1, [24, 24, 128, 128], 3), &sm120, wy);
     let lp256 = |gr: &Graph, dv: &Device| lower(gr, 0, &[(Rows, 256)], dv).unwrap();
     let p_g1 = lp256(&g, &tuned(&dev, &["cuda_delta_hh_wy:groups=1"]));
     assert!(step_text(&p_g1.steps[2]).contains("#define CDH_WY_GROUPS 1\n"));
@@ -261,11 +220,8 @@ fn cuda_hh_wy_prefill() {
         );
     }
     // Check load ops, form-aware bytes, width-free prep, and tile traffic.
-    let (l_scan, l_prep, l_rec16) = (
-        p_g2.steps[0].kernel.load(0).unwrap(),
-        p_g2.steps[1].kernel.load(0).unwrap(),
-        p_g2.steps[2].kernel.load(0).unwrap(),
-    );
+    let ld = |p: &Plan, i: usize| p.steps[i].kernel.load(0).unwrap();
+    let (l_scan, l_prep, l_rec16) = (ld(&p_g2, 0), ld(&p_g2, 1), ld(&p_g2, 2));
     assert!(l_scan.trip.loads > 0.0 && l_scan.reads.len() == 2);
     assert!(l_prep.trip.bf16_flops > 0.0 && l_prep.loaded() > 0.0 && l_prep.reads.len() == 5);
     assert!(l_rec16.trip.bf16_flops > 0.0 && l_rec16.loaded() > 0.0 && l_rec16.reads.len() == 8);
@@ -273,28 +229,17 @@ fn cuda_hh_wy_prefill() {
     let p_w128 = lp256(&g_w128, &dev);
     assert_eq!(p_g2.steps[1].kernel.work(0), p_w128.steps[1].kernel.work(0));
     assert_eq!(p_g2.steps[1].kernel.load(0), p_w128.steps[1].kernel.load(0));
-    let p_v8 = lp256(&g, &tuned(&dev, &["cuda_delta_hh_wy:rec_v_tile=1"]));
-    let l_rec8 = p_v8.steps[2].kernel.load(0).unwrap();
+    let l_rec8 = ld(&lp256(&g, &tile(&dev, 1)), 2);
     assert_eq!(l_rec8.reads, l_rec16.reads);
     assert!(l_rec8.loaded() > l_rec16.loaded());
-    let bp = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
+    let bp = bf16_io(Pins::all(BF16_FORM));
     let p_bf16 = lp256(&retyped(g.clone(), Bf, Bf), &dev.clone().pinned(bp.clone()));
-    let (l_prep_bf, l_rec_bf) = (
-        p_bf16.steps[1].kernel.load(0).unwrap(),
-        p_bf16.steps[2].kernel.load(0).unwrap(),
-    );
+    let (l_prep_bf, l_rec_bf) = (ld(&p_bf16, 1), ld(&p_bf16, 2));
     assert!(l_prep_bf.reads[0] < l_prep.reads[0] && l_rec_bf.reads[2] < l_rec16.reads[2]);
     // Synthetic extreme boundary checks avoid integer overflow during lowering.
     let g_big = hh_graph_bounded(1, [4096, 4096, 128, 1 << 20], 16, 1 << 20);
-    let p_big = lower(
-        &g_big,
-        0,
-        &[(Rows, 1 << 20)],
-        &dev.clone().without("delta_rows").without("cpu_delta_rows"),
-    )
-    .unwrap();
+    let d_big = dev.clone().without("delta_rows").without("cpu_delta_rows");
+    let p_big = lower(&g_big, 0, &[(Rows, 1 << 20)], &d_big).unwrap();
     assert_eq!(step_entry(&p_big.steps[2]), wy);
     assert!(p_big.steps.iter().all(|s| {
         s.kernel.work(0).is_finite()
@@ -312,9 +257,8 @@ fn cuda_hh_wy_prefill() {
     assert_eq!(row_entry(&g_over_w, 256, &dev), old);
     let g_over_y = hh_graph_bounded(2, [32_768, 32_768, 128, 8], 3, 256);
     assert_eq!(row_entry(&g_over_y, 256, &dev), old);
-
     // Extreme-scale values trigger fallback before clean resumption.
-    let range = hh_range_input(256, 0);
+    let range = hh_range_input(256, 0, 43);
     let off = ["cuda_delta_hh_wy:enabled=0"];
     let disabled = tuned(&dev, &off);
     assert_eq!(row_entry(&g, 256, &disabled), old);
@@ -330,7 +274,6 @@ fn cuda_hh_wy_prefill() {
     }
     let dynamic = lower_upto(&g, 0, Wants::ALL, &[(Rows, 256)], &[Rows], &dev).unwrap();
     assert_eq!(step_entry(&dynamic.steps[0]), old);
-
     let Some(settings) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
@@ -340,9 +283,7 @@ fn cuda_hh_wy_prefill() {
     }
     let ov_pos: Vec<u32> = (0..256).map(|i| i & 1).collect();
     let dup_pos: Vec<u32> = (0..256).map(|i| if i == 42 { 41 } else { i }).collect();
-    let rst_pos: Vec<u32> = (0..256)
-        .map(|i| if i < 100 { i } else { i - 100 })
-        .collect();
+    let rst_pos = Vec::from_iter((0..256u32).map(|i| if i < 100 { i } else { i - 100 }));
     for bf in [false, true] {
         let (graph, device) = if bf {
             (retyped(g.clone(), Bf, Bf), d.clone().pinned(bp.clone()))
@@ -351,15 +292,9 @@ fn cuda_hh_wy_prefill() {
         };
         let plan = |r, dev: &Device| lower(&graph, 0, &[(Rows, r)], dev).unwrap();
         let pf = plan(257, &device);
-        let want_wy = if device.platform.arch == "sm_70" {
-            wy8
-        } else {
-            wy
-        };
-        assert_eq!(
-            pf.steps.iter().map(step_entry).collect::<Vec<_>>(),
-            vec![scan, prep, want_wy]
-        );
+        let want_wy = [wy, wy8][usize::from(device.platform.arch == "sm_70")];
+        let got = Vec::from_iter(pf.steps.iter().map(step_entry));
+        assert_eq!(got, [scan, prep, want_wy]);
         let mut fast = open(pf, &settings).unwrap();
         let reference = tuned(&device, &off);
         let mut base = open(plan(257, &reference), &settings).unwrap();
@@ -389,16 +324,10 @@ fn cuda_hh_wy_prefill() {
         check(&[0; 256], &rst_pos, 706);
         if bf {
             // Check RHS overflow, cancellation, WY resume, Cq precision, and decode.
-            let sp = |split,
-                      ws: &[(usize, f32, f32)],
-                      ko: &[(usize, &[f32])],
-                      qt: &[f32],
-                      go: &[(usize, f32)]| {
-                hh_sparse_input(256, 0, split, ws, ko, qt, go)
-            };
             let (k_tilt, k_unit): (&[f32], &[f32]) = (&[1.0, 0.125], &[0.5, 0.5, 0.5, 0.5]);
-            let sp30 =
-                |ws: &[(usize, f32, f32)], ko: &[(usize, &[f32])]| sp(30, ws, ko, &[1.0], &[]);
+            let sp30 = |ws: &[(usize, f32, f32)], ko: &[(usize, &[f32])]| {
+                hh_sparse_input(256, 0, 30, ws, ko, &[1.0], &[])
+            };
             let mut hilos: Vec<_> = [
                 (0.0, 1.0, 1.0, &[][..]),
                 (0.0, 3.0, 1.0, &[]),
@@ -430,27 +359,17 @@ fn cuda_hh_wy_prefill() {
                 (-4.0, 1_056_768.0, 16_384.0, 1.0),
                 (-1.0 / 128.0, 2_064.0, 32.0, 1.0 / 512.0),
             ] {
-                let ws = [
-                    (0, v0, 1.0),
-                    (20, v20, 0.625),
-                    (29, v29, 1.0),
-                    (30, v30, 1.0),
-                ];
-                hilos.push(sp30(&ws, &[]));
+                let (w0, w20) = ((0, v0, 1.0), (20, v20, 0.625));
+                hilos.push(sp30(&[w0, w20, (29, v29, 1.0), (30, v30, 1.0)], &[]));
             }
             let (q_cq, k_cq): (&[f32], &[f32]) =
                 (&[1.0, 0.0, 3.0 / 1024.0], &[0.5, 0.0, 0.5, 0.5, 0.5]);
             let cq_ws = [(29, 64.0, 1.0), (30, -1.0 / 32.0, 1.0)];
-            let cq_qk = sp(30, &cq_ws, &[(29, k_cq)], q_cq, &[]);
+            let cq_qk = hh_sparse_input(256, 0, 30, &cq_ws, &[(29, k_cq)], q_cq, &[]);
             let cq_dec = hh_sparse_input(1, 256, 0, &[], &[], q_cq, &[]);
             let cqg_ws = [(29, 128.0, 1.0), (30, 0.0625, 1.0)];
-            hilos.push(sp(30, &cqg_ws, &[], &[1.0], &[(30, -0.25)]));
-            let rws = [
-                (0, -0.75 * 2_f32.powi(63), 1.0),
-                (21, 0.75 * 2_f32.powi(64), 1.0),
-                (41, 0.0, 1.0),
-                (42, 1.0, 1.0),
-            ];
+            let cqg = hh_sparse_input(256, 0, 30, &cqg_ws, &[], &[1.0], &[(30, -0.25)]);
+            hilos.push(cqg);
             let mut go: Vec<_> = (21..=39).map(|r| (r, -64.0_f32)).collect();
             let mut go2: Vec<_> = (21..=39).map(|r| (r, -120.0_f32)).collect();
             go.push((40, -1.0 / 16384.0));
@@ -464,18 +383,15 @@ fn cuda_hh_wy_prefill() {
             .into_iter()
             .map(|(a, v41, gs)| {
                 let ws = [(39, -a, 1.0), (40, a, 0.5), (41, v41, 0.0625)];
-                sp(40, &ws, &[], &[1.0], gs)
+                hh_sparse_input(256, 0, 40, &ws, &[], &[1.0], gs)
             })
             .collect();
-            let resumed = sp(42, &rws, &[], &[1.0], &[]);
-            let dec_zero = hh_range_input(1, 256);
+            let resumed = hh_range_input(256, 0, 42);
+            let dec_zero = hh_range_input(1, 256, 43);
             let drift_pf = hh_drift_input(256, 0, 4, 2, false);
             let drift_dec = hh_drift_input(1, 256, 4, 2, true);
-            for (tile_knob, want_rec) in [
-                ("cuda_delta_hh_wy:rec_v_tile=2", wy),
-                ("cuda_delta_hh_wy:rec_v_tile=1", wy8),
-            ] {
-                let dt = tuned(&device, &[tile_knob]);
+            for (t, want_rec) in [(2, wy), (1, wy8)] {
+                let dt = tile(&device, t);
                 let p_t = plan(256, &dt);
                 assert_eq!(step_entry(&p_t.steps[2]), want_rec);
                 let run_pair = |rt: &mut dyn Run, rb: &mut dyn Run, n: u64, inp: &[Tensor; 7]| {
@@ -532,7 +448,7 @@ fn cuda_hh_wy_prefill() {
         let dbf = if shape[3].is_multiple_of(16) {
             dbf.clone()
         } else {
-            tuned(&dbf, &["cuda_delta_hh_wy:rec_v_tile=2"])
+            tile(&dbf, 2)
         };
         let p_fast = lp(257, &dbf);
         assert_eq!(step_entry(&p_fast.steps[2]), want_rec);
@@ -567,11 +483,7 @@ fn cuda_hh_wy_prefill() {
         (rst_pos, 714),
         (ov_pos, 715),
     ];
-    let tp1 = if dbf.platform.arch == "sm_120" {
-        wy8
-    } else {
-        wy
-    };
+    let tp1 = [wy, wy8][usize::from(dbf.platform.arch == "sm_120")];
     for (gr, h, want_rec) in [(&g_tp1, 24usize, tp1), (&g_tp2, 12usize, wy8)] {
         run_live(gr, [h, h, 128, 64, 3], want_rec, &tp_cases);
     }
@@ -582,12 +494,8 @@ fn cuda_hh_wy_prefill() {
         (24, 8, 24, 3, wy, 722),
     ] {
         let g_t = hh_graph(1, [h as u64, kh as u64, 128, dv as u64], hh);
-        run_live(
-            &g_t,
-            [h, kh, 128, dv, hh as usize],
-            want_rec,
-            &[((0..257).collect(), seed), (vec![257], seed + 10)],
-        );
+        let cases = [((0..257).collect(), seed), (vec![257], seed + 10)];
+        run_live(&g_t, [h, kh, 128, dv, hh as usize], want_rec, &cases);
     }
     // Check scan coalescing overflow, dup counts, and benign decay.
     let step_u32 = |g: &Graph, r: u64, dev: &Device, k: usize, ins: &[Tensor]| -> Vec<u32> {
@@ -639,16 +547,9 @@ fn cuda_hh_narrow_lowering() {
     let narrow = ["cuda_delta_hh_dec:dec_narrow=1"];
     let chk = |g: &Graph, rows: u64, d: &Device, entry: &str, threads: usize, blocks: usize| {
         let p = lower(g, 0, &[(Rows, rows)], d).unwrap();
-        let s = &p.steps[0];
+        let (s, (across, _, t)) = (&p.steps[0], grid(&p.steps[0]));
         assert_eq!(step_entry(s), entry, "rows={rows}");
-        assert!(
-            matches!(
-                s.kernel.launches(s)[0].shape,
-                Shape::Grid { across: a, threads: t, .. } if a == blocks && t == threads
-            ),
-            "{entry} rows={rows}: {:?}",
-            s.kernel.launches(s)[0].shape
-        );
+        assert_eq!((across, t), (blocks, threads), "{entry} rows={rows}");
     };
     let wide90 = tuned(&sm90, &wide);
     chk(&g, 1, &sm90, "cuda_delta_hh_one128", 128, 4);
@@ -664,19 +565,13 @@ fn cuda_hh_narrow_lowering() {
         chk(&g, 32, &wide, "cuda_delta_hh_wide128_n16", 64, 16);
     }
     // Explicit knob overrides in both directions.
-    let off = [
-        "cuda_delta_hh_dec:dec_narrow=0",
-        "cuda_delta_hh_co:enabled=0",
-    ];
-    let standard = tuned(&sm121, &off);
+    let standard = tuned(&sm121_n, &["cuda_delta_hh_dec:dec_narrow=0"]);
     let narrow = tuned(&sm90, &narrow);
     chk(&g, 4, &standard, "cuda_delta_hh_dec128", 128, 4);
     chk(&g, 4, &narrow, "cuda_delta_hh_dec128_n16", 64, 16);
     // BF16 entries follow the same selection.
-    let f = BF16_FORM;
-    let bp = Pins::all(f).activations(f).outputs(f);
     let gb = retyped(g.clone(), Bf, Bf);
-    let db = sm120_n.pinned(bp);
+    let db = sm120_n.pinned(bf16_io(Pins::all(BF16_FORM)));
     chk(&gb, 4, &db, "cuda_delta_hh_dec128_n16_bf16", 64, 16);
     let standard = tuned(&db, &["cuda_delta_hh_dec:dec_narrow=0"]);
     chk(&gb, 4, &standard, "cuda_delta_hh_dec128_bf16", 128, 4);
@@ -694,12 +589,7 @@ fn cuda_hh_n16_parity() {
         "cuda_delta_hh_dec:dec_narrow=1",
         "cuda_delta_rows:wide_rows=64",
     ];
-    let f = BF16_FORM;
-    let bp = Pins::all(f).activations(f).outputs(f);
-    let (s16, p16): ([u32; 16], [u32; 16]) = (
-        [0, 0, 0, 1, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1],
-        [u32::MAX, u32::MAX, 0, 0, 1, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4],
-    );
+    let bp = bf16_io(Pins::all(BF16_FORM));
     for hh in [2u32, 3] {
         for width in [64usize, 32] {
             for bf in [false, true] {
@@ -738,7 +628,7 @@ fn cuda_hh_n16_parity() {
                 chk(run.as_mut(), &mut st, [&[0], &[0]], 1, "one128", 700);
                 chk(run.as_mut(), &mut st, [&[0], &[5]], 1, "one128", 701);
                 // Multi-row decode across seqs, mid-sequence reset.
-                chk(run.as_mut(), &mut st, [&s16, &p16], 16, "dec128", 702);
+                chk(run.as_mut(), &mut st, [&S16, &P16], 16, "dec128", 702);
                 // Wide decode with pos 0 resets.
                 let (s64, p64): (Vec<u32>, Vec<u32>) =
                     (0..64).map(|i| (i % 2, (i / 2) * 3 % 7)).unzip();

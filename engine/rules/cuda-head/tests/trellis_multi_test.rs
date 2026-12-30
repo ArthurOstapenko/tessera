@@ -4,11 +4,9 @@ use tessera_cuda_head as _;
 use tessera_gpukit::backend::{Backend::Cuda, picked};
 use tessera_graph::{Act, DType::F32, Dim, DimName::Rows, Graph, PathSeg::Field, TensorType as TT};
 use tessera_interp::Tensor;
+use tessera_lower::Compute::{Bf16, Exact};
 use tessera_lower::form::{BF16_FORM, Weight, named};
-use tessera_lower::{
-    Compute::{Bf16, Exact},
-    Device, Pins, Platform, Shape, Source, lower,
-};
+use tessera_lower::{Device, Pins, Platform, Shape, Source, lower};
 use tessera_mem::trellis::{INPUT_SIDE, packed};
 use tessera_rules as _;
 use tessera_run::open;

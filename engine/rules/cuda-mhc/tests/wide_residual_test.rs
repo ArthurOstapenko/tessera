@@ -2,17 +2,18 @@
 
 use tessera_cuda_mhc as _;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, Shape, TensorType};
+use tessera_graph::{Act, Dim, DimName, EntryKind, Graph, Role};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{Arg, Backend, Device, Pins, Settings, Source, knob_faults, lower};
-use tessera_rule_cases::testing::cuda::cuda_settings;
-use tessera_rule_cases::testing::{gpu_runs, tuned};
+use tessera_lower::{Arg, Backend, Device, Pins, Settings, knob_faults, lower};
+use tessera_rule_cases::testing::cuda::{cuda_settings, step_text};
+use tessera_rule_cases::testing::{fixed_src, gpu_runs, names, tuned};
 use tessera_run::open;
+use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{Model, Norm, Port, Tensor as TrTensor, Vector, Weights};
+use tessera_trace::{Model, Norm, Tensor as TrTensor, Vector, Weights};
 
 use DimName::{Hidden, Rows};
 const STREAMS: DimName = DimName::named("Streams");
@@ -80,20 +81,10 @@ enum Mode {
 }
 
 fn wide_graph(rows: u64, streams: u64, dim: u64, mode: Mode) -> Graph {
-    let m = Model::new(
-        [(Rows, rows), (STREAMS, streams), (Hidden, dim)]
-            .map(|(n, v)| Dim::fixed(n, v))
-            .into(),
-    );
+    let dims = [(Rows, rows), (STREAMS, streams), (Hidden, dim)];
+    let m = Model::new(dims.map(|(n, v)| Dim::fixed(n, v)).into());
     let w: WideW = tessera_trace::declare(&m);
-    let port = |s: Shape| Port {
-        role: Role::Logits,
-        ty: TensorType::new(s, DType::F32),
-    };
-    let (p_s, p_u) = (
-        port([Rows, STREAMS, Hidden].into()),
-        port([Rows, Hidden].into()),
-    );
+    let (p_s, p_u) = (floats([Rows, STREAMS, Hidden]), floats([Rows, Hidden]));
     let rn = |s: &TrTensor, l: &Vector, eps: f32| wide_read(s, l).rms_norm(&w.gain, eps);
     if matches!(mode, Mode::Read | Mode::ReadNorm) {
         let [s] = m.entry(EntryKind::Forward, [p_s]);
@@ -106,15 +97,9 @@ fn wide_graph(rows: u64, streams: u64, dim: u64, mode: Mode) -> Graph {
     let [s, u] = m.entry(EntryKind::Forward, [p_s, p_u]);
     let pre = s.scale(1.0);
     let next = wide_write(&pre, &u.scale(1.0), &w.write_logit, &w.retention_logit, 0.1);
-    let eps_b = if matches!(mode, Mode::Dual(false)) {
-        2e-5
-    } else {
-        1e-5
-    };
-    let (a, b) = (
-        rn(&next, &w.read_logit, 1e-5),
-        rn(&next, &w.retention_logit, eps_b),
-    );
+    let eps_b = [1e-5, 2e-5][usize::from(matches!(mode, Mode::Dual(false)))];
+    let a = rn(&next, &w.read_logit, 1e-5);
+    let b = rn(&next, &w.retention_logit, eps_b);
     let (pre_r, ns) = (rn(&pre, &w.retention_logit, 1e-5), next.scale(1.0));
     let o = |t| (Role::Logits, t);
     match mode {
@@ -134,26 +119,16 @@ fn preset_dev(backend: &str, arch: &str) -> Device {
         .pinned(full_pins(BF16_FORM))
 }
 
-fn draw(r: &mut Noise, sh: &[usize], sc: f32) -> Tensor {
-    let n: usize = sh.iter().product();
-    Tensor::f32(sh.to_vec(), (0..n).map(|_| r.draw() * sc).collect())
-}
-
 fn wide_weights(r: &mut Noise, s: usize, d: usize) -> Vec<Tensor> {
     [&[s][..], &[s], &[s], &[d]]
         .into_iter()
         .zip([0.8, 0.8, 0.8, 0.5])
-        .map(|(sh, sc)| draw(r, sh, sc))
+        .map(|(sh, sc)| r.scaled(sh, false, sc))
         .collect()
 }
 
 fn planned_kernels(g: &Graph, dev: &Device) -> Vec<&'static str> {
-    lower(g, 0, &[], dev)
-        .expect("lower wide_residual")
-        .steps
-        .iter()
-        .map(|s| s.kernel.name())
-        .collect()
+    names(&lower(g, 0, &[], dev).expect("lower wide_residual"))
 }
 
 fn check_plans(dev: &Device, ks: &[&str]) {
@@ -175,12 +150,9 @@ fn check_cuda(g: &Graph, dev: &Device, want: &str, cfg: [usize; 5]) -> Option<u6
     let [t, cs, st_m, sm, dyn_sm] = cfg;
     let plan = lower(g, 0, &[], dev).expect("lower");
     let st = plan.steps.iter().find(|s| s.kernel.name() == want).unwrap();
-    let Source::Fixed { text, .. } = st.kernel.source() else {
-        panic!("fixed source");
-    };
     let p =
         format!("#define WR_THREADS {t}\n#define WR_CACHE_SLOTS {cs}\n#define WR_STREAM {st_m}\n");
-    assert!(text[Backend::Cuda].contains(&p));
+    assert!(step_text(st).contains(&p));
     let (n, l) = (st.kernel.needs(), st.kernel.load(0).unwrap());
     assert_eq!(
         (n.group_bytes, n.dynamic_shared, l.group_bytes),
@@ -240,11 +212,8 @@ fn wide_residual_plans() {
         &["wide_residual:threads=512", "wide_residual:cache_slots=8"][..],
         &["wide_residual:threads=300"],
     ] {
-        assert!(
-            !planned_kernels(&g5, &tuned(&dev, bad))
-                .iter()
-                .any(|k| k.starts_with("cuda_wide"))
-        );
+        let ks = planned_kernels(&g5, &tuned(&dev, bad));
+        assert!(!ks.iter().any(|k| k.starts_with("cuda_wide")));
     }
 }
 
@@ -256,13 +225,13 @@ fn eval_gpu(
     xs: &[Tensor],
 ) -> (Vec<&'static str>, Vec<Tensor>) {
     let plan = lower(g, 0, &[], dev).expect("lower");
-    let names = plan.steps.iter().map(|st| st.kernel.name()).collect();
+    let ks = names(&plan);
     let mut sess = open(plan, s).expect("open");
     for (idx, wt) in w.iter().enumerate() {
         sess.load(idx as u32, wt.view()).expect("load weight");
     }
     let refs: Vec<_> = xs.iter().map(Tensor::view).collect();
-    (names, sess.run(&refs).expect("run gpu"))
+    (ks, sess.run(&refs).expect("run gpu"))
 }
 
 fn run_case(
@@ -272,10 +241,11 @@ fn run_case(
     (mode, rows, dim, want): (Mode, usize, usize, &str),
     (max_diff, min_cos): (f32, f32),
 ) {
-    let (w, s_in) = (wide_weights(rng, 3, dim), draw(rng, &[rows, 3, dim], 0.5));
+    let w = wide_weights(rng, 3, dim);
+    let s_in = rng.scaled(&[rows, 3, dim], false, 0.5);
     let xs = match mode {
         Mode::Read | Mode::ReadNorm => vec![s_in],
-        _ => vec![s_in, draw(rng, &[rows, dim], 0.5)],
+        _ => vec![s_in, rng.scaled(&[rows, dim], false, 0.5)],
     };
     let g = wide_graph(rows as u64, 3, dim as u64, mode);
     let (ks, actual) = eval_gpu(&g, dev, s, &w, &xs);
@@ -292,13 +262,8 @@ fn full_pins(f: &'static dyn Load) -> Pins {
 }
 
 fn tune_wr(dev: &Device, w: u8, cs: u8) -> Device {
-    tuned(
-        dev,
-        &[
-            &format!("rocm_wide_residual:waves64={w}"),
-            &format!("rocm_wide_residual:cache_slots={cs}"),
-        ],
-    )
+    let knob = |k, v| format!("rocm_wide_residual:{k}={v}");
+    tuned(dev, &[knob("waves64", w), knob("cache_slots", cs)])
 }
 
 fn assert_exact(a: &[Tensor], b: &[Tensor]) {
@@ -344,9 +309,9 @@ fn wide_residual_parity() {
         for mode in [Mode::ReadNorm, Mode::Fused(true), Mode::Dual(true)] {
             let g = wide_graph(3, 3, 5632, mode);
             let w = wide_weights(&mut rng, 3, 5632);
-            let mut xs = vec![draw(&mut rng, &[3, 3, 5632], 0.5)];
+            let mut xs = vec![rng.scaled(&[3, 3, 5632], false, 0.5)];
             if !matches!(mode, Mode::ReadNorm) {
-                xs.push(draw(&mut rng, &[3, 5632], 0.5));
+                xs.push(rng.scaled(&[3, 5632], false, 0.5));
             }
             let [(_, a), (_, b), (_, c), (_, d)] =
                 [&dev, &unc, &s1, &s2].map(|dv| eval_gpu(&g, dv, &s, &w, &xs));
@@ -382,10 +347,8 @@ fn rocm_wide_residual_plans() {
             .all(|k| !k.starts_with("rocm_wide"))
     };
     assert!(no_wr(&g, &preset_dev("rocm", "gfx942")));
-    assert!(no_wr(
-        &wide_graph(1, 3, 3072, Mode::Read),
-        &tune_wr(&dev, 16, 8)
-    ));
+    let g_rd = wide_graph(1, 3, 3072, Mode::Read);
+    assert!(no_wr(&g_rd, &tune_wr(&dev, 16, 8)));
     let d1 = tuned(&tune_wr(&dev, 8, 2), &["rocm_wide_residual:waves_per_eu=4"]);
     let [p0, p1] = [&dev, &d1].map(|d| lower(&g, 0, &[], d).expect("lower"));
     let [s0, s1] = [&p0, &p1].map(|p| {
@@ -398,10 +361,7 @@ fn rocm_wide_residual_plans() {
         s0.kernel.launches(s0)[0].args.last(),
         Some(Arg::Value(b)) if b.as_slice() == 255u32.to_ne_bytes()
     ));
-    let Source::Fixed { text, .. } = s1.kernel.source() else {
-        panic!("fixed source");
-    };
-    let src = text[Backend::Rocm];
+    let src = fixed_src(s1.kernel.source(), Backend::Rocm);
     assert!(
         src.contains("#define WR_THREADS 512\n")
             && src.contains("#define WR_CACHE_SLOTS 2\n")

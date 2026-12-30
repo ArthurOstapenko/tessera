@@ -64,29 +64,19 @@ fn extreme_rows() {
     let Some(s) = cuda_settings() else { return };
     let pins = Pins::default().pin("norm", F32_FORM);
     for wl in [128usize, 256] {
-        let (z, one) = (vec![0.0; wl], vec![1.0; wl]);
+        let one = vec![1.0; wl];
+        let on = |eps, w: &[f32], x| go(&s, pins.clone(), eps, [w.to_vec(), x, vec![0.0; wl]]);
         for (scale, eps) in [(1e20, 1e-6), (3e38, 1e-6), (1e-22, 0.0), (1e-20, 0.0)] {
-            let got = go(
-                &s,
-                pins.clone(),
-                eps,
-                [one.clone(), vec![scale; wl], z.clone()],
-            );
+            let got = on(eps, &one, vec![scale; wl]);
             assert!(got.iter().all(|v| v.is_finite() && (v - 0.5).abs() < 1e-5));
         }
-        let got = go(
-            &s,
-            pins.clone(),
-            1e-6,
-            [vec![3e38; wl], vec![0.5; wl], z.clone()],
-        );
+        let got = on(1e-6, &vec![3e38; wl], vec![0.5; wl]);
         let near = |v: &f32| v.is_finite() && ((v - 1.5e38) / 1.5e38).abs() <= 1e-5;
         assert!(got.iter().all(near), "huge weight");
         let (mut nan, mut inf) = (vec![1.0; wl], vec![1.0; wl]);
         (nan[wl - 7], inf[17]) = (f32::NAN, f32::INFINITY);
-        let got = go(&s, pins.clone(), 1e-6, [one.clone(), nan, z.clone()]);
-        assert!(got.iter().all(|v| v.is_nan()));
-        let got = go(&s, pins.clone(), 1e-6, [one.clone(), inf, z.clone()]);
+        assert!(on(1e-6, &one, nan).iter().all(|v| v.is_nan()));
+        let got = on(1e-6, &one, inf);
         assert!(got[17].is_nan() && got.iter().enumerate().all(|(i, &v)| i == 17 || v == 0.0));
     }
 }
@@ -137,10 +127,7 @@ fn norm_post_cuda_parity() {
         let x = rng.scaled(&[rows, w], false, 1.0);
         let xs = [x.clone(), x];
         let wn = &ws[..1 + usize::from(mode == 0)];
-        let (a, b) = (
-            to_f32(&run_floats(p1, &s, wn, &xs)),
-            to_f32(&run_floats(p0, &s, wn, &xs)),
-        );
-        assert!(max_abs_diff(&a, &b) <= 2e-2);
+        let a = to_f32(&run_floats(p1, &s, wn, &xs));
+        assert!(max_abs_diff(&a, &to_f32(&run_floats(p0, &s, wn, &xs))) <= 2e-2);
     }
 }

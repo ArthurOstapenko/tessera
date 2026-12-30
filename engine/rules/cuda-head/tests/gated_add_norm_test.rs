@@ -15,16 +15,13 @@ use tessera_trace::{EntryKind::Forward, Model, Port, Role::Logits as L, Vector};
 
 fn graph(w: u64, routed: bool, sig: bool, p1: bool, save: bool, norm: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 16)]);
-    let ty = || TT::new(vec![Rows.into(), w.into()], F32);
-    let mut ps = vec![Port { role: L, ty: ty() }];
+    let ty = |n: u64| TT::new(vec![Rows.into(), n.into()], F32);
+    let mut ps = vec![Port { role: L, ty: ty(w) }];
     if routed {
-        ps.push(Port { role: L, ty: ty() });
+        ps.push(Port { role: L, ty: ty(w) });
     }
-    ps.push(Port { role: L, ty: ty() });
-    ps.push(Port {
-        role: L,
-        ty: TT::new(vec![Rows.into(), 1u64.into()], F32),
-    });
+    ps.push(Port { role: L, ty: ty(w) });
+    ps.push(Port { role: L, ty: ty(1) });
     let ins = m.entry_many(Forward, &ps);
     let (x, r, d, g) = if routed {
         (&ins[0], Some(&ins[1]), &ins[2], &ins[3])
@@ -111,10 +108,8 @@ fn gated_add_norm_cuda() {
         for (a, b) in got.iter().zip(&want) {
             let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
             let (diff, cos) = (max_abs_diff(af, bf), cosine_f32(af, bf));
-            assert!(
-                diff < if bf16 { 5e-2 } else { 1e-4 } && cos > 0.9999,
-                "{diff} {cos}"
-            );
+            let lim = if bf16 { 5e-2 } else { 1e-4 };
+            assert!(diff < lim && cos > 0.9999, "{diff} {cos}");
         }
     }
 }

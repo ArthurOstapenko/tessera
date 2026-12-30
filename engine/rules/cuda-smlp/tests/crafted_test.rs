@@ -3,15 +3,12 @@ mod common;
 use common::{assert_close, cuda, exec, smlp};
 use tessera_cuda_attention as _;
 use tessera_cuda_int8 as _;
-use tessera_cuda_kernels as _;
 use tessera_cuda_mx4 as _;
 use tessera_cuda_smlp as _;
 use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
-use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, lower};
-use tessera_rocm_kernels as _;
 use tessera_testkit::graphs::MlpPart;
 /// A huge input times a block scale stays finite.
 #[test]

@@ -3,8 +3,9 @@ use super::{MLA_WIDTH, check_mla64};
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs, TopK};
 use tessera_lower::form::FP8_FORM;
 use tessera_lower::kept;
-use tessera_lower::{Arg, Device, Limits, Pins, Platform, Read, Tree};
-use tessera_rule_cases::testing::cuda::sized_tree;
+use tessera_lower::{Arg, Device, Limits, Platform, Read, Tree};
+use tessera_rule_cases::testing::cuda::{kept_dev, sized_tree};
+use tessera_rule_cases::testing::tuned;
 use tessera_trace::{DType, Dim, EntryKind, Graph, Mask, Model, Port, Role, TensorType};
 
 pub(super) fn sparse_mla(heads: u64, picks: u64) -> Graph {
@@ -19,28 +20,18 @@ pub(super) fn sparse_mla(heads: u64, picks: u64) -> Graph {
     ]);
     let port = |role, ty| Port { role, ty };
     let rows_f32 = |dims: [_; 3]| TensorType::new(dims, DType::F32);
-    let [q, kv, slots, pos, ids] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, rows_f32([Rows, Heads, HeadDim])),
-            port(Role::Tokens, rows_f32([Rows, KvHeads, HeadDim])),
-            port(Role::Slots, TensorType::new([Rows], DType::U32)),
-            port(Role::Positions, TensorType::new([Rows], DType::U32)),
-            port(Role::Tokens, TensorType::new([Rows, TopK], DType::U32)),
-        ],
-    );
-    let kept_kv = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
-    let k = kv.append(&kept_kv, [&slots, &pos]);
-    let out = m.attend_rows(
-        Mask::Causal,
-        0.125,
-        [&q, &k, &k],
-        [&slots, &pos],
-        Some(&ids),
-    );
+    let ports = [
+        port(Role::Tokens, rows_f32([Rows, Heads, HeadDim])),
+        port(Role::Tokens, rows_f32([Rows, KvHeads, HeadDim])),
+        port(Role::Slots, TensorType::new([Rows], DType::U32)),
+        port(Role::Positions, TensorType::new([Rows], DType::U32)),
+        port(Role::Tokens, TensorType::new([Rows, TopK], DType::U32)),
+    ];
+    let [q, kv, slots, pos, ids] = m.entry(EntryKind::Step, ports);
+    let kept_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (kept_kv, by) = (m.kept(kept_ty), [&slots, &pos]);
+    let k = kv.append(&kept_kv, by);
+    let out = m.attend_rows(Mask::Causal, 0.125, [&q, &k, &k], by, Some(&ids));
     m.finish([(Role::Logits, &out)])
 }
 
@@ -52,21 +43,13 @@ pub(super) fn paged_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> 
 }
 
 pub(super) fn cuda_dev() -> Device {
-    let mut plat = Platform::host(Limits {
-        lanes: 32,
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        group_threads: 1024,
-        compiler: true,
-        ..Limits::assumed()
-    });
-    plat.backend = "cuda".into();
-    plat.arch = "sm_120".into();
-    plat.units = 188;
-    plat.bandwidth = 1800e9;
-    let mut gpu = Device::default()
-        .on(plat)
-        .pinned(Pins::default().kept(FP8_FORM));
+    let mut lim = Limits::assumed();
+    (lim.lanes, lim.group_bytes, lim.dynamic_group_bytes) = (32, 48 * 1024, 99 * 1024);
+    (lim.group_threads, lim.compiler) = (1024, true);
+    let mut plat = Platform::host(lim);
+    (plat.backend, plat.arch) = ("cuda".into(), "sm_120".into());
+    (plat.units, plat.bandwidth) = (188, 1800e9);
+    let mut gpu = kept_dev(FP8_FORM).on(plat);
     gpu.kept = kept::named("paged").unwrap();
     gpu
 }
@@ -77,36 +60,25 @@ fn host_stage_plan() {
     assert_eq!(stage_cap(256, 2048, 1152, 48 << 20), 32_768);
     assert_eq!(stage_cap(256, 2048, 2304, 48 << 20), 16_384);
     assert_eq!(stage_cap(16, 2048, 576, 48 << 20), 32_768);
-
     let g = sparse_mla(64, 2048);
     let dev = cuda_dev();
-
     let drafts = |dev: &Device, rows| {
         let t = paged_tree(&g, dev, rows);
         check_mla64(&t, t.outputs[0].0).unwrap().unwrap()
     };
     assert_eq!(drafts(&dev, 4)[0].kernel.name(), "fast_mla_attend_64");
-
     let d_pre = drafts(&dev, 256);
     assert_eq!(d_pre.len(), 2);
     assert_eq!(d_pre[0].kernel.name(), "fast_mla_stage");
     assert_eq!(d_pre[1].reads.last(), Some(&Read::Draft(0)));
     assert!(d_pre[0].len * 4 <= 48 << 20);
-
-    let mut off = dev.clone();
-    off.knobs
-        .parse("fast_mla_attend_64:host_stage_min_rows=0")
-        .unwrap();
+    let off = tuned(&dev, &["fast_mla_attend_64:host_stage_min_rows=0"]);
     assert_eq!(drafts(&off, 256).len(), 1);
-
-    let mut sp = dev.clone();
-    sp.knobs.parse("fast_mla_attend_64:splits=2").unwrap();
-    let d_sp = drafts(&sp, 256);
+    let d_sp = drafts(&tuned(&dev, &["fast_mla_attend_64:splits=2"]), 256);
     assert_eq!(d_sp.len(), 3);
     assert_eq!(d_sp[2].reads, vec![Read::Draft(1)]);
-
-    let plan =
-        tessera_lower::lower(&g, 0, &[(Rows, 256), (Seqs, 2), (Context, 4096)], &dev).unwrap();
+    let sizes = [(Rows, 256), (Seqs, 2), (Context, 4096)];
+    let plan = tessera_lower::lower(&g, 0, &sizes, &dev).unwrap();
     let named = |n| plan.steps.iter().find(|s| s.kernel.name() == n).unwrap();
     let (st, at) = (named("fast_mla_stage"), named("fast_mla_attend_64"));
     assert_eq!(st.launches().len(), 3);

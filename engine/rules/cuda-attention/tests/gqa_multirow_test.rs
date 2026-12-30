@@ -12,7 +12,11 @@ use tessera_lower::form::{
     BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM, NVFP4_G16_FORM,
 };
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
-use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry, step_text};
+use tessera_rule_cases::testing::cuda::{
+    cuda_runs, find_step, opt_bf16_x, step_entry, step_text, with_knobs,
+};
+use tessera_rule_cases::testing::linear::rand_tensor;
+use tessera_rule_cases::testing::live::live_platform;
 use tessera_rule_cases::testing::{close, run_step, test_platform};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -53,31 +57,16 @@ fn gqa_graph(seqs: u64, ctx: u64, max_rows: u64, heads: u64, kv_heads: u64, mask
     ];
     let [q, k, v, sl, kv_pos, att_pos] = m.entry(EntryKind::Step, ports);
     let (ka, va) = (k.append(&kk, [&sl, &kv_pos]), v.append(&vk, [&sl, &kv_pos]));
-    let out = m.attend_rows(
-        mask,
-        (128.0f32).sqrt().recip(),
-        [&q, &ka, &va],
-        [&sl, &att_pos],
-        None,
-    );
+    let scale = (128.0f32).sqrt().recip();
+    let out = m.attend_rows(mask, scale, [&q, &ka, &va], [&sl, &att_pos], None);
     m.finish([(Role::Logits, &out)])
 }
 
 fn cuda_live() -> Option<(Settings, Platform)> {
-    if picked() != Some(Backend::Cuda) {
-        return None;
-    }
-    let settings = cuda_runs().into_iter().next()?;
-    let probe = lower(
-        &gqa_graph(1, 64, 8, 16, 4, Mask::Causal),
-        0,
-        &[(Context, 64), (Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
-    platform.fp16_tile()?;
-    Some((settings, platform))
+    let g = gqa_graph(1, 64, 8, 16, 4, Mask::Causal);
+    let sz = [(Context, 64), (Rows, 1)];
+    let live = live_platform(|s| lower(&g, 0, &sz, &Device::guess(s)).unwrap())?;
+    live.1.fp16_tile().map(|_| live)
 }
 
 /// Opens `g` live after a check that it picks `want_entry`.
@@ -88,13 +77,9 @@ fn opened(
     pins: Pins,
     (splits, want_entry): (usize, &str),
 ) -> Box<dyn Run> {
-    let mut dev = Device::guess(settings)
-        .on(platform.clone())
-        .with_compute(Compute::Bf16)
-        .pinned(pins);
-    let spec = format!("fast_gqa_attend:splits={splits}");
-    dev.knobs.parse(&spec).unwrap();
-    let plan = lower(g, 0, sizes, &dev).unwrap();
+    let dev = Device::guess(settings).on(platform.clone()).pinned(pins);
+    let dev = with_knobs(dev, "fast_gqa_attend", &[&format!("splits={splits}")]);
+    let plan = lower(g, 0, sizes, &dev.with_compute(Compute::Bf16)).unwrap();
     let entry = step_entry(find_step(&plan, "fast_gqa_attend"));
     assert_eq!(entry, want_entry, "splits={splits}");
     open(plan, settings).unwrap()
@@ -102,24 +87,9 @@ fn opened(
 
 /// Runs `inputs` and checks the output against `want`.
 fn check_run(runner: &mut dyn Run, inputs: &[Tensor], want: &[Tensor], label: &str) {
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap().remove(0);
-    let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
-    let (cos, diff) = (cosine_f32(got_f, want_f), max_abs_diff(got_f, want_f));
-    assert!(
-        cos > 0.9998 && diff < 6e-3,
-        "{label}: cos={cos} diff={diff}"
-    );
-}
-
-fn draw_quant(shape: Vec<usize>, scale: f32, form: &dyn Stored, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    let raw: Vec<f32> = (0..n).map(|_| rng.draw() * scale).collect();
-    if form.name() == "f32" {
-        return Tensor::f32(shape, raw);
-    }
-    let packed = form.pack(&raw);
-    Tensor::f32(shape, form.unpack_all(&packed))
+    let got = run_step(runner, inputs);
+    let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+    close(got, want, 6e-3, 0.9998, label);
 }
 
 /// Drawn q, k and v, then three id rows.
@@ -129,10 +99,11 @@ fn feeds(
     ids: [Vec<u32>; 3],
     rng: &mut Noise,
 ) -> Vec<Tensor> {
+    let mut draw = |h: usize, form: &dyn Stored| rand_tensor(rng, vec![rows, h, 128], 1.2, form);
     let mut out = vec![
-        draw_quant(vec![rows, heads, 128], 1.2, q_form, rng),
-        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, rng),
-        draw_quant(vec![rows, kv_heads, 128], 1.2, kv_form, rng),
+        draw(heads, q_form),
+        draw(kv_heads, kv_form),
+        draw(kv_heads, kv_form),
     ];
     out.extend(ids.map(|v| Tensor::u32(vec![rows], v)));
     out
@@ -145,7 +116,6 @@ fn gqa_multirow_parity() {
     };
     let (rows, heads, kv_heads) = (8usize, 32usize, 8usize);
     let mut rng = Noise(98765);
-
     for (mask, bidir_block) in [(Mask::Back(63), true), (Mask::Causal, false)] {
         let g = gqa_graph(2, 256, 16, heads as u64, kv_heads as u64, mask);
         for (kv_form, io_bf16, want_entry) in [
@@ -164,7 +134,6 @@ fn gqa_multirow_parity() {
                 let mut runner = opened(&live, &g, &sizes, pins, (splits, want_entry));
                 let mut store = Store::default();
                 let q_form: &dyn Stored = if io_bf16 { BF16_FORM } else { F32_FORM };
-
                 for step in 0..12u32 {
                     let base = step * rows as u32;
                     let kv_pos: Vec<u32> = (0..rows as u32).map(|r| base + r).collect();
@@ -194,7 +163,6 @@ fn gqa_multirow_mixed_slots() {
         return;
     };
     let mut rng = Noise(24680);
-
     for (heads, kv_heads, slots) in [
         (32usize, 8usize, vec![0u32, 1, 0, 1, 1, 0, 1]),
         (32, 4, vec![0, 1, 1, 0, 1]),
@@ -211,7 +179,6 @@ fn gqa_multirow_mixed_slots() {
                 let mut runner = opened(&live, &g, &sizes, pins, (splits, want_entry));
                 let mut store = Store::default();
                 let mut next_pos = [0u32; 2];
-
                 for step in 0..14u32 {
                     let mut kv_pos = Vec::with_capacity(rows);
                     for &s in &slots {
@@ -244,7 +211,6 @@ fn gqa_isolation_disjoint_back() {
     let Some(live) = cuda_live() else {
         return;
     };
-
     // Causal isolation with large finite V[1] on F32/BF16 KV.
     let g_iso = gqa_graph(1, 16, 4, 16, 4, Mask::Causal);
     for (kv_form, want_entry) in [
@@ -264,8 +230,7 @@ fn gqa_isolation_disjoint_back() {
             Tensor::u32(vec![2], vec![0, 1]),
             Tensor::u32(vec![2], vec![0, 1]),
         ];
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
+        let got = run_step(runner.as_mut(), &inputs);
         let row0 = &got.floats().unwrap()[..16 * 128];
         assert!(
             row0.iter().all(|x| x.is_finite() && (x - 1.0).abs() < 1e-3),
@@ -274,7 +239,6 @@ fn gqa_isolation_disjoint_back() {
             &row0[..4]
         );
     }
-
     // Disjoint same-slot Back windows in one multi-row tile.
     let g_back = gqa_graph(1, 256, 128, 32, 8, Mask::Back(31));
     let mut rng = Noise(13579);
@@ -291,8 +255,7 @@ fn gqa_isolation_disjoint_back() {
                 let ids = [vec![0, 0], vec![base, base + 1], vec![base, base + 1]];
                 let inputs = feeds([2, 32, 8], (F32_FORM, kv_form), ids, &mut rng);
                 let _ = run_kept(&g_back, &[], &mut store, 0, &inputs).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let _ = runner.run(&views).unwrap();
+                run_step(runner.as_mut(), &inputs);
             }
             // Query disjoint windows [9..=40] and [89..=120] on slot 0.
             let ids = [vec![0, 0], vec![126, 127], vec![40, 120]];
@@ -313,16 +276,11 @@ fn gqa_nvfp4() {
     let mut rng = Noise(127);
     for (rows, splits, io) in [(1, 1, F32_FORM), (1, 4, BF16_FORM), (16, 4, BF16_FORM)] {
         let bf = io.name() == "bf16";
-        let live_g = tessera_rule_cases::testing::cuda::opt_bf16_x(g.clone(), bf);
+        let live_g = opt_bf16_x(g.clone(), bf);
         let pins = Pins::default().outputs(io).kept(NVFP4_FORM);
         let sizes = [(Context, 256), (Rows, rows as u64)];
-        let mut runner = opened(
-            &live,
-            &live_g,
-            &sizes,
-            pins,
-            (splits, "tessera_gqa_attend_nvfp4"),
-        );
+        let want = (splits, "tessera_gqa_attend_nvfp4");
+        let mut runner = opened(&live, &live_g, &sizes, pins, want);
         let mut store = Store::default();
         for step in 0..9 {
             let pos: Vec<u32> = (0..rows).map(|r| (step * rows + r) as u32).collect();
@@ -349,26 +307,9 @@ fn norm_rope_cuda_parity() {
     use tessera_graph::Pairs;
     let plat = test_platform("cuda", "sm_120", 96 << 10);
     let sm120 = |f| Device::default().on(plat.clone()).pinned(Pins::all(f));
-    let ports = || {
-        [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-        ]
-    };
-    let run_case = |positions,
-                    heads,
-                    width,
-                    turned: Option<u32>,
-                    weighted: bool,
-                    bf16,
-                    inplace,
-                    scale: Option<f32>| {
+    let ports = || [tok_port([Rows, Heads, HeadDim]), id_port(Role::Positions)];
+    let run_case = |dims: [usize; 3], turned: Option<u32>, on: [bool; 3], scale: Option<f32>| {
+        let ([positions, heads, width], [weighted, bf16, inplace]) = (dims, on);
         let m = Model::new(vec![
             Dim::bounded(Rows, positions as u64),
             Dim::fixed(Heads, heads as u64),
@@ -400,12 +341,7 @@ fn norm_rope_cuda_parity() {
             (false, false) => "rms_rope_cuda_out",
         };
         let low = lower(&graph, 0, &sz, &sm120(form)).unwrap();
-        assert!(
-            low.steps
-                .iter()
-                .any(|s| s.kernel.name() == want && &*s.kernel.entry() == "norm_rope_cuda_v2"),
-            "{want}"
-        );
+        assert_eq!(&*find_step(&low, want).kernel.entry(), "norm_rope_cuda_v2");
         if picked() != Some(Backend::Cuda) {
             return;
         }
@@ -424,41 +360,28 @@ fn norm_rope_cuda_parity() {
         let wv: Vec<f32> = (0..width)
             .map(|i| 0.5 + ((i * 19 + 5) % 41) as f32 * 0.02)
             .collect();
-        let feed = [
-            Tensor::f32(vec![positions, heads, width], xv),
-            Tensor::u32(vec![positions], pv),
-        ];
-        let wt: Vec<Tensor> = weighted
-            .then(|| Tensor::f32(vec![width], wv))
-            .into_iter()
-            .collect();
-        let mut store = Store::default();
-        let expected = run_kept(&graph, &wt, &mut store, 0, &feed)
-            .unwrap()
-            .remove(0)
-            .floats()
-            .unwrap()
-            .to_vec();
+        let x = Tensor::f32(vec![positions, heads, width], xv);
+        let feed = [x, Tensor::u32(vec![positions], pv)];
+        let wt = [Tensor::f32(vec![width], wv)];
+        let wt = &wt[..usize::from(weighted)];
+        let want = run_kept(&graph, wt, &mut Store::default(), 0, &feed).unwrap();
         let mut runner = open(plan, &settings).unwrap();
         if let Some(t) = wt.first() {
             runner.load(0, t.view()).unwrap();
         }
-        let got = run_step(runner.as_mut(), &feed).floats().unwrap().to_vec();
-        close(
-            &got,
-            &expected,
-            (if bf16 { 2e-2 } else { 2e-5 }) * scale.map_or(1.0, |s| s.abs().max(1.0)),
-            0.9999,
-            &format!("w={width} wt={weighted} bf={bf16} ip={inplace}"),
-        );
+        let got = run_step(runner.as_mut(), &feed);
+        let tol = (if bf16 { 2e-2 } else { 2e-5 }) * scale.map_or(1.0, |s| s.abs().max(1.0));
+        let label = format!("w={width} wt={weighted} bf={bf16} ip={inplace}");
+        let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+        close(got, want, tol, 0.9999, &label);
     };
-    run_case(64, 4, 256, None, true, true, true, None);
-    run_case(16, 4, 512, None, true, true, false, None);
-    run_case(8, 2, 128, Some(32), false, false, true, None);
-    run_case(8, 4, 256, None, false, false, false, Some(3.87));
-    run_case(8, 4, 256, None, false, false, true, Some(3.87));
-    run_case(8, 4, 512, None, true, true, false, Some(3.87));
-    run_case(8, 2, 128, Some(32), true, false, true, Some(3.87));
+    run_case([64, 4, 256], None, [true, true, true], None);
+    run_case([16, 4, 512], None, [true, true, false], None);
+    run_case([8, 2, 128], Some(32), [false, false, true], None);
+    run_case([8, 4, 256], None, [false, false, false], Some(3.87));
+    run_case([8, 4, 256], None, [false, false, true], Some(3.87));
+    run_case([8, 4, 512], None, [true, true, false], Some(3.87));
+    run_case([8, 2, 128], Some(32), [true, false, true], Some(3.87));
     for share_scale in [false, true] {
         let m = Model::new(vec![
             Dim::bounded(Rows, 8),
@@ -501,19 +424,16 @@ fn mla_step_graph(
         Dim::fixed(HeadDim, w),
         Dim::fixed(DimName::Hidden, 512),
     ]);
-    let kv_k = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
-    let [qi, kv, sl, pos] = m.entry(
-        EntryKind::Step,
-        [
-            tok_port([Rows, Heads, HeadDim]),
-            tok_port([Rows, KvHeads, HeadDim]),
-            id_port(Role::Slots),
-            id_port(Role::Positions),
-        ],
-    );
+    let kept_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let kv_k = m.kept(kept_ty);
+    let (tok, ids) = (|d| tok_port([Rows, d, HeadDim]), id_port);
+    let ports = [
+        tok(Heads),
+        tok(KvHeads),
+        ids(Role::Slots),
+        ids(Role::Positions),
+    ];
+    let [qi, kv, sl, pos] = m.entry(EntryKind::Step, ports);
     let sp = [&sl, &pos];
     let k = if !sinks {
         kv
@@ -521,10 +441,8 @@ fn mla_step_graph(
         let nw: LatNormW = tessera_trace::declare(&m);
         if w > 512 {
             let lat = kv.slice(2, 0u64, 512u64).rms_norm(&nw.w, 1e-6);
-            let rp = kv
-                .slice(2, 512u64, w - 512)
-                .rope(&pos, 1e4, Pairs::Adjacent);
-            lat.concat(&rp)
+            let rp = kv.slice(2, 512u64, w - 512);
+            lat.concat(&rp.rope(&pos, 1e4, Pairs::Adjacent))
         } else {
             kv.rms_norm(&nw.w, 1e-6)
         }
@@ -551,31 +469,20 @@ fn mla64_nope_multirow_parity() {
     let (rows, ctx) = (8usize, 128u64);
     let mut rng = Noise(20261222);
     for heads in [16u64, 32] {
-        let g = mla_step_graph(
-            [ctx, 16, heads, 512],
-            Mask::Causal,
-            (512.0f32).sqrt().recip(),
-            false,
-        );
+        let scale = (512.0f32).sqrt().recip();
+        let g = mla_step_graph([ctx, 16, heads, 512], Mask::Causal, scale, false);
         for (kv_form, want_entry) in [
             (BF16_FORM, "tessera_mla_attend_64_nope_bf16"),
             (FP8_FORM, "tessera_mla_attend_64_nope_fp8"),
         ] {
             for splits in [1usize, 2] {
-                let mut dev = Device::guess(&settings)
-                    .on(platform.clone())
-                    .with_compute(Compute::Bf16)
-                    .favoring("fast_mla_attend_64")
-                    .pinned(Pins::all(BF16_FORM).kept(kv_form));
-                for spec in [
-                    "fast_mla_attend_64:multirow_min_rows=4".to_string(),
-                    "fast_mla_attend_64:fp8_q=0".to_string(),
-                    format!("fast_mla_attend_64:splits={splits}"),
-                ] {
-                    dev.knobs.parse(&spec).unwrap();
-                }
+                let (rule, pins) = ("fast_mla_attend_64", Pins::all(BF16_FORM).kept(kv_form));
+                let dev = Device::guess(&settings).on(platform.clone()).pinned(pins);
+                let dev = dev.with_compute(Compute::Bf16).favoring(rule);
+                let sp = format!("splits={splits}");
+                let dev = with_knobs(dev, rule, &["multirow_min_rows=4", "fp8_q=0", &sp]);
                 let plan = lower(&g, 0, &[(Context, ctx), (Rows, rows as u64)], &dev).unwrap();
-                let entry = step_entry(find_step(&plan, "fast_mla_attend_64"));
+                let entry = step_entry(find_step(&plan, rule));
                 assert_eq!(entry, want_entry, "heads={heads} splits={splits}");
                 let mut runner = open(plan, &settings).unwrap();
                 let mut store = Store::default();
@@ -583,8 +490,8 @@ fn mla64_nope_multirow_parity() {
                     let base = step * rows as u32;
                     let pos_v: Vec<u32> = (0..rows as u32).map(|r| base + r).collect();
                     let inputs = vec![
-                        draw_quant(vec![rows, heads as usize, 512], 0.5, BF16_FORM, &mut rng),
-                        draw_quant(vec![rows, 1, 512], 0.5, kv_form, &mut rng),
+                        rand_tensor(&mut rng, vec![rows, heads as usize, 512], 0.5, BF16_FORM),
+                        rand_tensor(&mut rng, vec![rows, 1, 512], 0.5, kv_form),
                         Tensor::u32(vec![rows], vec![0u32; rows]),
                         Tensor::u32(vec![rows], pos_v),
                     ];
@@ -620,32 +527,20 @@ fn mla64_wht128_bf16q_parity() {
         (512, 33, 1, BF16_FORM),
         (512, 33, 2, BF16_FORM),
     ] {
-        let (s64, sref) = if w == 576 {
-            ("64_512", "32_512")
-        } else {
-            ("64_nope", "nope")
-        };
+        let [s64, sref] = [["64_nope", "nope"], ["64_512", "32_512"]][usize::from(w == 576)];
         let bf = io.name() == "bf16";
         let g = mla_step_graph([192, 64, 64, w], Mask::Back(64), 0.125, true);
-        let lg = tessera_rule_cases::testing::cuda::opt_bf16_x(g.clone(), bf);
+        let lg = opt_bf16_x(g.clone(), bf);
         let plan = |rule: &str, sfx: &str| {
             let pins = Pins::default().activations(io).outputs(io).kept(INT4_FORM);
-            let mut d = Device::guess(&settings)
-                .on(platform.clone())
-                .with_compute(Compute::Bf16)
-                .favoring(rule)
-                .pinned(pins);
+            let d = Device::guess(&settings).on(platform.clone()).pinned(pins);
+            let mut d = d.with_compute(Compute::Bf16).favoring(rule);
             d.kept = tessera_lower::kept::RING;
-            d.knobs.parse(&format!("{rule}:fp8_q=0")).unwrap();
-            d.knobs.parse(&format!("{rule}:splits={sp}")).unwrap();
+            let d = with_knobs(d, rule, &["fp8_q=0", &format!("splits={sp}")]);
             let p = lower(&lg, 0, &[(Context, 192), (Rows, rows as u64)], &d).unwrap();
             let st = find_step(&p, rule);
-            let txt = step_text(st);
-            let rt = if sp == 1 {
-                txt
-            } else {
-                step_text(find_step(&p, "fast_mla_reduce"))
-            };
+            let red = [rule, "fast_mla_reduce"][usize::from(sp != 1)];
+            let (txt, rt) = (step_text(st), step_text(find_step(&p, red)));
             let has = |t: &str, k| t.contains(&format!("#define {k} 1"));
             assert_eq!(step_entry(st), format!("tessera_mla_attend_{sfx}_int4"));
             assert!(
@@ -664,27 +559,21 @@ fn mla64_wht128_bf16q_parity() {
         let mut rref = plan("fast_mla_attend", sref);
         let mut store = Store::default();
         for st in 0..4u32 {
+            let pos = (0..rows as u32).map(|r| st * rows as u32 + r).collect();
             let mut ins = vec![
-                draw_quant(vec![rows, 64, w as usize], 0.4, io, &mut rng),
-                draw_quant(vec![rows, 1, w as usize], 0.4, io, &mut rng),
+                rand_tensor(&mut rng, vec![rows, 64, w as usize], 0.4, io),
+                rand_tensor(&mut rng, vec![rows, 1, w as usize], 0.4, io),
                 Tensor::u32(vec![rows], vec![0u32; rows]),
-                Tensor::u32(
-                    vec![rows],
-                    (0..rows as u32).map(|r| st * rows as u32 + r).collect(),
-                ),
+                Tensor::u32(vec![rows], pos),
             ];
             let cpu = run_kept(&g, &ws, &mut store, 0, &ins).unwrap();
             if bf {
                 let q = BF16_FORM.pack(ins[0].floats().unwrap());
                 ins[0] = Tensor::from_bytes(vec![rows, 64, w as usize], DType::Bf16, &q);
             }
-            let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
-            let (g64, gref) = (r64.run(&vs).unwrap(), rref.run(&vs).unwrap());
-            let (a, b, c) = (
-                g64[0].floats().unwrap(),
-                gref[0].floats().unwrap(),
-                cpu[0].floats().unwrap(),
-            );
+            let (g64, gref) = (run_step(r64.as_mut(), &ins), run_step(rref.as_mut(), &ins));
+            let (a, b) = (g64.floats().unwrap(), gref.floats().unwrap());
+            let c = cpu[0].floats().unwrap();
             let (cr, dr, cc) = (cosine_f32(a, b), max_abs_diff(a, b), cosine_f32(a, c));
             assert!(
                 a.iter().all(|v| v.is_finite())

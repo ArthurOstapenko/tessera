@@ -13,6 +13,8 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
 use tessera_trace::{EntryKind::Forward, Model, Port, Role::Logits as L};
 
+const NORM: &str = "cuda_dot_gate_norm";
+
 fn dot_gate_graph(hc: u64, hid: u64, dt: DType, norm: bool, save: bool, col_gain: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 64)]);
     let (r, c) = (DimExpr::from(Rows), DimExpr::Const);
@@ -76,11 +78,7 @@ fn dot_gate_parity() {
         let form = if bf16 { BF16_FORM } else { F32_FORM };
         let g = dot_gate_graph(hc, hid, dt, norm, save, false);
         let pins = Pins::all(form).activations(form).outputs(form);
-        let want_k = if norm {
-            "cuda_dot_gate_norm"
-        } else {
-            "cuda_dot_gate_mul"
-        };
+        let want_k = ["cuda_dot_gate_mul", NORM][usize::from(norm)];
         for plat in [&sm120, &sm121] {
             let dev = Device::guess(&Settings::default())
                 .on(plat.clone())
@@ -101,34 +99,24 @@ fn dot_gate_parity() {
             let vals: Vec<f32> = (0..n).map(|_| rng.draw() * sc).collect();
             x_pair_of(shape, vals, bf16)
         };
-        let ((kf, kg), (qf, qg), (vf, vg)) = (
-            mk(vec![r, c, h], 0.5),
-            mk(vec![r, c, h], 0.5),
-            mk(vec![r, h], 0.5),
-        );
+        let ((kf, kg), (qf, qg)) = (mk(vec![r, c, h], 0.5), mk(vec![r, c, h], 0.5));
+        let (vf, vg) = mk(vec![r, h], 0.5);
         let (mut ref_in, mut gpu_in) = (vec![kf, qf, vf], vec![kg, qg, vg]);
         if norm {
             let (gf, gg) = mk(vec![c * h], 0.25);
             ref_in.push(gf);
             gpu_in.push(gg);
         }
-        let want = run(
-            &dot_gate_graph(hc, hid, DType::F32, norm, save, false),
-            &[],
-            0,
-            &ref_in,
-        )
-        .unwrap();
+        let g_ref = dot_gate_graph(hc, hid, DType::F32, norm, save, false);
+        let want = run(&g_ref, &[], 0, &ref_in).unwrap();
         let views: Vec<_> = gpu_in.iter().map(Tensor::view).collect();
         let got = rt.run(&views).unwrap();
         let tol = if bf16 { 6e-2 } else { 2e-4 };
         for (wt, gt) in want.iter().zip(&got) {
             let (wf, gf) = (wt.view().to_f32().unwrap(), gt.view().to_f32().unwrap());
             let (diff, cos) = (max_abs_diff(&wf, &gf), cosine_f32(&wf, &gf));
-            assert!(
-                diff <= tol && cos >= 0.9998,
-                "r={rows} h={hid} {diff} {cos}"
-            );
+            let ok = diff <= tol && cos >= 0.9998;
+            assert!(ok, "r={rows} h={hid} {diff} {cos}");
         }
     }
     let col_g = dot_gate_graph(4, 4, DType::Bf16, true, false, true);
@@ -137,9 +125,5 @@ fn dot_gate_parity() {
         .outputs(BF16_FORM);
     let dev = Device::guess(&Settings::default()).on(sm120).pinned(pins);
     let plan = lower(&col_g, 0, &[(Rows, 16)], &dev).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .all(|s| s.kernel.name() != "cuda_dot_gate_norm")
-    );
+    assert!(plan.steps.iter().all(|s| s.kernel.name() != NORM));
 }

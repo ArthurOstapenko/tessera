@@ -10,7 +10,9 @@ use tessera_mem::{block::MXFP8, ec_mxfp8::*, form::Form};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, graphs::linear, graphs::with_bf16_x};
+use tessera_testkit::{Noise, cosine_f32, graphs::linear, graphs::with_bf16_x};
+
+const TC: &str = "cuda_ec_mxfp8_tc";
 
 fn cuda_set() -> Option<Settings> {
     tessera_gpukit::testing::require_gpu();
@@ -21,9 +23,7 @@ fn cuda_set() -> Option<Settings> {
 
 #[test]
 fn ec_sharded_raw() {
-    let Some(s) = cuda_set() else {
-        return;
-    };
+    let Some(s) = cuda_set() else { return };
     let (m, whole_n, k) = (1usize, 128usize, 512usize);
     let mut noise = Noise(4242);
     let x: Vec<f32> = (0..m * k).map(|_| noise.draw() * 0.1).collect();
@@ -58,7 +58,6 @@ fn ec_sharded_raw() {
         let ok = a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4;
         assert!(ok, "sharded @{i}");
     }
-
     let mut raw = vec![0u8; 64 * (k / 32) * 33];
     for (bi, blk) in raw.as_chunks_mut::<33>().0.iter_mut().enumerate() {
         blk[0] = 127;
@@ -111,7 +110,7 @@ fn ec_prefill_sizing() {
                 .steps
                 .iter()
                 .any(|s| s.kernel.name() == "cuda_ec_mxfp8"),
-            't' => has("cuda_ec_mxfp8_tc"),
+            't' => has(TC),
             '2' => has("cuda_mm_mxfp8_256x128"),
             _ => has("cuda_ec_mxfp8_unpack") && has("cuda_mm_mxfp8_"),
         };
@@ -157,7 +156,7 @@ fn ec_tc_parity() {
     let mut dev = Device::guess(&s)
         .pinned(ec_pins())
         .with_compute(Compute::Bf16)
-        .favoring("cuda_ec_mxfp8_tc");
+        .favoring(TC);
     if dev.platform.mxfp8_tile().is_none() {
         return;
     }
@@ -180,22 +179,14 @@ fn ec_tc_parity() {
             .unwrap()
             .to_vec();
         let plan = lower(&with_bf16_x(g), 0, &[(Rows, m as u64)], &dev).unwrap();
-        let ok = plan
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "cuda_ec_mxfp8_tc");
+        let ok = plan.steps.iter().any(|s| s.kernel.name() == TC);
         assert!(ok, "no tc {m}x{n}");
         let mut r = open(plan, &s).unwrap();
         r.load_packed(0, &packed).unwrap();
         let xt = Tensor::from_bytes(vec![m, k], DType::Bf16, &BF16_FORM.pack(&x_bf));
         let got = r.run(&[xt.view()]).unwrap()[0].view().to_f32().unwrap();
-        let (mut d, mut a2, mut b2) = (0.0f64, 0.0f64, 0.0f64);
-        for (&a, &b) in want.iter().zip(&got) {
-            assert!(a.is_finite() && b.is_finite(), "nan {m}x{n}x{k}");
-            d += f64::from(a) * f64::from(b);
-            a2 += f64::from(a * a);
-            b2 += f64::from(b * b);
-        }
-        assert!(d / (a2.sqrt() * b2.sqrt()).max(1e-12) >= 0.999, "cos {m}");
+        let finite = want.iter().chain(&got).all(|v| v.is_finite());
+        assert!(finite, "nan {m}x{n}x{k}");
+        assert!(cosine_f32(&want, &got) >= 0.999, "cos {m}");
     }
 }

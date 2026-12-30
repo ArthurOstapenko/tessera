@@ -9,42 +9,22 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, lower};
+use tessera_rule_cases::testing::close;
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
+use tessera_rule_cases::testing::linear::rand_tensor;
 use tessera_run::open;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::Noise;
 use tessera_trace::Model;
 
 /// Sequences, head layout, lengths, mask and bf16 output.
 type Case = (u64, [u64; 3], [u64; 2], Mask, bool);
 
 /// Step name, kernel entry, row bound and error bound.
-struct Rule {
-    step: &'static str,
-    entry: &'static str,
-    bound: u64,
-    tol: f32,
-}
+type Rule = (&'static str, &'static str, u64, f32);
 
-const FLASH_MMA: Rule = Rule {
-    step: "fast_flash_attend",
-    entry: "tessera_flash_mma",
-    bound: 4096,
-    tol: 6e-3,
-};
-
-const FLASH_MMA256: Rule = Rule {
-    step: "flash_mma256",
-    entry: "tessera_flash_mma256",
-    bound: 1024,
-    tol: 8e-3,
-};
-
-const FLASH_MMA512: Rule = Rule {
-    step: "flash_mma512",
-    entry: "tessera_flash_mma512",
-    bound: 1024,
-    tol: 8e-3,
-};
+const FLASH_MMA: Rule = ("fast_flash_attend", "tessera_flash_mma", 4096, 6e-3);
+const FLASH_MMA256: Rule = ("flash_mma256", "tessera_flash_mma256", 1024, 8e-3);
+const FLASH_MMA512: Rule = ("flash_mma512", "tessera_flash_mma512", 1024, 8e-3);
 
 fn graph(&(seqs, [heads, kv_heads, width], _, mask, _): &Case, bound: u64, listed: bool) -> Graph {
     let m = Model::new(vec![
@@ -59,34 +39,18 @@ fn graph(&(seqs, [heads, kv_heads, width], _, mask, _): &Case, bound: u64, liste
         role: Role::Tokens,
         ty: TensorType::new(dims, DType::F32),
     };
-    let pq = port([Seqs, Rows, Heads, HeadDim]);
     let pk = port([Seqs, Context, KvHeads, HeadDim]);
-    let pv = port([Seqs, Context, KvHeads, HeadDim]);
-    let scale = (width as f32).powf(-0.5);
-    // Scaling by one makes each input a bf16 projection.
+    let mut ports = vec![port([Seqs, Rows, Heads, HeadDim]), pk.clone(), pk];
     if listed {
-        let pids = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Seqs, Rows, Context], DType::U32),
-        };
-        let [q, k, v, ids] = m.entry(EntryKind::Forward, [pq, pk, pv, pids]);
-        let [q, k, v] = [q.scale(1.0), k.scale(1.0), v.scale(1.0)];
-        m.finish([(
-            Role::Logits,
-            &m.attend(mask, scale, [&q, &k, &v], Some(&ids)),
-        )])
-    } else {
-        let [q, k, v] = m.entry(EntryKind::Forward, [pq, pk, pv]);
-        let [q, k, v] = [q.scale(1.0), k.scale(1.0), v.scale(1.0)];
-        m.finish([(Role::Logits, &m.attend(mask, scale, [&q, &k, &v], None))])
+        ports.push(ports[0].clone());
+        ports[3].ty = TensorType::new([Seqs, Rows, Context], DType::U32);
     }
-}
-
-/// Noise that bf16 holds exactly.
-fn draw(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    let raw: Vec<f32> = (0..n).map(|_| rng.draw() * 1.5).collect();
-    Tensor::f32(shape, BF16_FORM.unpack_all(&BF16_FORM.pack(&raw)))
+    let ins = m.entry_many(EntryKind::Forward, &ports);
+    // Scaling by one makes each input a bf16 projection.
+    let [q, k, v] = [0, 1, 2].map(|i| ins[i].scale(1.0));
+    let scale = (width as f32).powf(-0.5);
+    let out = m.attend(mask, scale, [&q, &k, &v], ins.get(3));
+    m.finish([(Role::Logits, &out)])
 }
 
 fn make_lists(seqs: usize, q: usize, k: usize, prefix: bool) -> Tensor {
@@ -109,54 +73,36 @@ fn make_lists(seqs: usize, q: usize, k: usize, prefix: bool) -> Tensor {
     Tensor::u32(vec![seqs, q, k], data)
 }
 
-fn check(c: &Case, rule: &Rule, listed: Option<bool>, rng: &mut Noise) {
+fn check(c: &Case, &(step, entry, bound, tol): &Rule, listed: Option<bool>, rng: &mut Noise) {
     let &(seqs, heads, lens, mask, bf16_out) = c;
     let settings = cuda_runs().into_iter().next().expect("a CUDA run");
-    let g = graph(c, rule.bound, listed.is_some());
-    let [queries, keys] = lens;
-    let sizes = [(Rows, queries), (Context, keys)];
-    let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
-    let pins = if bf16_out {
-        pins.outputs(BF16_FORM)
-    } else {
-        pins
-    };
+    let g = graph(c, bound, listed.is_some());
+    let sizes = [(Rows, lens[0]), (Context, lens[1])];
+    let mut pins = Pins::all(BF16_FORM).activations(BF16_FORM);
+    if bf16_out {
+        pins = pins.outputs(BF16_FORM);
+    }
     // The chip is known once a plan opens.
     let probe = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
     let platform = open(probe, &settings).unwrap().platform();
-    let dev = Device::guess(&settings)
-        .on(platform)
-        .with_compute(Compute::Bf16)
-        .pinned(pins);
-    let plan = lower(&g, 0, &sizes, &dev).unwrap();
-    let want_step = if listed.is_some() {
-        format!("{}_listed", rule.step)
-    } else {
-        rule.step.into()
-    };
-    assert_eq!(step_entry(find_step(&plan, &want_step)), rule.entry);
+    let dev = Device::guess(&settings).on(platform).pinned(pins);
+    let plan = lower(&g, 0, &sizes, &dev.with_compute(Compute::Bf16)).unwrap();
+    let name = format!("{step}{}", ["", "_listed"][usize::from(listed.is_some())]);
+    assert_eq!(step_entry(find_step(&plan, &name)), entry);
     let mut runner = open(plan, &settings).unwrap();
-    let [h, kvh, w] = heads.map(|v| v as usize);
-    let [q, k] = lens.map(|v| v as usize);
+    let ([h, kvh, w], [q, k]) = (heads.map(|v| v as usize), lens.map(|v| v as usize));
     let s = seqs as usize;
-    let mut inputs = vec![
-        draw(vec![s, q, h, w], rng),
-        draw(vec![s, k, kvh, w], rng),
-        draw(vec![s, k, kvh, w], rng),
-    ];
+    let mut draw = |n: usize, hh: usize| rand_tensor(rng, vec![s, n, hh, w], 1.5, BF16_FORM);
+    let mut inputs = vec![draw(q, h), draw(k, kvh), draw(k, kvh)];
     if let Some(prefix) = listed {
         inputs.push(make_lists(s, q, k, prefix));
     }
     let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
     let got = runner.run(&views).unwrap().remove(0);
-    let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
-    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
     let label = format!("{mask:?} q={q} k={k} h={h}/{kvh}x{w} bf16_y={bf16_out} list={listed:?}");
-    assert!(
-        cos > 0.9998 && diff < rule.tol,
-        "{label}: cos={cos} diff={diff}"
-    );
+    let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
+    close(got, want, tol, 0.9998, &label);
 }
 
 #[test]
@@ -215,38 +161,17 @@ fn flash_mma_parity() {
         }
     }
     let mut rng = Noise(7777);
-    for (rule, c, prefix) in [
-        (
-            &FLASH_MMA,
-            (2, [4, 2, 128], [96, 96], Mask::Bidirectional, true),
-            true,
-        ),
-        (
-            &FLASH_MMA,
-            (2, [4, 2, 128], [64, 64], Mask::Within(32), false),
-            false,
-        ),
-        (
-            &FLASH_MMA256,
-            (4, [4, 1, 256], [192, 192], Mask::Within(512), true),
-            true,
-        ),
-        (
-            &FLASH_MMA256,
-            (2, [4, 2, 256], [96, 96], Mask::Within(64), true),
-            false,
-        ),
-        (
-            &FLASH_MMA512,
-            (2, [2, 1, 512], [96, 96], Mask::Bidirectional, true),
-            true,
-        ),
-        (
-            &FLASH_MMA512,
-            (2, [2, 1, 512], [64, 64], Mask::Bidirectional, false),
-            false,
-        ),
-    ] {
-        check(&c, rule, Some(prefix), &mut rng);
+    let lists: [Case; 6] = [
+        (2, [4, 2, 128], [96, 96], Mask::Bidirectional, true),
+        (2, [4, 2, 128], [64, 64], Mask::Within(32), false),
+        (4, [4, 1, 256], [192, 192], Mask::Within(512), true),
+        (2, [4, 2, 256], [96, 96], Mask::Within(64), true),
+        (2, [2, 1, 512], [96, 96], Mask::Bidirectional, true),
+        (2, [2, 1, 512], [64, 64], Mask::Bidirectional, false),
+    ];
+    // Each rule takes a prefix list, then a scattered list.
+    for (i, c) in lists.iter().enumerate() {
+        let rule = [&FLASH_MMA, &FLASH_MMA256, &FLASH_MMA512][i / 2];
+        check(c, rule, Some(i % 2 == 0), &mut rng);
     }
 }

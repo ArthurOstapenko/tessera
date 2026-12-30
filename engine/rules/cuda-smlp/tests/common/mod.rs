@@ -1,6 +1,9 @@
 //! Helpers the SharedMlp tests share.
+use tessera_cuda_kernels as _;
 use tessera_graph::Graph;
 use tessera_kernels as _;
+use tessera_linear as _;
+use tessera_rocm_kernels as _;
 pub use tessera_rule_cases::testing::live::*;
 pub use tessera_rule_cases::testing::*;
 use tessera_testkit::graphs::{MlpPart, SharedMlp, shared_mlp};
