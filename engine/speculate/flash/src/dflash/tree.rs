@@ -437,25 +437,6 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
                 self.cfg.tap_width,
             )?
         };
-        let mut keep = vec![false; n_nodes];
-        for &i in &tv.accepted_indices {
-            keep[i] = true;
-        }
-        self.core.target.commit_rows(&keep)?;
-        let moves = tree
-            .compact_moves(&tv.accepted_indices, start)
-            .map_err(|_| Error::Rows)?;
-        if !moves.is_empty() {
-            let slots = vec![slot; moves.len()];
-            let src: Vec<u32> = moves.iter().map(|&(s, _)| s as u32).collect();
-            let dst: Vec<u32> = moves.iter().map(|&(_, d)| d as u32).collect();
-            self.core.target.compact_kv(&slots, &src, &dst)?;
-        }
-        let verify_ms = started.elapsed().as_secs_f64() * 1e3;
-        if crate::is_lead(&*self.core.target) {
-            SpecStats::record_verify_ms(verify_ms);
-            SpecStats::record_tree_nodes(n_nodes.saturating_sub(1));
-        }
         let spec_n = tree.max_depth();
         let spec_acc = tv.accepted_tokens.len();
         let ranked = self.core.target.rank().is_some();
@@ -473,6 +454,25 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
             (self.core.max_ctx, KeepRule::block(ranked, exact)),
         );
         item.d.peak_rows = item.d.peak_rows.max(v.old_start + n_nodes);
+        // Only the rows that settle keeps enter the state.
+        let path = &tv.accepted_indices[..v.keep_n];
+        let mut keep = vec![false; n_nodes];
+        for &i in path {
+            keep[i] = true;
+        }
+        self.core.target.commit_rows(&keep)?;
+        let moves = tree.compact_moves(path, start).map_err(|_| Error::Rows)?;
+        if !moves.is_empty() {
+            let slots = vec![slot; moves.len()];
+            let src: Vec<u32> = moves.iter().map(|&(s, _)| s as u32).collect();
+            let dst: Vec<u32> = moves.iter().map(|&(_, d)| d as u32).collect();
+            self.core.target.compact_kv(&slots, &src, &dst)?;
+        }
+        let verify_ms = started.elapsed().as_secs_f64() * 1e3;
+        if crate::is_lead(&*self.core.target) {
+            SpecStats::record_verify_ms(verify_ms);
+            SpecStats::record_tree_nodes(n_nodes.saturating_sub(1));
+        }
         let trackers = (&mut item.seq, &mut item.rates, &mut item.spec);
         observe_verified(
             &mut self.cfg.adaptive,

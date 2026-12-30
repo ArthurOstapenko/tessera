@@ -85,6 +85,9 @@ pub struct Model {
     /// Qwen4 only: embed through a host PLE table.
     #[serde(default)]
     pub ple: bool,
+    /// Ling only: verify draft trees in one step.
+    #[serde(default)]
+    pub tree: bool,
 }
 
 /// `pages` kept pages plus `rows`.

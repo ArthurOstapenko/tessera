@@ -45,7 +45,7 @@ cases!(
     dflash_variants: [mla_zeroed, dflash2_mla, kfly, dspark, dspark_kimi],
     dual_tp_matches_baseline: [dual_tp],
     guided_mtp_matches: [guides, guides_tied],
-    keep_history: [mtp, dflash, mtp_apart, dual_solo, dual_batch],
+    keep_history: [mtp, dflash, mtp_apart, dual_solo, dual_batch, dflash_tree],
     mtp_matches_greedy: [plain, plain_chunked, indexed, zeroed, zeroed_chunked],
     mtp_tp_pairs: [dense_tp, moe_tp, ling],
     sampled_batch_matches_plain: [batch_card, batch_control, qwen4_moe, batch_unpacked],

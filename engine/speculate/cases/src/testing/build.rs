@@ -160,6 +160,10 @@ fn target_cfg(case: &Case, ctx: usize) -> Target {
             let mut cfg = bailing::Config::small();
             let stack = &mut cfg.base.stack;
             (stack.max_seqs, stack.max_context) = (seqs, ctx as u64);
+            if let Some(vocab) = m.vocab {
+                stack.vocab = vocab;
+            }
+            cfg.base.tree_verify = m.tree;
             Target::Ling(cfg)
         }
     }
