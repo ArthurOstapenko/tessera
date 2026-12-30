@@ -94,6 +94,46 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, Error> {
     })
 }
 
+/// Decodes PNG, JPEG, WebP, or GIF bytes into packed RGBA.
+pub fn decode_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Error> {
+    let img = load_upright(bytes)?.into_rgba8();
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    if width == 0 || height == 0 {
+        return Err("image has zero dimension".into());
+    }
+    Ok((width, height, img.into_raw()))
+}
+
+/// Bilinearly resizes packed RGBA bytes to `[dw, dh]`.
+pub fn resize_rgba(src: &[u8], [sw, sh]: [usize; 2], [dw, dh]: [usize; 2]) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    let mut dst = vec![0u8; dw * dh * 4];
+    let (swf, shf, dwf, dhf) = (sw as f32, sh as f32, dw as f32, dh as f32);
+    for y in 0..dh {
+        let fy = ((y as f32 + 0.5) * shf / dhf - 0.5).clamp(0.0, shf - 1.0);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..dw {
+            let fx = ((x as f32 + 0.5) * swf / dwf - 0.5).clamp(0.0, swf - 1.0);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+            let (p00, p01) = ((y0 * sw + x0) * 4, (y0 * sw + x1) * 4);
+            let (p10, p11) = ((y1 * sw + x0) * 4, (y1 * sw + x1) * 4);
+            let out = (y * dw + x) * 4;
+            for c in 0..4 {
+                let v0 = src[p00 + c] as f32 + wx * (src[p01 + c] as f32 - src[p00 + c] as f32);
+                let v1 = src[p10 + c] as f32 + wx * (src[p11 + c] as f32 - src[p10 + c] as f32);
+                dst[out + c] = (v0 + wy * (v1 - v0)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    dst
+}
+
 /// An 8-bit RGBA PNG of `rgba`, `width` by `height` pixels.
 pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, Error> {
     use image::ImageEncoder;

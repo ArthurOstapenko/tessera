@@ -45,4 +45,25 @@ fn pictures() {
     });
     gen_refused(&bad, json!({"prompt": "x", "size": "4x2"}), "size");
     gen_refused(&bad, json!({"prompt": "x"}), "prompt");
+
+    let png = Image {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 0, 255, 255, 255, 255,
+        ],
+    }
+    .png()
+    .unwrap();
+    let uri = format!("data:image/png;base64,{}", crate::images::base64(&png));
+    let edit_refused = |body, key| refused(&slot, "/v1/images/edits", body, key);
+    edit_refused(json!({"prompt": "a", "image": [], "size": "4x4"}), "image");
+    edit_refused(
+        json!({"prompt": "a", "image": &uri, "noise_strength": 1.5}),
+        "noise_strength",
+    );
+    edit_refused(
+        json!({"prompt": "a", "image": {"image": &uri, "strength": 2.0}}),
+        "image",
+    );
 }

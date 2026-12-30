@@ -3049,6 +3049,12 @@
     },
     {
       "method": "POST",
+      "path": "/v1/images/edits",
+      "workload": "image",
+      "generation": false
+    },
+    {
+      "method": "POST",
       "path": "/v1/images/generations",
       "workload": "image",
       "generation": false

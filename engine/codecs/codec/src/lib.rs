@@ -6,8 +6,8 @@ mod codec_test;
 mod raster;
 
 pub use raster::{
-    RgbImage, decode_image, encode_png, load_upright, parallel_chunks, parallel_tiles,
-    resize_bicubic, resize_bilinear, resize_lanczos, synthetic_rgb, workers,
+    RgbImage, decode_image, decode_rgba, encode_png, load_upright, parallel_chunks, parallel_tiles,
+    resize_bicubic, resize_bilinear, resize_lanczos, resize_rgba, synthetic_rgb, workers,
 };
 use tessera_mem::Tensor;
 #[doc(hidden)]

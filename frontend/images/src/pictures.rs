@@ -205,6 +205,27 @@ impl Pictures {
     }
 }
 
+/// Snaps `[height, width]` pixels to a token grid within `max_tokens`.
+pub(crate) fn fit_grid([h, w]: [usize; 2], patch: usize, max_tokens: usize) -> [usize; 2] {
+    let mut gh = (h + patch / 2).div_ceil(patch).max(1);
+    let mut gw = (w + patch / 2).div_ceil(patch).max(1);
+    if gh * gw > max_tokens && max_tokens > 0 {
+        let scale = (max_tokens as f64 / (gh * gw) as f64).sqrt();
+        gh = ((gh as f64 * scale).floor() as usize).max(1);
+        gw = ((gw as f64 * scale).floor() as usize).max(1);
+        while gh * gw > max_tokens {
+            if gh >= gw && gh > 1 {
+                gh -= 1;
+            } else if gw > 1 {
+                gw -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    [gh, gw]
+}
+
 pub struct Encoder {
     model: Model,
     /// Transformer tokens `[height, width]`.

@@ -783,4 +783,47 @@ impl Bagged for Images {
     }
 }
 
+/// One reference entry in `/v1/images/edits`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EditImageItem {
+    Uri(String),
+    Spec {
+        image: String,
+        strength: Option<f32>,
+        origin: Option<[u32; 2]>,
+        crop: Option<[usize; 4]>,
+        stride: Option<[u32; 2]>,
+    },
+}
+
+/// Single or multiple reference images in `/v1/images/edits`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EditImages {
+    One(EditImageItem),
+    Many(Vec<EditImageItem>),
+}
+
+/// The `/v1/images/edits` JSON body.
+#[derive(Deserialize)]
+pub(crate) struct ImageEdits {
+    pub(crate) prompt: String,
+    pub(crate) image: EditImages,
+    pub(crate) n: Option<usize>,
+    pub(crate) size: Option<String>,
+    pub(crate) response_format: Option<String>,
+    pub(crate) seed: Option<u32>,
+    pub(crate) noise_strength: Option<f32>,
+    pub(crate) schedule_truncation: Option<f32>,
+    #[serde(flatten)]
+    extra: Bag,
+}
+
+impl Bagged for ImageEdits {
+    fn bags(&self) -> (&Bag, Vec<String>) {
+        (&self.extra, Vec::new())
+    }
+}
+
 single!(Detokenize, tokens: Vec<u32>);

@@ -2,7 +2,7 @@
 
 use crate::features::Features;
 use crate::flow::{Flow, Flow3, Hook, Lower, Scripted, euler, guide};
-use crate::pictures::Pictures;
+use crate::pictures::{Encoder, Pictures, fit_grid};
 use crate::stages::{Repo, Source, Stages, rows};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use tessera_engine::flux_host::{
 };
 use tessera_engine::progress::{Progress, Unit};
 use tessera_tasks::Error;
-use tessera_tasks::api::{GenerateImage, Image, Sizes, Tokens};
+use tessera_tasks::api::{EditRef, EditRequest, GenerateImage, Image, Sizes, Tokens};
 use tessera_tasks::worker::Worker;
 use tessera_tokenize::hf::Hf;
 
@@ -365,6 +365,85 @@ impl Klein {
         drop(flow);
         Ok(self.stages.pictures(grid, |p| p.decode(&x))?.remove(0))
     }
+
+    fn encode_image(
+        &self,
+        img: &Image,
+        grid: [usize; 2],
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
+        let (ph, pw) = (grid[0] * self.patch, grid[1] * self.patch);
+        let resized = img.resize(pw, ph);
+        let src = &self.stages.source;
+        let mut enc = Encoder::open(
+            &src.dir,
+            &src.settings,
+            grid,
+            1,
+            (&src.config, &src.lower),
+            &Progress::default(),
+        )?;
+        let latent = enc.encode(&[&resized])?.remove(0);
+        let has_alpha = resized.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
+        let alpha = has_alpha.then(|| RefLatent::patch_alpha(&resized.rgba, [ph, pw], self.patch));
+        Ok((latent, alpha))
+    }
+
+    /// Encodes raw reference images and paints an edited image.
+    pub fn edit(
+        &mut self,
+        prompt: &str,
+        grid: [usize; 2],
+        noise: &[f32],
+        refs: &[EditRef],
+        noise_strength: f32,
+        schedule_truncation: Option<f32>,
+    ) -> Result<Image, Error> {
+        let largest = self.stages.source.largest;
+        let max_tokens = largest * largest;
+        let mut encoded = Vec::with_capacity(refs.len());
+        for r in refs {
+            let ref_grid = fit_grid([r.image.height, r.image.width], self.patch, max_tokens);
+            let (latents, alpha) = self.encode_image(&r.image, ref_grid)?;
+            let layout = RefLayout {
+                origin: r.origin,
+                crop: r.crop,
+                stride: r.stride,
+                strength: r.strength,
+            };
+            encoded.push((latents, ref_grid, layout, alpha));
+        }
+        let prime_owned = if noise_strength < 1.0 && !refs.is_empty() {
+            if encoded[0].1 == grid {
+                None
+            } else {
+                Some(self.encode_image(&refs[0].image, grid)?)
+            }
+        } else {
+            None
+        };
+        let ref_slices: Vec<RefLatent<'_>> = encoded
+            .iter()
+            .map(|(latents, ref_grid, layout, alpha)| RefLatent {
+                latents,
+                grid: *ref_grid,
+                layout: *layout,
+                alpha: alpha.as_deref(),
+            })
+            .collect();
+        let prime = (noise_strength < 1.0 && !refs.is_empty()).then(|| {
+            let (source, alpha) = match &prime_owned {
+                Some((s, a)) => (s.as_slice(), a.as_deref()),
+                None => (encoded[0].0.as_slice(), encoded[0].3.as_deref()),
+            };
+            Prime {
+                source,
+                alpha,
+                noise_strength,
+                schedule_truncation,
+            }
+        });
+        self.paint_refs(prompt, grid, noise, &ref_slices, prime)
+    }
 }
 
 impl Painting<Klein> {
@@ -435,6 +514,18 @@ pub(crate) trait Paint: 'static {
     /// Whether non-square sizes are accepted.
     const RECTANGULAR: bool;
     fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error>;
+
+    fn edit_picture(
+        &mut self,
+        _prompt: &str,
+        _grid: [usize; 2],
+        _noise: &[f32],
+        _refs: &[EditRef],
+        _noise_strength: f32,
+        _schedule_truncation: Option<f32>,
+    ) -> Result<Image, Error> {
+        Err("this image model does not support editing".into())
+    }
 }
 
 impl Paint for Klein {
@@ -452,6 +543,25 @@ impl Paint for Klein {
 
     fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
         self.paint(prompt, grid, noise)
+    }
+
+    fn edit_picture(
+        &mut self,
+        prompt: &str,
+        grid: [usize; 2],
+        noise: &[f32],
+        refs: &[EditRef],
+        noise_strength: f32,
+        schedule_truncation: Option<f32>,
+    ) -> Result<Image, Error> {
+        self.edit(
+            prompt,
+            grid,
+            noise,
+            refs,
+            noise_strength,
+            schedule_truncation,
+        )
     }
 }
 
@@ -487,6 +597,28 @@ impl<T: Paint> GenerateImage for Painting<T> {
             let rows = grid[0] * grid[1];
             let one = |i: usize| noise(u64::from(seed) + i as u64, rows * T::WIDTH);
             (0..n).map(|i| p.picture(&prompt, grid, &one(i))).collect()
+        })?
+    }
+
+    fn edit(&self, req: EditRequest) -> Result<Vec<Image>, Error> {
+        self.worker.run(move |p| {
+            let patch = p.extent()[0];
+            let [width, height] = req.size;
+            let grid = [height / patch, width / patch];
+            let rows = grid[0] * grid[1];
+            let one = |i: usize| noise(u64::from(req.seed) + i as u64, rows * T::WIDTH);
+            (0..req.n)
+                .map(|i| {
+                    p.edit_picture(
+                        &req.prompt,
+                        grid,
+                        &one(i),
+                        &req.refs,
+                        req.noise_strength,
+                        req.schedule_truncation,
+                    )
+                })
+                .collect()
         })?
     }
 }
