@@ -69,11 +69,26 @@ static __device__ __forceinline__ uint4 attn_unpack_int4_u4(u32 w, float sc, flo
         attn_pack2<true>(float(int((w >> 24u) & 0xFu) - 8) * sc, float(int((w >> 28u) & 0xFu) - 8) * sc));
 #endif
 }
-static __device__ __forceinline__ uint4 attn_unpack_int4_u4(u32 w, float sc) {
-    return attn_unpack_int4_u4(w, sc, -136.0f * sc);
-}
 static __device__ __forceinline__ void attn_unpack_int4_word(u32 w, float sc, u32* d) {
-    *reinterpret_cast<uint4*>(d) = attn_unpack_int4_u4(w, sc);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u32 lo = w & 0x0F0F0F0Fu, hi = (w >> 4u) & 0x0F0F0F0Fu;
+    u32 b01 = attn_prmt(lo, hi, 0xC480u) | 0x43004300u;
+    u32 b23 = attn_prmt(lo, hi, 0xD591u) | 0x43004300u;
+    u32 b45 = attn_prmt(lo, hi, 0xE6A2u) | 0x43004300u;
+    u32 b67 = attn_prmt(lo, hi, 0xF7B3u) | 0x43004300u;
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b01) : "r"(0x43084308u));
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b23) : "r"(0x43084308u));
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b45) : "r"(0x43084308u));
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b67) : "r"(0x43084308u));
+    float x0 = __uint_as_float(b01 << 16u) * sc, x1 = __uint_as_float(b01 & 0xFFFF0000u) * sc;
+    float x2 = __uint_as_float(b23 << 16u) * sc, x3 = __uint_as_float(b23 & 0xFFFF0000u) * sc;
+    float x4 = __uint_as_float(b45 << 16u) * sc, x5 = __uint_as_float(b45 & 0xFFFF0000u) * sc;
+    float x6 = __uint_as_float(b67 << 16u) * sc, x7 = __uint_as_float(b67 & 0xFFFF0000u) * sc;
+    *reinterpret_cast<uint4*>(d) = make_uint4(attn_pack2<true>(x0, x1), attn_pack2<true>(x2, x3),
+                                              attn_pack2<true>(x4, x5), attn_pack2<true>(x6, x7));
+#else
+    *reinterpret_cast<uint4*>(d) = attn_unpack_int4_u4(w, sc, -136.0f * sc);
+#endif
 }
 template <bool BF16> static __device__ __forceinline__ u32 attn_load_pack2(const mma::x_t* p) {
 #if defined(X_BF16)
@@ -465,7 +480,8 @@ static __device__ __forceinline__ void mla_qk_half_swz(
     }
 }
 
-template <bool USE_BF16, u32 NT, u32 KV_STRIDE = 584u, u32 P_STRIDE = 20u, bool SWZ = false, u32 KV_OFF = 0xFFFFFFFFu>
+template <bool USE_BF16, u32 NT, u32 KV_STRIDE = 584u, u32 P_STRIDE = 20u, bool SWZ = false,
+          u32 KV_OFF = 0xFFFFFFFFu, bool PIPE = (NT <= 16u)>
 static __device__ __forceinline__ void mla_pv_half(
     const u16 (*kv)[KV_STRIDE], const u32 (*p16)[P_STRIDE], u32 p_off, u32 d_base, u32 vrow, u32 vcol,
     u32 g, u32 t, float o[NT][4]) {
@@ -479,7 +495,7 @@ static __device__ __forceinline__ void mla_pv_half(
         if constexpr (SWZ) attn_ldm_x4_ts(dst, base + (((d8_lo + nt + vcol) ^ r7) << 4u));
         else attn_ldm_x4_t(dst, &kv[vrow][d_base + nt * 8u + vcol]);
     };
-    if constexpr (NT <= 16u) {
+    if constexpr (PIPE) {
         u32 bv[4], bvn[4];
         if constexpr (N_EVEN > 0u) load_v(bv, 0u);
 #pragma unroll

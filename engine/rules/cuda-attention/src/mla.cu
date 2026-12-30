@@ -281,7 +281,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
         mla_softmax_step<USE_BF16>(sm.red, sm.p16, sm.m, sm.l, sm.corr, h, c, sc0, sc1, ok0, ok1, scale2);
         prim::block_sync();
         mla_rescale<NT>(o, sm.corr, g);
-        if ((vmask & 0xFFFFu) != 0u) mla_pv_half<USE_BF16, NT, 576u, 20u, true>(sm.kv[0], sm.p16, 0u, d_base, vrow, vcol8, g, t, o);
+        if ((vmask & 0xFFFFu) != 0u) mla_pv_half<USE_BF16, NT, 576u, 20u, true, 0xFFFFFFFFu, (KV_FMT != 3u)>(sm.kv[0], sm.p16, 0u, d_base, vrow, vcol8, g, t, o);
         if constexpr (KV_FMT == 1u) {
             if (has_next) {
                 prim::block_sync();
@@ -290,7 +290,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
                 attn_cp_commit();
             }
         }
-        if (do_hi) mla_pv_half<USE_BF16, NT, 576u, 20u, true>(sm.kv[1], sm.p16, 8u, d_base, vrow, vcol8, g, t, o);
+        if (do_hi) mla_pv_half<USE_BF16, NT, 576u, 20u, true, 0xFFFFFFFFu, (KV_FMT != 3u)>(sm.kv[1], sm.p16, 8u, d_base, vrow, vcol8, g, t, o);
         if (has_next) prim::block_sync();
     }
     TESSERA_PDL_GO();
