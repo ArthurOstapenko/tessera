@@ -93,7 +93,7 @@ pub fn exchange(
             })
             .collect(),
         Body::Stream { chunks, .. } => {
-            let bytes: Vec<u8> = chunks.into_iter().flatten().collect();
+            let bytes: Vec<u8> = chunks.into_iter().flat_map(Result::unwrap).collect();
             String::from_utf8_lossy(&bytes).into_owned()
         }
         Body::Upgrade { .. } => String::new(),

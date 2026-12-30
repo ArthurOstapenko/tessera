@@ -22,9 +22,12 @@ fn stub(r: &Request) -> Response {
         ("POST", "/echo" | "/v1/diarize") => Response::json(200, &json!({ "len": r.body.len() })),
         ("POST", "/audio") => {
             let (tx, rx) = mpsc::channel();
-            let _ = tx.send(b"ABCD".to_vec());
-            let _ = tx.send(Vec::new());
-            let _ = tx.send(b"EF".to_vec());
+            let _ = tx.send(Ok(b"ABCD".to_vec()));
+            let _ = tx.send(Ok(Vec::new()));
+            let _ = tx.send(Ok(b"EF".to_vec()));
+            if r.query == "fail" {
+                let _ = tx.send(Err(std::io::ErrorKind::Other.into()));
+            }
             Response {
                 status: 200,
                 body: Body::Stream {
@@ -86,6 +89,9 @@ fn keep_alive_stream() {
     let audio = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     assert!(audio.contains("Content-Type: audio/pcm\r\n"));
     assert!(audio.ends_with("\r\n\r\n4\r\nABCD\r\n2\r\nEF\r\n0\r\n\r\n"));
+    let two = "POST /audio?fail HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
+    let cut = exchange(two);
+    assert!(cut.ends_with("\r\n\r\n4\r\nABCD\r\n2\r\nEF\r\n"), "{cut}");
     for (raw, want) in [
         (&b""[..], ""),
         (b"f", "Zg=="),

@@ -193,7 +193,8 @@ pub enum Body {
     /// Raw binary chunks written with chunked transfer encoding.
     Stream {
         content_type: &'static str,
-        chunks: Receiver<Vec<u8>>,
+        /// An `Err` ends the response without the last chunk.
+        chunks: Receiver<io::Result<Vec<u8>>>,
     },
     /// Upgrades the TCP connection with HTTP 101 response headers.
     Upgrade {
@@ -909,7 +910,7 @@ fn answer(
             let mut ttfb = started;
             loop {
                 match chunks.recv_timeout(DISCONNECT_POLL) {
-                    Ok(bytes) => {
+                    Ok(Ok(bytes)) => {
                         if !bytes.is_empty() {
                             chunk(stream, &bytes)?;
                             if let Some(t) = ttfb.take() {
@@ -917,6 +918,7 @@ fn answer(
                             }
                         }
                     }
+                    Ok(Err(e)) => return Err(e),
                     Err(RecvTimeoutError::Timeout) if peer_closed(stream) => {
                         return Err(ErrorKind::BrokenPipe.into());
                     }

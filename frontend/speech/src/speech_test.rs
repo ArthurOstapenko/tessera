@@ -50,11 +50,8 @@ impl Speech for MockSpeech {
         p: SpeechParams,
         mut s: SpeechSink,
     ) -> Result<(), Error> {
-        if let Some((status, msg)) = self.0 {
-            let _ = s(SpeechStep::Error {
-                status,
-                message: msg.into(),
-            });
+        if let Some((status, message)) = self.0.map(|(st, m)| (st, m.to_string())) {
+            let _ = status == 0 || s(SpeechStep::Error { status, message });
             return Ok(());
         }
         let codes = if p.emit_codes { vec![7; CB] } else { vec![] };
@@ -99,12 +96,14 @@ fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8
         ..Request::default()
     };
     let resp = route_with(model, &req, dir);
-    let bytes = match resp.body {
-        Body::Full { bytes, .. } => bytes,
-        Body::Stream { chunks, .. } => chunks.into_iter().flatten().collect(),
-        Body::Events(_) | Body::Upgrade { .. } => Vec::new(),
-    };
-    (resp.status, bytes)
+    match resp.body {
+        Body::Full { bytes, .. } => (resp.status, bytes),
+        Body::Stream { chunks, .. } => chunks
+            .iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_or((0, vec![]), |c| (resp.status, c.concat())),
+        Body::Events(_) | Body::Upgrade { .. } => (resp.status, Vec::new()),
+    }
 }
 
 fn arr(v: &Value) -> &[Value] {
@@ -282,12 +281,13 @@ fn speech_routes() {
         (r#"{"model":"other","input":"hi"}"#, 404),
         (r#"{"input":"hi","speed":1.5}"#, 400),
         (r#"{"input":"hi","response_format":"mp3"}"#, 400),
+        (&format!(r#"{{"input":"Hi. [{}]"}}"#, "w".repeat(8000)), 0),
     ] {
         assert_eq!(sp(b).0, want);
     }
-    let fm = mock_model(Some(Arc::new(MockSpeech(Some((503, "busy"))))));
-    let r = go(&fm, "POST", p_sp, r#"{"input":"hi","stream":true}"#);
-    assert_eq!(r.0, 503);
+    let fm = |st| mock_model(Some(Arc::new(MockSpeech(Some((st, "busy"))))));
+    let r = |st| go(&fm(st), "POST", p_sp, r#"{"input":"hi"}"#).0;
+    assert_eq!((r(503), r(0)), (503, 500));
     // Standalone non-live speech ignores voices/query model fields.
     let sv = format!(r#"{{"model":"other","name":"sv","text":"Hi.","audio":"{b64}"}}"#);
     let other = |p: &str| format!("{p}?model=other");

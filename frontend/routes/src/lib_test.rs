@@ -101,8 +101,10 @@ impl Speech for StubSpeech {
         _: Vec<i32>,
         _: usize,
         _: SpeechParams,
-        _: SpeechSink,
+        mut s: SpeechSink,
     ) -> Result<(), Error> {
+        let finish = tessera_tasks::api::Finish::Stop;
+        let _ = s(tessera_tasks::api::SpeechStep::Done { finish, frames: 0 });
         Ok(())
     }
 }
