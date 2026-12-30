@@ -79,10 +79,14 @@ fn sparse_refs() {
         origin: [4, 6],
         crop: Some([0, 0, 2, 2]),
         stride: [2, 2],
+        strength: 0.5,
     };
     let packed = pack_ref(&vec![0.1; 4 * ch], [2, 2], 10, layout, Some(&alpha), 1e-3);
     assert_eq!(packed.coords, [[10, 4, 6, 0], [10, 4, 8, 0]]);
+    assert_eq!(packed.weights, [0.5, 0.5]);
     assert_eq!(packed.latents.len(), 2 * ch);
+    let bias = tessera_engine::flux_host::slot_bias(1, 1, &packed.weights);
+    assert!((bias[0]).abs() < 1e-6 && (bias[2] - 0.5f32.ln()).abs() < 1e-6);
     assert_eq!(truncate_sigmas(&[1.0, 0.75, 0.5, 0.0], 0.6), [0.5, 0.0]);
     let mut z = vec![1.0f32; 2 * ch];
     blend_noise(&mut z, &vec![0.0; 2 * ch], 0.25, Some(&[1.0, 0.0]));

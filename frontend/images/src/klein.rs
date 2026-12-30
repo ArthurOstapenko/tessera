@@ -299,9 +299,14 @@ impl Klein {
         }
         let mut cond = Vec::new();
         let mut ref_coords = Vec::new();
+        let mut ref_weights = Vec::new();
         for (i, r) in refs.iter().enumerate() {
             let t_offset = (i as u32 + 1) * REF_TIME_STEP;
-            let PackedRef { latents, coords } = pack_ref(
+            let PackedRef {
+                latents,
+                coords,
+                weights,
+            } = pack_ref(
                 r.latents,
                 r.grid,
                 t_offset,
@@ -311,6 +316,7 @@ impl Klein {
             );
             cond.extend_from_slice(&latents);
             ref_coords.extend_from_slice(&coords);
+            ref_weights.extend_from_slice(&weights);
         }
         let (text, neg) = self.stages.text(|f| {
             if guidance > 1.0 {
@@ -328,12 +334,8 @@ impl Klein {
             v.extend_from_slice(n);
             v
         });
-        let both_cond = batch_cfg.then(|| {
-            let mut v = Vec::with_capacity(cond.len() * 2);
-            v.extend_from_slice(&cond);
-            v.extend_from_slice(&cond);
-            v
-        });
+        let biased = ref_weights.iter().any(|&w| w < 0.999);
+        let share_cond = batch_cfg && !ref_coords.is_empty();
         let seqs = if batch_cfg { 2 } else { 1 };
         let sizes = [seqs, text_rows, rows, ref_coords.len()];
         let src = &self.stages.source;
@@ -341,6 +343,7 @@ impl Klein {
             &src.dir,
             &src.settings,
             sizes,
+            [biased, share_cond],
             (&src.config, &src.lower),
             &src.plan.1,
             &Progress::default(),
@@ -351,12 +354,12 @@ impl Klein {
                 let mut bx = Vec::with_capacity(x.len() * 2);
                 bx.extend_from_slice(x);
                 bx.extend_from_slice(x);
-                let bc = both_cond.as_deref().unwrap_or(&[]);
-                let out = flow.velocity_cond(&bx, bc, &ref_coords, bt, grid, at[0])?;
+                let out =
+                    flow.velocity_cond(&bx, &cond, &ref_coords, &ref_weights, bt, grid, at[0])?;
                 let (pos, neg_v) = out.split_at(x.len());
                 return Ok(guide(pos, neg_v.to_vec(), guidance));
             }
-            flow.velocity_cond(x, &cond, &ref_coords, &text, grid, at[0])
+            flow.velocity_cond(x, &cond, &ref_coords, &ref_weights, &text, grid, at[0])
         };
         euler(&mut x, &mut times, grid, hook, velocity)?;
         drop(flow);

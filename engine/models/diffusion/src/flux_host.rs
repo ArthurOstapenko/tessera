@@ -45,14 +45,15 @@ pub fn positions(text: usize, grid: [usize; 2]) -> [Vec<u32>; AXES] {
     positions_refs(text, grid, &[])
 }
 
-/// Active reference tokens and `(t, y, x, 0)` RoPE coordinates.
+/// Active reference tokens, RoPE coords, and per-token attention weights.
 pub struct PackedRef {
     pub latents: Vec<f32>,
     pub coords: Vec<[u32; AXES]>,
+    pub weights: Vec<f32>,
 }
 
-/// Spatial placement of a reference grid on the canvas.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Spatial placement and strength of a reference grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RefLayout {
     /// Top-left `(y, x)` token offset on the target canvas.
     pub origin: [u32; 2],
@@ -60,6 +61,8 @@ pub struct RefLayout {
     pub crop: Option<[usize; 4]>,
     /// Integer `(y, x)` RoPE coordinate stride.
     pub stride: [u32; 2],
+    /// Attention weight in `[0, 1]` applied via logit bias.
+    pub strength: f32,
 }
 
 impl Default for RefLayout {
@@ -68,6 +71,7 @@ impl Default for RefLayout {
             origin: [0, 0],
             crop: None,
             stride: [1, 1],
+            strength: 1.0,
         }
     }
 }
@@ -112,23 +116,39 @@ pub fn pack_ref(
         None => (0, 0, gh, gw),
     };
     let (sy, sx) = (layout.stride[0].max(1), layout.stride[1].max(1));
+    let strength = layout.strength.clamp(0.0, 1.0);
     let mut latents = Vec::new();
     let mut coords = Vec::new();
+    let mut weights = Vec::new();
     for y in y0..y1 {
         for x in x0..x1 {
             let pos = y * gw + x;
-            if let Some(a) = alpha
-                && a[pos] < eps
-            {
+            let eff = strength * alpha.map_or(1.0, |a| a[pos].clamp(0.0, 1.0));
+            if eff < eps {
                 continue;
             }
             latents.extend_from_slice(&latent[pos * ch..(pos + 1) * ch]);
             let ry = layout.origin[0] + (y - y0) as u32 * sy;
             let rx = layout.origin[1] + (x - x0) as u32 * sx;
             coords.push([t_offset, ry, rx, 0]);
+            weights.push(eff);
         }
     }
-    PackedRef { latents, coords }
+    PackedRef {
+        latents,
+        coords,
+        weights,
+    }
+}
+
+/// Per-key attention logit bias: `0` for text/image, `ln(w)` for refs.
+pub fn slot_bias(text: usize, rows: usize, ref_weights: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0f32; text + rows + ref_weights.len()];
+    let base = text + rows;
+    for (i, &w) in ref_weights.iter().enumerate() {
+        out[base + i] = w.clamp(1e-6, 1.0).ln();
+    }
+    out
 }
 
 /// Truncates `sigmas` to start at the first step `<= start_t`.
