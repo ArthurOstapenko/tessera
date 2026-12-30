@@ -1,10 +1,16 @@
 //! Fused Metal post-mix, Sinkhorn, RMS-proj, and pre-norm rules.
 
+mod fast;
+
 use super::sites::{
     PostMixSite, PreMixSite, RmsProjSite, bit_form, match_post_mix, match_pre_norm, match_rms_proj,
     pack_bf16,
 };
 use super::{DI_THREADS, THREADS, mix_2d_grid, pre_norm_threads};
+use fast::{
+    PRP_FAST_MAX_ROWS, prp_fast_load, prp_fast_name, prp_fast_needs, prp_fast_p1, prp_fast_plan,
+    prp_fast_smem, prp_fin_bx,
+};
 use std::collections::HashSet;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -26,6 +32,7 @@ tessera_lower::knob_table! {
     split_goal = 80, knob 16..=256;
     split_goal = 120, rows 17..=511, chip "applegpu_g17d";
     split_k, knob 1..=128, unset;
+    prp_fast = 0, knob 0..=3;
 }
 
 #[repr(C)]
@@ -243,6 +250,7 @@ impl MhcPostPre {
         self.dim,
         self.ks,
         self.use_nax,
+        self.prp_fast,
         self.mask,
         self.gate.key(),
     )),
@@ -252,6 +260,7 @@ struct MhcPostRmsPre {
     dim: usize,
     ks: usize,
     use_nax: bool,
+    prp_fast: u8,
     mask: u16,
     rms_eps: f32,
     gate: GateCfg,
@@ -263,10 +272,17 @@ impl MhcPostRmsPre {
     }
 
     fn is_split(&self) -> bool {
-        !self.use_nax || self.ks > 1
+        match self.prp_fast {
+            1 => false,
+            2 | 3 => true,
+            _ => !self.use_nax || self.ks > 1,
+        }
     }
 
     fn name(&self) -> &'static str {
+        if self.prp_fast > 0 {
+            return prp_fast_name(self.prp_fast, self.rows, self.w_bf16());
+        }
         match (self.use_nax, self.w_bf16(), self.ks > 1) {
             (false, _, _) => "mhcm_prp_split",
             (true, true, false) => "mhcm_prp_bf",
@@ -277,6 +293,9 @@ impl MhcPostRmsPre {
     }
 
     fn source(&self) -> Source {
+        if self.prp_fast > 0 {
+            return crate::prp_fast::source(self.use_nax, self.name());
+        }
         if self.use_nax {
             crate::mhc_fuse::m4_source(self.name())
         } else {
@@ -285,6 +304,9 @@ impl MhcPostRmsPre {
     }
 
     fn smem(&self) -> usize {
+        if self.prp_fast > 0 {
+            return prp_fast_smem(self.prp_fast, self.rows, self.w_bf16());
+        }
         match (self.use_nax, self.w_bf16()) {
             (false, _) => PRP_SPLIT_SMEM,
             (true, true) => PRP_NAX_BF_SMEM,
@@ -293,6 +315,9 @@ impl MhcPostRmsPre {
     }
 
     fn needs(&self) -> Needs {
+        if self.prp_fast > 0 {
+            return prp_fast_needs(self.prp_fast, self.smem());
+        }
         if self.use_nax {
             Needs {
                 msl_bfloat: true,
@@ -337,7 +362,9 @@ impl MhcPostRmsPre {
     }
 
     fn launches(&self, step: &Step) -> Vec<Launch> {
-        let p1_shape = if self.use_nax {
+        let p1_shape = if self.prp_fast > 0 {
+            prp_fast_p1(self.prp_fast, self.rows, self.ks)
+        } else if self.use_nax {
             Shape::grid(
                 (
                     if self.ks > 1 { self.ks } else { 1 },
@@ -355,7 +382,9 @@ impl MhcPostRmsPre {
         if !self.is_split() {
             return vec![p1];
         }
-        let p2_shape = if self.use_nax {
+        let p2_shape = if self.prp_fast > 0 {
+            Shape::grid((prp_fin_bx(self.rows, self.dim), self.rows.max(1)), THREADS)
+        } else if self.use_nax {
             let bx = if self.rows < 80 {
                 (self.dim / 8).div_ceil(THREADS).clamp(1, 2)
             } else {
@@ -382,14 +411,21 @@ impl MhcPostRmsPre {
             }
         };
         let depth = self.dim * 4;
-        let (tile, group) = if self.use_nax {
-            (16, THREADS)
+        let (blks, group, trips) = if self.prp_fast > 0 {
+            prp_fast_load(self.prp_fast, self.rows, self.dim, self.ks)
         } else {
-            (8, DI_THREADS)
+            let (tile, group) = if self.use_nax {
+                (16, THREADS)
+            } else {
+                (8, DI_THREADS)
+            };
+            let rtiles = self.rows.div_ceil(tile).max(1);
+            (
+                rtiles * self.ks,
+                group,
+                (self.dim / 64).div_ceil(self.ks).max(1) * 4,
+            )
         };
-        let rtiles = self.rows.div_ceil(tile).max(1);
-        let blks = rtiles * self.ks;
-        let trips = (self.dim / 64).div_ceil(self.ks).max(1) * 4;
         let mut load = Load {
             threads: blks * group,
             group,
@@ -408,7 +444,12 @@ impl MhcPostRmsPre {
             ..Load::default()
         };
         if self.use_nax {
-            load.trip.tensor_flops = (2 * 16 * 24 * 64 / group) as f64;
+            let (tile, bk) = if self.prp_fast == 3 {
+                (self.rows.max(1), 32)
+            } else {
+                (16, 64)
+            };
+            load.trip.tensor_flops = (2 * tile * 24 * bk / group) as f64;
         }
         Some(load)
     }
@@ -515,20 +556,33 @@ pub(super) fn propose_fuse_all(tree: &Tree, at: T) -> Option<Draft> {
     if tune.enable() == 0 {
         return None;
     }
-    let use_nax = tree.tensor_ops
-        && tree.msl_bfloat
-        && post.rows >= tune.nax_min_rows()
-        && i32::try_from(depth.saturating_mul(24)).is_ok();
-    let chunks = (post.dim / 64).max(1);
-    let ks = if use_nax && post.rows >= tune.nax_single_rows() && tune.split_k().is_none() {
-        1
+    let nax_hw =
+        tree.tensor_ops && tree.msl_bfloat && i32::try_from(depth.saturating_mul(24)).is_ok();
+    let req_fast = if post.rows <= PRP_FAST_MAX_ROWS {
+        tune.prp_fast() as u8
     } else {
-        let tile = if use_nax { 16 } else { 8 };
-        let rtiles = post.rows.div_ceil(tile).max(1);
-        let auto = tune.split_goal().div_ceil(rtiles).clamp(1, chunks);
-        tune.split_k().map_or(auto, |v| v.clamp(1, chunks))
+        0
     };
-    let scratch_len = post.rows * 26 * ks;
+    let prp_fast = if req_fast == 3 && !nax_hw {
+        2
+    } else {
+        req_fast
+    };
+    let (use_nax, ks, scratch_len) = if prp_fast > 0 {
+        prp_fast_plan(prp_fast, post.rows, post.dim, tune.split_k())
+    } else {
+        let nax_ok = nax_hw && post.rows >= tune.nax_min_rows();
+        let chunks = (post.dim / 64).max(1);
+        let ks = if nax_ok && post.rows >= tune.nax_single_rows() && tune.split_k().is_none() {
+            1
+        } else {
+            let tile = if nax_ok { 16 } else { 8 };
+            let rtiles = post.rows.div_ceil(tile).max(1);
+            let auto = tune.split_goal().div_ceil(rtiles).clamp(1, chunks);
+            tune.split_k().map_or(auto, |v| v.clamp(1, chunks))
+        };
+        (nax_ok, ks, post.rows * 26 * ks)
+    };
     let reads = [
         post.hyper,
         post.y,
@@ -546,6 +600,7 @@ pub(super) fn propose_fuse_all(tree: &Tree, at: T) -> Option<Draft> {
         dim: post.dim,
         ks,
         use_nax,
+        prp_fast,
         mask,
         rms_eps: rms.eps,
         gate: GateCfg::from_sites(&post, &pn.pre, pn.norm_eps),

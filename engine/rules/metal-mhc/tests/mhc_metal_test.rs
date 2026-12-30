@@ -9,7 +9,7 @@ use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor as InterpTensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Pins, Platform, Settings, Source, lower};
+use tessera_lower::{Device, Knobs, Limits, Pins, Platform, Settings, Shape, Source, lower};
 use tessera_rule_cases::testing::metal::metal;
 use tessera_rule_cases::testing::{logits, rounded};
 use tessera_run::open;
@@ -341,5 +341,198 @@ fn mhc_chain_fusion_parity() {
         let gpu = runner.run(&[xs[0].view(), xs[1].view()]).unwrap();
         let off = max_abs_diff(gpu[0].floats().unwrap(), cpu[0].floats().unwrap());
         assert!(off < 2e-2, "pre_norm rows={rows}: off={off:e}");
+    }
+}
+
+fn with_prp_fast(dev: &Device, mode: u64, split_k: Option<u64>) -> Device {
+    let mut k = Knobs::default();
+    k.set("metal_mhc_fuse:prp_fast", mode).unwrap();
+    if let Some(sk) = split_k {
+        k.set("metal_mhc_fuse:split_k", sk).unwrap();
+    }
+    let mut out = dev.clone();
+    out.set_knobs(&k);
+    out
+}
+
+fn prp_step<'a>(plan: &'a tessera_lower::Plan, entry: &str) -> &'a tessera_lower::Step {
+    plan.steps
+        .iter()
+        .find(|s| matches!(s.kernel.source(), Source::Fixed { entry: e, .. } if e == entry))
+        .unwrap_or_else(|| panic!("missing {entry} in {:?}", plan_entries(plan)))
+}
+
+fn nax_names(rows: usize) -> (&'static str, &'static str) {
+    match rows {
+        ..=16 => ("mhcm_prp_n16f", "mhcm_prp_n16b"),
+        17..=32 => ("mhcm_prp_n32f", "mhcm_prp_n32b"),
+        _ => ("mhcm_prp_n64f", "mhcm_prp_n64b"),
+    }
+}
+
+#[test]
+fn prp_fast_plan() {
+    let g = chain_mhc_graph(5120, 20);
+    let lim = Limits {
+        msl_bfloat: true,
+        tensor_ops: true,
+        ..Limits::assumed()
+    };
+    let mut g17d = Platform::assumed(lim);
+    g17d.backend = "metal".into();
+    g17d.arch = "applegpu_g17d".into();
+    g17d.units = 80;
+    g17d.bandwidth = 1228e9;
+    let pins_f32w = Pins::all(BF16_FORM).pin("w0", F32_FORM).pin("w1", F32_FORM);
+    let dev_f32w = Device::guess(&host()).on(g17d.clone()).pinned(pins_f32w);
+    let dev_bfw = Device::guess(&host()).on(g17d).pinned(Pins::all(BF16_FORM));
+
+    // Mode 0 matches default lowering across low-M and prefill.
+    let dev_m0 = with_prp_fast(&dev_f32w, 0, None);
+    for rows in [1u64, 5, 16, 32, 64, 96, 512] {
+        let base_p = lower(&g, 0, &[(Rows, rows)], &dev_f32w).unwrap();
+        let zero_p = lower(&g, 0, &[(Rows, rows)], &dev_m0).unwrap();
+        assert_eq!(plan_entries(&base_p), plan_entries(&zero_p), "rows={rows}");
+        let shapes = |p: &tessera_lower::Plan| -> Vec<Vec<Shape>> {
+            p.steps
+                .iter()
+                .map(|s| s.kernel.launches(s).into_iter().map(|l| l.shape).collect())
+                .collect()
+        };
+        assert_eq!(shapes(&base_p), shapes(&zero_p), "rows={rows}");
+    }
+
+    // Mode 1: single-launch role-split for M=1..64.
+    let dev_m1 = with_prp_fast(&dev_f32w, 1, None);
+    for (rows, want_tgs) in [(1u64, 25usize), (5, 29), (16, 40), (32, 80), (64, 160)] {
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev_m1).unwrap();
+        let step = prp_step(&plan, "mhcm_prp_1l");
+        let ls = step.kernel.launches(step);
+        assert_eq!(ls.len(), 1, "m1 rows={rows}");
+        assert_eq!(ls[0].shape, Shape::grid((want_tgs, 1), 256));
+    }
+
+    // Mode 2: 240-TG barrier-free split-K SIMT plus parallel finish.
+    let dev_m2 = with_prp_fast(&dev_f32w, 2, None);
+    for (rows, want_bx) in [(1u64, 5usize), (16, 5), (24, 4), (32, 3), (64, 2)] {
+        let plan = lower(&g, 0, &[(Rows, rows)], &dev_m2).unwrap();
+        let step = prp_step(&plan, "mhcm_prp_skf");
+        let ls = step.kernel.launches(step);
+        assert_eq!(ls.len(), 2, "m2 rows={rows}");
+        assert_eq!(ls[0].shape, Shape::grid((40, 6), 128));
+        assert_eq!(ls[1].shape, Shape::grid((want_bx, rows as usize), 128));
+    }
+    let p192 = lower(&chain_mhc_graph(192, 20), 0, &[(Rows, 7)], &dev_m2).unwrap();
+    let s192 = prp_step(&p192, "mhcm_prp_skf");
+    assert_eq!(
+        s192.kernel.launches(s192)[0].shape,
+        Shape::grid((3, 6), 128)
+    );
+
+    // Mode 3: 160-TG pipelined NAX and non-NAX fallback.
+    let dev_m3_f = with_prp_fast(&dev_f32w, 3, None);
+    let dev_m3_b = with_prp_fast(&dev_bfw, 3, None);
+    for (rows, want_bx) in [(1u64, 5usize), (16, 5), (24, 4), (32, 3), (48, 2), (64, 2)] {
+        let (wf, wb) = nax_names(rows as usize);
+        for (dev, want) in [(&dev_m3_f, wf), (&dev_m3_b, wb)] {
+            let plan = lower(&g, 0, &[(Rows, rows)], dev).unwrap();
+            let step = prp_step(&plan, want);
+            let ls = step.kernel.launches(step);
+            assert_eq!(ls.len(), 2, "m3 {want} rows={rows}");
+            assert_eq!(ls[0].shape, Shape::grid((160, 1), 128));
+            assert_eq!(ls[1].shape, Shape::grid((want_bx, rows as usize), 128));
+        }
+    }
+    let non_nax = Platform::preset("metal", "applegpu_g15s").unwrap();
+    let dev_nn = with_prp_fast(
+        &Device::guess(&host())
+            .on(non_nax)
+            .pinned(Pins::all(BF16_FORM)),
+        3,
+        None,
+    );
+    let p_nn = lower(&g, 0, &[(Rows, 24)], &dev_nn).unwrap();
+    let _ = prp_step(&p_nn, "mhcm_prp_skf");
+
+    // Prefill rows above 64 remain on baseline across all modes.
+    for dev in [&dev_m1, &dev_m2, &dev_m3_f] {
+        for (rows, want) in [(96u64, "mhcm_prp_f32sk"), (512, "mhcm_prp_f32")] {
+            let plan = lower(&g, 0, &[(Rows, rows)], dev).unwrap();
+            let _ = prp_step(&plan, want);
+        }
+    }
+}
+
+#[test]
+fn prp_fast_parity() {
+    let Some(settings) = metal() else {
+        return;
+    };
+    let mut rng = Noise(0x4D48_C001);
+    let base = Device::guess(&settings);
+    let dev_mix = base
+        .clone()
+        .pinned(Pins::all(BF16_FORM).pin("w0", F32_FORM).pin("w1", F32_FORM));
+    let dev_bf = base.clone().pinned(Pins::all(BF16_FORM));
+    let dev_f32 = base.clone().pinned(Pins::all(F32_FORM));
+    let has_nax = base.platform.limits.tensor_ops && base.platform.limits.msl_bfloat;
+
+    for (dim, rows) in [
+        (256usize, 1usize),
+        (256, 5),
+        (256, 19),
+        (256, 33),
+        (256, 64),
+        (192, 7),
+    ] {
+        for (mode, dev, fmts, want) in [
+            (1, &dev_mix, (true, false), "mhcm_prp_1l"),
+            (1, &dev_f32, (false, false), "mhcm_prp_1l"),
+            (2, &dev_mix, (true, false), "mhcm_prp_skf"),
+            (2, &dev_bf, (true, true), "mhcm_prp_skf"),
+        ] {
+            let d = with_prp_fast(dev, mode, None);
+            check_chain_case(&settings, &d, (dim, rows), fmts, want, &mut rng);
+        }
+        if has_nax {
+            let (wf, wb) = nax_names(rows);
+            for (dev, fmts, want) in [(&dev_mix, (true, false), wf), (&dev_bf, (true, true), wb)] {
+                let d = with_prp_fast(dev, 3, None);
+                check_chain_case(&settings, &d, (dim, rows), fmts, want, &mut rng);
+            }
+        }
+    }
+
+    // Multi-trip split_k=1 and full-width production mix parity.
+    let d2_sk1 = with_prp_fast(&dev_mix, 2, Some(1));
+    check_chain_case(
+        &settings,
+        &d2_sk1,
+        (256, 7),
+        (true, false),
+        "mhcm_prp_skf",
+        &mut rng,
+    );
+    if has_nax {
+        let d3_sk1 = with_prp_fast(&dev_mix, 3, Some(1));
+        check_chain_case(
+            &settings,
+            &d3_sk1,
+            (256, 33),
+            (true, false),
+            "mhcm_prp_n64f",
+            &mut rng,
+        );
+    }
+    for rows in [1usize, 7, 16, 32, 64] {
+        for (mode, want) in [(1, "mhcm_prp_1l"), (2, "mhcm_prp_skf")] {
+            let d = with_prp_fast(&dev_mix, mode, None);
+            check_chain_case(&settings, &d, (5120, rows), (true, false), want, &mut rng);
+        }
+        if has_nax {
+            let (wf, _) = nax_names(rows);
+            let d3 = with_prp_fast(&dev_mix, 3, None);
+            check_chain_case(&settings, &d3, (5120, rows), (true, false), wf, &mut rng);
+        }
     }
 }
