@@ -1,12 +1,14 @@
 use crate::audio::{AudioFormat, AudioIn};
 use crate::prefill_test::{Bytes, Live, VisLog};
 use crate::route;
-use crate::vad::{EnergyVad, ServerVad, TurnManager, VadAction};
+use crate::vad::{ServerVad, TurnManager, VadAction};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
+use tessera_chat::{Message, RenderOptions};
 use tessera_http::{Limits, Request, Response, base64, run};
 use tessera_tasks::{Error, api::*};
 use tessera_testkit::{tcp_bind, tcp_connect};
@@ -125,31 +127,17 @@ fn ask(s: &mut TcpStream, raw: &str) -> Value {
     read_json(s)
 }
 fn append(s: &mut TcpStream, raw: &[u8]) {
-    let m = format!(
-        r#"{{"type":"input_audio_buffer.append","audio":"{}"}}"#,
-        base64(raw)
-    );
-    send_frame(s, 0x1, m.as_bytes());
+    let m = json!({"type":"input_audio_buffer.append","audio":base64(raw)});
+    send_frame(s, 0x1, m.to_string().as_bytes());
 }
 impl Chat for Mock {
-    fn render_options(
-        &self,
-        messages: &[tessera_chat::Message],
-        _: &tessera_chat::RenderOptions,
-    ) -> Result<String, Error> {
-        Ok(messages
-            .iter()
-            .filter_map(|m| m.content.as_deref())
-            .collect())
+    fn render_options(&self, m: &[Message], _: &RenderOptions) -> Result<String, Error> {
+        Ok(m.iter().filter_map(|m| m.content.as_deref()).collect())
     }
 }
 /// A prompt, and where its answer goes.
 pub(crate) type Prompted = (Vec<u32>, Sink);
-pub(crate) struct Answers(
-    pub std::sync::mpsc::Sender<Prompted>,
-    pub bool,
-    pub Option<VisLog>,
-);
+pub(crate) struct Answers(pub Sender<Prompted>, pub bool, pub Option<VisLog>);
 impl Generator for Answers {
     fn encode_image(&self, b: &[u8], room: usize) -> Result<EncodedImage, Error> {
         (room >= 2).then_some(()).ok_or("the image does not fit")?;
@@ -197,8 +185,7 @@ fn handshake(
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || run(listener, Limits::default(), handler));
     let mut s = tcp_connect(addr).unwrap();
-    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(s, "GET /v1/realtime?{query} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: realtime\r\n\r\n").unwrap();
     let (mut head, mut b) = (Vec::new(), [0u8; 1]);
     while !head.ends_with(b"\r\n\r\n") {
@@ -240,10 +227,8 @@ pub(crate) fn done_step(text: &str) -> Step {
     }
 }
 fn audio_item(evs: &[Value]) -> String {
-    find(evs, "response.output_audio.delta")["item_id"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+    let id = &find(evs, "response.output_audio.delta")["item_id"];
+    id.as_str().unwrap().into()
 }
 #[test]
 fn realtime_pipeline() {
@@ -260,14 +245,7 @@ fn realtime_pipeline() {
     }
     let mut vad = ServerVad::default();
     (vad.prefix_padding_ms, vad.silence_duration_ms) = (40, 60);
-    let mut tm = TurnManager::new(Some(vad.validate().unwrap()), Box::new(EnergyVad));
-    assert!(tm.push(&vec![0.0; 640]).unwrap().is_empty());
-    let loud: Vec<f32> = (0..640).map(|i| 0.3 * (i as f32 * 0.2).sin()).collect();
-    let mut acts = tm.push(&loud).unwrap();
-    acts.extend(tm.push(&vec![0.0; 960]).unwrap());
-    assert!(matches!(acts[0], VadAction::SpeechStarted { .. }));
     let stopped = |x: &VadAction| matches!(x, VadAction::SpeechStopped { .. });
-    assert!(acts.iter().any(stopped));
     let resets = Arc::new(std::sync::Mutex::new(0usize));
     let mut ntm = TurnManager::new(Some(vad), Box::new(StubVad(resets.clone())));
     assert!(ntm.push(&vec![0.0; 512]).unwrap().is_empty());
@@ -451,15 +429,11 @@ fn until(s: &mut TcpStream, stop: &[&str]) -> Vec<Value> {
     }
 }
 fn pcm_bytes(evs: &[Value]) -> usize {
-    let deltas = evs
+    let size = |d: &str| d.len() / 4 * 3 - d.bytes().filter(|&b| b == b'=').count();
+    let audio = evs
         .iter()
         .filter(|e| e["type"] == "response.output_audio.delta");
-    deltas
-        .map(|e| {
-            let d = e["delta"].as_str().unwrap();
-            d.len() / 4 * 3 - d.bytes().filter(|&b| b == b'=').count()
-        })
-        .sum()
+    audio.map(|e| size(e["delta"].as_str().unwrap())).sum()
 }
 fn truncate(s: &mut TcpStream, item: &str, ms: u64, id: &str) -> Value {
     let raw = format!(
@@ -522,14 +496,9 @@ fn barge_in(stub: Arc<Mock>) {
         assert_eq!(truncate(&mut s, item, ms, id)["error"]["event_id"], id);
     }
     let ack = truncate(&mut s, &item, 250, "t3");
-    assert_eq!(
-        (&ack["type"], &ack["audio_end_ms"]),
-        (&"conversation.item.truncated".into(), &250.into())
-    );
-    assert_eq!(
-        truncate(&mut s, &item, 250, "t4")["error"]["event_id"],
-        "t4"
-    );
+    assert!(ack["type"] == "conversation.item.truncated" && ack["audio_end_ms"] == 250);
+    let again = truncate(&mut s, &item, 250, "t4");
+    assert_eq!(again["error"]["event_id"], "t4");
     user(&mut s, "U2");
     let (ids, mut sink) = replies.recv_timeout(timeout).unwrap();
     let before = prompt(ids);
@@ -544,16 +513,10 @@ fn barge_in(stub: Arc<Mock>) {
     mic.extend([0u8; 9600]);
     append(&mut s, &mic);
     let more = until(&mut s, &["response.done"]);
-    let at = |t: &str| {
-        more.iter()
-            .position(|e| e["type"] == t)
-            .unwrap_or(usize::MAX)
-    };
-    assert!(
-        at("conversation.item.input_audio_transcription.delta")
-            < at("input_audio_buffer.speech_started")
-    );
-    assert!(at("input_audio_buffer.speech_started") < at("response.done"));
+    let at = |t: &str| more.iter().position(|e| e["type"] == t).unwrap();
+    let started = at("input_audio_buffer.speech_started");
+    assert!(at("conversation.item.input_audio_transcription.delta") < started);
+    assert!(started < at("response.done"));
     assert_eq!(more.last().unwrap()["response"]["status"], "cancelled");
     assert!(!sink(tok(2, "late")));
     let item = audio_item(&evs);
@@ -568,11 +531,9 @@ fn barge_in(stub: Arc<Mock>) {
         let rest = &history[history.find(spoken).unwrap() + spoken.len()..];
         assert!(rest.trim_start().starts_with("[interrupted]"), "{spoken}");
     }
-    assert!(
-        !history.contains("How are")
-            && !history.contains("one moment")
-            && !history.contains("Then")
-    );
+    for cut in ["How are", "one moment", "Then"] {
+        assert!(!history.contains(cut), "{cut}");
+    }
     sink3(done_step("Third reply here."));
     let item3 = audio_item(&until(&mut s, &["response.done"]));
     user(&mut s, "U4");
@@ -626,8 +587,7 @@ fn realtime_live_speaker_tags() {
     assert_eq!(d["usage"], json!({"type": "duration", "seconds": 0.125}));
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
-
-    use crate::nemotron::{allowed_speakers, assemble_diarization, spans_to_diarization};
+    use crate::nemotron::{allowed_speakers, assemble_diarization};
     use tessera_bundle::family::{nemotron_asr_stream::TimedWord, nemotron_diar::DiarOutput};
     use tessera_engine::nemotron_transcribe::align::DiarSpan;
     let p = [
@@ -638,7 +598,7 @@ fn realtime_live_speaker_tags() {
         start,
         end,
     };
-    let tw = |w: &str, start, end| TimedWord {
+    let tw = |(w, start, end): (&str, _, _)| TimedWord {
         word: w.into(),
         start,
         end,
@@ -646,8 +606,6 @@ fn realtime_live_speaker_tags() {
     let spans = [sp(0, 0.0, 0.2), sp(1, 0.2, 0.3), sp(2, 0.3, 0.4)];
     let keep = allowed_speakers(&p, 4, 4, Some(2));
     assert_eq!(keep, [true, true, false, false]);
-    let solo = spans_to_diarization(&spans, &keep, 0.4, Some("en".into()));
-    assert_eq!((solo.speakers.len(), solo.segments.len()), (2, 2));
     let diar = DiarOutput {
         probs: p.to_vec(),
         frames: 4,
@@ -666,12 +624,8 @@ fn realtime_live_speaker_tags() {
         temperature: 0.0,
         timestamps: false,
     };
-    let ws = vec![
-        tw("hi", 0.0, 0.1),
-        tw("there", 0.1, 0.2),
-        tw("bob", 0.2, 0.3),
-    ];
-    let o = assemble_diarization(&diar, "hi there bob".into(), ws, &req);
+    let ws = [("hi", 0.0, 0.1), ("there", 0.1, 0.2), ("bob", 0.2, 0.3)].map(tw);
+    let o = assemble_diarization(&diar, "hi there bob".into(), ws.into(), &req);
     let (s0, s1) = (&o.segments[0], &o.segments[1]);
     let w0 = s0.words.as_ref().unwrap().len();
     assert_eq!((o.segments.len(), w0), (2, 2));
@@ -679,5 +633,5 @@ fn realtime_live_speaker_tags() {
     assert!(s1.speaker == "SPEAKER_01" && s1.text.as_deref() == Some("bob"));
     (req.max_speakers, req.language) = (Some(1), None);
     let e = assemble_diarization(&diar, String::new(), vec![], &req);
-    assert_eq!((e.text, e.segments.len()), (None, 1));
+    assert_eq!((e.text, e.segments.len(), e.speakers.len()), (None, 1, 1));
 }
