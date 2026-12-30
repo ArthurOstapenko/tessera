@@ -544,6 +544,81 @@
     },
     {
       "kind": "render",
+      "name": "ds41_render_tool_image_order",
+      "template_ref": "ds41_1214",
+      "builtin_parser": true,
+      "think": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare the screens"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "shot",
+                "arguments": {
+                  "screen": 1
+                }
+              }
+            },
+            {
+              "id": "c2",
+              "type": "function",
+              "function": {
+                "name": "shot",
+                "arguments": {
+                  "screen": 2
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c2",
+          "parts": [
+            {
+              "type": "text",
+              "text": "screen 2"
+            },
+            {
+              "type": "image_url"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "parts": [
+            {
+              "type": "text",
+              "text": "screen 1"
+            },
+            {
+              "type": "image_url"
+            }
+          ]
+        }
+      ],
+      "multimodal": {
+        "mark": "<｜deepseek_image｜>",
+        "wrap": "<｜deepseek_image｜>"
+      },
+      "want": {
+        "text": "<｜begin▁of▁sentence｜><｜User｜>Compare the screens<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"shot\">\n<｜DSML｜ parameter name=\"screen\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"shot\">\n<｜DSML｜ parameter name=\"screen\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>screen 1\n\n<｜deepseek_image｜></tool_result>\n\n<tool_result>screen 2\n\n<｜deepseek_image｜></tool_result><｜Assistant｜></think>",
+        "order": [
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "kind": "render",
       "name": "ds41_render_tools_and_results",
       "template_ref": "ds41_1214",
       "think": false,

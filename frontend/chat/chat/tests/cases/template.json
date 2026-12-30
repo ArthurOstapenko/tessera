@@ -909,6 +909,79 @@
     },
     {
       "kind": "render",
+      "name": "hy4_mm_tool_order",
+      "hf_fixture": "hy4",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare the screens"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "shot",
+                "arguments": {
+                  "screen": 1
+                }
+              }
+            },
+            {
+              "id": "c2",
+              "type": "function",
+              "function": {
+                "name": "shot",
+                "arguments": {
+                  "screen": 2
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c2",
+          "parts": [
+            {
+              "type": "text",
+              "text": "screen 2"
+            },
+            {
+              "type": "image_url"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "parts": [
+            {
+              "type": "text",
+              "text": "screen 1"
+            },
+            {
+              "type": "image_url"
+            }
+          ]
+        }
+      ],
+      "multimodal": {
+        "mark": "<｜hy_image▁pad:opensource｜>",
+        "wrap": "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>"
+      },
+      "want": {
+        "text": "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜><｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Compare the screens<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource><tool_calls:opensource><tool_call:opensource>shot<arg_key:opensource>screen</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource><tool_call:opensource>shot<arg_key:opensource>screen</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>tool<｜hy_middle:opensource｜><tool_response:opensource>screen 1<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜></tool_response:opensource><tool_response:opensource>screen 2<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜></tool_response:opensource><｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>",
+        "order": [
+          1,
+          0
+        ]
+      }
+    },
+    {
+      "kind": "render",
       "name": "hy4_think_false",
       "hf_fixture": "hy4",
       "messages": [

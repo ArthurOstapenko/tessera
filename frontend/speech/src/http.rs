@@ -4,17 +4,15 @@ use crate::prompt::{
     self, CHUNK_BYTES, CHUNK_MAX_FRAMES, CHUNK_MAX_SPEAKERS, Drama3History, HISTORY_RECENT,
     ReferenceItem,
 };
-use crate::qwen3_tts;
 use crate::voices::{self, VoiceRecord};
-use crate::wav;
+use crate::{qwen3_tts, wav};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 use tessera_engine::Knobs;
 use tessera_engine::metrics::{RunningGuard, enter_request};
-use tessera_http::base64_decode_any;
-use tessera_http::{Body, Peer, Request, Response, decode_pct};
+use tessera_http::{Body, Peer, Request, Response, base64_decode_any, decode_pct};
 use tessera_tasks::api::{
     Model, Speech, SpeechInfo, SpeechParams, SpeechStep, TextSpeechReq, Tokens,
 };
@@ -719,14 +717,15 @@ fn finish_audio(all_pcm: Vec<u8>, as_wav: bool, sample_rate: u32) -> Response {
 
 fn run_speech(p: Prepared, mut on_pcm: impl FnMut(Vec<u8>) -> bool) -> Result<(), Response> {
     let mut span = SpeechSpan::start(p.info.sample_rate);
+    let stopped = |_| fail(500, "speech engine stopped", None);
     match p.mode {
         PreparedMode::Text(req) => {
             let (tx, rx) = mpsc::channel();
             p.speech
                 .synthesize_text(req, Box::new(move |s| tx.send(s).is_ok()))
                 .map_err(|e| fail(500, e.to_string(), None))?;
-            for step in rx {
-                match step {
+            loop {
+                match rx.recv().map_err(stopped)? {
                     SpeechStep::Chunk(c) if !c.pcm.is_empty() => {
                         let n = c.pcm.len();
                         if !on_pcm(c.pcm) {
@@ -776,8 +775,8 @@ fn run_speech(p: Prepared, mut on_pcm: impl FnMut(Vec<u8>) -> bool) -> Result<()
                     )
                     .map_err(|e| fail(500, e.to_string(), None))?;
                 let mut codes = Vec::new();
-                for step in rx {
-                    match step {
+                loop {
+                    match rx.recv().map_err(stopped)? {
                         SpeechStep::Chunk(c) => {
                             if need_codes {
                                 if c.frames > 0 && c.codes.len() != c.frames * codebooks {
@@ -826,13 +825,13 @@ fn run_buffered(p: Prepared, peer: &Peer) -> Response {
 
 fn run_streamed(p: Prepared) -> Response {
     let (init_tx, init_rx) = mpsc::channel::<Result<(), Response>>();
-    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
+    let (pcm_tx, pcm_rx) = mpsc::channel::<std::io::Result<Vec<u8>>>();
     let spawned = std::thread::Builder::new()
         .name("speech-stream".into())
         .spawn(move || {
             let mut init = Some(init_tx);
             let res = run_speech(p, |pcm| {
-                if pcm_tx.send(pcm).is_err() {
+                if pcm_tx.send(Ok(pcm)).is_err() {
                     return false;
                 }
                 if let Some(itx) = init.take() {
@@ -842,6 +841,8 @@ fn run_streamed(p: Prepared) -> Response {
             });
             if let Some(itx) = init.take() {
                 let _ = itx.send(res);
+            } else if res.is_err() {
+                let _ = pcm_tx.send(Err(std::io::Error::other("speech failed")));
             }
         });
     if let Err(e) = spawned {

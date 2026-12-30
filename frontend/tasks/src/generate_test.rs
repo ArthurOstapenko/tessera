@@ -80,7 +80,7 @@ fn collect_needs_done() {
         let _ = ends && sink(done(1, 0));
         drop(sink);
         let got = collect(steps, &mut |_| {}).map_err(|e| e.to_string());
-        let want = (vec![3], "a".to_string());
+        let want = (vec![3], "a".to_string(), Finish::Stop);
         assert_eq!(got, ends.then_some(want).ok_or("the engine stopped".into()));
     }
 }
@@ -127,35 +127,35 @@ fn check_stop_token_identity() {
     let (jobs, queue) = mpsc::channel();
     let queued = make_queued(file, Steer::Guided(None), jobs);
     assert!(queued.supports_guides() && !queued.supports_guided_formats());
-    let (sink, rx) = channel();
-    let params = Params {
-        stop: vec!["ZZ".into()],
-        ..Params::default()
+    let start = |stop: &str| {
+        let (sink, rx) = channel();
+        let mut params = Params::default();
+        (params.stop, params.logprobs) = (vec![stop.into()], Some(0));
+        queued.generate(vec![0], params, sink).unwrap();
+        (rx, queue.recv().unwrap().into_parts().1)
     };
-    queued.generate(vec![0], params, sink).unwrap();
-    let (_, mut engine_sink) = queue.recv().unwrap().into_parts();
+    let (rx, mut engine_sink) = start("ZZ");
     let sp = Event::Spec {
         drafted: 4,
         accepted: 2,
     };
     assert!(engine_sink(sp) && engine_sink(Event::Token(0)) && engine_sink(Event::Token(1)));
     assert!(!engine_sink(Event::Done(Reason::Stop)));
-    let steps: Vec<Step> = rx.try_iter().collect();
     let mut want_spec = tessera_engine::SpecStats::default();
     want_spec.record(4, 2);
     let t = |token, s: &str| Step::Text {
         token,
         text: s.into(),
     };
-    let want = vec![
-        t(1, "preface"),
-        t(1, " "),
-        t(2, "<think>"),
-        t(2, "é"),
-        Step::Spec(want_spec),
-        done(2, 0),
-    ];
-    assert_eq!(steps, want);
+    let mut want = vec![t(1, "preface"), t(1, " "), t(2, "<think>"), t(2, "é")];
+    want.extend([Step::Spec(want_spec), done(2, 0)]);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), want);
+    let (rx, mut engine_sink) = start("é");
+    let lp = serde_json::from_str(r#"{"token":1,"logprob":-0.5,"top":[]}"#);
+    assert!(engine_sink(Event::Logprob(lp.unwrap())) && !engine_sink(Event::Token(1)));
+    let steps: Vec<Step> = rx.try_iter().collect();
+    assert!(matches!(&steps[0], Step::Logprob(e) if e.token == "<think>é"));
+    assert!(matches!(&steps[1..], [Step::Done { text, .. }] if text == "<think>"));
 }
 
 /// Thinking limits and phases accept up to four-token markers.

@@ -1,6 +1,9 @@
 //! Per-role content-part detection and flattening for chat templates.
 
-use crate::template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
+use crate::template::{
+    FunctionCall, Kind, Message, MessagePart, RenderOptions, Template, ToolCall, count_images,
+    render_sentinels,
+};
 use std::borrow::Cow;
 
 const PROBE_A: &str = "tessera_part_a";
@@ -14,8 +17,6 @@ pub enum ContentFormat {
     Auto,
     /// Always join text-only parts into one string.
     String,
-    /// Always pass part lists as content arrays.
-    Parts,
 }
 
 /// Bitmask of roles whose template path unpacks content lists.
@@ -290,7 +291,24 @@ impl Template {
         match self.flags.content_format {
             ContentFormat::Auto => self.flags.parts_roles.allows(role),
             ContentFormat::String => false,
-            ContentFormat::Parts => true,
         }
+    }
+
+    /// The request index of the image at each prompt slot.
+    pub fn image_order(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions<'_>,
+    ) -> Result<Vec<usize>, minijinja::Error> {
+        let n = count_images(messages);
+        // Fewer than two images have only one order.
+        if n < 2 {
+            return Ok((0..n).collect());
+        }
+        Ok(match self.kind {
+            Kind::Native(r) => r.image_order(messages),
+            // Templates may reorder messages, so sentinels show the order.
+            Kind::Jinja(_) => render_sentinels(self, messages, options, "")?.1,
+        })
     }
 }

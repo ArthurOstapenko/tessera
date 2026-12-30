@@ -108,12 +108,6 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
     if sample_rate == 0 {
         return Err("audio has zero sample rate".into());
     }
-    if let (Some(limit), Some(n_frames)) = (max_secs, track.codec_params.n_frames) {
-        let dur = n_frames as f64 / sample_rate as f64;
-        if dur > limit + 1e-6 {
-            return Err(format!("audio duration {dur:.2}s exceeds maximum of {limit:.0}s").into());
-        }
-    }
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("audio codec unsupported: {e}"))?;
@@ -165,7 +159,7 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
                 samples.push(sum * inv);
             }
         }
-        // Files with no stated length stop at the limit.
+        // Stated lengths can be wrong, so count decoded samples.
         if let Some(limit) = max_secs
             && samples.len() as f64 > (limit + 1e-6) * f64::from(rate)
         {
@@ -492,6 +486,14 @@ pub(crate) fn transcribe_pcm(
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
         drop(prep_guard);
         let rem = model.info.context.saturating_sub(expanded.len());
+        if rem == 0 {
+            let (context, n) = (model.info.context, expanded.len());
+            let why = format!(
+                "This model's maximum context length is {context} tokens. However, the audio \
+                 and prompt take {n} tokens, and the transcript needs at least 1 more."
+            );
+            return Err(TranscribeError::bad(why, "file"));
+        }
         let max_tokens = match profile.max_tokens {
             Some(most) => rem.min(most),
             None => rem,

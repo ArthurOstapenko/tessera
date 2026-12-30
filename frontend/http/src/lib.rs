@@ -193,7 +193,8 @@ pub enum Body {
     /// Raw binary chunks written with chunked transfer encoding.
     Stream {
         content_type: &'static str,
-        chunks: Receiver<Vec<u8>>,
+        /// An `Err` ends the response without the last chunk.
+        chunks: Receiver<io::Result<Vec<u8>>>,
     },
     /// Upgrades the TCP connection with HTTP 101 response headers.
     Upgrade {
@@ -634,7 +635,8 @@ fn read(
         let mut expect = false;
         let mut headers = Vec::with_capacity(parsed.headers.len());
         for header in parsed.headers.iter() {
-            let value = std::str::from_utf8(header.value).map_err(|_| Fail::Status(400))?;
+            // Non-UTF-8 obs-text bytes (RFC 9110) become U+FFFD.
+            let value = String::from_utf8_lossy(header.value);
             let value = value.trim();
             let name = header.name;
             headers.push((name.to_ascii_lowercase(), value.to_string()));
@@ -909,7 +911,7 @@ fn answer(
             let mut ttfb = started;
             loop {
                 match chunks.recv_timeout(DISCONNECT_POLL) {
-                    Ok(bytes) => {
+                    Ok(Ok(bytes)) => {
                         if !bytes.is_empty() {
                             chunk(stream, &bytes)?;
                             if let Some(t) = ttfb.take() {
@@ -917,6 +919,7 @@ fn answer(
                             }
                         }
                     }
+                    Ok(Err(e)) => return Err(e),
                     Err(RecvTimeoutError::Timeout) if peer_closed(stream) => {
                         return Err(ErrorKind::BrokenPipe.into());
                     }

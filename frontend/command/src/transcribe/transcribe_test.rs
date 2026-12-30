@@ -130,12 +130,12 @@ fn parses_and_runs() {
     assert_eq!(run(&m, &wav, "--no-diarize").unwrap().text, "plain\n");
     m.diarize = None;
     assert_eq!(run(&m, &wav, "").unwrap().text, "plain\n");
-    let pjl = run(&m, &wav, "--jsonl").unwrap();
-    assert_eq!(pjl.records[0]["text"], "plain");
-    let j = run(&m, &wav, "--format json").unwrap();
-    assert_eq!(j.records[0]["text"], "plain");
+    for f in ["--jsonl", "--format json"] {
+        assert_eq!(run(&m, &wav, f).unwrap().records[0]["text"], "plain");
+    }
+    m.info.context = 1;
     let e = |x| run(&m, &wav, x).unwrap_err().to_string();
     assert!(e("--diarize").contains("diarize") && e("--format rttm").contains("diarizing"));
-    assert!(run(&m, Path::new("/nonexistent/clip.wav"), "").is_err());
+    assert!(e("").contains("context") && run(&m, Path::new("/nonexistent/clip.wav"), "").is_err());
     let _ = (std::fs::remove_file(&wav), std::fs::remove_file(&out));
 }

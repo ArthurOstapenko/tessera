@@ -22,9 +22,12 @@ fn stub(r: &Request) -> Response {
         ("POST", "/echo" | "/v1/diarize") => Response::json(200, &json!({ "len": r.body.len() })),
         ("POST", "/audio") => {
             let (tx, rx) = mpsc::channel();
-            let _ = tx.send(b"ABCD".to_vec());
-            let _ = tx.send(Vec::new());
-            let _ = tx.send(b"EF".to_vec());
+            let _ = tx.send(Ok(b"ABCD".to_vec()));
+            let _ = tx.send(Ok(Vec::new()));
+            let _ = tx.send(Ok(b"EF".to_vec()));
+            if r.query == "fail" {
+                let _ = tx.send(Err(std::io::ErrorKind::Other.into()));
+            }
             Response {
                 status: 200,
                 body: Body::Stream {
@@ -55,9 +58,9 @@ fn server(cors: Option<&str>) -> TcpStream {
 }
 
 /// Sends `request`, then reads until the server closes.
-fn exchange(request: &str) -> String {
+fn exchange(request: impl AsRef<[u8]>) -> String {
     let mut stream = server(None);
-    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(request.as_ref()).unwrap();
     let mut out = String::new();
     stream.read_to_string(&mut out).unwrap();
     out
@@ -86,6 +89,9 @@ fn keep_alive_stream() {
     let audio = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     assert!(audio.contains("Content-Type: audio/pcm\r\n"));
     assert!(audio.ends_with("\r\n\r\n4\r\nABCD\r\n2\r\nEF\r\n0\r\n\r\n"));
+    let two = "POST /audio?fail HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
+    let cut = exchange(two);
+    assert!(cut.ends_with("\r\n\r\n4\r\nABCD\r\n2\r\nEF\r\n"), "{cut}");
     for (raw, want) in [
         (&b""[..], ""),
         (b"f", "Zg=="),
@@ -108,20 +114,22 @@ fn keep_alive_stream() {
 
 #[test]
 fn refused_requests() {
-    let cases = [
+    let cases: [(&[u8], &str); 6] = [
         (
-            "POST /echo HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n",
             "413",
         ),
         (
-            "POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
             "501",
         ),
         (
-            "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
             "400",
         ),
-        ("NOT A REQUEST\r\n\r\n", "400"),
+        (b"NOT A REQUEST\r\n\r\n", "400"),
+        (b"GET /health HTTP/1.0\r\nX-Name: Jos\xe9\r\n\r\n", "200"),
+        (b"PUT / HTTP/1.1\r\nContent-Length: 2\xa0\r\n\r\n", "400"),
     ];
     for (request, status) in cases {
         let out = exchange(request);
@@ -156,7 +164,7 @@ fn chunked_request_body() {
         part2.len()
     );
     let second = "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
-    let out = exchange(&format!("{first}{second}"));
+    let out = exchange(format!("{first}{second}"));
     assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
     assert!(out.contains(r#""len":15"#), "{out}");
     assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 2, "{out}");

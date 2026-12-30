@@ -3,7 +3,7 @@
 use crate::api::{
     AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, EncodedImage, Finish, Generator,
     LiveSequence, Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob,
-    channel, collect, image_slots,
+    channel, collect,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -185,7 +185,7 @@ impl Chat for Generate {
             return Ok(template.render_multimodal(&active, options, mark, wrapped)?);
         }
         let prompt = template.render_options(&active, options)?;
-        Ok((prompt, image_slots(&active)))
+        Ok((prompt, template.image_order(&active, options)?))
     }
 
     fn response(&self) -> Option<&ResponseParser> {
@@ -237,9 +237,19 @@ impl Diarize for Queued {
             .as_ref()
             .ok_or("the model does not diarize audio")?;
         aud.diarize_with(&self.generate.tokenizer, req, |prompt, vis, params| {
+            let n = prompt.len();
             let (sink, steps) = channel();
             self.generate_visual(prompt, Some(vis), params, sink)?;
-            Ok(collect(steps, &mut |_| {})?.0)
+            let (ids, _, finish) = collect(steps, &mut |_| {})?;
+            // No tokens at length: the prompt exceeds the context.
+            if ids.is_empty() && finish == Finish::Length {
+                let why = format!(
+                    "the audio and prompt take {n} tokens, more than this model's maximum \
+                     context length"
+                );
+                return Err(Refused(why, "file").into());
+            }
+            Ok(ids)
         })
     }
 }
@@ -743,10 +753,10 @@ impl Answer {
 
     fn decode_lp(&self, lp: tessera_engine::TokenLogprob) -> StepLogprob {
         let dec = |id, logprob| {
-            let token = self.generate.tokenizer.decode_raw(&[id]);
+            let (token, bytes) = self.generate.tokenizer.token_text(id);
             TopLogprob {
                 id,
-                bytes: token.as_bytes().to_vec(),
+                bytes,
                 token,
                 logprob,
             }
@@ -788,6 +798,9 @@ impl Answer {
         };
         if cut {
             self.ended = true;
+            if let Some(entry) = lp.filter(|_| !text.is_empty()) {
+                let _ = (self.sink)(Step::Logprob(entry));
+            }
             self.finish(text, Finish::Stop);
             return false;
         }

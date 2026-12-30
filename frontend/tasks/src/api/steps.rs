@@ -1,6 +1,6 @@
 //! Answers read from a step channel.
 
-use super::{Sink, Step};
+use super::{Finish, Sink, Step};
 use crate::Error;
 use std::sync::mpsc::{self, Receiver};
 
@@ -10,27 +10,27 @@ pub(crate) fn channel() -> (Sink, Receiver<Step>) {
     (Box::new(move |s| tx.send(s).is_ok()), rx)
 }
 
-/// The token ids and text of `steps`, read to `Done`.
+/// Token ids, text and finish of `steps`, read to `Done`.
 pub(crate) fn collect(
     steps: Receiver<Step>,
     each: &mut dyn FnMut(&str),
-) -> Result<(Vec<u32>, String), Error> {
+) -> Result<(Vec<u32>, String, Finish), Error> {
     let (mut ids, mut all) = (Vec::new(), String::new());
     for step in steps {
         let (text, done) = match step {
             Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => continue,
             Step::Token { id, text } => {
                 ids.push(id);
-                (text, false)
+                (text, None)
             }
-            Step::Text { text, .. } => (text, false),
-            Step::Done { text, .. } => (text, true),
+            Step::Text { text, .. } => (text, None),
+            Step::Done { text, finish, .. } => (text, Some(finish)),
             Step::Error { message, .. } => return Err(message.into()),
         };
         each(&text);
         all += &text;
-        if done {
-            return Ok((ids, all));
+        if let Some(finish) = done {
+            return Ok((ids, all, finish));
         }
     }
     Err("the engine stopped".into())
