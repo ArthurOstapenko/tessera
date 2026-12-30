@@ -2,7 +2,7 @@
 
 use crate::items::{self, Images, string};
 use crate::metrics::Spans;
-use crate::output::{Detection, Output, Report, Spoken};
+use crate::output::{Ask, Detection, Output, Report, Spoken};
 use crate::prefill::Prompt;
 use crate::protocol::{ProtoError, error_event};
 use crate::vad::{self, TurnMarks};
@@ -48,7 +48,7 @@ pub(crate) enum Action {
         images: Vec<Vec<u8>>,
         event_id: Option<String>,
     },
-    Ask(Option<String>),
+    Ask(Ask),
     /// Speaks this text as the assistant.
     Say(String),
     /// Adds to the instructions.
@@ -126,15 +126,7 @@ impl Action {
                     .map(|_| string(v, "response_id"))
                     .transpose()?,
             )),
-            "response.create" => {
-                let r = &v["response"];
-                Ok(Self::Ask(
-                    r.get("instructions")
-                        .filter(|x| !x.is_null())
-                        .map(|_| string(r, "instructions"))
-                        .transpose()?,
-                ))
-            }
+            "response.create" => Ok(Self::Ask(Ask::parse(v)?)),
             "conversation.item.create" => {
                 let (msg, images) = items::parse(&v["item"])?;
                 Ok(Self::Item {
@@ -414,7 +406,10 @@ impl Worker {
                 }
                 self.history.push(msg);
             }
-            Action::Ask(instructions) => self.respond(Source::Model(instructions), false)?,
+            Action::Ask(ask) => {
+                self.spans.client = ask.metadata;
+                self.respond(Source::Model(ask.instructions), false)?;
+            }
             Action::Say(text) => self.respond(Source::Given(text), false)?,
             Action::Instruct(text) => {
                 let all = self.instructions.get_or_insert_default();
@@ -461,7 +456,7 @@ impl Worker {
     }
 
     fn created(&mut self, id: &str) -> Result<(), Error> {
-        self.emit(json!({"type":"response.created","response":{"id":id,"object":"realtime.response","status":"in_progress","output":[]}}))
+        self.emit(json!({"type":"response.created","response":{"id":id,"object":"realtime.response","status":"in_progress","output":[],"metadata":self.spans.client}}))
     }
 
     fn respond(&mut self, source: Source, mut tentative: bool) -> Result<(), Error> {
@@ -753,7 +748,7 @@ impl Worker {
             let visual = visual.as_deref().cloned();
             self.generator.generate_visual(ids, visual, params, sink)?;
         }
-        let item = format!("item_{id}");
+        let item = crate::output::reply_item(id);
         let mut voice: Option<Voice> = None;
         let mut held = Vec::new();
         let mut staged = None;
@@ -800,6 +795,7 @@ impl Worker {
                             if !current {
                                 continue;
                             }
+                            self.spans.interrupted();
                             spoken_text = played
                                 .strip_suffix(" [interrupted]")
                                 .unwrap_or(&played)

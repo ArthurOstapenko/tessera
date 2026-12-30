@@ -11,6 +11,7 @@ use crate::protocol::{
 use crate::vad::{EnergyVad, TurnManager, TurnMarks, VadAction};
 use crate::wire::Tx;
 use serde_json::Value;
+use std::hash::{BuildHasher, RandomState};
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,10 +111,13 @@ impl RealtimeSession {
             None
         };
         let sid = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+        // Random, because the id alone can close a Live session.
+        let keys = RandomState::new();
+        let [a, b] = [0u8, 1].map(|half| keys.hash_one(half));
         let format = AudioFormat::default();
         let vad = Some(intent.vad());
         let state = SessionState {
-            id: format!("sess_{sid:06}"),
+            id: format!("sess_{a:016x}{b:016x}"),
             model,
             intent,
             format,

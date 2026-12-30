@@ -71,7 +71,7 @@ pub(crate) fn read_parts(role: &str, content: &[Value]) -> Result<Item, &'static
 }
 
 /// The conversation's images, encoded once each.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Images {
     encoded: Vec<EncodedImage>,
     /// The last visual prompt, and the image order it has.

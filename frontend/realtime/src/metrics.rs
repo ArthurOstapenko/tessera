@@ -93,9 +93,11 @@ enum Spec {
     Reopened,
 }
 
-/// Timestamps and counters of one turn.
+/// Timestamps, counters and client metadata of one turn.
 #[derive(Default)]
 pub(crate) struct Spans {
+    /// Metadata the client set in `response.create`.
+    pub(crate) client: Option<serde_json::Map<String, serde_json::Value>>,
     marks: Option<TurnMarks>,
     transcribed: Option<Instant>,
     started: Option<Instant>,
@@ -287,7 +289,7 @@ impl Spans {
             map.remove(key);
             text = map_text(map);
         }
-        let mut out = serde_json::Map::new();
+        let mut out = self.client.clone().unwrap_or_default();
         out.insert(LATENCY_KEY.into(), text.into());
         out.into()
     }
