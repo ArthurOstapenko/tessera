@@ -120,6 +120,50 @@
     "tol": {"abs": 0.05, "peak": 0.0}
   },
   {
+    "name": "attn_swa_ring_dec_gqa4_bf16_m5",
+    "graph": {"listed": {"queries": {"step": 16}, "seqs": 2, "context": 64, "heads": 8, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": {"Back": 15}}},
+    "sizes": {"Seqs": 2, "Context": 64, "Rows": 2},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]},
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], "positions": [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 2, 3]},
+      {"slots": [0, 1], "positions": [20, 4]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"pick": {"kernel": "attn_metal_dec", "entry": "am_dec_128_bf16"}},
+    "tol": {"abs": 0.03, "peak": 0.0}
+  },
+  {
+    "name": "attn_swa_ring_dec_m16_bf16_m5",
+    "graph": {"listed": {"queries": {"step": 24}, "seqs": 2, "context": 64, "heads": 32, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": {"Back": 15}}},
+    "sizes": {"Seqs": 2, "Context": 64, "Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3]},
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "positions": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"pick": {"kernel": "attn_metal_dec", "entry": "am_dec_m128_bf16"}},
+    "tol": {"abs": 0.03, "peak": 0.0},
+    "reason": "16-row SWA ring verify on M5 Ultra (am_dec_m128_bf16)"
+  },
+  {
+    "name": "attn_swa_ring_dec_m1_bf16_m5",
+    "graph": {"listed": {"queries": {"step": 24}, "seqs": 2, "context": 64, "heads": 32, "kv_heads": 2, "head_dim": 128, "picks": 0, "sinks": false, "scale": 0.08838835, "mask": {"Back": 15}}},
+    "sizes": {"Seqs": 2, "Context": 64, "Rows": 1},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "bf16", "named": []},
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3]},
+      {"slots": [0], "positions": [20]}
+    ],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"pick": {"kernel": "attn_metal_dec", "entry": "am_dec_m128_bf16"}},
+    "tol": {"abs": 0.03, "peak": 0.0}
+  },
+  {
     "name": "attn_swa_ring_wrap_bf16_d256",
     "graph": {"listed": {"queries": {"step": 32}, "seqs": 2, "context": 128, "heads": 6, "kv_heads": 1, "head_dim": 256, "picks": 0, "sinks": false, "scale": 0.0625, "mask": {"Back": 15}}},
     "sizes": {"Seqs": 2, "Context": 128, "Rows": 20},

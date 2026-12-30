@@ -500,13 +500,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let gqa = heads / kv_heads;
     let pf_min = tune.prefill_min_rows();
     let native_bf16 = tessera_lower::metal_native_bf16(&tree.chip);
-    // Width-128 f32/bf16 dense prefill (non-Metal-4) and ring defer on Apple9+.
+    // Non-Metal-4 Apple9+ defers width-128 f32/bf16 ring and dense prefill.
     if native_bf16
+        && !tree.tensor_ops
         && bias_stride.is_none()
         && width == 128
         && matches!(kv_form.name(), "f32" | "bf16")
-        && ((!tree.tensor_ops && rows >= pf_min && kept.name() == "dense")
-            || (kept.name() == "ring" && (!tree.tensor_ops || rows < pf_min)))
+        && ((rows >= pf_min && kept.name() == "dense") || kept.name() == "ring")
     {
         return None;
     }

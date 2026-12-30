@@ -378,3 +378,69 @@ fn attn_metal_bf16_io() {
         }
     }
 }
+
+#[test]
+fn attn_ring_m5() {
+    let pins = Pins::default().kept(BF16_FORM).activations(BF16_FORM);
+    let ok =
+        |p: &Plan, w| has(p, w) && !has(p, "listed_split") && !has(p, "widen") && !has(p, "narrow");
+    let mut m5 = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    (m5.limits.msl_bfloat, m5.limits.tensor_ops) = (true, true);
+    let d_m5 = Device::guess(&host()).on(m5).pinned(pins.clone());
+    let g_swa = swa(gqa_io([32, 2, 128], 8192, true, true), 2047);
+    let sz16 = |r| [(Seqs, 16), (Rows, r), (Context, 8192), (Segments, 1)];
+    for (r, wk, we) in [
+        (1u64, "attn_metal_dec", "am_dec_m128_bf16"),
+        (2, "attn_metal_dec", "am_dec_m128_bf16"),
+        (4, "attn_metal_dec", "am_dec_m128_bf16"),
+        (16, "attn_metal_dec", "am_dec_m128_bf16"),
+        (64, "attn_metal_pf", "am_pf_tx_128_bf16"),
+    ] {
+        let p = lower(&g_swa, 0, &sz16(r), &d_m5).unwrap();
+        assert!(ok(&p, wk) && entries(&p, |x| x == "attn_metal").first() == Some(&we));
+    }
+    let d_m4 = dev("applegpu_g16s", BF16_FORM, true, &[]).pinned(pins.clone());
+    for (r, w) in [(16u64, "sunk_dec_metal"), (64, "flash_sunk_metal")] {
+        assert!(has(&lower(&g_swa, 0, &sz16(r), &d_m4).unwrap(), w));
+    }
+    let Some(settings) = metal() else { return };
+    let base = Device::guess(&settings).pinned(pins);
+    if !base.platform.limits.tensor_ops {
+        return;
+    }
+    let (mut draws, g) = (Noise(521), swa(gqa_io([32, 2, 128], 512, true, true), 255));
+    let (mut store, mut runner) = (Store::default(), None);
+    let (s1, s2) = (["attn_metal:splits=1"], ["attn_metal:splits=2"]);
+    for (segs, sp, wk, we) in [
+        (
+            &[(0u32, 0u32, 260u32)][..],
+            &[][..],
+            "attn_metal_pf",
+            "am_pf_tx_128_bf16",
+        ),
+        (
+            &[(0, 260, 1)][..],
+            &s1[..],
+            "attn_metal_dec",
+            "am_dec_m128_bf16",
+        ),
+        (&[(0, 261, 1)][..], &s2[..], ATTN, "am_dec_m128_bf16"),
+        (&[(0, 262, 16)][..], &s2[..], ATTN, "am_dec_m128_bf16"),
+        (
+            &[(0, 278, 2), (1, 0, 2)][..],
+            &s2[..],
+            ATTN,
+            "am_dec_m128_bf16",
+        ),
+    ] {
+        let (ins, sizes) = gqa_step(&mut draws, segs, [32, 2, 128], 2);
+        let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap();
+        let plan = lower(&g, 0, &sizes, &tuned(&base, sp)).unwrap();
+        assert!(ok(&plan, wk) && entries(&plan, |x| x == "attn_metal").first() == Some(&we));
+        let got = advance(&mut runner, plan, &settings, None, &ins).remove(0);
+        let f = got.floats().unwrap();
+        assert!(
+            f.iter().all(|v| v.is_finite()) && max_abs_diff(f, want[0].floats().unwrap()) < 5e-2
+        );
+    }
+}
