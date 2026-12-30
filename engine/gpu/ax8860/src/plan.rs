@@ -5,7 +5,7 @@ use std::time::Instant;
 use tessera_gpukit::Error;
 use tessera_gpukit::ax8860::{Context, Kernel};
 
-/// One `.axmodel` execution stage inside a multi-layer plan.
+/// One compiled kernel stage inside a multi-layer plan.
 #[derive(Clone)]
 pub(crate) struct Stage {
     pub name: String,

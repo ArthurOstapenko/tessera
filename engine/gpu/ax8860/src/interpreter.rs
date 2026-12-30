@@ -228,8 +228,8 @@ unsafe extern "C" fn on_task_finish(
     }
 }
 
-/// Extracted `.neu` FlatBuffer and ONNX tensor shapes.
-pub(crate) struct ExtractedAxModel {
+/// Extracted `.neu` FlatBuffer and tensor shapes.
+pub(crate) struct ExtractedNeu {
     pub(crate) neu: Vec<u8>,
     pub(crate) input_shapes: HashMap<String, Vec<i32>>,
     pub(crate) output_shapes: HashMap<String, Vec<i32>>,
@@ -337,13 +337,13 @@ fn parse_value_info(buf: &[u8]) -> Result<Option<(String, Vec<i32>)>, String> {
     }
 }
 
-/// Extracts the embedded `.neu` FlatBuffer and ONNX shapes.
-pub(crate) fn extract_neu(axmodel_bytes: &[u8]) -> Result<ExtractedAxModel, String> {
+/// Extracts the embedded `.neu` FlatBuffer and tensor shapes.
+pub(crate) fn extract_neu(container_bytes: &[u8]) -> Result<ExtractedNeu, String> {
     let mut input_shapes = HashMap::new();
     let mut output_shapes = HashMap::new();
     let mut neu: Option<Vec<u8>> = None;
     let mut pos = 0usize;
-    while let Some((f, w, data)) = next_field(axmodel_bytes, &mut pos)? {
+    while let Some((f, w, data)) = next_field(container_bytes, &mut pos)? {
         if f != 7 || w != 2 {
             continue;
         }
@@ -379,8 +379,8 @@ pub(crate) fn extract_neu(axmodel_bytes: &[u8]) -> Result<ExtractedAxModel, Stri
             }
         }
     }
-    let neu = neu.ok_or_else(|| "axmodel missing embedded .neu tensor".to_string())?;
-    Ok(ExtractedAxModel {
+    let neu = neu.ok_or_else(|| "container missing embedded .neu tensor".to_string())?;
+    Ok(ExtractedNeu {
         neu,
         input_shapes,
         output_shapes,
@@ -504,19 +504,36 @@ impl InterpreterRuntime {
         }
     }
 
-    /// Loads an `.axmodel` via its embedded `.neu`.
-    pub(crate) fn load_axmodel(&'static self, axmodel_bytes: &[u8]) -> Result<InterpModel, String> {
-        let extracted = extract_neu(axmodel_bytes)?;
-        let neu_len = u32::try_from(extracted.neu.len())
-            .map_err(|_| "embedded .neu exceeds u32 length".to_string())?;
+    /// Loads a compiled kernel container via its embedded `.neu`.
+    pub(crate) fn load_compiled(
+        &'static self,
+        container_bytes: &[u8],
+    ) -> Result<InterpModel, String> {
+        let extracted = extract_neu(container_bytes)?;
+        self.load_neu_parts(
+            &extracted.neu,
+            &extracted.input_shapes,
+            &extracted.output_shapes,
+        )
+    }
+
+    /// Loads a raw `.neu` FlatBuffer directly into `libax_interpreter.so`.
+    pub(crate) fn load_neu(&'static self, neu: &[u8]) -> Result<InterpModel, String> {
+        let empty = HashMap::new();
+        self.load_neu_parts(neu, &empty, &empty)
+    }
+
+    fn load_neu_parts(
+        &'static self,
+        neu: &[u8],
+        input_shapes: &HashMap<String, Vec<i32>>,
+        output_shapes: &HashMap<String, Vec<i32>>,
+    ) -> Result<InterpModel, String> {
+        let neu_len =
+            u32::try_from(neu.len()).map_err(|_| "embedded .neu exceeds u32 length".to_string())?;
         let mut handle = 0u32;
         let rc = unsafe {
-            (self.create_handle)(
-                &mut handle,
-                extracted.neu.as_ptr().cast(),
-                neu_len,
-                std::ptr::null(),
-            )
+            (self.create_handle)(&mut handle, neu.as_ptr().cast(), neu_len, std::ptr::null())
         };
         if rc != 0 {
             return Err(format!("AX_NPU_Create_handle failed: {rc:#x}"));
@@ -548,11 +565,7 @@ impl InterpreterRuntime {
                 layout.push(IoBindingSlot::ZeroOffset);
             } else if meta.io_type == 0 {
                 let idx = inputs.len();
-                let shape = extracted
-                    .input_shapes
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_default();
+                let shape = input_shapes.get(&name).cloned().unwrap_or_default();
                 inputs.push(IoSpec {
                     name,
                     bytes: meta.size,
@@ -564,11 +577,7 @@ impl InterpreterRuntime {
                 });
             } else {
                 let idx = outputs.len();
-                let shape = extracted
-                    .output_shapes
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_default();
+                let shape = output_shapes.get(&name).cloned().unwrap_or_default();
                 outputs.push(IoSpec {
                     name,
                     bytes: meta.size,
@@ -830,7 +839,7 @@ impl NpuStream {
         self.enqueue_tracked(last, token)
     }
 
-    /// Cancels an in-flight task by ID (e.g. after timeout).
+    /// Cancels an in-flight task by ID.
     pub(crate) fn cancel_task(&self, task_id: u32) -> i32 {
         unsafe { (self.rt.cancel_task)(task_id) }
     }

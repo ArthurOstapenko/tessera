@@ -8,13 +8,15 @@ description = "AX8860P NPU codebooks, LUT transcoders, dispatch planner, and run
 
 [features]
 default = []
-ax8860 = ["dep:serde_json", "tessera-gpukit/ax8860"]
+ax8860 = ["tessera-gpukit/ax8860"]
 
 [dependencies]
 ax_tinyc = { package = "open-ax8860-tinyc", version = "0.2.2" }
-serde_json = { version = "1", optional = true }
 tessera-gpukit = { workspace = true }
 tessera-mem = { workspace = true }
+
+[dev-dependencies]
+serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
