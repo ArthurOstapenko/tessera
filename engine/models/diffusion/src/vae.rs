@@ -1,4 +1,4 @@
-//! FLUX.2's VAE decoder: transformer latents to RGB.
+//! FLUX.2's VAE encoder and decoder.
 
 use serde_json::json;
 use tessera_models_core::keys::Keys;
@@ -37,14 +37,24 @@ impl Config {
         k.fixed("norm_num_groups", json!(GROUPS));
         k.fixed("patch_size", json!([2, 2]));
         k.fixed("act_fn", json!("silu"));
+        k.fixed("in_channels", json!(3));
         k.fixed("out_channels", json!(3));
         k.fixed("mid_block_add_attention", json!(true));
+        k.fixed("use_quant_conv", json!(true));
         k.fixed("use_post_quant_conv", json!(true));
         let mut widths: Vec<u64> = k.need(&["block_out_channels"]);
         widths.reverse();
         if widths.len() != LEVELS || widths.iter().any(|w| !w.is_multiple_of(GROUPS)) {
             let why = format!("the graph takes {LEVELS} widths, each split in {GROUPS} groups");
             k.misfit("block_out_channels", why);
+        }
+        let down_types: Vec<String> = k.need(&["down_block_types"]);
+        if down_types.len() != widths.len() || down_types.iter().any(|t| t != "DownEncoderBlock2D")
+        {
+            k.misfit(
+                "down_block_types",
+                "the graph takes one DownEncoderBlock2D per width",
+            );
         }
         let types: Vec<String> = k.need(&["up_block_types"]);
         if types.len() != widths.len() || types.iter().any(|t| t != "UpDecoderBlock2D") {
@@ -54,6 +64,9 @@ impl Config {
             );
         }
         let layers: u64 = k.need(&["layers_per_block"]);
+        if layers == 0 {
+            k.misfit("layers_per_block", "must be positive");
+        }
         Self {
             grid,
             widths,
@@ -112,6 +125,11 @@ pub struct Up {
     pub upsample: Option<Affine>,
 }
 
+struct Down {
+    resnets: Vec<Resnet>,
+    downsample: Option<Affine>,
+}
+
 pub struct Decoder {
     /// The latents' mean and spread per token channel.
     pub mean: Vector,
@@ -123,6 +141,19 @@ pub struct Decoder {
     pub ups: Vec<Up>,
     pub norm_out: GroupNorm,
     pub conv_out: Affine,
+}
+
+struct Encoder {
+    conv_in: Affine,
+    downs: Vec<Down>,
+    mid: [Resnet; 2],
+    attention: Attention,
+    norm_out: GroupNorm,
+    conv_out: Affine,
+    quant: Affine,
+    /// Negated mean and reciprocal spread per token channel.
+    neg_mean: Vector,
+    inv_std: Vector,
 }
 
 /// Declares weights under one path, with diffusers' names.
@@ -176,6 +207,22 @@ impl At<'_> {
     }
 }
 
+fn declare_mid(at: &At, top: u64) -> ([Resnet; 2], Attention) {
+    let a = at.sub(&["mid_block", "attentions", "0"]);
+    let dense = |name: &str| a.conv(name, 1, [top, top]);
+    let mid = |j: &str| at.sub(&["mid_block", "resnets", j]).resnet([top, top]);
+    (
+        [mid("0"), mid("1")],
+        Attention {
+            norm: a.norm("group_norm", top),
+            q: dense("to_q"),
+            k: dense("to_k"),
+            v: dense("to_v"),
+            out: a.sub(&["to_out"]).conv("0", 1, [top, top]),
+        },
+    )
+}
+
 pub fn declare(m: &Model, c: &Config) -> Decoder {
     let root = At {
         m,
@@ -184,8 +231,6 @@ pub fn declare(m: &Model, c: &Config) -> Decoder {
     let d = root.sub(&["decoder"]);
     let top = c.widths[0];
     let bn = root.sub(&["bn"]);
-    let a = d.sub(&["mid_block", "attentions", "0"]);
-    let dense = |name: &str| a.conv(name, 1, [top, top]);
     let mut ups = Vec::new();
     let mut cin = top;
     for (i, &cout) in c.widths.iter().enumerate() {
@@ -201,23 +246,61 @@ pub fn declare(m: &Model, c: &Config) -> Decoder {
         ups.push(Up { resnets, upsample });
         cin = cout;
     }
-    let mid = |j: &str| d.sub(&["mid_block", "resnets", j]).resnet([top, top]);
+    let (mid, attention) = declare_mid(&d, top);
     Decoder {
         mean: bn.leaf("running_mean", &[TOKEN]),
         std: bn.leaf("std", &[TOKEN]),
         post_quant: root.conv("post_quant_conv", 1, [LATENT, LATENT]),
         conv_in: d.conv("conv_in", 3, [LATENT, top]),
-        mid: [mid("0"), mid("1")],
-        attention: Attention {
-            norm: a.norm("group_norm", top),
-            q: dense("to_q"),
-            k: dense("to_k"),
-            v: dense("to_v"),
-            out: a.sub(&["to_out"]).conv("0", 1, [top, top]),
-        },
+        mid,
+        attention,
         ups,
         norm_out: d.norm("conv_norm_out", *c.widths.last().expect("widths")),
         conv_out: d.conv("conv_out", 3, [*c.widths.last().expect("widths"), 3]),
+    }
+}
+
+fn declare_encoder(m: &Model, c: &Config) -> Encoder {
+    let root = At {
+        m,
+        path: Vec::new(),
+    };
+    let e = root.sub(&["encoder"]);
+    let bn = root.sub(&["bn"]);
+    let down_widths: Vec<u64> = c.widths.iter().copied().rev().collect();
+    let layers = c.depth - 1;
+    let top = c.widths[0];
+    let mut downs = Vec::new();
+    let mut cin = down_widths[0];
+    for (i, &cout) in down_widths.iter().enumerate() {
+        let down = e.sub(&["down_blocks", &i.to_string()]);
+        let mut resnets = Vec::with_capacity(layers as usize);
+        for j in 0..layers {
+            let channels = [if j == 0 { cin } else { cout }, cout];
+            resnets.push(down.sub(&["resnets", &j.to_string()]).resnet(channels));
+        }
+        let last = i + 1 == down_widths.len();
+        let downsample = (!last).then(|| {
+            down.sub(&["downsamplers", "0"])
+                .conv("conv", 3, [cout, cout])
+        });
+        downs.push(Down {
+            resnets,
+            downsample,
+        });
+        cin = cout;
+    }
+    let (mid, attention) = declare_mid(&e, top);
+    Encoder {
+        conv_in: e.conv("conv_in", 3, [3, down_widths[0]]),
+        downs,
+        mid,
+        attention,
+        norm_out: e.norm("conv_norm_out", top),
+        conv_out: e.conv("conv_out", 3, [top, LATENT * 2]),
+        quant: root.conv("quant_conv", 1, [LATENT * 2, LATENT * 2]),
+        neg_mean: bn.leaf("neg_mean", &[TOKEN]),
+        inv_std: bn.leaf("inv_std", &[TOKEN]),
     }
 }
 
@@ -312,6 +395,14 @@ fn unpatchify(x: &Tensor, [h, w]: [u64; 2]) -> Tensor {
     rows.reshape(shape(&[4 * h * w, LATENT]))
 }
 
+/// Latent pixels to 2x2 patch tokens.
+fn patchify(x: &Tensor, [h, w]: [u64; 2]) -> Tensor {
+    let cells = x
+        .reshape(shape(&[h, 2, w, 2, LATENT]))
+        .permute(&[0, 1, 3, 5, 2, 4]);
+    cells.reshape(shape(&[h * w, TOKEN]))
+}
+
 /// RGB in `[-1, 1]` per pixel.
 pub fn forward(m: &Model, c: &Config, d: &Decoder, tokens: &Tensor, ids: &[Tensor]) -> Tensor {
     let sides = c.sides();
@@ -366,6 +457,89 @@ pub fn program(c: &Config) -> Graph {
         m.entry(EntryKind::Forward, ports.try_into().expect("four levels"));
     let rgb = forward(&m, c, &d, &entry[0], &entry[1..]);
     m.finish([(Role::Logits, &rgb)])
+}
+
+/// Normalized latent tokens per patch from RGB in `[-1, 1]`.
+fn encode_forward(
+    m: &Model,
+    c: &Config,
+    e: &Encoder,
+    rgb: &Tensor,
+    ids: &[Tensor],
+    downs: &[Tensor],
+) -> Tensor {
+    let sides = c.sides();
+    let pixels = |s: [u64; 2]| s[0] * s[1];
+    let down_widths: Vec<u64> = c.widths.iter().copied().rev().collect();
+    let mut level = LEVELS - 1;
+    let mut size = sides[level];
+    let mut x = e.conv_in.conv(rgb, &ids[level], [pixels(size), 3]);
+    let mut cin = down_widths[0];
+    for (i, (down, &cout)) in e.downs.iter().zip(&down_widths).enumerate() {
+        [x] = m.composite(Composite::Layer, || {
+            for (j, r) in down.resnets.iter().enumerate() {
+                let from = if j == 0 { cin } else { cout };
+                x = r.apply(&x, &ids[level], [pixels(size), from, cout]);
+            }
+            if let Some(conv) = &down.downsample {
+                level -= 1;
+                size = sides[level];
+                x = conv.conv(&x, &downs[i], [pixels(size), cout]);
+            }
+            [x]
+        });
+        cin = cout;
+    }
+    let top = c.widths[0];
+    [x] = m.composite(Composite::Layer, || {
+        let x = e.mid[0].apply(&x, &ids[0], [pixels(size), top, top]);
+        let x = e.attention.apply(m, &x, [pixels(size), top]);
+        [e.mid[1].apply(&x, &ids[0], [pixels(size), top, top])]
+    });
+    let x = e.norm_out.apply(&x, [pixels(size), top]).act(Act::Silu);
+    let x = e.conv_out.conv(&x, &ids[0], [pixels(size), top]);
+    let x = e.quant.apply(&x).slice(2, 0u64, LATENT);
+    patchify(&x, c.grid)
+        .add_vector(&e.neg_mean)
+        .mul_vector(&e.inv_std)
+}
+
+/// One entry: RGB and neighbour lists in, latent tokens out.
+pub fn encode_program(c: &Config) -> Graph {
+    let m = Model::new(c.dims());
+    let e = declare_encoder(&m, c);
+    let sides = c.sides();
+    let [fh, fw] = sides[LEVELS - 1];
+    let mut ports = vec![tessera_models_core::shared::port(
+        Role::Tokens,
+        shape(&[fh * fw, 3]),
+        DType::F32,
+    )];
+    for [h, w] in &sides {
+        ports.push(tessera_models_core::shared::port(
+            Role::Keys,
+            vec![(h * w).into(), TAPS.into()],
+            DType::U32,
+        ));
+    }
+    for [h, w] in sides[..LEVELS - 1].iter().rev() {
+        ports.push(tessera_models_core::shared::port(
+            Role::Keys,
+            vec![(h * w).into(), TAPS.into()],
+            DType::U32,
+        ));
+    }
+    let entry: [Tensor; LEVELS * 2] =
+        m.entry(EntryKind::Forward, ports.try_into().expect("eight ports"));
+    let tokens = encode_forward(
+        &m,
+        c,
+        &e,
+        &entry[0],
+        &entry[1..LEVELS + 1],
+        &entry[LEVELS + 1..],
+    );
+    m.finish([(Role::Logits, &tokens)])
 }
 
 fn edge_pixel(slot: &mut [u32; 9], r: isize, c: isize, [h, w]: [isize; 2], pad: u32) {
@@ -425,6 +599,29 @@ pub fn neighbours([h, w]: [usize; 2]) -> Vec<u32> {
             let c = (idx + 1) as u32;
             let (p, m, n) = (prev_base + c, mid_base + c, next_base + c);
             *slot = [p - 1, p, p + 1, m - 1, m, m + 1, n - 1, n, n + 1];
+        }
+    }
+    ids
+}
+
+/// Stride-2 3x3 taps with asymmetric right and bottom padding.
+pub fn down_neighbours([h, w]: [usize; 2]) -> Vec<u32> {
+    let (oh, ow) = (h / 2, w / 2);
+    let pad = (h * w) as u32;
+    let mut ids = Vec::with_capacity(oh * ow * TAPS as usize);
+    for r in 0..oh {
+        for c in 0..ow {
+            for dr in 0..3 {
+                let rr = 2 * r + dr;
+                for dc in 0..3 {
+                    let cc = 2 * c + dc;
+                    if rr < h && cc < w {
+                        ids.push((rr * w + cc) as u32);
+                    } else {
+                        ids.push(pad);
+                    }
+                }
+            }
         }
     }
     ids

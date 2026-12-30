@@ -35,3 +35,17 @@ fn rgb_to_rgba() {
         .collect();
     assert_eq!(crate::pictures::rgb_to_rgba(&px), want);
 }
+
+#[test]
+fn rgba_bleed() {
+    let rgba = [
+        255u8, 0, 128, 255, // opaque
+        0, 0, 0, 0, // transparent neighbor
+    ];
+    let got = crate::pictures::rgba_to_rgb(&rgba, [1, 2]);
+    assert_eq!(got[0..3], got[3..6]);
+    assert!((got[0] - 1.0).abs() < 1e-6);
+    assert!((got[1] + 1.0).abs() < 1e-6);
+    let empty = [10u8, 20, 30, 0, 40, 50, 60, 0];
+    assert_eq!(crate::pictures::rgba_to_rgb(&empty, [1, 2]), vec![0.0; 6]);
+}

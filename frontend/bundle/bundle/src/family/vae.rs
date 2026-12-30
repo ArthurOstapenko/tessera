@@ -7,7 +7,7 @@ use tessera_bundle_core::arch::{Arch, Spot};
 use tessera_bundle_core::parts::{Cut, Part};
 use tessera_checkpoint::File;
 use tessera_engine::DimName::{Rows, Seqs};
-use tessera_engine::vae::{Config, program};
+use tessera_engine::vae::{Config, encode_program, program};
 use tessera_engine::{Graph, PathSeg, Pins, Tensor, Weight, bind};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -52,10 +52,15 @@ pub(crate) fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
     t
 }
 
-/// `dir/vae`, `[height, width]` tokens, `seqs` per launch.
-pub fn decoder(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Decoder> {
+fn build(
+    dir: &Path,
+    grid: [u64; 2],
+    seqs: u64,
+    overrides: &Overrides,
+    make: fn(&Config) -> Graph,
+) -> Result<Decoder> {
     let config = config(dir, grid, seqs, overrides)?;
-    let graph = program(&config);
+    let graph = make(&config);
     let weights = weights(dir, config.bn_eps, &graph)?;
     let sides = config.sides();
     Ok(Decoder {
@@ -63,6 +68,16 @@ pub fn decoder(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> 
         weights,
         sides,
     })
+}
+
+/// `dir/vae`, `[height, width]` tokens, `seqs` per launch.
+pub fn decoder(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Decoder> {
+    build(dir, grid, seqs, overrides, program)
+}
+
+/// `dir/vae` encoder for `[height, width]` tokens, `seqs` per launch.
+pub fn encoder(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Decoder> {
+    build(dir, grid, seqs, overrides, encode_program)
 }
 
 /// The decoder `dir/vae/config.json` describes.
@@ -79,6 +94,12 @@ pub fn weights(dir: &Path, bn_eps: f32, graph: &Graph) -> Result<Vec<Weight>> {
         let v = match name.as_str() {
             "bn.std" => (file.floats("bn.running_var").ok()?.iter())
                 .map(|v| (v + bn_eps).sqrt())
+                .collect(),
+            "bn.inv_std" => (file.floats("bn.running_var").ok()?.iter())
+                .map(|v| 1.0 / (v + bn_eps).sqrt())
+                .collect(),
+            "bn.neg_mean" => (file.floats("bn.running_mean").ok()?.iter())
+                .map(|v| -v)
                 .collect(),
             _ => taps(&file.floats(&name).ok()?, file.shape(&name)?),
         };
