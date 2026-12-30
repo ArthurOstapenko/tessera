@@ -33,7 +33,8 @@ fn cpu_slice_parity() {
     let (plan, other) = (layered_plan(6, 16, 0.75), layered_plan(2, 16, -2.5));
     let inp = Tensor::f32(vec![16], (0..16).map(|i| (i as f32) * 0.25 + 1.0).collect());
     let alt = Tensor::f32(vec![16], (0..16).map(|i| -10.0 - i as f32).collect());
-    let (mut runner, mut st, inter) = slice_parity(&plan, &other, (&inp, &alt), 3);
+    let open = |p| lockstep(p, &host()).unwrap();
+    let (mut runner, mut st, inter) = slice_parity(open, &plan, &other, (&inp, &alt), 3);
     assert_eq!(inter, 2);
     assert!(next_slice(&mut *runner, &mut st, false).is_err());
 }

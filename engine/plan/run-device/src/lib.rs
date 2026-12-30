@@ -16,8 +16,6 @@ mod paged;
 mod paged_test;
 mod rank;
 #[cfg(test)]
-mod router_lane_test;
-#[cfg(test)]
 mod runtime_test;
 #[cfg(test)]
 mod shelf_test;

@@ -78,7 +78,7 @@ crate_test_limits = [
     { path = "engine/plan/jit/", max = 7, reason = "Frozen at measured 7. Target 15." },
     { path = "engine/plan/lower/", max = 11, reason = "Measured 11. Target 15." },
     { path = "engine/plan/profile/", max = 23, reason = "Measured 23. Target 15." },
-    { path = "engine/plan/run-device/", max = 31, reason = "Measured 31 after automod removed mod lines. Target 15." },
+    { path = "engine/plan/run-device/", max = 30, reason = "Measured 30 after LaneSync tests moved to tessera-run. Target 15." },
     { path = "engine/plan/run/", max = 27, reason = "Measured 27. Target 15." },
     { path = "engine/plan/run/rank/", max = 39, reason = "Measured 39 with tests moved from engine/plan/run. Target 15." },
     { path = "engine/plan/sim/", max = 24, reason = "Measured 24. Target 15." },

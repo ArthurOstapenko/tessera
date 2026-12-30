@@ -502,25 +502,6 @@ fn split_phase_overlap() {
         (sum1.events.len(), sum1.events[1]),
         (3, ("sum_wait_norm1", 0, ds.base))
     );
-    // Cross-lane AR after a split window waits on join.
-    let s = |b| bf(b, n);
-    let ordered = [
-        step_of(0, ol("p"), vec![s(0)], s(1)),
-        step_of(COMM_LANE, ar_k(), vec![s(1)], s(2)),
-        step_of(0, ol("sh"), vec![s(0)], s(3)),
-        step_of(0, ol("j"), vec![s(2), s(3)], s(4)),
-        step_of(COMM_LANE, ar_k(), vec![s(4)], s(5)),
-    ];
-    let refs: Vec<&Step> = ordered.iter().collect();
-    let sync = crate::lanes::LaneSync::plan_with(
-        &refs,
-        &[0, 0, 0, 0, COMM_LANE],
-        &[None, None, None, Some(1), None],
-        false,
-    );
-    assert!(sync.records[1].is_none());
-    let join_ev = sync.records[3].expect("join records wait event");
-    assert!(sync.waits[4].contains(&join_ev));
 }
 
 #[test]

@@ -116,19 +116,19 @@ pub fn disordered<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::RankOrder))
 }
 
-/// Checks sliced `plan` runs against one run, with `other` between.
+/// Checks sliced `plan` on `open` against one run, `other` between.
 pub fn slice_parity(
+    open: impl Fn(Plan) -> Box<dyn Run>,
     plan: &Plan,
     other: &Plan,
     (inp, alt): (&Tensor, &Tensor),
     slices: usize,
 ) -> (Box<dyn Run>, Box<SlicedPlan>, usize) {
-    let settings = host();
-    let mut base = lockstep(plan.clone(), &settings).unwrap();
+    let mut base = open(plan.clone());
     base.feed(&[inp.view()]).unwrap();
     base.submit(plan.forward()).unwrap();
     let want = base.read(plan.outputs[0].slot).unwrap();
-    let mut runner = lockstep(plan.clone(), &settings).unwrap();
+    let mut runner = open(plan.clone());
     runner.feed(&[inp.view()]).unwrap();
     let outs: Vec<Slot> = plan.outputs.iter().map(|o| o.slot).collect();
     let SliceOut::Pending(mut st) = start_slice(&mut *runner, Vec::new(), outs, slices).unwrap()

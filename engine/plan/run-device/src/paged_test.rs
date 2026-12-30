@@ -1,12 +1,12 @@
 use crate::device::{Runner, device_buf};
+use crate::paged::Pager;
 use crate::tiny_test::{
     CountTransport, MockState, MockSum, TinyDevice, graphed, loaded, lock_ctx, make_plan, settings,
 };
-use crate::{lanes::LaneSync, paged::Pager};
 use std::sync::Arc;
 use tessera_engine_settings::Memory;
 use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE};
-use tessera_lower::kernels::{AllGather, Batches, Map, Ring, place};
+use tessera_lower::kernels::{AllGather, Map};
 use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
 use tessera_mem::{Buffer, DType};
 use tessera_run::testing::all_reduce;
@@ -198,35 +198,6 @@ pub(crate) fn paged_dev(n: usize, steps: Vec<Step>, bud: u64, cfg: (bool, u32, u
 #[should_panic(expected = "past allocation")]
 fn bound_past_alloc_panics() {
     crate::paged::bound("hot", 4, 8, 8);
-}
-#[test]
-fn copies_reuse_ring() {
-    let w = |o| {
-        let mut s = Slot::floats(9, 1000);
-        s.offset = o;
-        s
-    };
-    let t = |i| Slot::floats(i, 4);
-    let mk = || {
-        let s = vec![
-            step(vec![w(0)], t(0)),
-            step(vec![w(256), t(0)], t(1)),
-            step(vec![w(512), t(1)], t(2)),
-        ];
-        make_plan(vec![], s)
-    };
-    let ws: Vec<_> = (0..3).map(|i| Some((w(i * 256), 64))).collect();
-    let (mut p, mut bat, ring) = (mk(), Batches::default(), Ring { parts: 2, slots: 1 });
-    place(&mut p, &ws, ring, &mut bat, false, |_| vec![3, 5]);
-    let o = p.sequence(0..3);
-    let k: Vec<_> = o.iter().map(|(_, s)| s.kernel.staged()).collect();
-    let exp = [0, 1, 9, 2, 9, 9, 3, 4].map(|x| (x < 9).then_some(x));
-    assert!(k == exp && p.steps.len() == 3 && o[3].1.also == [ws[0].unwrap().0]);
-    assert!(bat.list()[2].experts == [3] && bat.list()[2].evicts == Some(0));
-    let s = LaneSync::plan(o.iter().map(|(_, x)| *x), false);
-    assert!(s.waits[3] == [s.records[2].unwrap()] && s.waits[5] == [s.records[3].unwrap()]);
-    place(&mut mk(), &ws, ring, &mut bat, false, |_| vec![3, 5]);
-    assert!(bat.list().len() == 5);
 }
 #[test]
 fn pager_swaps_and_rollback() {

@@ -6,7 +6,7 @@ use tessera_lower::{
     schedule_waves,
 };
 use tessera_mem::Tensor;
-use tessera_run::testing::{op, slice_parity, value as fval};
+use tessera_run::testing::{host, lockstep, op, slice_parity, value as fval};
 
 fn mop(k: KernelRef, site: &str, reads: Vec<Val>, write: Val, also: Vec<Val>) -> Op {
     let (rule, site) = ("test_map", Some(site.into()));
@@ -71,7 +71,8 @@ fn clobber_plan() -> Plan {
 fn check_slice_parity(plan: &Plan, slices: usize) {
     let inp = Tensor::f32(vec![16], (0..16).map(|i| i as f32 * 0.5 + 1.0).collect());
     let alt = Tensor::f32(vec![16], (0..16).map(|i| -100.0 - i as f32).collect());
-    slice_parity(plan, &clobber_plan(), (&inp, &alt), slices);
+    let open = |p| lockstep(p, &host()).unwrap();
+    slice_parity(open, plan, &clobber_plan(), (&inp, &alt), slices);
 }
 
 #[test]
