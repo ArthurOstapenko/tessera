@@ -277,8 +277,8 @@ fn v2_launch_notes() {
     let t = launch(model.clone(), Some(overlays), "");
     let u = launch(model, None, "");
     assert!(t == ["tesserax: Tuned recipe"] && u == ["tesserax: Not tuned for this machine"]);
-    let model = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "lt"}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "k4", "weights": {"path": "."}}]});
-    assert!(launch(model, None, "").is_empty());
+    let model = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "lt"}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "k4", "weights": {"path": ".", "extra_magnets": {"draft": "magnet:?xt=urn:btih:x"}}}]});
+    assert!(launch(model, None, "--draft /x").is_empty());
 }
 #[test]
 fn hub_open_forwards_manifest() {
