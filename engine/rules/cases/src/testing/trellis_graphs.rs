@@ -418,8 +418,8 @@ pub fn check_clamp_post9() {
         .unwrap();
     let k2_i8_es = pf_entries(&k2_i8);
     assert!(
-        k2_i8_es.contains(&"pf_prep2_f16") && !has_s8(&k2_i8_es),
-        "k2p5 int8_f16=1 post==9 must keep int8=false: {k2_i8_es:?}"
+        has_s8(&k2_i8_es) && !has_f16(&k2_i8_es),
+        "k2p5 int8_f16=1 post==9 should use int8: {k2_i8_es:?}"
     );
     let mut k2_both = k2_mx8;
     k2_both
@@ -429,10 +429,8 @@ pub fn check_clamp_post9() {
     k2_both.pins.act_dtypes.moe = ActDtype::Int8;
     let k2_both_es = pf_entries(&k2_both);
     assert!(
-        k2_both_es.contains(&"pf_prep2")
-            && k2_both_es.contains(&"pf_fc1_k2p5_pmul1xf")
-            && !has_s8(&k2_both_es),
-        "k2p5 mx8_f16=1 + int8_f16=1 + ActDtype::Int8 post==9 must use mx8 and keep int8=false: {k2_both_es:?}"
+        has_s8(&k2_both_es) && !has_f16(&k2_both_es),
+        "k2p5 mx8_f16=1 + int8_f16=1 + ActDtype::Int8 post==9 should use int8: {k2_both_es:?}"
     );
     if let Some((set, plat)) = live_cuda() {
         let mut rng = Noise(0xC1A9_0009);
@@ -519,6 +517,30 @@ pub fn check_clamp_post9() {
                     es.contains(&"pf_prep2")
                         && !es.iter().any(|e| e.ends_with("_f16") || e.ends_with("_s8")),
                     "{tag} post=9 should use mx8 without f16/s8: {es:?}"
+                );
+                assert!(!need_wg2 || is_wg2(&p9m), "{tag} did not select WG2 bm=128");
+                check_moe_pair((&pg7, &pg9), (p7m, p9m), w, &x, &set, 0.99);
+            }
+            let mut k2_s8 = moe_dev(&plat, Compute::Bf16, k2, ps.bf16_io);
+            k2_s8
+                .knobs
+                .set("picked_trellis_moe_prefill:int8_f16", 1)
+                .unwrap();
+            let mut k2_s8_wg2 = k2_s8.clone();
+            k2_s8_wg2
+                .knobs
+                .set("picked_trellis_moe_prefill:bm", 128)
+                .unwrap();
+            for (tag, d, w, need_wg2) in [
+                ("k2p5_s8", &k2_s8, &w2, false),
+                ("k2p5_s8_wg2", &k2_s8_wg2, &w2, true),
+            ] {
+                let (p7m, p9m) = (low(&pg7, r as u64, d), low(&pg9, r as u64, d));
+                let es = entries(&p9m, |rule| rule == "picked_trellis_moe_prefill");
+                assert!(
+                    es.iter().any(|e| e.ends_with("_s8"))
+                        && !es.iter().any(|e| e.ends_with("_f16")),
+                    "{tag} post=9 should use int8 without f16: {es:?}"
                 );
                 assert!(!need_wg2 || is_wg2(&p9m), "{tag} did not select WG2 bm=128");
                 check_moe_pair((&pg7, &pg9), (p7m, p9m), w, &x, &set, 0.99);
