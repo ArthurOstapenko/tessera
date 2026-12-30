@@ -144,6 +144,48 @@ fn ds41_prune_gate() {
     );
 }
 
+fn run_fused_plan(
+    plan: tessera_lower::Plan,
+    launch: &dyn Fn(tessera_lower::Plan) -> Box<dyn Run>,
+    check_entry: Option<u32>,
+    bind_rows: Option<(usize, usize)>,
+    fills: &[Vec<Tensor>],
+    query: &[Tensor],
+    tag: &str,
+) -> Vec<usize> {
+    if let Some(prune) = check_entry {
+        let want_entry = if prune == 1 {
+            "tessera_dsi_prune_nvf4"
+        } else {
+            "tessera_dsi_fused_nvf4"
+        };
+        assert_eq!(
+            find_step(&plan, "fast_ds41_index").kernel.source().entry(),
+            want_entry
+        );
+    }
+    let mut exe = launch(plan);
+    for i in 0..exe.plan().steps.len() {
+        assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0, "{tag} spill {i}");
+    }
+    if let Some((nr, _)) = bind_rows {
+        exe.bind(Rows, nr as u32);
+    }
+    for f in fills {
+        exe.run(&f.iter().map(Tensor::view).collect::<Vec<_>>())
+            .unwrap();
+    }
+    if let Some((_, live)) = bind_rows {
+        exe.bind(Rows, live as u32);
+    }
+    exe.run(&query.iter().map(Tensor::view).collect::<Vec<_>>())
+        .unwrap()
+        .remove(0)
+        .indices()
+        .unwrap()
+        .to_vec()
+}
+
 #[test]
 #[rustfmt::skip]
 fn ds41_fused_streamk_parity() {
@@ -180,16 +222,8 @@ fn ds41_fused_streamk_parity() {
                 }
                 let mut cache = Cache::default();
                 let plan = cache.upto(g, 0, &[(Rows, nr as u64), (Seqs, 2), (Context, cap)], &[Rows], &dev).unwrap().0.clone();
-                if fused == 1 {
-                    let want_entry = if prune == 1 { "tessera_dsi_prune_nvf4" } else { "tessera_dsi_fused_nvf4" };
-                    assert_eq!(find_step(&plan, "fast_ds41_index").kernel.source().entry(), want_entry);
-                }
-                let mut exe = launch(plan);
-                for i in 0..exe.plan().steps.len() { assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0, "{tag} spill {i}"); }
-                exe.bind(Rows, nr as u32);
-                for f in &fills { exe.run(&f.iter().map(Tensor::view).collect::<Vec<_>>()).unwrap(); }
-                exe.bind(Rows, live as u32);
-                exe.run(&query.iter().map(Tensor::view).collect::<Vec<_>>()).unwrap().remove(0).indices().unwrap()[..live * out_w].to_vec()
+                let entry = (fused == 1).then_some(prune);
+                run_fused_plan(plan, launch, entry, Some((nr, live)), &fills, &query, tag)[..live * out_w].to_vec()
             };
             let want = eval(0, 0, 32);
             for s_ctas in [16u32, 32, 128] {
@@ -284,29 +318,7 @@ fn ds41_prune_adversarial_parity() {
                 dev.knobs.parse(&format!("fast_ds41_index:{kv}")).unwrap();
             }
             let plan = lower(&g, 0, &[(Rows, nr as u64), (Seqs, 2), (Context, cap)], &dev).unwrap();
-            let want_entry = if prune == 1 {
-                "tessera_dsi_prune_nvf4"
-            } else {
-                "tessera_dsi_fused_nvf4"
-            };
-            assert_eq!(
-                find_step(&plan, "fast_ds41_index").kernel.source().entry(),
-                want_entry
-            );
-            let mut exe = launch(plan);
-            for i in 0..exe.plan().steps.len() {
-                assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0, "adv spill {i}");
-            }
-            for f in &fills {
-                exe.run(&f.iter().map(Tensor::view).collect::<Vec<_>>())
-                    .unwrap();
-            }
-            exe.run(&query.iter().map(Tensor::view).collect::<Vec<_>>())
-                .unwrap()
-                .remove(0)
-                .indices()
-                .unwrap()
-                .to_vec()
+            run_fused_plan(plan, launch, Some(prune), None, &fills, &query, "adv")
         };
         assert_eq!(
             run_m(1),

@@ -3,11 +3,13 @@
 
 using namespace metal;
 
+using DevF32Ptr = device const float *;
+
 // Accumulates 128 floats across NC columns and MT rows.
 template <uint MT, uint NC>
 static inline void bm_step(
     device const float *x,
-    thread device const float *const (&wptrs)[NC],
+    thread const DevF32Ptr (&wptrs)[NC],
     thread const ulong (&xrow)[MT],
     uint off,
     thread float (&acc)[NC][MT]) {

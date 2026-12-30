@@ -5,7 +5,7 @@ use std::path::Path;
 use tessera_bundle_core::arch::{Arch, Spot};
 use tessera_bundle_core::names::repo;
 use tessera_bundle_core::parts::{Cut, Part};
-use tessera_bundle_core::{Overrides, Weights, pull, streamed};
+use tessera_bundle_core::{Overrides, Weights, streamed};
 use tessera_checkpoint::Offer;
 use tessera_engine::DimName::Rows;
 use tessera_engine::flux2::{Config, program};
@@ -75,9 +75,7 @@ pub fn graph(
 
 /// The weights `graph` reads from `dir/transformer`, and their forms.
 pub fn weights(dir: &Path, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
-    let offer = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
-    let rules = repo("flux2").unwrap_or_default();
-    pull(graph, &*offer, 0, &[&rules])
+    super::pull_transformer(dir, graph, "flux2")
 }
 
 tessera_overlay::key_mapper!("flux2", flux2_targets);

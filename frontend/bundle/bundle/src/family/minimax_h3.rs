@@ -3,9 +3,8 @@
 use std::error::Error;
 use std::path::Path;
 use tessera_bundle_core::arch::{Arch, Spot};
-use tessera_bundle_core::names::repo;
 use tessera_bundle_core::parts::{Cut, Part};
-use tessera_bundle_core::{Overrides, Weights, pull};
+use tessera_bundle_core::{Overrides, Weights};
 use tessera_engine::DimName::Rows;
 use tessera_engine::minimax_h3::{AUDIO, Config, program};
 use tessera_engine::{Graph, Pins, Weight};
@@ -53,7 +52,5 @@ pub fn graph(
 
 /// The weights `graph` reads from `dir/transformer`, and their forms.
 pub fn weights(dir: &Path, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
-    let offer = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
-    let rules = repo("minimax_h3").unwrap_or_default();
-    pull(graph, &*offer, 0, &[&rules])
+    super::pull_transformer(dir, graph, "minimax_h3")
 }

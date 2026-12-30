@@ -2,27 +2,7 @@
 
 use tessera_lower::{Backend, Source, prefixed};
 
-mod base {
-    use tessera_lower::module::{Target, Tune as RawTune};
-    use tessera_lower::{Draft, T, Tree};
-
-    tessera_lower::kernel_base! {
-        kernel "prp_fast";
-        abstract {}
-        concrete {}
-    }
-
-    pub const EMPTY: Tune = Tune(RawTune([]));
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &[]
-    }
-
-    pub fn check(tree: &Tree, _: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        let _ = port.tune(&tree.knobs, &Target::NONE);
-        None
-    }
-}
+crate::mhc_fuse::mhc_source_base!("prp_fast", |_, _| None);
 
 tessera_lower::kernel_module! {
     file = "hc_mix_metal/mhc/fuse/prp_fast.metal",

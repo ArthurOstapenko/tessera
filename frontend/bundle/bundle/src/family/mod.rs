@@ -102,6 +102,20 @@ pub(super) fn stream_transformer(
     tessera_bundle_core::streamed(graph, offer, 0, rules)
 }
 
+/// Pulls `dir/transformer` weights for `family`.
+pub(super) fn pull_transformer(
+    dir: &std::path::Path,
+    graph: &tessera_engine::Graph,
+    family: &str,
+) -> Result<
+    (Vec<tessera_engine::Weight>, tessera_engine::Pins),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let offer = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
+    let rules = tessera_bundle_core::names::repo(family).unwrap_or_default();
+    tessera_bundle_core::pull(graph, &*offer, 0, &[&rules])
+}
+
 /// A part whose weights `load` pulls from `cut`'s checkpoint.
 pub(super) fn offer_part(
     cut: &tessera_bundle_core::parts::Cut,
