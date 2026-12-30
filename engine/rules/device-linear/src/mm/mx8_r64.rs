@@ -89,6 +89,7 @@ fn mx8_planar_site(tree: &Tree, mat: T) -> Option<MmSite> {
         x_f16,
         x_mx8,
         w8a16: false,
+        i4_n64: false,
         form,
         x_pairs: false,
         exact_f32_x: false,

@@ -12,8 +12,12 @@
 #define MM_I4_DEF_R8_BLK 4
 #define MM_I4_R8_MAX_BLK 4
 #define MM_I4_DEF_R8TC_BLK 4
-#define MM_I4_DEF_R16_BLK 4
+#define MM_I4_DEF_R16_BLK 3
+#if defined(MM_I4_R16_N64) && MM_I4_R16_N64
 #define MM_I4_R16_MAX_BLK 4
+#else
+#define MM_I4_R16_MAX_BLK 3
+#endif
 #else
 #define MM_I4_DEF_R8_BLK 2
 #define MM_I4_R8_MAX_BLK 2
@@ -136,6 +140,10 @@ struct alignas(16) i4_r8_smem {
     u32 sm_buf[8][296];
 };
 union alignas(16) i4_r16_smem { u32 sw[16][I4G_SW_STRIDE]; float red[8][16][17]; };
+union alignas(16) i4_r16_n64_smem {
+    struct { u32 sw[64][36]; u32 sx[16][132]; } k;
+    float red[4][16][17];
+};
 
 static __device__ __forceinline__ void i4g_unpack4_scaled(
     u32 q, float sc, float& w0, float& w1, float& w2, float& w3) {
@@ -375,6 +383,30 @@ static __device__ __forceinline__ u32 i4g_dec_bf16_s(u32 b, u32 p_x2, float p_f)
 #endif
 }
 
+static __device__ __forceinline__ void i4g_load_x32(
+    const mma::x_t* xp, bool ok, u32 t, u32 b0[2], u32 b1[2]) {
+    uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+    if (ok) {
+#if defined(X_BF16)
+        xv = __ldg(reinterpret_cast<const uint4*>(xp));
+#else
+        float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+        float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4u));
+        xv = make_uint4(mma::f32x2_to_bf16x2(x0.x, x0.y), mma::f32x2_to_bf16x2(x0.z, x0.w),
+                        mma::f32x2_to_bf16x2(x1.x, x1.y), mma::f32x2_to_bf16x2(x1.z, x1.w));
+#endif
+    }
+    bool p1 = (t & 1u) != 0u, p2 = (t & 2u) != 0u;
+    u32 s0 = __shfl_xor_sync(0xFFFFFFFFu, p1 ? xv.x : xv.y, 1);
+    u32 s1 = __shfl_xor_sync(0xFFFFFFFFu, p1 ? xv.z : xv.w, 1);
+    u32 u0 = p1 ? s0 : xv.x, u1 = p1 ? xv.y : s0;
+    u32 u2 = p1 ? s1 : xv.z, u3 = p1 ? xv.w : s1;
+    u32 y0 = __shfl_xor_sync(0xFFFFFFFFu, p2 ? u0 : u2, 2);
+    u32 y1 = __shfl_xor_sync(0xFFFFFFFFu, p2 ? u1 : u3, 2);
+    b0[0] = p2 ? y0 : u0; b0[1] = p2 ? y1 : u1;
+    b1[0] = p2 ? u2 : y0; b1[1] = p2 ? u3 : y1;
+}
+
 template <u32 NT, u32 N_BLKS>
 static __device__ __forceinline__ void i4g_r16_step(
     const mma::x_t* const (&xp_cur)[NT], const bool (&tok_ok)[NT],
@@ -383,6 +415,11 @@ static __device__ __forceinline__ void i4g_r16_step(
     const u8* sb0_t = sb0 + 2u + t;
 #pragma unroll
     for (u32 bl = 0u; bl < N_BLKS; bl++) {
+        u32 bx0[NT][2], bx1[NT][2];
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            i4g_load_x32(xp_cur[ti] + (bl << 5u), tok_ok[ti], t, bx0[ti], bx1[ti]);
+        }
         u32 bo = bl * I4G_BLK_B, p0_x2, p1_x2;
         float p0_f, p1_f, rem0, rem1;
         i4g_split_scale(mma::f16_to_f32(*reinterpret_cast<const u16*>(sb0 + bo)), p0_x2, p0_f, rem0);
@@ -392,28 +429,14 @@ static __device__ __forceinline__ void i4g_r16_step(
         for (u32 ti = 0u; ti < NT; ti++) tmp[ti][0] = tmp[ti][1] = tmp[ti][2] = tmp[ti][3] = 0.0f;
 #pragma unroll
         for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
-            u32 qo = bo + (ks_i << 3u), x_off = (bl << 5u) + (ks_i << 4u);
+            u32 qo = bo + (ks_i << 3u);
             u32 a[4] = {i4g_dec_bf16_s(sb0_t[qo], p0_x2, p0_f),
                         i4g_dec_bf16_s(sb0_t[I4G_SW_ROW8_B + qo], p1_x2, p1_f),
                         i4g_dec_bf16_s(sb0_t[qo + 4u], p0_x2, p0_f),
                         i4g_dec_bf16_s(sb0_t[I4G_SW_ROW8_B + qo + 4u], p1_x2, p1_f)};
 #pragma unroll
             for (u32 ti = 0u; ti < NT; ti++) {
-                u32 b[2] = {0u, 0u};
-                if (tok_ok[ti]) {
-#if defined(X_BF16)
-                    const u16* xp = xp_cur[ti] + x_off;
-                    b[0] = __ldg(reinterpret_cast<const u32*>(xp));
-                    b[1] = __ldg(reinterpret_cast<const u32*>(xp + 8u));
-#else
-                    const float* xp = xp_cur[ti] + x_off;
-                    float2 x0 = __ldg(reinterpret_cast<const float2*>(xp));
-                    float2 x1 = __ldg(reinterpret_cast<const float2*>(xp + 8u));
-                    b[0] = mma::f32x2_to_bf16x2(x0.x, x0.y);
-                    b[1] = mma::f32x2_to_bf16x2(x1.x, x1.y);
-#endif
-                }
-                mma::mma_bf16_m16n8k16(tmp[ti], a, b);
+                mma::mma_bf16_m16n8k16(tmp[ti], a, ks_i == 0u ? bx0[ti] : bx1[ti]);
             }
         }
         fg_scale_acc<NT>(acc, tmp, rem0, rem1);
@@ -445,7 +468,7 @@ static __device__ __forceinline__ void fg_int4_tc(
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 tok = r0 + (ti << 3u) + g;
         tok_ok[ti] = (tok < m);
-        xp_cur[ti] = x + u64(tok_ok[ti] ? tok : 0u) * u64(k) + u64(k_cur) + (warp << 7u) + (t << 1u);
+        xp_cur[ti] = x + u64(tok_ok[ti] ? tok : 0u) * u64(k) + u64(k_cur) + (warp << 7u) + (t << 3u);
     }
     u32 gr0 = (n0 + r_base < n) ? (n0 + r_base) : (n - 1u);
     u32 gr1 = (n0 + r_base + 1u < n) ? (n0 + r_base + 1u) : (n - 1u);
@@ -543,6 +566,8 @@ static __device__ __forceinline__ void fg_int4_r16(
     mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
     fg_int4_tc<2u, SPLIT>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
 }
+
+// @int4_n64
 #else
 union alignas(16) i4_r8_smem { u32 sw[16][76]; float red[4][8][17]; };
 union alignas(16) i4_r16_smem { u32 sw[16][76]; float red[4][16][17]; };
@@ -911,7 +936,11 @@ static __device__ __forceinline__ void fg_int4_r64(
 #if MM_I4_FORM == 0
 I4_PAIR(g32_r8, MM_I4_SMALL_THREADS, MM_I4_R8_BLK_EFF, MM_I4_R8_SK_BLK_EFF, i4_r8_smem, fg_int4_r8)
 I4_PAIR(g32_r8tc, MM_I4_SMALL_THREADS, MM_I4_R8TC_BLK_EFF, MM_I4_R8TC_SK_BLK_EFF, i4_r16_smem, fg_int4_r8tc)
+#if defined(MM_I4_R16_N64) && MM_I4_R16_N64
+I4_PAIR(g32_r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK_EFF, MM_I4_R16_SK_BLK_EFF, i4_r16_n64_smem, fg_int4_r16_n64)
+#else
 I4_PAIR(g32_r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK_EFF, MM_I4_R16_SK_BLK_EFF, i4_r16_smem, fg_int4_r16)
+#endif
 #else
 I4_PAIR(r8, MM_I4_SMALL_THREADS, MM_I4_R8_BLK_EFF, MM_I4_R8_SK_BLK_EFF, i4_r8_smem, fg_int4_r8)
 I4_PAIR(r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK_EFF, MM_I4_R16_SK_BLK_EFF, i4_r16_smem, fg_int4_r16)

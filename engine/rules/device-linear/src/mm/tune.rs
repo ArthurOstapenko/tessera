@@ -92,6 +92,8 @@ tessera_lower::knob_table! {
     wide_min_blocks, knob 1..=6, unset;
     tall_min_blocks, knob 1..=2, unset;
     evict, knob 0..=1, unset;
+    n64 = 0, knob 0..=1;
+    n64 = 1, chip "sm_120";
 }
 
 tessera_lower::knob_table! {

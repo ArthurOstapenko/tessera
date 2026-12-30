@@ -360,6 +360,101 @@ fn cuda_dense_parity() {
     }
 }
 #[test]
+fn cuda_int4_n64_parity() {
+    let Some((set, plat)) = cuda_runner() else {
+        return;
+    };
+    if plat.row.as_ref().is_none_or(|r| r.bf16_tile.is_none()) {
+        return;
+    }
+    let i4 = named("int4_g32").unwrap();
+    let d0 = Device::default()
+        .on(plat.clone())
+        .pinned(Pins::all(i4))
+        .favoring("fast_mm")
+        .requiring_favored(true)
+        .with_compute(tessera_lower::Compute::Bf16);
+    let mut rng = Noise(0xC0DA_6416);
+    for (k, n, m, mode, xb, yb, ks, force) in cases![
+        (256u64, 2048u64, 16u64, 0u8, true, false, 1u32, true);
+        (768, 2064, 12, 0, true, true, 1, true);
+        (3072, 2064, 16, 8 | 16, true, true, 1, true);
+        (1280, 2048, 16, 1, false, false, 1, true);
+        (3072, 512, 12, 0, true, true, 4, true);
+        (3072, 528, 16, 8 | 16, false, false, 4, true);
+        (256, 16384, 16, 0, true, false, 1, false)
+    ] {
+        if !force && !plat.arch.starts_with("sm_120") {
+            continue;
+        }
+        let base_g = with_epi(linear(&[Dim::bounded(Rows, 64)], k, n), mode);
+        let g = opt_bf16_x(base_g.clone(), xb);
+        let mut pins = Pins::all(i4);
+        if (mode & 16) != 0 {
+            pins = pins.pin("bias", BF16_FORM);
+        }
+        let sk = format!("fast_mm_int4_sk:splits={ks}");
+        let kn: Vec<&str> = if force {
+            vec![sk.as_str(), "fast_mm_int4:n64=1"]
+        } else {
+            vec![sk.as_str()]
+        };
+        let dev = tuned(&d0.clone().pinned(pins), &kn);
+        let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let want = if ks > 1 {
+            "tessera_mm_int4_g32_r16_sk"
+        } else {
+            "tessera_mm_int4_g32_r16"
+        };
+        assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);
+        assert_eq!(pl.steps[0].kernel.source().entry(), want);
+        assert!(
+            matches!(pl.steps[0].kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[tessera_gpukit::backend::Backend::Cuda].contains("MM_I4_R16_N64 1"))
+        );
+        let (mu, nu) = (m as usize, n as usize);
+        let mut ws = vec![floats_weight(i4, vec![nu, k as usize], 0.5, &mut rng)];
+        let mut ins = vec![x_pair(mu, k as usize, xb, &mut rng)];
+        if (mode & 16) != 0 {
+            ws.push(packed_weight(BF16_FORM, vec![nu], &mut rng));
+        }
+        if matches!(mode & 15, 1 | 8) {
+            ins.push(same(vec![mu, nu], 0.5, &mut rng));
+        }
+        let (cos, _) = parity(&set, pl, &base_g, &ws, &ins, yb);
+        assert!(cos.is_finite() && cos >= 0.9999, "n64 {m}x{n}x{k}: {cos}");
+    }
+    let xb0 = 2.0f32.powi(123);
+    let sc0 = 2.0f32.powi(-14);
+    for (m, k, xb, x_val, sc_val, ks) in cases![
+        (16usize, 1024usize, true, xb0, sc0, 1u32);
+        (12, 3072, true, xb0, -1.5 * sc0, 4);
+        (16, 1024, true, xb0, 0.0f32, 1);
+        (16, 1024, false, 65536.0f32, 1.0f32, 1);
+        (12, 1024, false, 2.0f32.powi(-26), 1.0f32, 1);
+        (16, 1024, false, 1e37f32, 0.0f32, 1)
+    ] {
+        let n = 2064usize;
+        let g = opt_bf16_x(linear(&[Dim::bounded(Rows, 64)], k as u64, n as u64), xb);
+        let sk = format!("fast_mm_int4_sk:splits={ks}");
+        let dev = tuned(&d0, &[sk.as_str(), "fast_mm_int4:n64=1"]);
+        let pl = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        assert!(
+            matches!(pl.steps[0].kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[tessera_gpukit::backend::Backend::Cuda].contains("MM_I4_R16_N64 1"))
+        );
+        let mut blk = [0xFFu8; 18];
+        blk[..2].copy_from_slice(&F16::from(sc_val).0.to_le_bytes());
+        let (_, xg) = x_pair_of(vec![m, k], vec![x_val; m * k], xb);
+        let wt = Weight::Packed(i4, blk.repeat(n * (k / 32)));
+        let got = device_run(&set, pl, &[&wt], &[&xg]);
+        let exp = k as f64 * 7.0 * x_val as f64 * sc_val as f64;
+        for &v in got[0].floats().unwrap() {
+            let ok = (exp == 0.0 && v == 0.0)
+                || (exp != 0.0 && ((v as f64) - exp).abs() < 1e-2 * exp.abs());
+            assert!(v.is_finite() && ok, "n64 range got={v} exp={exp}");
+        }
+    }
+}
+#[test]
 fn cuda_trellis_parity() {
     let Some((settings, platform)) = cuda_runner() else {
         return;

@@ -25,6 +25,7 @@ pub(crate) struct MmSite {
     pub(super) x_f16: bool,
     pub(super) x_mx8: bool,
     pub(super) w8a16: bool,
+    pub(super) i4_n64: bool,
     pub(super) form: &'static dyn Stored,
     /// Convert f32 input to BF16 once before an MXINT8 tile.
     pub(super) x_pairs: bool,
@@ -56,6 +57,7 @@ impl MmSite {
         self.min_blocks = kind.min_blocks(&tree.knobs, target);
         self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
         self.evict = kind.evict(&tree.knobs, target);
+        self.i4_n64 = super::use_i4_n64(tree, target, self.form, kind, self.n);
     }
 
     pub(super) fn reduce_draft(&self, prev: usize, epi: Epi) -> Draft {
@@ -108,6 +110,7 @@ impl MmSite {
             o_bf16: direct && epi.o_bf16,
             f16_io: [self.x_f16, direct && epi.y_f16, direct && epi.o_f16],
             w8a16: self.w8a16,
+            i4_n64: self.i4_n64,
             form: self.form,
             x_pairs: self.x_pairs,
         };
@@ -132,7 +135,7 @@ impl MmSite {
             .chain(epi.bias2.map(Read::Node));
         let mut d = Draft::new(mm, reads, self.m * self.n);
         if fused {
-            let (_, down) = self.kind.grid(self.m, self.n, self.k, ks);
+            let (_, down) = self.kind.grid(self.m, self.n, self.k, ks, self.i4_n64);
             d = d
                 .scratch(ks * self.m * self.n)
                 .counters((self.n / 16) * down);
