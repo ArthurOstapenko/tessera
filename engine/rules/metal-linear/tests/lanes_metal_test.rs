@@ -212,7 +212,8 @@ fn metal_picks_lanes_metal() {
             let p = lower(&linear(3072, n), 0, &[(Rows, rows)], &ultra_bf16).unwrap();
             let got = names(&p);
             let e = p.steps[0].kernel.source().entry().to_string();
-            if got != ["lanes_metal_bf16"] || !e.starts_with("lm_") {
+            let wide_tiled = rows <= 3 && n >= 8192 && e == "tiled_bf16_8x64";
+            if !wide_tiled && (got != ["lanes_metal_bf16"] || !e.starts_with("lm_")) {
                 fell.push((rows, n, got, e));
             }
         }

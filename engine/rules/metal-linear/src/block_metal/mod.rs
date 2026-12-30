@@ -22,6 +22,7 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
     include_str!("../rocmfpx.metal"),
     include_str!("../mxfp4.metal"),
+    include_str!("../mx8_metal.metal"),
     include_str!("block_metal.metal")
 );
 const GUESS: f64 = 1.0e-13;
@@ -43,6 +44,8 @@ tessera_lower::knob_table! {
     q8_min_rows, knob 1..=64, dynamic;
     int4_mx, knob 0..=1, dynamic;
     int4_splits = 4, knob 1..=32;
+    reduce_mode = 0, knob 0..=2;
+    reduce_mode = 2, chip "applegpu_g17d";
 }
 
 macro_rules! bm_entries {
@@ -112,7 +115,7 @@ fn block_elems(form: &str) -> usize {
 }
 
 fn lut_smem(form: &str) -> usize {
-    LUT_SMEM * usize::from(matches!(form, "fp8_g128" | "mxfp8"))
+    LUT_SMEM * usize::from(form == "fp8_g128")
 }
 
 fn uses_split_k(m: usize) -> bool {
@@ -175,7 +178,7 @@ fn split_k(
     } else {
         cfg.max_ntiles(|| {
             if g17 {
-                (g17_u * 64 / 10).clamp(64, 2048)
+                (g17_u * 96 / 10).clamp(64, 2048)
             } else {
                 SPLIT_K_MAX_TILES
             }
@@ -188,6 +191,7 @@ fn split_k(
     if cols.is_some() {
         match form {
             "q8_0" => return cfg.q8_splits().min(max_by_k).max(1),
+            "int4_g32" if n > cfg.mx_small_n() => return 1,
             "int4_g32" => return cfg.int4_splits().min(max_by_k).max(1),
             _ => {}
         }
@@ -295,13 +299,13 @@ struct BlockMetal {
     guess = GUESS,
     accepts = form.name() == "f32",
     emits = form.name() == if self.y_bf16 { "bf16" } else { "f32" },
-    needs = metal_needs(false, 0),
+    needs = Needs::metal(reduce_threads(self), 0),
     order = Order::PerConfig,
-    source = tessera_lower::Source::metal(SOURCE, "bm_reduce"),
+    source = tessera_lower::Source::metal(SOURCE, reduce_entry(self)),
     launches = reduce_launches,
     load = reduce_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.splits, self.post, self.cap_bits, self.y_bf16,
+        self.m, self.n, self.splits, self.post, self.cap_bits, self.mode, self.y_bf16,
     )),
 )]
 struct BlockMetalReduce {
@@ -310,11 +314,50 @@ struct BlockMetalReduce {
     splits: usize,
     post: u32,
     cap_bits: u32,
+    mode: u8,
     y_bf16: bool,
 }
 
-pub(crate) fn reduce_draft(m: usize, n: usize, splits: usize, read: Read) -> Draft {
-    reduce_post_draft(m, n, splits, read, 0, 0.0, false)
+fn reduce_scalar(r: &BlockMetalReduce) -> bool {
+    r.mode == 2 && r.m * r.n <= 65_536
+}
+
+fn reduce_entry(r: &BlockMetalReduce) -> &'static str {
+    if reduce_scalar(r) {
+        "bm_reduce_f1"
+    } else {
+        "bm_reduce"
+    }
+}
+
+fn reduce_threads(r: &BlockMetalReduce) -> usize {
+    let total = r.m * r.n;
+    if r.mode == 1 {
+        if total <= 32_768 {
+            32
+        } else if total <= 65_536 {
+            64
+        } else {
+            THREADS
+        }
+    } else if reduce_scalar(r) && total <= 4_096 {
+        32
+    } else {
+        THREADS
+    }
+}
+
+fn reduce_items(r: &BlockMetalReduce) -> usize {
+    let total = r.m * r.n;
+    if reduce_scalar(r) {
+        total
+    } else {
+        total.div_ceil(4)
+    }
+}
+
+pub(crate) fn reduce_mode(tree: &Tree, rows: usize) -> u8 {
+    BlockKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, rows)).reduce_mode() as u8
 }
 
 pub(crate) fn reduce_post_draft(
@@ -326,13 +369,25 @@ pub(crate) fn reduce_post_draft(
     cap: f32,
     y_bf16: bool,
 ) -> Draft {
+    reduce_mode_draft([m, n, splits], read, (post, cap), 0, y_bf16)
+}
+
+pub(crate) fn reduce_mode_draft(
+    shape: [usize; 3],
+    read: Read,
+    post: (u32, f32),
+    mode: u8,
+    y_bf16: bool,
+) -> Draft {
+    let [m, n, splits] = shape;
     Draft::new(
         BlockMetalReduce {
             m,
             n,
             splits,
-            post,
-            cap_bits: cap.to_bits(),
+            post: post.0,
+            cap_bits: post.1.to_bits(),
+            mode,
             y_bf16,
         },
         [read],
@@ -342,10 +397,11 @@ pub(crate) fn reduce_post_draft(
 
 fn reduce_load(r: &BlockMetalReduce, _: usize) -> Option<Load> {
     let total = r.m * r.n;
+    let tg = reduce_threads(r);
     let out_bytes = if r.y_bf16 { 2 } else { 4 };
     Some(Load {
-        threads: total.div_ceil(4).div_ceil(THREADS) * THREADS,
-        group: THREADS,
+        threads: reduce_items(r).div_ceil(tg) * tg,
+        group: tg,
         trips: r.splits as f64,
         reads: vec![(4 * r.splits * total) as f64],
         written: (out_bytes * total) as f64,
@@ -356,12 +412,13 @@ fn reduce_load(r: &BlockMetalReduce, _: usize) -> Option<Load> {
 
 fn reduce_launches(r: &BlockMetalReduce, step: &Step) -> Vec<Launch> {
     let total = r.m * r.n;
+    let tg = reduce_threads(r);
     let cap = f32::from_bits(r.cap_bits);
     let post = r.post | (u32::from(r.y_bf16) << 2);
     let mut args = vec![step.read(0), step.out()];
     args.extend([total, r.splits].map(Arg::count));
     args.extend([Arg::value(&post), Arg::value(&cap)]);
-    let shape = Shape::grid((total.div_ceil(4).div_ceil(THREADS), 1), THREADS);
+    let shape = Shape::grid((reduce_items(r).div_ceil(tg), 1), tg);
     vec![Launch { args, shape }]
 }
 
@@ -394,15 +451,20 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
     // Thirty-two lanes read contiguous 256-element stretches.
     l.trip.fresh = 1.0;
     if b.priced {
-        let blks = 256 / block_elems(b.form.name());
-        l.reads[1] *= b.n.div_ceil(b.cols) as f64;
-        l.trip.float = (2 * TILE_ROWS * b.cols * 256 / THREADS) as f64;
-        l.trip.decode = (4 * b.cols * 256 / THREADS) as f64;
-        if !matches!(b.form.name(), "mxint8" | "q8_0") {
-            l.trip.shared = (b.cols * 256 / THREADS) as f64;
+        if b.m <= 8 {
+            l.trip.float = (3 * b.m * b.cols * 256 / (4 * THREADS)) as f64;
+            l.trip.held = 16.0;
+        } else {
+            let blks = 256 / block_elems(b.form.name());
+            l.reads[1] *= b.n.div_ceil(b.cols) as f64;
+            l.trip.float = (2 * TILE_ROWS * b.cols * 256 / THREADS) as f64;
+            l.trip.decode = (4 * b.cols * 256 / THREADS) as f64;
+            if !matches!(b.form.name(), "mxint8" | "q8_0") {
+                l.trip.shared = (b.cols * 256 / THREADS) as f64;
+            }
+            l.trip.loads = (blks * (TILE_ROWS + b.cols / 4)) as f64;
+            l.trip.held = 16.0;
         }
-        l.trip.loads = (blks * (TILE_ROWS + b.cols / 4)) as f64;
-        l.trip.held = 16.0;
     }
     Some(l)
 }
@@ -464,9 +526,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let splits = split_k(name, [m, n, k], None, cfg, g17, tree.units);
         (cols, splits, entry(name, m, n, cfg.small_n())?)
     };
-    let priced = m > 8
+    let priced = (m > 8
+        || (name == "mxfp8"
+            && tree.chip == "applegpu_g17d"
+            && tree.tensor_ops
+            && tree.compute_at(at) == Compute::Bf16
+            && (m >= 8 || (m >= 6 && n >= 1024 && k >= 4096))))
         && (matches!(name, "mxfp8" | "mxint8" | "mxfp4")
-            || (name == "q8_0" && tree.tensor_ops && tree.compute_at(at) == Compute::Bf16));
+            || (matches!(name, "q8_0" | "int4_g32")
+                && tree.tensor_ops
+                && tree.compute_at(at) == Compute::Bf16));
     let kernel = BlockMetal {
         m,
         n,
@@ -481,7 +550,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let reads = [Read::Node(x), Read::Node(w_read)];
     let mut drafts = vec![Draft::new(kernel, reads, splits * m * n)];
     if splits > 1 {
-        drafts.push(reduce_draft(m, n, splits, Read::Draft(0)));
+        drafts.push(reduce_mode_draft(
+            [m, n, splits],
+            Read::Draft(0),
+            (0, 0.0),
+            cfg.reduce_mode() as u8,
+            false,
+        ));
     }
     Some(drafts)
 }

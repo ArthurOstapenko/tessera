@@ -5,6 +5,7 @@ mod catrms_small;
 mod fewrow_metal;
 mod lanes_metal;
 mod mm_metal;
+mod mm_metal_int4;
 mod moe_metal;
 mod post;
 mod stacked_metal;

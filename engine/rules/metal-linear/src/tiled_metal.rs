@@ -44,10 +44,12 @@ tessera_lower::knob_table! {
     small_m_min = 7, knob 1..=4096;
     small_m_min_n = 1024, knob 1..=1_048_576;
     small_m_min_k = 256, knob 1..=1_048_576;
-    wide_n_m_min = 4, knob 1..=4096;
-    wide_n_m_min = 7, chip "applegpu_g17d";
+    wide_n_m_min, knob 1..=4096, dynamic;
     wide_n_min = 8192, knob 1..=1_048_576;
+    wide_low_max, knob 0..=8, dynamic;
+    wide_tile_max, knob 0..=32, dynamic;
     small_tile_max_rows = 16, knob 1..=4096;
+    small_tile_max_rows = 9, chip "applegpu_g17d";
     t64x32_min_rows = 512, knob 1..=1_048_576;
     t64x64_min_tiles = 64, knob 1..=1_048_576;
     cat_rms_min_rows = 512, knob 1..=1_048_576;
@@ -72,9 +74,15 @@ enum TileKind {
 }
 
 impl TileKind {
-    fn pick(m: usize, n: usize, tune: Tune<'_>) -> Self {
+    fn pick(m: usize, n: usize, g17: bool, tune: Tune<'_>) -> Self {
         let tiles_64 = m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1);
-        if m < tune.small_tile_max_rows() {
+        let small_max = if n >= tune.wide_n_min() {
+            tune.wide_tile_max(|| if g17 { 13 } else { 0 })
+                .max(tune.small_tile_max_rows())
+        } else {
+            tune.small_tile_max_rows()
+        };
+        if m < small_max {
             Self::T8x64
         } else if n <= BLOCK_32X32.1 {
             Self::T32x32
@@ -863,10 +871,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return Some(drafts);
     }
+    let g17 = crate::is_g17_plus(&tree.chip);
+    let wide_n = product.n >= tune.wide_n_min();
+    let wide_low = wide_n && product.m <= tune.wide_low_max(|| if g17 { 3 } else { 0 });
+    let wide_min = tune.wide_n_m_min(|| if g17 { 9 } else { 4 });
     let small_m = product.m < min_rows
         && product.k >= tune.small_m_min_k()
-        && ((product.m >= tune.small_m_min() && product.n >= tune.small_m_min_n())
-            || (product.m >= tune.wide_n_m_min() && product.n >= tune.wide_n_min()));
+        && (wide_low
+            || (wide_n && product.m >= wide_min)
+            || ((!wide_n || !g17)
+                && product.m >= tune.small_m_min()
+                && product.n >= tune.small_m_min_n()));
     let fits = w_form == BF16_FORM.name()
         && (product.m >= min_rows || small_m)
         && product.k.is_multiple_of(8);
@@ -879,7 +894,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(drafts);
     }
     let post = dense_post(&product)?;
-    let tile = TileKind::pick(product.m, product.n, tune);
+    let tile = TileKind::pick(product.m, product.n, g17, tune);
     let outputs = product.outputs();
     let mut drafts = vec![
         Draft::new(

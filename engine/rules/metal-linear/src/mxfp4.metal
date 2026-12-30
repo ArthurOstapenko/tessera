@@ -34,3 +34,38 @@ static inline float mx4_post(float v, uint post, float cap) {
     }
     return v;
 }
+
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+
+// Applies optional post-op and stores cooperative accumulator tile.
+template <typename Acc>
+static inline void mm_tx_store(
+    thread Acc &acc, device uchar *out, uint m, uint n,
+    uint row0, uint col0, uint rem_m, uint rem_n, uint sy, uint epi, float cap) {
+    if (epi & 192u) {
+        uint post = (epi & 128u) ? 2u : 1u;
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) acc[i] = mx4_post(acc[i], post, cap);
+        }
+    }
+    if (epi & 512u) {
+        device bfloat *dst = (device bfloat *)out + (ulong(sy) * ulong(m) + ulong(row0)) * n + col0;
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto at = acc.get_multidimensional_index(i);
+                uint col = uint(at[0]), row = uint(at[1]);
+                if (row < rem_m && col < rem_n) dst[ulong(row) * n + col] = bfloat(acc[i]);
+            }
+        }
+    } else {
+        device float *dst = (device float *)out + ulong(sy) * ulong(m) * ulong(n);
+        acc.store(tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+            dst + ulong(row0) * n + col0,
+            dextents<int32_t, 2>(int(rem_n), int(rem_m)),
+            array<int32_t, 2>({1, int(n)})));
+    }
+}
+#endif

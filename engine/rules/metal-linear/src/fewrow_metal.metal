@@ -9,14 +9,17 @@ kernel void fewrow_metal(
     constant uint &m [[buffer(4)]], constant uint &n [[buffer(5)]],
     constant uint &k [[buffer(6)]], constant uint &post [[buffer(7)]],
     constant float &s0 [[buffer(8)]], constant float &s1 [[buffer(9)]],
-    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shm[S * NB * KC];
     threadgroup float *tile = shm + sg * (NB * KC);
     constexpr uint E = NB * KC / 32u;
     constexpr uint L = KC / E;
     const uint ccol = lane / L, coff = (lane % L) * E;
-    const uint col0 = tg * NB;
+    const uint col0 = tg.x * NB;
+    const uint nblk = k / KC, chunk = (nblk + ntg.y - 1u) / ntg.y;
+    const uint c0 = tg.y * chunk, c1 = min(nblk, c0 + chunk);
     device const ushort *wrow = w + ulong(min(col0 + ccol, n - 1u)) * ulong(k) + coff;
     // The last row block starts inside `x`.
     uint base[MT / 8];
@@ -27,7 +30,7 @@ kernel void fewrow_metal(
     for (uint i = 0; i < MT / 8; i++)
         #pragma unroll
         for (uint j = 0; j < NB / 8; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    for (uint c = sg; c < k / KC; c += S) {
+    for (uint c = c0 + sg; c < c1; c += S) {
         const uint kc = c * KC;
         #pragma unroll
         for (uint e = 0; e < E; e += 8u) {
@@ -63,6 +66,7 @@ kernel void fewrow_metal(
         #pragma unroll
         for (uint j = 0; j < NB / 8; j++) simdgroup_store(acc[i][j], tile + (i * 8u) * NB + j * 8u, NB);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *dst = out + ulong(tg.y) * ulong(m) * ulong(n);
     for (uint e = tid; e < MT * NB; e += S * 32u) {
         uint i = e / (8u * NB), r = base[i] + (e / NB) % 8u, c = e % NB;
         if (r < i * 8u || col0 + c >= n) continue;
@@ -73,8 +77,32 @@ kernel void fewrow_metal(
             float ov = ml_has_other(post) ? other[off] : 0.0f;
             t = ml_post(t, post, s0, s1, ov);
         }
-        out[off] = t;
+        dst[off] = t;
     }
+}
+
+// Deterministic split-K reduction with optional dense post-op.
+kernel void fewrow_metal_reduce(
+    device const float *partials [[buffer(0)]], device const float *other [[buffer(1)]],
+    device float *out [[buffer(2)]], constant uint &total [[buffer(3)]],
+    constant uint &ks [[buffer(4)]], constant uint &post [[buffer(5)]],
+    constant float &s0 [[buffer(6)]], constant float &s1 [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= total) return;
+    ulong stride = total;
+    device const float *p = partials + gid;
+    float sum = 0.0f;
+    uint s = 0u;
+    for (; s + 4u <= ks; s += 4u, p += 4ul * stride) {
+        float v0 = p[0], v1 = p[stride], v2 = p[2ul * stride], v3 = p[3ul * stride];
+        sum = (((sum + v0) + v1) + v2) + v3;
+    }
+    for (; s < ks; s++, p += stride) sum += *p;
+    if (post != 0u) {
+        float ov = ml_has_other(post) ? other[gid] : 0.0f;
+        sum = ml_post(sum, post, s0, s1, ov);
+    }
+    out[gid] = sum;
 }
 
 #define FEWROW(MT, NB, S)                                                                          \

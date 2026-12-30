@@ -175,14 +175,29 @@ fn thin_load_widths() {
 
 #[test]
 fn metal_tiled_matches_cpu() {
+    let Some(settings) = any_gpu() else {
+        return;
+    };
+    let chip = Device::guess(&settings).platform.arch;
+    let g17 = chip
+        .strip_prefix("applegpu_g")
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|d| d.parse::<u32>().ok())
+        .is_some_and(|fam| fam >= 17);
+    let small_hi = if chip == "applegpu_g17d" {
+        "tiled_metal_bf16"
+    } else {
+        "tiled_bf16_8x64"
+    };
+    let wide_m = if g17 { 9 } else { 7 };
     check_metal_cases(
         97,
         BF16_FORM,
         &[
-            (7, 8192, 256, 0, "tiled_bf16_8x64"),
+            (wide_m, 8192, 256, 0, "tiled_bf16_8x64"),
             (8, 1024, 256, 0, "tiled_bf16_8x64"),
             (7, 1030, 264, 0, "tiled_bf16_8x64"),
-            (15, 1031, 280, 0, "tiled_bf16_8x64"),
+            (15, 1031, 280, 0, small_hi),
             (16, 1024, 256, 0, "tiled_metal_bf16"),
             (64, 32, 64, 0, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 0, "tiled_metal_bf16_64x32"),
@@ -196,7 +211,7 @@ fn metal_tiled_matches_cpu() {
             (8, 1024, 256, 4, "tiled_bf16_8x64"),
             (7, 1030, 264, 1, "tiled_bf16_8x64"),
             (7, 1030, 264, 3, "tiled_bf16_8x64"),
-            (9, 1027, 264, 4, "tiled_bf16_8x64"),
+            (9, 1027, 264, 4, small_hi),
             (64, 32, 64, 1, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 2, "tiled_metal_bf16_64x32"),
             (64, 128, 64, 1, "tiled_metal_bf16"),
