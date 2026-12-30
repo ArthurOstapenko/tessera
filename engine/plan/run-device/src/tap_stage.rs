@@ -4,7 +4,7 @@ use crate::device::Runner;
 use std::collections::HashMap;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::Launch;
-use tessera_run::{Error, Run, Sum, TapStageOp, TapStageOut};
+use tessera_run::{Error, Run, TapStageOp, TapStageOut};
 
 pub(crate) fn is_alloc_oom(err: &dyn std::fmt::Display) -> bool {
     tessera_gpukit::is_oom_message(&err.to_string())
@@ -22,14 +22,7 @@ pub(crate) struct TapStage<D: Device> {
     next_epoch: u64,
 }
 
-impl<D: Device> Default for TapStage<D> {
-    fn default() -> Self {
-        Self {
-            slots: HashMap::new(),
-            next_epoch: 1,
-        }
-    }
-}
+crate::device_default!(TapStage, slots, next_epoch = 1);
 
 impl<D: Device> TapStage<D> {
     /// Bytes currently held across all slot staging buffers.
@@ -47,17 +40,11 @@ impl<D: Device> TapStage<D> {
     }
 
     /// Drops idle slot staging buffers after finishing queued work.
-    pub(crate) fn drop_idle(
-        &mut self,
-        ctx: &D,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<bool, Error> {
+    pub(crate) fn drop_idle(&mut self, ctx: &D, mut sum: crate::Grid<'_>) -> Result<bool, Error> {
         if !self.slots.values().any(|s| !s.live) {
             return Ok(false);
         }
-        if let Some(g) = sum {
-            g.pause()?;
-        }
+        crate::pause_grid(&mut sum)?;
         ctx.finish()?;
         self.slots.retain(|_, s| s.live);
         Ok(true)
@@ -139,15 +126,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .slots
             .get(&slot)
             .map_or(0, |s| s.buf.size() as u64);
-        let base = self.base();
-        let plan_bytes: u64 = base.plan.buffers.iter().map(|&b| b as u64).sum();
-        let used = plan_bytes.max(base.held.total())
-            + base.beside
-            + base.stage
-            + self.mx4_kn.bytes()
-            + self.stash.alloc_bytes()
-            + self.snap_vram()
-            + self.tap_stage.alloc_bytes().saturating_sub(old);
+        let used = self.held_used() - old;
         if self
             .base
             .try_reserve(used.saturating_add(cap as u64))

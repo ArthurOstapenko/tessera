@@ -9,7 +9,6 @@ use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE};
 use tessera_lower::kernels::{AllGather, Batches, Map, Ring, place};
 use tessera_lower::{KernelRef, Plan, Slot, Step, form::named};
 use tessera_mem::{Buffer, DType};
-use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
 use tessera_run::testing::all_reduce;
 use tessera_run::zoned::Zoned;
 use tessera_run::{Error, Run, SampleRow, held::Held};
@@ -194,21 +193,6 @@ pub(crate) fn paged_dev(n: usize, steps: Vec<Step>, bud: u64, cfg: (bool, u32, u
     d.launching(graphed(true));
     (0..n).for_each(|i| d.load_packed(i as u32, &pay(1 + i as u8 * 10)).unwrap());
     d
-}
-struct FinishGrid(&'static TinyDevice);
-impl Grid for FinishGrid {
-    fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), Error> {
-        Ok(())
-    }
-    fn launch(
-        &mut self,
-        _: &KernelRef,
-        _: &[Item],
-        _: &[KeptDesc],
-        _: &[u32],
-    ) -> Result<(), Error> {
-        self.0.finish().map(|_| ()).map_err(Error::from)
-    }
 }
 #[test]
 #[should_panic(expected = "past allocation")]
@@ -442,7 +426,7 @@ fn pager_rank_drain_faults() {
         ctx.state().drop_q = true;
         r.submit(0..2).unwrap();
         assert!(eq(ctx, p0, 128, 1));
-        let _ = (mode == 3).then(|| r.set_resident_grid(0, Some(Box::new(FinishGrid(ctx)))));
+        let _ = (mode == 3).then(|| r.set_resident_grid(0, Some(crate::tiny_test::finishing(ctx))));
         let dst = if mode == 2 { ctx.alloc(16).unwrap() } else { 0 };
         let peer_p = make_plan(vec![64], vec![step(vec![], Slot::floats(0, 4))]);
         let mut peer = (mode == 4).then(|| Dev::new(peer_p, &settings(None)).unwrap());

@@ -9,7 +9,6 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_run::Error;
-use tessera_run::rank::Sum;
 use tessera_run::run::Base;
 use tessera_steps::paging::Layout;
 
@@ -110,16 +109,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub(super) fn enter_pager(
         &mut self,
         start: usize,
-        sums: Option<&mut (dyn Sum + 'static)>,
+        mut sums: crate::Grid<'_>,
     ) -> Result<(), Error> {
         let (plan, in_forward) = (self.base.plan.id, start < self.base.plan.forward().end);
         if self
             .pager
             .as_ref()
             .is_some_and(|p| p.will_sync_enter(self.ctx, plan, start, in_forward))
-            && let Some(grid) = sums
         {
-            grid.pause()?;
+            crate::pause_grid(&mut sums)?;
         }
         let res = match &mut self.pager {
             Some(pager) => pager.enter(self.ctx, plan, start, in_forward),
@@ -187,19 +185,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         &mut self,
         maintain: bool,
         steps: &Range<usize>,
-        sums: Option<&mut (dyn Sum + 'static)>,
+        mut sums: crate::Grid<'_>,
     ) -> Result<(), Error> {
         if let Some(p) = &mut self.pager {
             p.note_ran(steps);
         }
         let fwd_end = self.base.plan.forward().end;
         let crosses = !steps.is_empty() && steps.start < fwd_end && steps.end >= fwd_end;
-        if maintain
-            && crosses
-            && self.pager.is_some()
-            && let Some(g) = sums
-        {
-            g.pause()?;
+        if maintain && crosses && self.pager.is_some() {
+            crate::pause_grid(&mut sums)?;
         }
         self.with_pager(|p, ctx, plan| {
             if crosses {
@@ -224,7 +218,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         &mut self,
         maintain: bool,
         restore_ring: bool,
-        sums: Option<&mut (dyn Sum + 'static)>,
+        mut sums: crate::Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
         self.pager_ready()?;
@@ -237,9 +231,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
             return Ok(());
         }
-        if let Some(g) = sums {
-            g.pause()?;
-        }
+        crate::pause_grid(&mut sums)?;
         if let Err(e) = self.drain_ctx() {
             return self.settle_run(true, Err(e)).map(|_| ());
         }
@@ -264,7 +256,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             (tessera_run::run::stage_bytes(min_plan.as_ref()) as u64).max(self.base.stage);
         let live_tap = self.tap_stage.live_bytes();
         let fixed_reserve = stage_alloc + live_tap;
-        let raw: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        let raw = paged::planned(plan);
         let open_reserve = if raw + fixed_reserve > budget {
             fixed_reserve + self.stash.live_bytes()
         } else {
@@ -299,7 +291,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if let Some(shelf) = &self.shelf {
             return (Cow::Owned(shelf.rewrite_layout(plan)), 0);
         }
-        let raw: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        let raw = paged::planned(plan);
         if !self.base.streams || raw <= limit {
             return (Cow::Borrowed(plan), self.base.beside);
         }

@@ -12,15 +12,7 @@ pub(crate) struct FrameStash<D: Device> {
     token: Option<u64>,
 }
 
-impl<D: Device> Default for FrameStash<D> {
-    fn default() -> Self {
-        Self {
-            buf: None,
-            bytes: 0,
-            token: None,
-        }
-    }
-}
+crate::device_default!(FrameStash, buf, bytes, token);
 
 impl<D: Device> FrameStash<D> {
     /// Invalidates any saved token while keeping reusable capacity.
@@ -107,14 +99,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(None);
         }
         let total = self.validate_device_spans(spans)?;
-        let base = self.base();
-        let plan_bytes: u64 = base.plan.buffers.iter().map(|&b| b as u64).sum();
-        let used = plan_bytes.max(base.held.total())
-            + base.beside
-            + base.stage
-            + self.mx4_kn.bytes()
-            + self.tap_stage.alloc_bytes()
-            + self.snap_vram();
+        let used = self.held_used() - self.stash.alloc_bytes();
         let cur = self.stash.alloc_bytes();
         let target = if total == 0 {
             if cur > 0 && self.base.try_reserve(used.saturating_add(cur)).is_err() {
@@ -196,6 +181,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.stash.invalidate();
         Ok(())
+    }
+
+    /// Planned or held bytes, whichever is larger, plus all extras.
+    pub(crate) fn held_used(&self) -> u64 {
+        let base = &self.base;
+        crate::paged::planned(&base.plan).max(base.held.total())
+            + base.beside
+            + base.stage
+            + self.extra_bytes()
     }
 
     pub(crate) fn extra_bytes(&self) -> u64 {

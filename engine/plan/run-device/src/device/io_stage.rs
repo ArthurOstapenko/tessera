@@ -142,20 +142,6 @@ impl<D: Device> IoStage<D> {
         Ok(())
     }
 
-    /// Stages `src` in pinned memory and queues async H2D DMA.
-    #[cfg(test)]
-    pub(crate) fn upload(&mut self, dev_ptr: u64, src: &[u8]) -> Result<bool, Error> {
-        if self.ctx.unified()
-            || src.len() < MIN_STAGE_BYTES
-            || self.ctx.capturing()
-            || !self.ensure(src.len(), None)?
-        {
-            return Ok(false);
-        }
-        self.queue_bytes(dev_ptr, src)?;
-        Ok(true)
-    }
-
     /// Downloads plain `slots` via pinned async DMA with one sync.
     pub(crate) fn download_many(
         &mut self,

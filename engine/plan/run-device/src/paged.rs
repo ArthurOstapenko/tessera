@@ -27,7 +27,7 @@ pub(crate) fn bound(what: &str, off: usize, len: usize, alloc: usize) {
 }
 
 /// Sum of `plan`'s buffer sizes.
-fn planned(plan: &Plan) -> u64 {
+pub(crate) fn planned(plan: &Plan) -> u64 {
     plan.buffers.iter().map(|&b| b as u64).sum()
 }
 

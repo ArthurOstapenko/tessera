@@ -33,14 +33,7 @@ pub(crate) struct Samplers<D: Device> {
     screened: Option<Screened<D>>,
 }
 
-impl<D: Device> Default for Samplers<D> {
-    fn default() -> Self {
-        Self {
-            plain: None,
-            screened: None,
-        }
-    }
-}
+crate::device_default!(Samplers, plain, screened);
 
 /// Cached kernels and scratch buffers for exact screened sampling.
 struct Screened<D: Device> {

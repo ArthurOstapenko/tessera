@@ -109,7 +109,7 @@ pub use tessera_profile::cache::CacheTrim;
 pub use run::{Base, Outcome, Reload, Run, device_budget, device_reserve};
 pub use slice::{SliceOut, SlicedPlan};
 pub use tap_stage::{DEFAULT_STAGE_ROWS, TapStageOp, TapStageOut, TapsBuf, TapsIn};
-pub use tessera_engine_comm::{Backed, HostPool, SharedPool, Transport};
+pub use tessera_engine_comm::{Backed, HostPool, SharedPool};
 
 /// Opaque pinned host KV pool kept across reloads.
 pub struct SavedKv(Box<dyn std::any::Any + Send>);

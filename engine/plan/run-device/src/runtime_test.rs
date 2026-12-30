@@ -2,8 +2,8 @@
 
 use crate::testing::device;
 use crate::tiny_test::{
-    CountTransport, MockSum, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx, make_plan,
-    open_runner, open_runner_with, rank_on, resident, settings, step_of,
+    CountTransport, MockSum, NoopGrid, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx,
+    make_plan, open_runner, open_runner_with, rank_on, resident, settings, step_of,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -18,9 +18,7 @@ use tessera_lower::{
 };
 use tessera_mem::Move;
 use tessera_run::testing::all_reduce;
-use tessera_run::{
-    Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Run,
-};
+use tessera_run::{Backed, Error as RunError, HostPool, Outcome, Profile, Run};
 use tessera_run_rank::Rank;
 #[derive(Debug, Default)]
 pub(crate) struct FixedKernel {
@@ -82,30 +80,6 @@ impl Kernel for FixedKernel {
     }
     fn resident(&self) -> Option<Resident> {
         self.resident.clone()
-    }
-}
-type ReplacedLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
-#[derive(Default)]
-struct NoopGrid {
-    launches: Arc<Mutex<usize>>,
-    replaced: ReplacedLog,
-}
-impl Grid for NoopGrid {
-    fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
-        Ok(())
-    }
-    fn launch(
-        &mut self,
-        _: &KernelRef,
-        _: &[Item],
-        _: &[KeptDesc],
-        _: &[u32],
-    ) -> Result<(), RunError> {
-        *self.launches.lock().unwrap() += 1;
-        Ok(())
-    }
-    fn replace(&mut self, entry: &str, source: Option<String>) {
-        self.replaced.lock().unwrap().push((entry.into(), source));
     }
 }
 fn take_events(ctx: &TinyDevice) -> Vec<String> {

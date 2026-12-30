@@ -67,7 +67,7 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     };
     if !sync.has_wait(at + 1)
         && direct.write_subst(at + 1).is_none()
-        && let Some((next_rel, mut args)) = match_add_norm(runner, order, at)?
+        && let Some((next_rel, mut args)) = match_add_norm_pair(runner, order, at, at + 1, false)?
     {
         if let Some(p) = direct.ar_from(at) {
             args.from = p;
@@ -291,15 +291,6 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         out.ar_from.insert(ar_at, ptr);
     }
     Ok(out)
-}
-
-/// Matches an `AllReduce` followed by a compatible add-RMS-norm step.
-pub(super) fn match_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    runner: &Runner<D>,
-    order: &[(usize, Option<usize>, &Step)],
-    at: usize,
-) -> Result<Option<(usize, AddNorm)>, Error> {
-    match_add_norm_pair(runner, order, at, at + 1, false)
 }
 
 /// Matches an `AllReduce` at `ar_at` with an add-RMS-norm at `norm_at`.

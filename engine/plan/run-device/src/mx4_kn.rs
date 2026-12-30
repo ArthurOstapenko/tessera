@@ -27,19 +27,9 @@ pub(crate) struct Mx4KnCache<D: Device> {
     pub(crate) mx4_gen: u64,
 }
 
-impl<D: Device> Default for Mx4KnCache<D> {
-    fn default() -> Self {
-        Self {
-            kernel: None,
-            cs_count_k: None,
-            cs_pack_k: None,
-            cs_scratch: None,
-            entries: HashMap::new(),
-            reqs: Vec::new(),
-            mx4_gen: 0,
-        }
-    }
-}
+crate::device_default!(
+    Mx4KnCache, kernel, cs_count_k, cs_pack_k, cs_scratch, entries, reqs, mx4_gen
+);
 
 impl<D: Device> Mx4KnCache<D> {
     pub(crate) fn bind_plan(&mut self, plan: &Plan) {
@@ -56,10 +46,6 @@ impl<D: Device> Mx4KnCache<D> {
         })
         .and_then(|v| v.as_ref())
         .map_or(0, DeviceBuffer::device_ptr)
-    }
-    #[cfg(test)]
-    pub(crate) fn ptr(&self, src_ptr: u64, slot: Slot) -> u64 {
-        self.ptr_kind(Mx4Kind::Kn, src_ptr, slot)
     }
     pub(crate) fn bytes(&self) -> u64 {
         let entries: u64 = self
@@ -90,6 +76,18 @@ impl<D: Device> Mx4KnCache<D> {
     }
 }
 
+/// The kernel in `slot`, compiled on first use.
+fn compiled<'a, D: Device>(
+    slot: &'a mut Option<D::Kernel>,
+    src: &'static str,
+    entry: &'static str,
+) -> Result<&'a D::Kernel, Error> {
+    if slot.is_none() {
+        *slot = Some(cached_source::<D>(src, entry)?);
+    }
+    Ok(slot.as_ref().expect("compiled above"))
+}
+
 fn decode_counts(raw: [u8; 16]) -> [u32; 4] {
     [
         u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
@@ -100,17 +98,6 @@ fn decode_counts(raw: [u8; 16]) -> [u32; 4] {
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
-    #[cfg(test)]
-    pub(crate) fn ensure(
-        &mut self,
-        ctx: &D,
-        ptr_of: impl Fn(Slot) -> u64,
-        span_of: impl Fn(Slot) -> usize,
-        on_repack: impl FnMut() -> Result<(), Error>,
-    ) -> Result<bool, Error> {
-        self.ensure_with(ctx, ptr_of, span_of, on_repack, |_| true)
-    }
-
     pub(crate) fn ensure_with(
         &mut self,
         ctx: &D,
@@ -153,12 +140,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
 
     fn pack_kn(&mut self, ctx: &D, src: u64, key: Key, r: Mx4KnReq) -> Result<(), Error> {
         let dst = DeviceBuffer::<D>::alloc(ctx, r.bytes)?;
-        let k = match &self.kernel {
-            Some(k) => k,
-            None => self
-                .kernel
-                .insert(cached_source::<D>(REPACK_SRC, REPACK_ENTRY)?),
-        };
+        let k = compiled::<D>(&mut self.kernel, REPACK_SRC, REPACK_ENTRY)?;
         let across = (r.n as usize / 8).div_ceil(4) * (r.k as usize / 32);
         let mut a = KernelArgs::new();
         a.device_ptr(src)
@@ -189,12 +171,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
             }
         };
         ctx.upload(scratch_ptr, &[0u8; 16])?;
-        let count_k = match &self.cs_count_k {
-            Some(k) => k,
-            None => self
-                .cs_count_k
-                .insert(cached_source::<D>(CS_SRC, CS_COUNT_ENTRY)?),
-        };
+        let count_k = compiled::<D>(&mut self.cs_count_k, CS_SRC, CS_COUNT_ENTRY)?;
         let total_rows = (r.count as usize) * (r.n as usize);
         let blocks = total_rows.div_ceil(4);
         let mut a = KernelArgs::new();
@@ -220,12 +197,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
             return Ok(());
         };
         ctx.upload(scratch_ptr, &[0u8; 4])?;
-        let pack_k = match &self.cs_pack_k {
-            Some(k) => k,
-            None => self
-                .cs_pack_k
-                .insert(cached_source::<D>(CS_SRC, CS_PACK_ENTRY)?),
-        };
+        let pack_k = compiled::<D>(&mut self.cs_pack_k, CS_SRC, CS_PACK_ENTRY)?;
         let mut pa = KernelArgs::new();
         pa.device_ptr(src)
             .device_ptr(dst.device_ptr())
@@ -269,10 +241,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.check_var_budget(delta_kn)?;
             }
         }
-        let beside = self
-            .pager
-            .as_ref()
-            .map_or(self.base.beside, |p| p.vram_bytes());
+        let beside = self.pager_vram();
         let base_used = self
             .base
             .held

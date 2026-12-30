@@ -8,6 +8,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, QueueFence};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_lower::form::Load;
+use tessera_mem::Buffer;
 use tessera_run::held::{Held, Holds};
 use tessera_run::zoned::Zoned;
 use tessera_run::{Error, Run};
@@ -17,17 +18,17 @@ pub(crate) fn should_zero_alloc(backend: Backend, _holds: Holds) -> bool {
     backend != Backend::Metal
 }
 
-/// Allocates a device buffer for `holds`, zeroing when needed.
+/// Allocates a `zone` buffer for `holds`, zeroing when needed.
 pub(crate) fn alloc_buf<D: Device>(
     ctx: &D,
-    unified: bool,
+    zone: u32,
     bytes: usize,
     holds: Holds,
     fence: &Arc<QueueFence>,
-) -> Result<Zoned<D>, Error> {
+) -> Result<Buffer, Error> {
     let buffer = match holds {
         Holds::Weights if D::BACKEND == Backend::Metal => DeviceBuffer::weight(ctx, bytes)?,
-        Holds::Weights | Holds::Control if unified => DeviceBuffer::pinned(ctx, bytes)?,
+        Holds::Weights | Holds::Control if ctx.unified() => DeviceBuffer::pinned(ctx, bytes)?,
         Holds::Kept => DeviceBuffer::kept(ctx, bytes)?,
         _ => DeviceBuffer::alloc(ctx, bytes)?,
     }
@@ -35,7 +36,7 @@ pub(crate) fn alloc_buf<D: Device>(
     if should_zero_alloc(D::BACKEND, holds) {
         buffer.zero()?;
     }
-    Ok(Zoned(buffer))
+    Ok(Buffer::new(zone, Zoned(buffer)))
 }
 /// Default pinned host staging buffer size per rank (64 MiB).
 const STAGE_BYTES: usize = 64 << 20;
@@ -315,15 +316,7 @@ impl<D: Device> StateSnaps<D> {
                 .any(|s| matches!(s, HostSnap::Unified(_)))
     }
 }
-impl<D: Device> Default for StateSnaps<D> {
-    fn default() -> Self {
-        Self {
-            device: Vec::new(),
-            host: std::collections::HashMap::new(),
-            stage: None,
-        }
-    }
-}
+crate::device_default!(StateSnaps, device, host, stage);
 
 /// Calls `io` per slice with its address and snap range.
 fn host_snap_io(
@@ -374,6 +367,46 @@ fn retire_dev_bufs<D: Device>(ctx: &D, bufs: Vec<DeviceBuffer<D>>) {
     }
 }
 
+/// Copies live state into `bytes`, through `stage` when it fits.
+fn pull_state<D: Device>(
+    ctx: &D,
+    slices: &[(tessera_lower::Slot, usize, usize)],
+    stage: Option<&DeviceBuffer<D>>,
+    bytes: &mut [u8],
+    buf_of: impl Fn(tessera_lower::Slot) -> u64,
+) -> Result<(), Error> {
+    match stage.filter(|b| b.size() >= bytes.len()) {
+        Some(stage) => {
+            copy_dev_snap(ctx, slices, stage.device_ptr(), true, buf_of)?;
+            stage.read_bytes(bytes)?;
+        }
+        None => host_snap_io(slices, bytes.len(), buf_of, |live, r| {
+            ctx.download(live, &mut bytes[r])
+        })?,
+    }
+    Ok(())
+}
+
+/// Copies `bytes` into live state, through `stage` when it fits.
+fn push_state<D: Device>(
+    ctx: &D,
+    slices: &[(tessera_lower::Slot, usize, usize)],
+    stage: Option<&DeviceBuffer<D>>,
+    bytes: &[u8],
+    buf_of: impl Fn(tessera_lower::Slot) -> u64,
+) -> Result<(), Error> {
+    match stage.filter(|b| b.size() >= bytes.len()) {
+        Some(stage) => {
+            stage.write_bytes(bytes)?;
+            copy_dev_snap(ctx, slices, stage.device_ptr(), false, buf_of)?;
+        }
+        None => host_snap_io(slices, bytes.len(), buf_of, |live, r| {
+            ctx.upload(live, &bytes[r])
+        })?,
+    }
+    Ok(())
+}
+
 fn save_host_snap<D: Device>(
     ctx: &D,
     slices: &[(tessera_lower::Slot, usize, usize)],
@@ -382,41 +415,16 @@ fn save_host_snap<D: Device>(
     snaps: &mut StateSnaps<D>,
     buf_of: impl Fn(tessera_lower::Slot) -> u64,
 ) -> Result<bool, Error> {
-    let reuse = matches!(
-        snaps.host.get(&(slot, snap)),
-        Some(HostSnap::Bytes(b)) if b.len() == total
-    );
-    if reuse {
-        let Some(HostSnap::Bytes(bytes)) = snaps.host.get_mut(&(slot, snap)) else {
-            unreachable!("host bytes snap checked");
-        };
-        match snaps.stage.as_ref().filter(|b| b.size() >= total) {
-            Some(stage) => {
-                copy_dev_snap(ctx, slices, stage.device_ptr(), true, buf_of)?;
-                stage.read_bytes(bytes)?;
-            }
-            None => host_snap_io(slices, bytes.len(), buf_of, |live, r| {
-                ctx.download(live, &mut bytes[r])
-            })?,
-        }
+    if let Some(HostSnap::Bytes(bytes)) = snaps.host.get_mut(&(slot, snap))
+        && bytes.len() == total
+    {
+        pull_state(ctx, slices, snaps.stage.as_ref(), bytes, buf_of)?;
         return Ok(true);
     }
-    let bytes = match snaps.stage.as_ref().filter(|b| b.size() >= total) {
-        Some(stage) => {
-            copy_dev_snap(ctx, slices, stage.device_ptr(), true, buf_of)?;
-            // A nonzero fill faults the pages in before the copy.
-            let mut bytes = vec![1u8; total];
-            stage.read_bytes(&mut bytes)?;
-            bytes
-        }
-        None => {
-            let mut bytes = vec![0u8; total];
-            host_snap_io(slices, total, buf_of, |live, r| {
-                ctx.download(live, &mut bytes[r])
-            })?;
-            bytes
-        }
-    };
+    // A nonzero fill faults the pages in before the copy.
+    let staged = snaps.stage.as_ref().is_some_and(|b| b.size() >= total);
+    let mut bytes = vec![u8::from(staged); total];
+    pull_state(ctx, slices, snaps.stage.as_ref(), &mut bytes, buf_of)?;
     if let Some(HostSnap::Unified(old)) = snaps.host.insert((slot, snap), HostSnap::Bytes(bytes)) {
         retire_dev_bufs(ctx, vec![old]);
     }
@@ -530,15 +538,7 @@ pub(crate) fn restore_dev_state<D: Device>(
             copy_dev_snap(ctx, &slices, buf.device_ptr(), false, buf_of)?
         }
         SnapHeld::Host(HostSnap::Bytes(buf)) => {
-            match snaps.stage.as_ref().filter(|b| b.size() >= total) {
-                Some(stage) => {
-                    stage.write_bytes(buf)?;
-                    copy_dev_snap(ctx, &slices, stage.device_ptr(), false, buf_of)?;
-                }
-                None => host_snap_io(&slices, buf.len(), buf_of, |live, r| {
-                    ctx.upload(live, &buf[r])
-                })?,
-            }
+            push_state(ctx, &slices, snaps.stage.as_ref(), buf, buf_of)?
         }
     }
     Ok(true)
@@ -620,15 +620,7 @@ pub(crate) fn upload_dev_state<D: Device>(
     if total == 0 || src.len() != total {
         return Ok(false);
     }
-    match snaps.stage.as_ref().filter(|b| b.size() >= total) {
-        Some(stage) => {
-            stage.write_bytes(src)?;
-            copy_dev_snap(ctx, &slices, stage.device_ptr(), false, buf_of)?;
-        }
-        None => host_snap_io(&slices, src.len(), buf_of, |live, r| {
-            ctx.upload(live, &src[r])
-        })?,
-    }
+    push_state(ctx, &slices, snaps.stage.as_ref(), src, buf_of)?;
     Ok(true)
 }
 

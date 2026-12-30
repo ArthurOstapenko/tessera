@@ -5,6 +5,7 @@ use crate::tiny_test::{TinyDevice, graphed, make_plan, step_of};
 use tessera_engine_settings::Settings;
 use tessera_gpukit::device::{Device, OVERLAP_LANE};
 use tessera_lower::{KernelRef, Slot};
+use tessera_run::held::Held;
 use tessera_run::{Drawn, Run, SampleRow, TapStageOp::Read, VerifyRow};
 
 #[test]
@@ -68,32 +69,33 @@ fn overlap_finish_work() {
     let big = Slot::floats(0, M / 4);
     let mut pr = open(make_plan(vec![M], vec![mk_step(0, vec![], big, None)]));
     pr.launching(graphed(true));
-    let (dst, mut st) = (ctx.alloc(M).unwrap(), IoStage::new(ctx));
+    let mut st = IoStage::new(ctx);
     let (data, mut back) = (vec![7u8; M], vec![0u8; M]);
+    let spans = [(big, 0, &data[..])];
     for (l, c) in [(0, (0, 1)), (OVERLAP_LANE, (1, 0))] {
         arm(ctx, 0, 0);
         let mut sp = [(big, 0, &mut back[..])];
         let down = || st.download_spans(&pr.base.held, &mut sp, None).unwrap();
         assert!(ctx.on_lane(l, down) && cnt() == c);
     }
-    assert!(st.upload(dst, &data).unwrap());
+    assert!(st.upload_spans(&pr.base.held, &spans, None).unwrap());
     st.note_work_synced();
     assert!(!st.has_pending());
-    let up_ov = |io: &mut IoStage<TinyDevice>| {
+    let up_ov = |io: &mut IoStage<TinyDevice>, h: &Held| {
         arm(ctx, 0, 0);
-        assert!(ctx.on_lane(OVERLAP_LANE, || io.upload(dst, &data).unwrap()));
+        assert!(ctx.on_lane(OVERLAP_LANE, || io.upload_spans(h, &spans, None).unwrap()));
     };
-    up_ov(&mut st);
+    up_ov(&mut st, &pr.base.held);
     st.note_active_synced();
     assert!(st.has_pending() && st.drain().is_ok() && !st.has_pending() && cnt() == (1, 0));
     ctx.on_lane(OVERLAP_LANE, || {
-        assert!(st.upload(dst, &data).unwrap() && ctx.finish().is_ok());
+        assert!(st.upload_spans(&pr.base.held, &spans, None).unwrap() && ctx.finish().is_ok());
         st.note_active_synced();
     });
     assert!(!st.has_pending() && cnt() == (2, 0));
     let pend = |r: &Runner<TinyDevice>| r.io_stage.borrow().has_pending();
     let drn = |r: &Runner<TinyDevice>| r.io_stage.borrow_mut().drain().is_ok();
-    up_ov(&mut pr.io_stage.borrow_mut());
+    up_ov(&mut pr.io_stage.borrow_mut(), &pr.base.held);
     assert!(pr.run_eager((0, 0, 0), 0..1, false, false, None).is_ok() && cnt() == (0, 1));
     assert!(pend(&pr) && drn(&pr));
     for lanes in [true, false] {
@@ -101,7 +103,7 @@ fn overlap_finish_work() {
         let _ = (!lanes).then(|| pr.submit(0..1).unwrap());
         let rep = ctx.state().replays;
         ctx.state().lanes = true;
-        up_ov(&mut pr.io_stage.borrow_mut());
+        up_ov(&mut pr.io_stage.borrow_mut(), &pr.base.held);
         ctx.state().lanes = lanes;
         assert!(pr.can_record(&(0..1)) == !lanes && pr.submit(0..1).is_ok() && cnt() == (0, 1));
         assert!(pend(&pr) && ctx.state().replays == rep + usize::from(!lanes));

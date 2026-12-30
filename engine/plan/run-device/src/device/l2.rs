@@ -17,8 +17,6 @@ tessera_lower::knob_table! {
     next_chunk = METAL_NEXT_CHUNK, knob 32..=2048;
 }
 
-const GB10_L2_PERSIST_MIB: usize = 0;
-
 tessera_lower::knob_table! {
     kernel "cuda_l2_persist" as L2PersistKnobs;
     mib, knob 0..=usize::MAX as u64, unset;
@@ -38,14 +36,7 @@ pub(crate) fn l2_persist_bytes_for(knobs: &Knobs, chip: &str, rows: u64) -> usiz
     if rows == 0 || (cap > 0 && rows > cap as u64) {
         return 0;
     }
-    let default_mib = if chip.starts_with("sm_121") {
-        GB10_L2_PERSIST_MIB
-    } else {
-        0
-    };
-    tune.mib()
-        .unwrap_or(default_mib)
-        .saturating_mul(1024 * 1024)
+    tune.mib().unwrap_or(0).saturating_mul(1024 * 1024)
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {

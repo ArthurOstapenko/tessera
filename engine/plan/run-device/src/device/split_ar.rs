@@ -311,27 +311,6 @@ pub(super) fn plan_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     plan
 }
 
-fn split_op<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    runner: &Runner<D>,
-    order: &[(usize, Option<usize>, &Step)],
-    direct: &DirectPlan,
-    send_at: usize,
-) -> (usize, SplitSum) {
-    let (_, Some(ar_i), ar) = order[send_at] else {
-        unreachable!("split send position always names an AllReduce step");
-    };
-    let addr = |s: Slot| runner.slot_ptr(s);
-    let from = direct.ar_from(send_at).unwrap_or_else(|| addr(ar.reads[0]));
-    let op = SplitSum {
-        from,
-        to: addr(ar.write),
-        len: ar.write.len,
-        wire: wire(ar),
-        bf16: ar.reads[0].form.name() == "bf16",
-    };
-    (ar_i, op)
-}
-
 fn dispatch_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
@@ -347,7 +326,14 @@ fn dispatch_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     let from = direct.ar_from(at);
     let ok = match kind {
         SplitSend::Sum => {
-            let (_, op) = split_op(runner, order, direct, at);
+            let addr = |s: Slot| runner.slot_ptr(s);
+            let op = SplitSum {
+                from: from.unwrap_or_else(|| addr(step.reads[0])),
+                to: addr(step.write),
+                len: step.write.len,
+                wire: wire(step),
+                bf16: step.reads[0].form.name() == "bf16",
+            };
             if send {
                 grid.sum_send(op)?
             } else {
@@ -393,20 +379,6 @@ fn dispatch_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             }
             .into(),
         )));
-    }
-    Ok(())
-}
-
-fn run_send<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    runner: &Runner<D>,
-    order: &[(usize, Option<usize>, &Step)],
-    split: &SplitPlan,
-    direct: &DirectPlan,
-    at: usize,
-    grid: &mut dyn Sum,
-) -> Result<(), Capture> {
-    if let Some(kind) = split.sends.get(&at).copied() {
-        dispatch_split(runner, order, direct, kind, at, true, grid)?;
     }
     Ok(())
 }
@@ -519,7 +491,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> StepCtx<'_, D> {
                 && let Some(grid) = sums.as_deref_mut()
             {
                 grid.set_pdl(self.runner.launching.pdl && self.runner.overlaps);
-                run_send(self.runner, self.order, self.split, self.direct, at, grid)?;
+                if let Some(kind) = self.split.sends.get(&at).copied() {
+                    dispatch_split(self.runner, self.order, self.direct, kind, at, true, grid)?;
+                }
             } else if step.kernel.crosses()
                 && let Some(grid) = sums.as_deref_mut()
             {

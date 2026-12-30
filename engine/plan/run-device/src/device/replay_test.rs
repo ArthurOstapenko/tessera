@@ -1,6 +1,6 @@
+use super::Runner;
 use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
-use super::{Runner, replay_chunks_for};
 use crate::tiny_test::{TinyDevice, kept_info, loaded, lock_ctx, make_plan, resident, step_of};
 use std::sync::{Arc, MutexGuard};
 use tessera_engine_settings::{Memory, Settings};
@@ -14,20 +14,8 @@ use tessera_run::{
     AddNorm, Backed, CacheTrim, DirectStage, Error as RunError, GatherOp, HostPool, Run, SliceOp,
     SplitSum, Sum,
 };
-use tessera_steps::mx4_kn::req_of;
+use tessera_steps::mx4_kn::{Mx4Kind, req_of};
 
-#[test]
-fn replay_knobs_scoped() {
-    let mut k = Knobs::default();
-    k.parse("metal_replay:first_chunk=8,rows=1..2048").unwrap();
-    k.parse("metal_replay:first_chunk=128,rows=2049..8192")
-        .unwrap();
-    k.parse("metal_replay:next_chunk=1024,chip=apple9").unwrap();
-
-    assert_eq!(replay_chunks_for(&k, "apple9", 2048), (8, 1024));
-    assert_eq!(replay_chunks_for(&k, "apple9", 16384), (64, 1024));
-    assert_eq!(replay_chunks_for(&k, "apple8", 1), (8, 512));
-}
 /// The locked mock in queue mode.
 pub(crate) fn lanes_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
     let (guard, ctx) = lock_ctx();
@@ -536,31 +524,22 @@ fn split_phase_overlap() {
 }
 
 #[test]
-fn stage_upload_download() {
-    let ctx: &'static TinyDevice = Box::leak(Box::new(TinyDevice::open().unwrap()));
-    ctx.state().lanes = true;
-    let dst = ctx.alloc(MIN_STAGE_BYTES).unwrap();
-    let mut stage = IoStage::new(ctx);
-    let data = vec![42u8; MIN_STAGE_BYTES];
-    assert!(!stage.upload(dst, &[1u8; 64]).unwrap());
-    assert_eq!(ctx.state().pins, 0);
-    assert!(stage.upload(dst, &data).unwrap());
+fn stage_drop_unpins() {
+    let (_guard, ctx) = lanes_ctx();
+    let big = Slot::floats(0, MIN_STAGE_BYTES / 4);
+    let plan = make_plan(vec![MIN_STAGE_BYTES], vec![mk_step(0, vec![], big, None)]);
+    let r = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+    let (mut stage, data) = (IoStage::new(ctx), vec![42u8; MIN_STAGE_BYTES]);
+    assert!(
+        stage
+            .upload_spans(&r.base.held, &[(big, 0, &data[..])], None)
+            .unwrap()
+    );
+    let unpins = ctx.state().unpins;
     assert!(stage.has_pending());
-    assert_eq!(ctx.state().pins, 1);
-    stage.drain().unwrap();
-    assert!(!stage.has_pending());
-    assert_eq!(ctx.state().observed, std::slice::from_ref(&data));
-    // Steady-state reuse does not re-pin. Drop drains before unpin.
-    assert!(stage.upload(dst, &data).unwrap());
-    assert_eq!(ctx.state().pins, 1);
+    // Drop drains before unpin.
     drop(stage);
-    assert_eq!(ctx.state().unpins, 1);
-    assert!(ctx.state().pinned.is_empty());
-    // Unified device bypasses staging completely.
-    ctx.state().unified = true;
-    let mut uni = IoStage::new(ctx);
-    assert!(!uni.upload(dst, &data).unwrap());
-    assert_eq!(ctx.state().pins, 1);
+    assert_eq!(ctx.state().unpins, unpins + 1);
 }
 pub(crate) fn kn_plan() -> (Plan, Slot) {
     let form = tessera_lower::form::named("mxfp4").unwrap();
@@ -590,15 +569,18 @@ fn mx4_kn_cache() {
     let (plan, w) = kn_plan();
     let mut c = crate::mx4_kn::Mx4KnCache::<TinyDevice>::default();
     c.bind_plan(&plan);
-    assert!(c.ensure(ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
-    assert!(c.ensure(ctx, |_| 0x2000, |_| w.bytes(), || Ok(())).unwrap());
-    assert!(!c.ensure(ctx, |_| 0x2000, |_| w.bytes(), || Ok(())).unwrap());
+    let ensure = |c: &mut crate::mx4_kn::Mx4KnCache<TinyDevice>, span: usize| {
+        c.ensure_with(ctx, |_| 0x2000, |_| span, || Ok(()), |_| true)
+    };
+    assert!(ensure(&mut c, 64).is_err());
+    assert!(ensure(&mut c, w.bytes()).unwrap());
+    assert!(!ensure(&mut c, w.bytes()).unwrap());
     assert_eq!(launches(ctx), 1);
-    assert_ne!(c.ptr(0x2000, w), 0);
+    assert_ne!(c.ptr_kind(Mx4Kind::Kn, 0x2000, w), 0);
     assert_eq!(c.bytes(), w.bytes() as u64);
-    assert!(c.ensure(ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
+    assert!(ensure(&mut c, 64).is_err());
     assert_eq!(c.take_overlapping(0x2040, 64).len(), 1);
-    assert_eq!(c.ptr(0x2000, w), 0);
+    assert_eq!(c.ptr_kind(Mx4Kind::Kn, 0x2000, w), 0);
     assert_eq!(c.bytes(), 0);
     let mut r = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
     arm(ctx, 0, 0);
@@ -687,10 +669,6 @@ fn mx4_kn_cache_dirty() {
     r.trim_caches().unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
-/// Plan with one pageable weight and extra scratch.
-fn page_plan(id: u64, stride: usize, extra: usize) -> Plan {
-    expert_plan(id, 8, stride, extra)
-}
 /// Plan with `experts` pageable experts and extra scratch.
 fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {
     let len = 2 * experts as usize * stride;
@@ -723,14 +701,14 @@ fn stream_settings(memory: u64, staging: bool) -> Settings {
 #[test]
 fn validate_plan_paged() {
     let (_guard, _ctx) = lock_ctx();
-    let plan = page_plan(Plan::fresh(), 1024, 0);
+    let plan = expert_plan(Plan::fresh(), 8, 1024, 0);
     let r = Runner::<TinyDevice>::new(plan.clone(), &stream_settings(4096, false)).unwrap();
     assert!(r.pager.is_some());
     let (vram, held) = (r.pager.as_ref().unwrap().vram_bytes(), r.base.held.total());
-    let (mut raw, scratch) = (plan.clone(), page_plan(Plan::fresh(), 1024, 2000));
+    let (mut raw, scratch) = (plan.clone(), expert_plan(Plan::fresh(), 8, 1024, 2000));
     raw.id = Plan::fresh();
     assert!(r.validate_plan(&raw).is_ok() && r.validate_plan(&scratch).is_ok());
-    let big = page_plan(Plan::fresh(), 8192, 8192);
+    let big = expert_plan(Plan::fresh(), 8, 8192, 8192);
     let raw_sum: u64 = big.buffers.iter().map(|&b| b as u64).sum();
     let err = r.validate_plan(&big).unwrap_err();
     let RunError::OverBudget { planned, budget } = err else {
@@ -786,7 +764,7 @@ fn validate_plan_parity() {
     let (_guard, _ctx) = lock_ctx();
     let mut r = small_runner(8192);
     assert!(r.stash_spans(&[(0, 0, 1)]).unwrap().is_some());
-    let paged = page_plan(Plan::fresh(), 1024, 3584);
+    let paged = expert_plan(Plan::fresh(), 8, 1024, 3584);
     check_parity(&mut r, &paged, false);
     r.clear_stash();
     check_parity(&mut r, &paged, true);
@@ -835,10 +813,8 @@ fn validate_plan_parity() {
 
 #[test]
 fn cached_swap_skips_ready() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tessera_gpukit::Error as GpuError;
+    use std::sync::atomic::Ordering;
     use tessera_lower::Resident;
-    use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct ResKernel;
     impl Kernel for ResKernel {
@@ -858,28 +834,6 @@ fn cached_swap_skips_ready() {
             Some(resident(32, 0))
         }
     }
-    struct CountGrid {
-        opens: Arc<AtomicUsize>,
-        fail_at: Arc<AtomicUsize>,
-    }
-    impl Grid for CountGrid {
-        fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
-            let n = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
-            if self.fail_at.load(Ordering::SeqCst) == n {
-                return Err(RunError::Gpu(GpuError::Gpu("injected open fail")));
-            }
-            Ok(())
-        }
-        fn launch(
-            &mut self,
-            _: &KernelRef,
-            _: &[Item],
-            _: &[KeptDesc],
-            _: &[u32],
-        ) -> Result<(), RunError> {
-            Ok(())
-        }
-    }
     let (_guard, _ctx) = lanes_ctx();
     let mut e0 = lane_plan();
     e0.steps[0].kernel = KernelRef::new(ResKernel);
@@ -888,13 +842,10 @@ fn cached_swap_skips_ready() {
     e2.steps[1].kernel = KernelRef::new(ResKernel);
     let e1 = lane_plan();
     let (e0, e1, e2) = (Arc::new(e0), Arc::new(e1), Arc::new(e2));
-    let (opens, fail_at) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let grid = crate::tiny_test::NoopGrid::default();
+    let (opens, fail_at) = (Arc::clone(&grid.opens), Arc::clone(&grid.fail_at));
     let mut r = Runner::<TinyDevice>::new((*e0).clone(), &Settings::default()).unwrap();
-    r.persist(Box::new(CountGrid {
-        opens: Arc::clone(&opens),
-        fail_at: Arc::clone(&fail_at),
-    }))
-    .unwrap();
+    r.persist(Box::new(grid)).unwrap();
     assert_eq!(opens.load(Ordering::SeqCst), 1);
     let swap = |r: &mut Runner<TinyDevice>, e: &Arc<Plan>, want: usize| {
         r.replan_shared(Arc::clone(e)).unwrap();

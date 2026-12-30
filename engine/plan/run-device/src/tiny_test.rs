@@ -3,6 +3,7 @@
 use crate::testing::host;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_engine_settings::{Backend, Memory, Settings};
@@ -11,6 +12,7 @@ use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KernelRef, Launching, Plan, Resident, Slot, Step};
 use tessera_mem::DType;
+use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
 pub use tessera_run::testing::{kept_info, loaded};
 use tessera_run::{Error as RunError, Run, Sum, marks};
 
@@ -667,16 +669,15 @@ pub fn resident(threads: u32, shared: u32) -> Resident {
         lanes: vec![],
     }
 }
-pub fn rank_on(
-    p: Plan,
-    k: Option<PathBuf>,
-    g: Option<Box<dyn Sum>>,
-) -> (tessera_run_rank::Rank<CountTransport>, Arc<Mutex<usize>>) {
+type Ranked = (tessera_run_rank::Rank<CountTransport>, Arc<Mutex<usize>>);
+/// A rank over `dev` with grid `g`, and its exchanges.
+pub(crate) fn rank_over(dev: crate::device::Runner<TinyDevice>, g: Option<Box<dyn Sum>>) -> Ranked {
     let ex = Arc::new(Mutex::new(0));
-    let mut rk = crate::testing::rank::<TinyDevice, _>(p, &settings(k), CountTransport(ex.clone()))
-        .unwrap()
-        .with_grid(g)
-        .unwrap();
+    let rk = tessera_run_rank::Rank::with_runner(Box::new(dev), CountTransport(ex.clone()));
+    (rk.unwrap().with_grid(g).unwrap(), ex)
+}
+pub fn rank_on(p: Plan, k: Option<PathBuf>, g: Option<Box<dyn Sum>>) -> Ranked {
+    let (mut rk, ex) = rank_over(crate::device::Runner::new(p, &settings(k)).unwrap(), g);
     rk.launching(graphed(true));
     (rk, ex)
 }
@@ -694,4 +695,44 @@ pub fn lock_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
     let ctx = cached_context::<TinyDevice>().unwrap();
     ctx.reset();
     (g, ctx)
+}
+type ReplacedLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+/// A grid that counts opens and launches, and logs replaces.
+#[derive(Default)]
+pub(crate) struct NoopGrid {
+    pub(crate) opens: Arc<AtomicUsize>,
+    pub(crate) fail_at: Arc<AtomicUsize>,
+    pub(crate) launches: Arc<Mutex<usize>>,
+    pub(crate) replaced: ReplacedLog,
+    pub(crate) finish: Option<&'static TinyDevice>,
+}
+/// A grid that finishes `ctx` on each launch.
+pub(crate) fn finishing(ctx: &'static TinyDevice) -> Box<NoopGrid> {
+    Box::new(NoopGrid {
+        finish: Some(ctx),
+        ..NoopGrid::default()
+    })
+}
+impl Grid for NoopGrid {
+    fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
+        let n = self.opens.fetch_add(1, SeqCst) + 1;
+        if self.fail_at.load(SeqCst) == n {
+            return Err(RunError::Gpu(GpuError::Gpu("injected open fail")));
+        }
+        Ok(())
+    }
+    fn launch(
+        &mut self,
+        _: &KernelRef,
+        _: &[Item],
+        _: &[KeptDesc],
+        _: &[u32],
+    ) -> Result<(), RunError> {
+        *self.launches.lock().unwrap() += 1;
+        self.finish
+            .map_or(Ok(()), |d| d.finish().map(|_| ()).map_err(RunError::from))
+    }
+    fn replace(&mut self, entry: &str, source: Option<String>) {
+        self.replaced.lock().unwrap().push((entry.into(), source));
+    }
 }

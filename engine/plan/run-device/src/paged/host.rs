@@ -261,15 +261,7 @@ pub(crate) struct KvMem<D: Device> {
     pub(crate) saved: Option<HostKv<D>>,
 }
 
-impl<D: Device> Default for KvMem<D> {
-    fn default() -> Self {
-        Self {
-            stage: None,
-            host: None,
-            saved: None,
-        }
-    }
-}
+crate::device_default!(KvMem, stage, host, saved);
 
 impl<D: Device> KvMem<D> {
     pub(crate) fn download(

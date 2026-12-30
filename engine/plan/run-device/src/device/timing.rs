@@ -614,9 +614,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             tessera_run::CacheTrim::Partial => self.trim_caches_partial(sum),
             tessera_run::CacheTrim::Full => {
                 let mut sum = sum;
-                if let Some(grid) = sum.as_deref_mut() {
-                    grid.pause()?;
-                }
+                crate::pause_grid(&mut sum)?;
                 self.clear_graphs()?;
                 if let Some(grid) = sum.as_deref_mut() {
                     grid.reclaim_scratch()?;
@@ -639,16 +637,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Syncs and evicts non-rebindable graphs before kept buffer replacement.
     pub(super) fn retire_kept(
         &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
+        mut sum: crate::Grid<'_>,
         evict: &HashSet<u64>,
         movable: &[(u64, u64)],
     ) -> Result<(), Error> {
         if evict.is_empty() && movable.is_empty() {
             return Ok(());
         }
-        if let Some(g) = sum {
-            g.pause()?;
-        }
+        crate::pause_grid(&mut sum)?;
         if !evict.is_empty() {
             self.evict_dead(evict);
         }
@@ -841,10 +837,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Recompiles changed override files after pausing any running grid.
-    pub(super) fn reload_with(
-        &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<Vec<Reload>, Error> {
+    pub(super) fn reload_with(&mut self, mut sum: crate::Grid<'_>) -> Result<Vec<Reload>, Error> {
         if !self.overrides.as_mut().is_some_and(|f| f.stale()) {
             return Ok(Vec::new());
         }
@@ -861,9 +854,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if pending
             .iter()
             .any(|p| matches!(p, Pending::Revert { .. } | Pending::Compile { .. }))
-            && let Some(grid) = sum
         {
-            grid.pause()?;
+            crate::pause_grid(&mut sum)?;
         }
         let ctx = self.ctx;
         let (mut ready, mut changed) = (Vec::with_capacity(pending.len()), false);

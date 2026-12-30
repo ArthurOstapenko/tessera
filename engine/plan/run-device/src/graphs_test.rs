@@ -357,6 +357,8 @@ fn unified_state_snaps() {
     for s in [0, 4, 5] {
         assert!(r.copy_state(0, s, true).unwrap());
     }
+    let has = [0, 4, 5, 6, u32::MAX].map(|s| r.has_state_snap(0, 0, s));
+    assert!(has == [true, true, true, false, false]);
     assert!(ctx.state().allocs == a0 + 3 && ctx.state().d2d_copies >= d2d0 + 3);
     r.held_mut().upload_at(slot, 0, &alt).unwrap();
     let a1 = ctx.state().allocs;
@@ -364,9 +366,11 @@ fn unified_state_snaps() {
     assert!(r.restore_state(0, 0, 5).unwrap() && ctx.state().downloads == dl0);
     assert_eq!(held(&*r, slot, 0), base);
     r.clear_state_snaps(0, &[5]);
+    assert!([0, 4, 5].map(|s| r.has_state_snap(0, 0, s)) == [true, false, true]);
     assert!(ctx.state().frees == f0 + 1 && r.restore_state(0, 0, 0).unwrap());
     assert!(!r.restore_state(0, 0, 4).unwrap() && r.restore_state(0, 0, 5).unwrap());
     r.clear_state_snaps(0, &[]);
+    assert!(!r.has_state_snap(0, 0, 5));
     assert!(ctx.state().frees == f0 + 2 && !r.restore_state(0, 0, 5).unwrap());
 }
 #[test]
@@ -414,32 +418,6 @@ fn discrete_state_snaps() {
     assert!(b.restore_state(0, 0, 2).unwrap() && held(&*b, slot, 0) == v2);
 }
 #[test]
-fn ranked_dev_state_snaps() {
-    for unified in [true, false] {
-        let (_g, ctx) = lock_ctx();
-        ctx.state().unified = unified;
-        let mut plan = stateful_plan(64);
-        plan.ranks = 2;
-        let slot = plan.kept[0].1;
-        let (mut rank, _) = rank_on(plan, None, None);
-        rank.held_mut().upload_at(slot, 0, &[0x5Au8; 256]).unwrap();
-        let has = |r: &Rank<CountTransport>, ss: &[u32]| -> Vec<bool> {
-            ss.iter().map(|&s| r.has_state_snap(0, 0, s)).collect()
-        };
-        assert_eq!(has(&rank, &[0, 4]), [false; 2]);
-        for s in [0, 4, 5] {
-            assert!(rank.copy_state(0, s, true).unwrap());
-        }
-        assert!(has(&rank, &[0, 4, 5, 6, u32::MAX]) == [true, true, true, false, false]);
-        rank.clear_state_snaps(0, &[5]);
-        assert!(has(&rank, &[0, 4, 5]) == [true, false, true]);
-        assert!(rank.restore_state(0, 0, 5).unwrap());
-        rank.clear_state_snaps(0, &[]);
-        assert!(!rank.has_state_snap(0, 0, 5));
-    }
-}
-
-#[test]
 fn rank_io_kv_pause() {
     use crate::device::{io_stage::MIN_STAGE_BYTES, replay_test::kn_plan};
     use tessera_gpukit::device::Device;
@@ -459,8 +437,7 @@ fn rank_io_kv_pause() {
         let (sum, _, _) = MockSum::new(ctx, false, false);
         let fail = sum.fail_pause.clone();
         let [grid, mut restart] = SharedSum::share::<2>(Box::new(sum));
-        let r = Rank::with_runner(Box::new(dev), CountTransport(Arc::default()));
-        let rank = r.unwrap().with_grid(Some(grid)).unwrap();
+        let rank = crate::tiny_test::rank_over(dev, Some(grid)).0;
         boot(&mut *restart);
         (rank, restart, fail)
     };

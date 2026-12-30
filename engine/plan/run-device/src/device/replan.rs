@@ -87,11 +87,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 let delta = (need - if cur <= 4 { cur } else { 0 }) as u64;
                 self.check_var_budget(delta)?;
                 let zone = self.base.plan.zone(slot.buffer);
-                let (uni, fence) = (self.ctx.unified(), &self.fence);
-                let mut buf = Buffer::new(
-                    zone,
-                    crate::kv::alloc_buf(self.ctx, uni, need, Holds::Weights, fence)?,
-                );
+                let mut buf =
+                    crate::kv::alloc_buf(self.ctx, zone, need, Holds::Weights, &self.fence)?;
                 buf.backing_mut().upload(0, bytes)?;
                 self.clear_graphs()?;
                 let old = self.base.held.replace_var_weight(weight, slot, buf, &[])?;
@@ -131,15 +128,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.check_var_budget(delta)?;
                 self.clear_graphs()?;
                 self.drain_ctx()?;
-                let (ctx, uni, fence) = (self.ctx, self.ctx.unified(), &self.fence);
+                let (ctx, fence) = (self.ctx, &self.fence);
                 let old =
                     self.base
                         .held
                         .replace_var_places(weight, slot_bytes, bytes, |zone, len| {
-                            Ok(Buffer::new(
-                                zone,
-                                crate::kv::alloc_buf(ctx, uni, len, Holds::Weights, fence)?,
-                            ))
+                            crate::kv::alloc_buf(ctx, zone, len, Holds::Weights, fence)
                         })?;
                 self.base.sync_var_plan(weight, slot_bytes, need);
                 self.finish_var_swap(old)
@@ -149,7 +143,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.base.held.upload_held(weight, part, slot_bytes, bytes)
     }
-    fn pager_vram(&self) -> u64 {
+    pub(crate) fn pager_vram(&self) -> u64 {
         self.pager
             .as_ref()
             .map_or(self.base.beside, |p| p.vram_bytes())
@@ -447,12 +441,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let stage = |r: &Self| stage_alloc + r.mx4_kn.bytes();
         let reserve =
             |r: &Self| stage(r) + r.tap_stage.alloc_bytes() + r.stash.alloc_bytes() + r.snap_vram();
-        let trigger_plan = if self.base.streams {
+        let trigger_bytes = crate::paged::planned(if self.base.streams {
             plan
         } else {
             min_plan.as_ref()
-        };
-        let trigger_bytes: u64 = trigger_plan.buffers.iter().map(|&b| b as u64).sum();
+        });
         let avail = self.base.avail_budget();
         if avail.is_some_and(|l| trigger_bytes + reserve(self) > l) {
             self.invalidate_mx4_kn(None, &mut sum)?;
@@ -477,9 +470,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             &self.base,
             page_reserve,
         )?;
-        if let Some(p) = &self.pager {
-            self.base.beside = p.vram_bytes();
-        }
+        self.base.beside = self.pager_vram();
         let drop_new_pager = |this: &mut Self| {
             if !had_pager {
                 (this.pager, this.base.beside) = (None, prev_beside);
@@ -668,8 +659,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                         allocated = true;
                         crate::pause_grid(sum)?;
                         let want = unified_scratch_grow(bytes, holds, table, slack);
-                        let buffer = crate::kv::alloc_buf(ctx, unified, want, holds, fence)?;
-                        Ok(Buffer::new(zone, buffer))
+                        crate::kv::alloc_buf(ctx, zone, want, holds, fence)
                     })
             };
         let bound = match bind_once(self, &mut sum, &mut grow_slack) {
@@ -940,10 +930,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .inspect_err(|_| self.sync_ledger())
                 .map_err(fatal)?;
         }
-        let (ctx, uni, fence) = (self.ctx, self.ctx.unified(), &self.fence);
-        let staged = self.base.held.stage_weights(plan, |z, n, h| {
-            Ok(Buffer::new(z, crate::kv::alloc_buf(ctx, uni, n, h, fence)?))
-        });
+        let (ctx, fence) = (self.ctx, &self.fence);
+        let staged = self
+            .base
+            .held
+            .stage_weights(plan, |z, n, h| crate::kv::alloc_buf(ctx, z, n, h, fence));
         let mut base = (*self.base.plan).clone();
         base.id = Plan::fresh();
         if let Err(err) = staged {
@@ -979,7 +970,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .held
             .drop_extra_weights(&base, &extra, &mut self.retired, |z, n, h| {
                 let next = tessera_run::held::check_repack_alloc(used, n, budget, uni)?;
-                let buf = Buffer::new(z, crate::kv::alloc_buf(ctx, uni, n, h, fence)?);
+                let buf = crate::kv::alloc_buf(ctx, z, n, h, fence)?;
                 used = next;
                 Ok(buf)
             })?;
