@@ -348,5 +348,7 @@ pub(crate) fn kept_comp(
     }
 }
 
+pub use ds_index::{IndexSite, ScoreStep, index_site};
+
 tessera_lower::rule!("cpu_hca", on_cpu);
 tessera_lower::rule!("hca", on_gpu);

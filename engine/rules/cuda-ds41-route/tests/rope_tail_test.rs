@@ -2,136 +2,16 @@
 
 use tessera_cuda_ds41_route as _;
 use tessera_cuda_linear as _;
-use tessera_graph::DimName::{HeadDim, Heads, Rows};
-use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, Op, Output, Role, Row, Stage, TensorType, View,
-};
+use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, LowerPlatform, Plan, lower};
 use tessera_rule_cases::testing::cuda::{cuda_gb10, cuda_runner};
+use tessera_rule_cases::testing::rope_tail::{build_inputs, rope_graph};
 use tessera_rule_cases::testing::{names, rule_step};
 use tessera_run::open;
-use tessera_testkit::graphs::{push_input, push_node};
 use tessera_testkit::{Noise, max_abs_diff};
-
-fn rope_graph(
-    heads: Option<u64>,
-    nope: u64,
-    rope: u64,
-    inv: bool,
-    shared: bool,
-    expand_slice: Option<u64>,
-) -> Graph {
-    let (half, dim, sg) = (rope / 2, nope + rope, if inv { 1.0f32 } else { -1.0f32 });
-    let mut dims = vec![Dim::bounded(Rows, 64), Dim::fixed(HeadDim, dim)];
-    if let Some(h) = heads {
-        dims.push(Dim::fixed(Heads, h));
-    }
-    let (mut g, mut ins) = (Graph::new(dims), Vec::new());
-    let ft = |sh| TensorType::new(sh, DType::F32);
-    let mut port = |sh| push_input(&mut g, &mut ins, ft(sh), Role::Tokens);
-    let x_sh = match heads {
-        Some(_) => vec![Rows.into(), Heads.into(), HeadDim.into()],
-        None => vec![Rows.into(), HeadDim.into()],
-    };
-    let cs_rows: DimExpr = match expand_slice {
-        Some(off) => DimExpr::Add(Box::new(Rows.into()), Box::new(off.into())),
-        None => Rows.into(),
-    };
-    let cs_in = vec![cs_rows.clone(), half.into()];
-    let (x0, cos, sin) = (port(x_sh.clone()), port(cs_in.clone()), port(cs_in));
-    let mut nd = |op, a, sh| push_node(&mut g, op, a, ft(sh));
-    let rw = |s| Op::Row(Row(s));
-    let x = nd(rw(vec![Stage::Scale(1.0)]), vec![x0], x_sh.clone());
-    let perm = Op::View(View::Permute(vec![1, 0, 2]));
-    let use_exp = heads.is_some() && expand_slice.is_some();
-    let (xw, pre, ax) = match (heads, use_exp) {
-        (Some(_), true) => (x, vec![Rows.into(), Heads.into()], 2),
-        (Some(_), false) => {
-            let sh = vec![Heads.into(), Rows.into(), HeadDim.into()];
-            let xp = nd(perm.clone(), vec![x], sh);
-            (xp, vec![Heads.into(), Rows.into()], 2)
-        }
-        (None, _) => (x, vec![Rows.into()], 1),
-    };
-    let cat = |t: &[DimExpr]| [pre.as_slice(), t].concat();
-    let sl = |axis, start: u64, len: u64| {
-        Op::View(View::Slice {
-            axis,
-            start: start.into(),
-            len: len.into(),
-        })
-    };
-    let rsh = |sh: &Vec<DimExpr>| Op::View(View::Reshape(sh.clone().into()));
-    let (last, p_sh) = (pre.len() as u32 + 1, cat(&[half.into(), 2u64.into()]));
-    let (h_sh, r_sh) = (cat(&[half.into(), 1u64.into()]), cat(&[rope.into()]));
-    let rsl = nd(sl(ax, nope, rope), vec![xw], r_sh.clone());
-    let pairs = nd(rsh(&p_sh), vec![rsl], p_sh.clone());
-    let ev = nd(sl(last, 0, 1), vec![pairs], h_sh.clone());
-    let od = nd(sl(last, 1, 1), vec![pairs], h_sh.clone());
-    let mut wrap_cs = |src| {
-        let mut t = if use_exp {
-            let s1 = vec![cs_rows.clone(), 1u64.into(), half.into()];
-            let e1 = nd(rsh(&s1), vec![src], s1);
-            let s2 = vec![cs_rows.clone(), Heads.into(), half.into()];
-            let ex = Op::View(View::Expand {
-                axis: 1,
-                to: Heads.into(),
-            });
-            let e2 = nd(ex, vec![e1], s2);
-            let s3 = vec![cs_rows.clone(), Heads.into(), half.into(), 1u64.into()];
-            nd(rsh(&s3), vec![e2], s3)
-        } else {
-            let cs_sh = vec![cs_rows.clone(), half.into(), 1u64.into()];
-            nd(rsh(&cs_sh), vec![src], cs_sh)
-        };
-        if let Some(off) = expand_slice {
-            let sl_sh = if use_exp {
-                vec![Rows.into(), Heads.into(), half.into(), 1u64.into()]
-            } else {
-                vec![Rows.into(), half.into(), 1u64.into()]
-            };
-            let sop = Op::View(View::Slice {
-                axis: 0,
-                start: off.into(),
-                len: Rows.into(),
-            });
-            t = nd(sop, vec![t], sl_sh);
-        }
-        t
-    };
-    let (cv, sv) = (wrap_cs(cos), wrap_cs(sin));
-    let mut rot_pair = |a, b, sc| {
-        let p0 = nd(rw(vec![Stage::Mul]), vec![a, cv], h_sh.clone());
-        let scaled = rw(vec![Stage::Mul, Stage::Scale(sc)]);
-        let p1 = nd(scaled, vec![b, sv], h_sh.clone());
-        nd(rw(vec![Stage::Add]), vec![p0, p1], h_sh.clone())
-    };
-    let (re, ro) = (rot_pair(ev, od, sg), rot_pair(od, ev, -sg));
-    let rr = nd(Op::View(View::Concat), vec![re, ro], p_sh);
-    let rot = nd(rsh(&r_sh), vec![rr], r_sh);
-    let nsl = nd(sl(ax, 0, nope), vec![xw], cat(&[nope.into()]));
-    let j_sh = cat(&[HeadDim.into()]);
-    let jn = nd(Op::View(View::Concat), vec![nsl, rot], j_sh);
-    let out = if heads.is_some() && !use_exp {
-        nd(perm, vec![jn], x_sh)
-    } else {
-        jn
-    };
-    let role = Role::Logits;
-    let mut outputs = vec![Output { role, node: out }];
-    if shared {
-        outputs.push(Output { role, node: x });
-    }
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: ins,
-        outputs,
-    });
-    g
-}
 
 #[test]
 fn rope_tail_lowers() {
@@ -184,7 +64,6 @@ fn rope_tail_parity() {
         (None, false, false, true, 4, Some(5u64)),
     ] {
         let (nope, rope) = (if heads == Some(32) { 64 } else { 448 }, 64);
-        let (dim, half) = ((nope + rope) as usize, (rope / 2) as usize);
         let io = if bf16 { BF16_FORM } else { F32_FORM };
         let g = rope_graph(heads, nope, rope, inv, shared, sl);
         let dev = Device::default()
@@ -192,21 +71,10 @@ fn rope_tail_parity() {
             .pinned(Pins::default().activations(io).outputs(io));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert!(plan.steps.iter().any(|s| s.rule == "fast_ds41_rope_tail"));
-        let raw: Vec<f32> = (0..rows * heads.unwrap_or(1) as usize * dim)
-            .map(|_| rng.draw())
-            .collect();
-        let data = if bf16 { BF16_FORM.roundtrip(&raw) } else { raw };
-        let x_sh = heads.map_or_else(|| vec![rows, dim], |hh| vec![rows, hh as usize, dim]);
-        let x_t = Tensor::f32(x_sh, data);
-        let cs_rows = rows + sl.unwrap_or(0) as usize;
-        let ang: Vec<f32> = (0..cs_rows * half).map(|_| rng.draw() * 3.0).collect();
-        let c_t = Tensor::f32(vec![cs_rows, half], ang.iter().map(|a| a.cos()).collect());
-        let s_t = Tensor::f32(vec![cs_rows, half], ang.iter().map(|a| a.sin()).collect());
-        let want = run(&g, &[], 0, &[x_t.clone(), c_t.clone(), s_t.clone()]).unwrap();
-        let got = open(plan, &settings)
-            .unwrap()
-            .run(&[x_t.view(), c_t.view(), s_t.view()])
-            .unwrap();
+        let ins = build_inputs(&mut rng, heads, (nope, rope, sl), rows, bf16);
+        let want = run(&g, &[], 0, &ins).unwrap();
+        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = open(plan, &settings).unwrap().run(&views).unwrap();
         let tol = if bf16 { 2e-2 } else { 1e-5 };
         for (gv, wv) in got.iter().zip(want.iter()) {
             let err = max_abs_diff(gv.floats().unwrap(), wv.floats().unwrap());

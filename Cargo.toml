@@ -152,6 +152,7 @@ tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-attention-tx = { path = "engine/rules/metal-attention-tx" }
 tessera-metal-delta = { path = "engine/rules/metal-delta" }
+tessera-metal-ds41 = { path = "engine/rules/metal-ds41" }
 tessera-metal-flash = { path = "engine/rules/metal-flash" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }

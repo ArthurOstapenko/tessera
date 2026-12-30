@@ -4243,6 +4243,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-metal-ds41"
+version = "0.1.0"
+dependencies = [
+ "tessera-composites",
+ "tessera-graph",
+ "tessera-hca",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run-device",
+]
+
+[[package]]
 name = "tessera-metal-flash"
 version = "0.1.0"
 dependencies = [
@@ -4905,6 +4918,7 @@ dependencies = [
  "tessera-lower",
  "tessera-metal-attention",
  "tessera-metal-delta",
+ "tessera-metal-ds41",
  "tessera-metal-flash",
  "tessera-metal-kernels",
  "tessera-metal-linear",

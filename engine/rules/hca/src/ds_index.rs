@@ -292,7 +292,7 @@ fn ds_idx_select<const RAGGED: bool, const HAS_CAND: bool, const HAS_CTOPK: bool
     load_key = tessera_lower::load_key(((self.seqs, self.total_rows, self.context, self.max_cols, self.ih, self.id, self.ratio), (self.kd, self.cand_stride, self.cand_off, self.cand_len, self.bs, self.ragged, self.has_cand, self.k_sparse, self.has_dep), (self.k_kept.name(), self.q_form.name(), self.w_form.name(), self.k_form.name()))),
     unproven,
 )]
-struct ScoreStep {
+pub struct ScoreStep {
     pub zone: ZoneKind,
     pub ragged: bool,
     pub has_cand: bool,
@@ -595,37 +595,38 @@ fn sel_load(k: &SelectStep, _: usize) -> Option<Load> {
 }
 
 /// Parsed inputs and configuration for `Op::SparseIndex`.
-struct IndexSite {
-    cfg: tessera_graph::SparseIndex,
+pub struct IndexSite {
+    pub cfg: tessera_graph::SparseIndex,
     q: T,
     w: T,
+    pub k_t: T,
     cand: Option<T>,
     state: Option<[T; 2]>,
-    seqs: usize,
-    total_rows: Extent,
-    context: usize,
-    live_ctx: Extent,
-    ih: usize,
-    id: usize,
-    kd: usize,
-    k_kept: &'static dyn Layout,
+    pub seqs: usize,
+    pub total_rows: Extent,
+    pub context: usize,
+    pub live_ctx: Extent,
+    pub ih: usize,
+    pub id: usize,
+    pub kd: usize,
+    pub k_kept: &'static dyn Layout,
     k_sparse: bool,
     k_read: Read,
     dep: Option<Read>,
-    k_form: &'static dyn Stored,
-    q_form: &'static dyn Stored,
-    w_form: &'static dyn Stored,
-    ratio: usize,
-    bs: usize,
-    cand_stride: usize,
-    cand_off: usize,
+    pub k_form: &'static dyn Stored,
+    pub q_form: &'static dyn Stored,
+    pub w_form: &'static dyn Stored,
+    pub ratio: usize,
+    pub bs: usize,
+    pub cand_stride: usize,
+    pub cand_off: usize,
     cand_len: usize,
-    max_cols: usize,
+    pub max_cols: usize,
 }
 
 impl IndexSite {
     /// Reads consumed by the score step.
-    fn score_reads(&self) -> Vec<Read> {
+    pub fn score_reads(&self) -> Vec<Read> {
         let mut reads = vec![Read::Node(self.q), Read::Node(self.w), self.k_read];
         if let Some(c) = self.cand {
             reads.push(Read::Node(c));
@@ -641,7 +642,7 @@ impl IndexSite {
     }
 
     /// Reads consumed by the select step.
-    fn select_reads(&self) -> Vec<Read> {
+    pub fn select_reads(&self) -> Vec<Read> {
         let mut reads = vec![Read::Draft(0)];
         if let Some(c) = self.cand {
             reads.push(Read::Node(c));
@@ -656,7 +657,7 @@ impl IndexSite {
 
 impl ScoreStep {
     /// Builds a score step from a parsed index site.
-    fn from_site(zone: ZoneKind, site: &IndexSite) -> Self {
+    pub fn from_site(zone: ZoneKind, site: &IndexSite) -> Self {
         Self {
             zone,
             ragged: site.cfg.ragged,
@@ -685,7 +686,7 @@ impl ScoreStep {
 }
 
 /// Extracts inputs and configuration of an `Op::SparseIndex` node.
-fn index_site(tree: &Tree, at: T) -> Option<IndexSite> {
+pub fn index_site(tree: &Tree, at: T) -> Option<IndexSite> {
     let node = tree.node(at);
     let Term::Op(Op::SparseIndex(cfg)) = &node.term else {
         return None;
@@ -764,6 +765,7 @@ fn index_site(tree: &Tree, at: T) -> Option<IndexSite> {
         cfg,
         q,
         w,
+        k_t,
         cand,
         state,
         seqs,

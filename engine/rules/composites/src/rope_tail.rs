@@ -2,7 +2,9 @@
 
 use tessera_graph::{Op, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_lower::{Arg, Extent, Load, Ops, Step, T, Term, Tree};
+use tessera_lower::{
+    Arg, Draft, Extent, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Term, Tree,
+};
 
 fn peel_cos(tree: &Tree, mut t: T, head_ax: Option<u32>) -> Option<(T, usize, bool, bool)> {
     let mut slice_start: Option<(u64, usize)> = None;
@@ -161,6 +163,39 @@ pub struct RopeTailMatch {
     pub c_bf16: bool,
     pub s_bf16: bool,
     pub out_bf16: bool,
+}
+
+impl RopeTailMatch {
+    /// Converts a matched graph into an inplace or copy `Draft`.
+    pub fn into_draft<I: Kernel + 'static, C: Kernel + 'static>(
+        self,
+        tree: &Tree,
+        inplace: impl FnOnce(RopeTailCore) -> I,
+        copy: impl FnOnce(RopeTailCore, bool) -> C,
+    ) -> Draft {
+        let reads = vec![
+            Read::Node(self.x_t),
+            Read::Node(self.cos),
+            Read::Node(self.sin),
+        ];
+        let out_elems = self.rows.most() * self.heads * (self.nope + self.half * 2);
+        let core = RopeTailCore {
+            rows: self.rows,
+            heads: self.heads,
+            nope: self.nope,
+            half: self.half,
+            cos_off: self.cos_off,
+            inv: self.inv,
+            x_bf16: self.x_bf16,
+            c_bf16: self.c_bf16,
+            s_bf16: self.s_bf16,
+        };
+        if self.base_unshared && !tree.leaf(self.base) && self.x_bf16 == self.out_bf16 {
+            Draft::new(inplace(core), reads, out_elems)
+        } else {
+            Draft::new(copy(core, self.out_bf16), reads, out_elems)
+        }
+    }
 }
 
 pub fn match_rope_tail(tree: &Tree, at: T) -> Option<RopeTailMatch> {
@@ -415,6 +450,30 @@ pub struct RopeTailCore {
 }
 
 impl RopeTailCore {
+    /// Launch shape sizes `[rows, heads, nope, half]`.
+    pub fn sizes(&self) -> [usize; 4] {
+        [self.rows.most(), self.heads, self.nope, self.half]
+    }
+
+    /// Estimated work for inplace or copy mode.
+    pub fn work(&self, copy: bool) -> usize {
+        let per = if copy {
+            self.nope + self.half * 2
+        } else {
+            self.half * 2
+        };
+        self.rows.most() * self.heads * per
+    }
+
+    /// Single 1D grid launch for `threads` threads per group.
+    pub fn grid_launch(&self, step: &Step, out_bf16: Option<bool>, threads: usize) -> Vec<Launch> {
+        let (args, total) = self.launch_args(step, out_bf16);
+        vec![Launch {
+            args,
+            shape: Shape::grid((total.div_ceil(threads), 1), threads),
+        }]
+    }
+
     /// Hash of every field that affects the kernel.
     pub fn key(&self) -> impl std::hash::Hash + '_ {
         (
