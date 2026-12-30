@@ -339,3 +339,34 @@ fn async_zero_ordering() {
         ctx.free(p);
     });
 }
+/// Indirect dispatch runs eager/captured grids and validates offsets.
+#[test]
+fn indirect_dispatch() {
+    with_metal(|ctx| {
+        let (k, x, grid) = (
+            ctx.compile_kernel(CHAIN_SRC, "add_one").unwrap(),
+            ctx.alloc(4).unwrap(),
+            ctx.alloc(16).unwrap(),
+        );
+        let put = |g: [u32; 3]| {
+            ctx.upload(grid, g.map(u32::to_le_bytes).as_flattened())
+                .unwrap()
+        };
+        let run = |ptr| {
+            let mut a = KernelArgs::new();
+            a.device_ptr(x).bytes(&1.0f32.to_le_bytes());
+            ctx.launch_indirect(&k, ptr, (1, 1, 1), 0, &mut a)
+        };
+        assert!(run(0).is_err() && run(grid + 2).is_err() && run(grid + 8).is_err());
+        put([1, 1, 1]);
+        run(grid).unwrap();
+        let g = ctx.capture(|| run(grid)).unwrap();
+        ctx.replay(&g).unwrap();
+        assert!(ctx.finish().is_ok() && read_f32(&ctx, x) == 2.0);
+        put([0, 1, 1]);
+        ctx.replay(&g).unwrap();
+        assert!(ctx.finish().is_ok() && read_f32(&ctx, x) == 2.0);
+        ctx.free(grid);
+        ctx.free(x);
+    });
+}

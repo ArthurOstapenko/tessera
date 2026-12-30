@@ -102,6 +102,15 @@ pub fn apply_launch(shape: Shape, shared: u32, over: Option<&LaunchOverride>) ->
             down,
             threads: over.threads.map_or(threads, |t| t as usize),
         },
+        Shape::Indirect {
+            buffer,
+            offset,
+            threads,
+        } => Shape::Indirect {
+            buffer,
+            offset,
+            threads: over.threads.map_or(threads, |t| t as usize),
+        },
         Shape::Line(n) if n > 0 && (over.threads.is_some() || over.dynamic_shared.is_some()) => {
             let t = over
                 .threads

@@ -96,3 +96,25 @@ fn partial_alias_live() {
     // Upper half of buffer 1 stays live across cut.
     assert!(cuts[0].spans.contains(&(1, 16, 16)));
 }
+
+#[test]
+fn decode_launch_rejects_indirect() {
+    let launch = tessera_lower::Launch {
+        args: Vec::new(),
+        shape: tessera_lower::Shape::indirect(Slot::floats(0, 12), 0, 64),
+    };
+    let body = tessera_lower::ir::Body {
+        entry: "indirect".into(),
+        params: Vec::new(),
+        stmts: Vec::new(),
+        ret: None,
+        helpers: Vec::new(),
+        lanes: 0,
+    };
+    let Err(Error::Gpu(tessera_gpukit::Error::Gpu(msg))) =
+        crate::cpu::decode_launch(&launch, &body, |_| 0)
+    else {
+        panic!("expected indirect CPU launch error");
+    };
+    assert_eq!(msg, "indirect dispatch is not supported on CPU");
+}

@@ -29,7 +29,7 @@ pub(crate) fn fixed_text(
 /// The largest group among the launches of `step`.
 pub fn group(step: &Step) -> usize {
     let threads = |shape: Shape| match shape {
-        Shape::Grid { threads, .. } => threads,
+        Shape::Grid { threads, .. } | Shape::Indirect { threads, .. } => threads,
         Shape::Line(_) | Shape::Runtime(_) => THREADS_PER_BLOCK as usize,
     };
     match step.kernel.shape() {
@@ -47,7 +47,7 @@ fn widest<T: Ord + From<u8>>(step: &Step, threads: impl Fn(Shape) -> T) -> T {
 /// Block width used when launching `step`.
 fn launch_threads(step: &Step) -> u32 {
     let threads = |shape: Shape| match shape {
-        Shape::Grid { threads, .. } => threads as u32,
+        Shape::Grid { threads, .. } | Shape::Indirect { threads, .. } => threads as u32,
         Shape::Line(n) => THREADS_PER_BLOCK.min(n.max(1) as u32),
         Shape::Runtime(_) => THREADS_PER_BLOCK,
     };

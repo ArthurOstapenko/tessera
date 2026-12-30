@@ -11,7 +11,7 @@ use std::time::Instant;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
-use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
+use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
@@ -151,26 +151,6 @@ pub(crate) struct Runner<D: Device> {
 /// Launches a closed gate holds, under any driver queue.
 const HELD: usize = 256;
 
-/// Launches `kernel` with a fixed shape.
-fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    ctx: &D,
-    kernel: &<D as Device>::Kernel,
-    shape: Shape,
-    shared: u32,
-    args: &mut KernelArgs,
-) -> Result<(), Error> {
-    match shape {
-        Shape::Line(count) => launch_1d(ctx, kernel, count, args)?,
-        Shape::Grid {
-            across,
-            down,
-            threads,
-        } => launch_grid(ctx, kernel, across, down, threads as u32, shared, args)?,
-        Shape::Runtime(_) => return Err(tessera_lower::Error::Unbound.into()),
-    }
-    Ok(())
-}
-
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub fn new(plan: Plan, settings: &Settings) -> Result<Self, Error> {
         let ctx = cached_context::<D>()?;
@@ -282,7 +262,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         shared: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        fire_shape(self.ctx, kernel, shape, shared, args)
+        build::fire_shape(self.ctx, kernel, shape, shared, args, |id| {
+            self.ptrs[id as usize]
+        })
     }
 
     /// Passes each argument by position, then enqueues.

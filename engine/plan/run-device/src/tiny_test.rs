@@ -419,30 +419,6 @@ impl Device for TinyDevice {
         s.captures += 1;
         Ok(TinyGraph(self.0.clone(), ops))
     }
-    fn alloc(&self, size: usize) -> Result<u64, GpuError> {
-        let mut s = self.state();
-        assert!(!s.grid_running, "alloc while grid ran");
-        if std::mem::take(&mut s.fail_alloc) {
-            return Err(GpuError::Cuda("out of memory".into()));
-        }
-        let ptr = s.next_ptr;
-        s.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096;
-        s.mem.insert(ptr, vec![0u8; size.max(1)]);
-        s.allocs += 1;
-        s.events.push(format!("alloc:{ptr:#x}"));
-        Ok(ptr)
-    }
-    fn pin(&self, size: usize) -> Result<(u64, u64), GpuError> {
-        let mut buf = vec![0u8; size.max(1)];
-        let ptr = buf.as_mut_ptr() as u64;
-        let mut s = self.state();
-        assert!(!s.grid_running, "pin while grid ran");
-        s.mem.insert(ptr, buf);
-        s.pinned.insert(ptr);
-        s.pins += 1;
-        s.peak_pins = s.peak_pins.max(s.pinned.len());
-        Ok((ptr, ptr))
-    }
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "upload while gated");
@@ -456,27 +432,6 @@ impl Device for TinyDevice {
             return Ok(());
         }
         span_mut(&mut s.mem, ptr, bytes.len()).copy_from_slice(bytes);
-        Ok(())
-    }
-    fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> {
-        let mut s = self.state();
-        assert!(!s.gated, "download while gated");
-        s.downloads += 1;
-        if s.use_stamps {
-            s.clock_us += 50.0;
-        }
-        bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len()));
-        Ok(())
-    }
-    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), GpuError> {
-        if size == 0 || dst == src {
-            return Ok(());
-        }
-        let mut s = self.state();
-        s.d2d_copies += 1;
-        s.track(dst, size);
-        let data = span_ref(&s.mem, src, size).to_vec();
-        span_mut(&mut s.mem, dst, size).copy_from_slice(&data);
         Ok(())
     }
     tiny_dev! {
@@ -511,6 +466,10 @@ impl Device for TinyDevice {
             unpin(ptr: u64) -> () { assert!(!s.grid_running, "unpin while grid ran"); if s.pinned.remove(&ptr) { s.mem.remove(&ptr); s.unpins += 1; } };
             mapped(ptr: u64, size: usize) -> Option<std::ptr::NonNull<u8>> { let b = s.mapped.then(|| s.mem.get_mut(&ptr)).flatten()?; std::ptr::NonNull::new((size <= b.len()).then_some(b.as_mut_ptr())?) };
             zero(ptr: u64, len: usize) -> Result<(), GpuError> { assert!(!s.gated, "zero while gated"); assert!(!s.grid_running, "zero while grid ran"); if s.use_stamps { s.clock_us += 2.0; } span_mut(&mut s.mem, ptr, len).fill(0); Ok(()) };
+            download(ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> { assert!(!s.gated, "download while gated"); s.downloads += 1; if s.use_stamps { s.clock_us += 50.0; } bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len())); Ok(()) };
+            copy_d2d(dst: u64, src: u64, size: usize) -> Result<(), GpuError> { if size == 0 || dst == src { return Ok(()); } s.d2d_copies += 1; s.track(dst, size); let data = span_ref(&s.mem, src, size).to_vec(); span_mut(&mut s.mem, dst, size).copy_from_slice(&data); Ok(()) };
+            pin(size: usize) -> Result<(u64, u64), GpuError> { assert!(!s.grid_running, "pin while grid ran"); let mut buf = vec![0u8; size.max(1)]; let ptr = buf.as_mut_ptr() as u64; s.mem.insert(ptr, buf); s.pinned.insert(ptr); s.pins += 1; s.peak_pins = s.peak_pins.max(s.pinned.len()); Ok((ptr, ptr)) };
+            alloc(size: usize) -> Result<u64, GpuError> { assert!(!s.grid_running, "alloc while grid ran"); if std::mem::take(&mut s.fail_alloc) { return Err(GpuError::Cuda("out of memory".into())); } let ptr = s.next_ptr; s.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096; s.mem.insert(ptr, vec![0u8; size.max(1)]); s.allocs += 1; s.events.push(format!("alloc:{ptr:#x}")); Ok(ptr) };
             replay_chunks(g: &TinyGraph, ch: (usize, usize)) -> Result<(), GpuError> { s.last_chunks = Some(ch); drop(s); self.replay(g) };
             stamp() -> Result<bool, GpuError> { if s.use_stamps { let t = s.clock_us * 1e-6; s.stamps.push(t); } Ok(s.use_stamps) };
             stamps() -> Result<Vec<f64>, GpuError> { assert!(!s.gated, "stamps while gated"); Ok(std::mem::take(&mut s.stamps).windows(2).map(|w| w[1] - w[0]).collect()) };
@@ -603,11 +562,8 @@ impl MockSum {
     }
     fn hand(&self, from: u64, to: u64, len: usize, gather: bool) -> Result<(), RunError> {
         let mut a = KernelArgs::new();
-        a.device_ptr(self.job)
-            .device_ptr(from)
-            .device_ptr(to)
-            .u32(len as u32)
-            .u32(u32::from(gather));
+        a.device_ptr(self.job).device_ptr(from).device_ptr(to);
+        a.u32(len as u32).u32(u32::from(gather));
         self.ctx
             .launch(&self.hand_kernel, (1, 1, 1), (1, 1, 1), 0, &mut a)?;
         Ok(())
@@ -660,8 +616,7 @@ impl Sum for MockSum {
         Ok(())
     }
     fn timing(&mut self, on: bool) {
-        self.timed = on;
-        self.log.lock().unwrap().timed = on;
+        (self.timed, self.log.lock().unwrap().timed) = (on, on);
     }
     fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
         Ok(self.timed.then_some([0.001, 0.002]))

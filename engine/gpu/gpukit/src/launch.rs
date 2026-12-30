@@ -7,7 +7,6 @@ use tessera_platform::limits::GRID_DOWN;
 
 /// A raw driver handle.
 pub type Handle = *mut c_void;
-
 /// Grid, block, shared memory, and stream for one launch.
 #[derive(Clone, Copy)]
 pub struct LaunchSpec {
@@ -16,7 +15,6 @@ pub struct LaunchSpec {
     pub shared_bytes: u32,
     pub stream: Handle,
 }
-
 /// The runtime calls an interposer may make.
 pub trait Raw {
     fn alloc(&self, size: usize) -> Result<u64, Error>;
@@ -32,7 +30,6 @@ pub trait Raw {
     fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
     fn launch(&self, kernel: Handle, spec: LaunchSpec, args: &mut KernelArgs) -> Result<(), Error>;
 }
-
 /// Watches device memory and may launch in place of kernels.
 pub trait Interposer: Send + Sync {
     fn on_alloc(&self, ptr: u64, size: usize);
@@ -53,28 +50,22 @@ pub trait Interposer: Send + Sync {
         args: &mut KernelArgs,
     ) -> Result<bool, Error>;
 }
-
 tessera_registry::registry! {
     /// Interposer makers linked into this binary, by backend name.
     pub static INTERPOSERS: ByName<fn() -> Box<dyn Interposer>>;
 }
-
 /// The interposer linked for `backend`. Panics when two are linked.
 pub fn interposer(backend: Backend) -> Option<Box<dyn Interposer>> {
     tessera_registry::find(&INTERPOSERS, backend.name()).map(|make| make())
 }
-
 fn div_up(value: usize, group: usize) -> usize {
     value.div_ceil(group)
 }
-
 /// Threads per block for the 1D helpers, as on Metal.
 pub const THREADS_PER_BLOCK: u32 = 256;
-
 /// A device context that can enqueue a kernel.
 pub trait Launch {
     type Kernel;
-
     /// Enqueue a launch without waiting for it to finish.
     fn launch(
         &self,
@@ -84,7 +75,17 @@ pub trait Launch {
         shared_bytes: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error>;
-
+    /// Enqueues a launch with a device-side `[u32; 3]` grid.
+    fn launch_indirect(
+        &self,
+        _kernel: &Self::Kernel,
+        _indirect_ptr: u64,
+        _block: (u32, u32, u32),
+        _shared_bytes: u32,
+        _args: &mut KernelArgs,
+    ) -> Result<(), Error> {
+        Err(Error::Gpu("this device does not support indirect dispatch"))
+    }
     /// Enqueues a launch on a stream of its own.
     fn launch_apart(
         &self,
@@ -96,19 +97,16 @@ pub trait Launch {
         Err(Error::Gpu("this device has no separate streams"))
     }
 }
-
 /// A launch on its own stream.
 pub trait Apart: Send {
     /// Waits for the launch to end.
     fn wait(&self) -> Result<(), Error>;
 }
-
 /// Typed kernel arguments in aligned slots.
 #[derive(Clone, Default)]
 pub struct KernelArgs {
     args: Vec<Arg>,
 }
-
 #[derive(Clone)]
 enum Arg {
     /// A device address.
@@ -116,7 +114,6 @@ enum Arg {
     /// `len` bytes of a value, in 8-byte-aligned storage.
     Value { words: Box<[u64]>, len: usize },
 }
-
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 impl Arg {
     fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
@@ -126,7 +123,6 @@ impl Arg {
         }
     }
 }
-
 /// One argument, as a backend binds it.
 pub enum Bound<'a> {
     Pointer(u64),
@@ -137,32 +133,26 @@ impl KernelArgs {
     pub fn new() -> Self {
         Self::default()
     }
-
     fn word(&mut self, word: u64, len: usize) -> &mut Self {
         let words = vec![word].into_boxed_slice();
         self.args.push(Arg::Value { words, len });
         self
     }
-
     pub fn u32(&mut self, v: u32) -> &mut Self {
         self.word(v as u64, 4)
     }
-
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub fn f32(&mut self, v: f32) -> &mut Self {
         self.word(v.to_bits() as u64, 4)
     }
-
     pub fn u64(&mut self, v: u64) -> &mut Self {
         self.word(v, 8)
     }
-
     /// Bind a device pointer (a kernel T* argument).
     pub fn device_ptr(&mut self, p: u64) -> &mut Self {
         self.args.push(Arg::Pointer(p));
         self
     }
-
     /// Bind a small value needing at most 8-byte alignment.
     pub fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
         let mut words = vec![0u64; div_up(bytes.len(), 8)].into_boxed_slice();
@@ -173,38 +163,35 @@ impl KernelArgs {
                 bytes.len(),
             );
         }
-        let len = bytes.len();
-        self.args.push(Arg::Value { words, len });
+        self.args.push(Arg::Value {
+            words,
+            len: bytes.len(),
+        });
         self
     }
-
     // Call only on a complete list, so slots stay put.
     #[cfg(any(test, feature = "cuda", feature = "rocm"))]
     pub(crate) fn pointers(&mut self) -> Vec<*mut std::ffi::c_void> {
         self.args.iter_mut().map(Arg::as_mut_ptr).collect()
     }
-
     pub fn ptr_at(&self, index: usize) -> Option<u64> {
         match self.args.get(index) {
             Some(Arg::Pointer(p)) => Some(*p),
             _ => None,
         }
     }
-
     pub fn u32_at(&self, index: usize) -> Option<u32> {
         match self.args.get(index) {
             Some(Arg::Value { words, len }) if *len == 4 => Some(words[0] as u32),
             _ => None,
         }
     }
-
     pub fn set_ptr_at(&mut self, index: usize, ptr: u64) -> Option<u64> {
         match self.args.get_mut(index) {
             Some(Arg::Pointer(slot)) => Some(std::mem::replace(slot, ptr)),
             _ => None,
         }
     }
-
     /// True when any pointer argument lies within `spans`.
     #[cfg(feature = "cuda")]
     pub(crate) fn has_ptr_in(&self, spans: &[(u64, u64)]) -> bool {
@@ -227,7 +214,6 @@ impl KernelArgs {
         }
         hit
     }
-
     /// Each argument in order, for binding by index.
     pub fn bound(&self) -> impl Iterator<Item = Bound<'_>> {
         self.args.iter().map(|a| match a {

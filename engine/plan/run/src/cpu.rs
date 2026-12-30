@@ -94,6 +94,11 @@ pub(crate) fn decode_launch(
             groups: across * down,
             threads,
         },
+        Shape::Indirect { .. } => {
+            return Err(Error::Gpu(tessera_gpukit::Error::Gpu(
+                "indirect dispatch is not supported on CPU",
+            )));
+        }
         Shape::Runtime(_) => unreachable!("bound before running"),
     };
     Ok((slices, args, grid))

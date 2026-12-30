@@ -2,9 +2,38 @@
 
 use super::Runner;
 use tessera_gpukit::device::Device;
-use tessera_gpukit::launch::Launch;
-use tessera_lower::{Dialect, Plan};
+use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
+use tessera_lower::{Dialect, Plan, Shape};
 use tessera_run::{Error, Sum, kernels};
+
+/// Launches `kernel` with a fixed or indirect shape.
+pub(super) fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    ctx: &D,
+    kernel: &<D as Device>::Kernel,
+    shape: Shape,
+    shared: u32,
+    args: &mut KernelArgs,
+    dev_ptr: impl FnOnce(u32) -> u64,
+) -> Result<(), Error> {
+    match shape {
+        Shape::Line(count) => launch_1d(ctx, kernel, count, args)?,
+        Shape::Grid {
+            across,
+            down,
+            threads,
+        } => launch_grid(ctx, kernel, across, down, threads as u32, shared, args)?,
+        Shape::Indirect {
+            buffer,
+            offset,
+            threads,
+        } => {
+            let ptr = dev_ptr(buffer) + offset as u64;
+            ctx.launch_indirect(kernel, ptr, (threads as u32, 1, 1), shared, args)?;
+        }
+        Shape::Runtime(_) => return Err(tessera_lower::Error::Unbound.into()),
+    }
+    Ok(())
+}
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Rereads changed files before a launch, pausing `sum` if needed.

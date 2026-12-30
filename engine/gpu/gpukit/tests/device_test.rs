@@ -358,3 +358,35 @@ fn fence_lane_split() {
         assert!(!f.is_poisoned() && f.check_access(&d).is_ok());
     }
 }
+
+/// Metal weight buffers zero and transfer cleanly.
+#[test]
+#[cfg(target_os = "macos")]
+fn metal_weight_round_trip() -> Result<(), Error> {
+    let Ok(ctx) = tessera_gpukit::metal::Context::new() else {
+        return Ok(());
+    };
+    let (a, b) = (
+        DeviceBuffer::weight(&ctx, 64)?,
+        DeviceBuffer::weight(&ctx, 64)?,
+    );
+    let (payload, mut out, mut copied) = (
+        (0..64u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(1))
+            .collect::<Vec<_>>(),
+        [0u8; 64],
+        [0u8; 64],
+    );
+    a.zero()?;
+    b.zero()?;
+    a.write_bytes(&payload)?;
+    a.read_bytes(&mut out)?;
+    ctx.copy_d2d(b.device_ptr(), a.device_ptr(), 64)?;
+    b.read_bytes(&mut copied)?;
+    assert!(
+        out == payload.as_slice()
+            && copied == payload.as_slice()
+            && ctx.mapped(a.device_ptr(), 64).is_some()
+    );
+    Ok(())
+}

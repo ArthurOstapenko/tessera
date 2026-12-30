@@ -145,6 +145,44 @@ fn sidecar_flattener_work() {
     assert!(files.text("k").unwrap().contains("int wrap_v = 99;"));
 }
 
+#[test]
+fn apply_launch_indirect() {
+    let mut slot = Slot::floats(3, 16);
+    slot.offset = 64;
+    let base = Shape::indirect(slot, 16, 64);
+    assert_eq!(
+        base,
+        Shape::Indirect {
+            buffer: 3,
+            offset: 80,
+            threads: 64,
+        }
+    );
+    let with_threads = LaunchOverride {
+        threads: Some(128),
+        dynamic_shared: Some(4096),
+        nvrtc_flags: Vec::new(),
+    };
+    assert_eq!(
+        apply_launch(base, 512, Some(&with_threads)),
+        (
+            Shape::Indirect {
+                buffer: 3,
+                offset: 80,
+                threads: 128,
+            },
+            4096,
+        )
+    );
+    let keep_threads = LaunchOverride {
+        threads: None,
+        dynamic_shared: Some(2048),
+        nvrtc_flags: Vec::new(),
+    };
+    assert_eq!(apply_launch(base, 512, Some(&keep_threads)), (base, 2048));
+    assert_eq!(apply_launch(base, 512, None), (base, 512));
+}
+
 #[derive(Debug)]
 struct BodyKernel(&'static str);
 

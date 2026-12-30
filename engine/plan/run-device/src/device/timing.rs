@@ -1,6 +1,6 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
-use super::{Runner, device_buf, fire_shape};
+use super::{Runner, build::fire_shape, device_buf};
 use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -979,14 +979,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
         for (launch, a) in launches.iter().zip(&mut args) {
             let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
-            let (mk, lg, src) = (
-                &mut self.marked,
-                &mut self.ledger,
-                (entry.as_str(), text.as_str(), flags.as_slice()),
-            );
+            let (mk, lg, ptrs) = (&mut self.marked, &mut self.ledger, &self.ptrs);
+            let src = (entry.as_str(), text.as_str(), flags.as_slice());
             let one = marks::step_marks(ctx, mk, lg, src, |k| {
                 ctx.programmatic(false);
-                fire_shape(ctx, k, shape, sh, a)
+                fire_shape(ctx, k, shape, sh, a, |id| ptrs[id as usize])
             })
             .inspect_err(|_| self.invalidate_pager())?;
             let Some(one) = one else {

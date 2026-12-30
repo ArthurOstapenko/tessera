@@ -14,6 +14,12 @@ pub(super) type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub(super) type Pipe = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type CompEnc = ProtocolObject<dyn MTLComputeCommandEncoder>;
 
+/// Threadgroup grid for one recorded Metal dispatch.
+pub(super) enum Grid {
+    Direct(MTLSize),
+    Indirect(Buf, usize),
+}
+
 pub(super) fn mtl_size((x, y, z): (u32, u32, u32)) -> MTLSize {
     MTLSize {
         width: x as usize,
@@ -21,21 +27,32 @@ pub(super) fn mtl_size((x, y, z): (u32, u32, u32)) -> MTLSize {
         depth: z as usize,
     }
 }
-fn dispatch_grid(enc: &CompEnc, shared: u32, grid: MTLSize, block: MTLSize) {
+fn dispatch_grid(enc: &CompEnc, shared: u32, grid: Result<MTLSize, (&Buf, usize)>, block: MTLSize) {
     if shared > 0 {
         unsafe { enc.setThreadgroupMemoryLength_atIndex(shared as usize, 0) };
     }
-    enc.dispatchThreadgroups_threadsPerThreadgroup(grid, block);
+    match grid {
+        Ok(size) => enc.dispatchThreadgroups_threadsPerThreadgroup(size, block),
+        Err((buf, off)) => unsafe {
+            enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                buf, off, block,
+            );
+        },
+    }
 }
-/// Binds arguments and dispatches a direct launch.
+/// Binds arguments and dispatches a direct or indirect launch.
 pub(super) fn encode_eager(
     enc: &CompEnc,
     allocs: &Allocs,
-    grid: (u32, u32, u32),
+    grid: Result<(u32, u32, u32), u64>,
     block: (u32, u32, u32),
     shared: u32,
     args: &KernelArgs,
 ) -> Result<(), Error> {
+    let grid = match grid {
+        Ok(g) => Ok(mtl_size(g)),
+        Err(ptr) => Err(allocs.find_indirect(ptr)?),
+    };
     for (index, arg) in args.bound().enumerate() {
         match arg {
             Bound::Pointer(0) => unsafe { enc.setBuffer_offset_atIndex(None, 0, index) },
@@ -48,7 +65,7 @@ pub(super) fn encode_eager(
             },
         }
     }
-    dispatch_grid(enc, shared, mtl_size(grid), mtl_size(block));
+    dispatch_grid(enc, shared, grid, mtl_size(block));
     Ok(())
 }
 /// One recorded command inside a Metal graph.
@@ -57,7 +74,7 @@ pub(super) enum Op {
     Barrier,
     Dispatch {
         pipeline: Pipe,
-        grid: MTLSize,
+        grid: Grid,
         block: MTLSize,
         shared: u32,
         bufs: Range<u32>,
@@ -105,7 +122,11 @@ impl GraphData {
             let s = &self.bytes[start as usize..start as usize + len as usize];
             unsafe { enc.setBytes_length_atIndex(NonNull::from(s).cast(), s.len(), idx as usize) };
         }
-        dispatch_grid(enc, *shared, *grid, *block);
+        let grid = match grid {
+            Grid::Direct(size) => Ok(*size),
+            Grid::Indirect(buf, off) => Err((buf, *off)),
+        };
+        dispatch_grid(enc, *shared, grid, *block);
     }
 }
 /// A captured sequence of Metal dispatches ready for replay.
@@ -156,7 +177,7 @@ impl Recording {
     pub(super) fn dispatch(
         &mut self,
         pipeline: Pipe,
-        grid: MTLSize,
+        grid: Grid,
         block: MTLSize,
         shared: u32,
         args: &KernelArgs,

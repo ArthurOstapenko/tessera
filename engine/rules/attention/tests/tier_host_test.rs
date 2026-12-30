@@ -97,7 +97,7 @@ fn run_lockstep(
                     groups: across * down,
                     threads,
                 },
-                Shape::Runtime(_) => unreachable!(),
+                Shape::Indirect { .. } | Shape::Runtime(_) => unreachable!(),
             };
             let mut slices: Vec<&mut [u8]> = arg_bufs.iter_mut().map(Vec::as_mut_slice).collect();
             exec::run(&body, &args, &mut slices, grid, 32, Precision::EXACT);

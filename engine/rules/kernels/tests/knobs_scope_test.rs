@@ -34,7 +34,7 @@ fn gpu_dev(rule: Option<&str>, spec: Option<&str>) -> Device {
 
 fn rule_threads(plan: &Plan, rule: &str, kernel: Option<&str>) -> Option<usize> {
     match rule_step(plan, rule, kernel).launches()[0].shape {
-        Shape::Grid { threads, .. } => Some(threads),
+        Shape::Grid { threads, .. } | Shape::Indirect { threads, .. } => Some(threads),
         Shape::Line(_) | Shape::Runtime(_) => None,
     }
 }
