@@ -6,11 +6,11 @@ use tessera_graph::{Act, Composite};
 use tessera_interp::Tensor;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Compute, Pins, Plan, Recipe, Scoped};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Recipe, Scoped};
 #[allow(unused_imports)]
 pub use tessera_rule_cases::testing::{
-    any_gpu, asked, assert_cos, gpu_runs, grid, logits, m4_pro, m5_max, mock_platform, names,
-    rounded, run_floats, run_on, tuned,
+    any_gpu, asked, assert_cos, gpu_runs, grid, linear::dev_on, logits, m4_pro, m5_max,
+    mock_platform, names, rounded, run_floats, trellis::low, tuned,
 };
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
 
@@ -28,6 +28,29 @@ pub fn entries(plan: &Plan) -> Vec<&'static str> {
 pub struct Layer {
     #[shape(Hidden, Ffn)]
     pub w: Linear,
+}
+
+/// A `plat` device with bf16 weights and bf16 compute.
+pub fn bf16_on(plat: Platform) -> Device {
+    dev_on(plat, Pins::all(BF16_FORM), Compute::Bf16)
+}
+
+/// An M5 Max with MSL bfloat.
+pub fn m5_bf16() -> Platform {
+    let mut p = m5_max();
+    p.limits.msl_bfloat = true;
+    p
+}
+
+/// `base` as an `applegpu_g17d` M5 Ultra.
+pub fn g17d_plat(base: &Platform) -> Platform {
+    Platform {
+        arch: "applegpu_g17d".into(),
+        name: "Apple M5 Ultra".into(),
+        units: 80,
+        bandwidth: 1228e9,
+        ..base.clone()
+    }
 }
 
 /// A `k` to `n` matmul, then post-op `post`.

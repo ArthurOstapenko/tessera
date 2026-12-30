@@ -8,7 +8,6 @@ use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, Plan, lower};
 use tessera_metal_linear as _;
-use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::Graph;
 
@@ -154,10 +153,7 @@ fn small_catrms_extreme() {
 
 #[test]
 fn small_catrms_bounds() {
-    let dev = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Bf16);
+    let dev = bf16_on(m4_pro(true));
     for (m_rows, n_cols) in [(17u64, 64u64), (4, 192)] {
         let g = cat_rms_graph(128, 128, n_cols, 1, 1e-6, 0);
         let plan = lower(&g, 0, &[(Rows, m_rows)], &dev).unwrap();

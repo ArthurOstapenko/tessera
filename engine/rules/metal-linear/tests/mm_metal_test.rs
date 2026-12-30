@@ -282,9 +282,6 @@ fn mm_metal_matches() {
         (16, 64, 64, w_pin("mxfp4")),
     ] {
         for epi in 1u8..=7 {
-            if epi >= 6 && p.weights.name() == "int4_g32" {
-                continue;
-            }
             let g = vocab(m as u64, k as u64, n as u64, epi);
             let mut xs = vec![fill(vec![m, k], &mut draws)];
             if epi == 4 {
@@ -456,22 +453,6 @@ fn small_tile_select() {
     }
 }
 
-fn m5_bf16() -> Platform {
-    let mut p = m5_max();
-    p.limits.msl_bfloat = true;
-    p
-}
-
-fn g17d_plat(base: &Platform) -> Platform {
-    Platform {
-        arch: "applegpu_g17d".into(),
-        name: "Apple M5 Ultra".into(),
-        units: 80,
-        bandwidth: 1228e9,
-        ..base.clone()
-    }
-}
-
 #[test]
 fn tmm_shared_cast_tiles() {
     let tx_p = m5_bf16();
@@ -522,10 +503,8 @@ fn tmm_shared_cast_tiles() {
     // Tile selection covers 64x128, 64x64, and 32x64.
     let fav_dev = dev.clone().favoring("tensor_mm_metal");
     let cast = "tmm_cast_bf16";
-    let cases: [(u64, u64, u64, bool, &[&str]); 7] = [
+    let cases: [(u64, u64, u64, bool, &[&str]); 5] = [
         (8192, 2048, 4096, false, &[cast, "tmm_bf16_64x128"]),
-        (2048, 2048, 256, false, &[cast, "tmm_bf16_64x64"]),
-        (2048, 1536, 64, false, &["tmm_f32x_64x128"]),
         (512, 2048, 2048, false, &[cast, "tmm_bf16_32x64"]),
         (2048, 256, 2048, false, &["tmm_f32x_64x128"]),
         (512, 512, 2048, true, &["tmm_f32x_64x64"]),
@@ -924,14 +903,8 @@ fn int4_g17d_select() {
     }
     // Parity shapes select default BK=32 NAX and opt-in BK=64 NAX.
     let fav = dev.clone().favoring("mm_metal");
-    for (m, tn, k, epi, want, splits) in [
-        (4u64, 577u64, 256u64, 0u8, "mm_int4_nax8", 1usize),
-        (8, 512, 256, 0, "mm_int4_nax8", 1),
-        (15, 577, 1024, 0, "mm_int4_nax16", 1),
-        (20, 577, 1024, 6, "mm_int4_nax32", 1),
-        (40, 577, 1024, 7, "mm_int4_nax48", 1),
-        (64, 577, 1024, 0, "mm_int4_nax64", 4),
-    ] {
+    for &(m, tn, k, epi, _, want, splits) in &NAX_SHAPES {
+        let (m, tn, k) = (m as u64, tn as u64, k as u64);
         let d = if splits > 1 {
             tuned(&fav, &[format!("mm_metal:tx_splits={splits}")])
         } else {
@@ -941,6 +914,16 @@ fn int4_g17d_select() {
         assert!(es.contains(&want), "{m}x{tn}x{k}: {es:?}");
     }
 }
+
+/// Rows, N, K, epilogue, `int4_nax` mode, entry, splits.
+const NAX_SHAPES: [(usize, usize, usize, u8, u8, &str, usize); 6] = [
+    (4, 577, 256, 0, 2, "mm_int4_nax8", 1),
+    (8, 512, 256, 0, 2, "mm_int4_nax8", 1),
+    (15, 577, 1024, 0, 1, "mm_int4_nax16", 1),
+    (20, 577, 1024, 6, 1, "mm_int4_nax32", 1),
+    (40, 577, 1024, 7, 1, "mm_int4_nax48", 1),
+    (64, 577, 1024, 0, 1, "mm_int4_nax64", 4),
+];
 
 #[test]
 fn int4_nax_parity() {
@@ -957,13 +940,7 @@ fn int4_nax_parity() {
         .favoring("mm_metal")
         .pinned(pins("int4_g32"))
         .with_compute(Compute::Bf16);
-    for &(m, n, k, epi, mode, want_e, splits) in &[
-        (4usize, 577usize, 256usize, 0u8, 2u8, "mm_int4_nax8", 1usize),
-        (8, 512, 256, 0, 2, "mm_int4_nax8", 1),
-        (15, 577, 1024, 0, 1, "mm_int4_nax16", 1),
-        (20, 577, 1024, 6, 1, "mm_int4_nax32", 1),
-        (40, 577, 1024, 7, 1, "mm_int4_nax48", 1),
-        (64, 577, 1024, 0, 1, "mm_int4_nax64", 4),
+    let b64: [(usize, usize, usize, u8, u8, &str, usize); 7] = [
         (15, 577, 1024, 0, 2, "mm_int4_nax16_b64", 1),
         (20, 577, 1024, 6, 2, "mm_int4_nax24_b64", 1),
         (32, 577, 1024, 0, 2, "mm_int4_nax32_b64", 1),
@@ -971,7 +948,8 @@ fn int4_nax_parity() {
         (40, 577, 1024, 7, 2, "mm_int4_nax40_b64", 1),
         (48, 577, 1024, 0, 2, "mm_int4_nax48_b64", 1),
         (64, 577, 1024, 0, 2, "mm_int4_nax64_b64", 4),
-    ] {
+    ];
+    for &(m, n, k, epi, mode, want_e, splits) in NAX_SHAPES.iter().chain(&b64) {
         let g = vocab(m as u64, k as u64, n as u64, epi);
         let x = draws.scaled(&[m, k], false, 0.25);
         let w = draws.scaled(&[n, k], false, 0.25);

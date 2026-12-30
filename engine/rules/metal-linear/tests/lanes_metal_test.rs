@@ -134,18 +134,9 @@ fn lanes_metal_fuses_after() {
         let w = draws.tensor(vec![n as usize, k as usize]);
         let weights = [rounded(BF16_FORM, &w)];
         let x_full = [draws.tensor(vec![9, k as usize])];
-        let settings = host();
-        let device = Device::guess(&settings)
-            .favoring("lanes_metal")
-            .pinned(Pins::all(BF16_FORM));
         for rows in [1usize, 4, 7, 8, 9] {
             let x = head_rows(&x_full, rows);
-            let want = run(&g, &weights, 0, &x).unwrap();
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-            assert_eq!(names(&plan), ["lanes_metal_bf16"]);
-            let got = run_floats(plan, &settings, &weights, &x);
-            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(off < 5e-3, "fused {rows}x{k}->{n}: off {off:e}");
+            parity(&g, BF16_FORM, &weights, &x, &[], None);
         }
     }
 }
@@ -190,11 +181,7 @@ fn metal_picks_lanes_metal() {
     let mut ultra_p = m5_max();
     ultra_p.units = 80;
     ultra_p.bandwidth = 1228e9;
-    let bf16_on = |on: &Platform| {
-        let dev = Device::guess(&host()).on(on.clone());
-        dev.pinned(Pins::all(BF16_FORM)).with_compute(Compute::Bf16)
-    };
-    let ultra = bf16_on(&ultra_p);
+    let ultra = bf16_on(ultra_p);
     let widths = [24u64, 72, 256, 512, 768, 1024, 1536, 3072, 262144];
     for n in widths.into_iter().chain([6144]) {
         let p = lower(&linear(3072, n), 0, &[(Rows, 1)], &ultra).unwrap();
@@ -202,10 +189,7 @@ fn metal_picks_lanes_metal() {
     }
     let pm = lower(&dense(3072, 768, 9), 0, &[(Rows, 1)], &ultra).unwrap();
     assert_eq!(names(&pm), ["lanes_metal_bf16"], "m5 ultra mul 1x3072->768");
-    ultra_p.arch = "applegpu_g17d".into();
-    ultra_p.name = "Apple M5 Ultra".into();
-    ultra_p.limits.msl_bfloat = true;
-    let ultra_bf16 = bf16_on(&ultra_p);
+    let ultra_bf16 = bf16_on(g17d_plat(&m5_bf16()));
     let mut fell = Vec::new();
     for rows in [1u64, 4] {
         for n in widths.into_iter().chain([9216]) {

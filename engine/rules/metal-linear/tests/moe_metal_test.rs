@@ -235,12 +235,7 @@ fn moe_tx_matches_cpu() {
 fn moe_mxfp4_select() {
     let form = named("mxfp4").unwrap();
     let g_nano = bare_picked_post(512, 3072, 1024, None, 10, Some(7.0));
-    let mut m5 = m5_max();
-    m5.limits.msl_bfloat = true;
-    let d_m5 = Device::guess(&Settings::default())
-        .on(m5)
-        .pinned(Pins::all(form))
-        .with_compute(Compute::Bf16);
+    let d_m5 = dev_on(m5_bf16(), Pins::all(form), Compute::Bf16);
     assert_eq!(
         names(&lower(&g_nano, 0, &[(Rows, 1)], &d_m5).unwrap()),
         ["moe_metal_mxfp4"]

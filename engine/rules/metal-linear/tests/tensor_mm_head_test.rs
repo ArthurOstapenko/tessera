@@ -3,28 +3,14 @@
 mod common;
 
 use common::*;
-use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Backend, Compute, Device, Pins, Plan, Platform, lower};
+use tessera_lower::{Backend, Compute, Device, Pins};
 use tessera_metal_linear as _;
-use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::Graph;
 
 const TMM: &str = "tensor_mm_metal";
-
-fn low(g: &Graph, m: u64, d: &Device) -> Plan {
-    lower(g, 0, &[(Rows, m)], d).unwrap()
-}
-
-fn bf16_dev(p: Platform) -> Device {
-    Device::guess(&host())
-        .on(p)
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Bf16)
-}
 
 fn check_out(got: &Tensor, want: &Tensor, rf: &Tensor, tag: &str) {
     let g = got.floats().unwrap();
@@ -37,16 +23,8 @@ fn check_out(got: &Tensor, want: &Tensor, rf: &Tensor, tag: &str) {
 
 #[test]
 fn g17d_head_lowering() {
-    let mut m5 = m5_max();
-    m5.limits.msl_bfloat = true;
-    let g17d = Platform {
-        arch: "applegpu_g17d".into(),
-        name: "Apple M5 Ultra".into(),
-        units: 80,
-        bandwidth: 1228e9,
-        ..m5.clone()
-    };
-    let (dev, g) = (bf16_dev(g17d), dense(5120, 129_280, 0));
+    let m5 = m5_bf16();
+    let (dev, g) = (bf16_on(g17d_plat(&m5)), dense(5120, 129_280, 0));
     let tk = |kv: &str| tuned(&dev, &[format!("{TMM}:{kv}")]);
 
     // Below min_rows=29 on g17d head stays off tensor_mm_metal.
@@ -105,7 +83,7 @@ fn g17d_head_lowering() {
         assert_eq!(rules(&low(&g, m, &tk("min_rows=64"))), ["tiled_metal"]);
     }
     // Non-g17d Metal 4 keeps default min_rows=64.
-    assert!(!rules(&low(&g, 48, &bf16_dev(m5))).contains(&TMM));
+    assert!(!rules(&low(&g, 48, &bf16_on(m5))).contains(&TMM));
 }
 
 #[test]

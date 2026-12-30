@@ -58,10 +58,7 @@ fn fewrow_plans() {
     let mut g17p = m4_pro(false);
     (g17p.arch, g17p.units, g17p.bandwidth) = ("applegpu_g17d".into(), 80, 1228e9);
     g17p.limits.msl_bfloat = true;
-    let g17 = Device::guess(&host())
-        .on(g17p)
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Bf16);
+    let g17 = bf16_on(g17p);
     for ([m, n, k], [ga, gd, rg]) in [
         ([12u64, 32, 5120], [2usize, 40, 12]),
         ([20, 32, 5120], [2, 40, 20]),

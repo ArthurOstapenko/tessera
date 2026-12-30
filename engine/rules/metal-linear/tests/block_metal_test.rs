@@ -183,19 +183,12 @@ fn split_k_select() {
         let mut want = vec!["block_metal_int4_g32"];
         if want_splits > 1 {
             want.push("block_metal_reduce");
-            assert_eq!(
-                first_launch(m, n, k, "apple9", &[]).2,
-                want_splits,
-                "{m}x{n}x{k}"
-            );
+            assert_eq!(grid(&plan.steps[0]).1, want_splits, "{m}x{n}x{k}");
         }
         assert_eq!(names(&plan), want, "{m}x{n}x{k}");
     }
     for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
-        let dev = Device::guess(&host())
-            .on(asked("metal", "apple9"))
-            .favoring("block_metal")
-            .pinned(Pins::all(named(fname).unwrap()));
+        let dev = metal_dev("apple9", &[]).pinned(Pins::all(named(fname).unwrap()));
         for m in [1u64, 4, 8] {
             let plan = lower(&linear(16, 512, 1024), 0, &[(Rows, m)], &dev).unwrap();
             assert_eq!(names(&plan)[0], format!("block_metal_{fname}"));
