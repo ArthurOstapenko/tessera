@@ -289,7 +289,8 @@ fn cast_launches(c: &TmmCastBf16, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn cast_draft(m: usize, k: usize, shares: usize, x: Read) -> Draft {
+/// Casts F32 activations to packed BF16.
+pub fn cast_draft(m: usize, k: usize, shares: usize, x: Read) -> Draft {
     cast_pad_draft(m, m, k, shares, x)
 }
 

@@ -56,6 +56,7 @@ tessera-metal-ds41 = { workspace = true }
 tessera-metal-flash = { workspace = true }
 tessera-metal-kernels = { workspace = true }
 tessera-metal-linear = { workspace = true }
+tessera-metal-linear-tx = { workspace = true }
 tessera-metal-mhc = { workspace = true }
 tessera-metal-trellis = { workspace = true }
 tessera-rocm-linear = { workspace = true }

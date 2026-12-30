@@ -12,6 +12,18 @@ mod stacked_metal;
 mod tensor_mm_metal;
 mod tiled_metal;
 
+/// Metal 4 pragma header shared with companion crates.
+pub const METAL4_SRC: &str = include_str!("metal4.metal");
+/// Shared MXFP8 and block Metal decode helpers.
+pub const MX8_SRC: &str = include_str!("mx8_metal.metal");
+/// Shared Metal 4 MXFP8 `matmul2d` tile helpers.
+pub const MX8_TENSOR_SRC: &str = include_str!("mx8_tensor.metal");
+
+pub use block_metal::reduce_mode_draft;
+pub use mm_metal::dequant_draft;
+pub use stacked_metal::{Entry as StackedEntry, StackedRaw, match_stacked_raw, stacked_i8_active};
+pub use tensor_mm_metal::cast_draft;
+
 /// Whether `chip` is an Apple Silicon Metal 4 (`g17+`) GPU.
 pub(crate) fn is_g17_plus(chip: &str) -> bool {
     chip.strip_prefix("applegpu_g")

@@ -484,12 +484,7 @@ fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
 }
 
 /// Coalesced weight dequant to packed BF16 for `tensor_mm_metal`.
-pub(crate) fn dequant_draft(
-    form: &'static dyn Stored,
-    n: usize,
-    k: usize,
-    w: Read,
-) -> Option<Draft> {
+pub fn dequant_draft(form: &'static dyn Stored, n: usize, k: usize, w: Read) -> Option<Draft> {
     let elems = n.checked_mul(k)?;
     let entry = match form.name() {
         "mxfp8" if k.is_multiple_of(32) => "mm_dequant_mxfp8_bf16",

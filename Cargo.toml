@@ -156,6 +156,7 @@ tessera-metal-ds41 = { path = "engine/rules/metal-ds41" }
 tessera-metal-flash = { path = "engine/rules/metal-flash" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
+tessera-metal-linear-tx = { path = "engine/rules/metal-linear-tx" }
 tessera-metal-mhc = { path = "engine/rules/metal-mhc" }
 tessera-metal-trellis = { path = "engine/rules/metal-trellis" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }

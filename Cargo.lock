@@ -4308,6 +4308,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-metal-linear-tx"
+version = "0.1.0"
+dependencies = [
+ "tessera-graph",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-metal-linear",
+ "tessera-rule-cases",
+]
+
+[[package]]
 name = "tessera-metal-mhc"
 version = "0.1.0"
 dependencies = [
@@ -4923,6 +4934,7 @@ dependencies = [
  "tessera-metal-flash",
  "tessera-metal-kernels",
  "tessera-metal-linear",
+ "tessera-metal-linear-tx",
  "tessera-metal-mhc",
  "tessera-metal-trellis",
  "tessera-rocm-dflash",

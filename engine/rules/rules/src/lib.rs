@@ -45,6 +45,7 @@ use tessera_metal_ds41 as _;
 use tessera_metal_flash as _;
 use tessera_metal_kernels as _;
 use tessera_metal_linear as _;
+use tessera_metal_linear_tx as _;
 use tessera_metal_mhc as _;
 use tessera_metal_trellis as _;
 use tessera_rocm_dflash as _;

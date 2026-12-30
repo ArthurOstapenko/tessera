@@ -372,7 +372,8 @@ pub(crate) fn reduce_post_draft(
     reduce_mode_draft([m, n, splits], read, (post, cap), 0, y_bf16)
 }
 
-pub(crate) fn reduce_mode_draft(
+/// Reduces split-K partial sums with optional post-op.
+pub fn reduce_mode_draft(
     shape: [usize; 3],
     read: Read,
     post: (u32, f32),
