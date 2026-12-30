@@ -10,9 +10,18 @@ pub(super) struct Blocks {
     open: Option<(&'static str, usize)>,
     next: usize,
     pub(super) called: bool,
+    single: bool,
 }
 
 impl Blocks {
+    /// Block state that streams only the first call when `single`.
+    pub(super) fn new(single: bool) -> Self {
+        Self {
+            single,
+            ..Self::default()
+        }
+    }
+
     /// Closes any open content block.
     pub(super) fn close(&mut self, send: &impl Fn(&str, Value) -> bool) -> bool {
         self.open.take().is_none_or(|(_, idx)| {
@@ -73,6 +82,10 @@ impl Blocks {
                 )
             }
             ResponseEvent::ToolCallStart { id, name, .. } => {
+                // Closing keeps the dropped call's args out of earlier blocks.
+                if self.single && self.called {
+                    return self.close(send);
+                }
                 self.called = true;
                 let id = id.unwrap_or_else(|| next_id("toolu"));
                 let block = json!({"type": "tool_use", "id": id, "name": name, "input": {}});

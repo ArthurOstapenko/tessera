@@ -93,19 +93,19 @@ fn messages_stream_tool_deltas() {
         "<tool_call>save\n<arg_key>body</arg_key><arg_value>",
         "alpha ",
         "beta",
-        "</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>",
+        "</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call><tool_call>save</tool_call>",
     ]));
     let slot = loaded_with(&mock, true, Some(tags_parser(false)));
-    let body = json!({"model": "m", "max_tokens": 2, "stream": true,
+    let body = json!({"model": "m", "max_tokens": 2, "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
         "tools": [{"name": "save", "input_schema": {"type": "object"}}],
         "messages": [{"role": "user", "content": "go"}]});
-    let (status, sse) = call(&slot, "/v1/messages", Some(body));
-    assert_eq!(status, 200);
+    let (status, sse) = stream(&slot, "/v1/messages", body.clone());
+    let whole = json(&slot, "/v1/messages", Some(body)).1["content"].take();
     let (mut partial, mut deltas, mut started, mut stopped) = (String::new(), 0usize, false, false);
     for v in events(&sse) {
         match v["type"].as_str() {
             Some("content_block_start") if v["content_block"]["type"] == "tool_use" => {
-                assert_eq!(v["content_block"]["name"], "save");
+                assert!(!started && v["content_block"]["name"] == "save", "{sse}");
                 started = true;
             }
             Some("content_block_delta") if v["delta"]["type"] == "input_json_delta" => {
@@ -116,10 +116,10 @@ fn messages_stream_tool_deltas() {
             _ => {}
         }
     }
-    assert!(started && stopped);
+    assert!(status == 200 && started && stopped && whole[1].is_null());
     assert!(deltas >= 3, "expected incremental input_json_delta: {sse}");
     let args: Value = serde_json::from_str(&partial).unwrap();
-    assert_eq!(args, json!({"body": "alpha beta", "ok": true}));
+    assert!(args == json!({"body": "alpha beta", "ok": true}) && whole[0]["input"] == args);
 }
 #[test]
 fn messages_image_blocks() {

@@ -484,6 +484,7 @@ struct Started {
     content: bool,
     tool_choice: ToolChoice,
     allowed_tools: Vec<String>,
+    single: bool,
     forced_prefix: String,
     steps: mpsc::Receiver<Step>,
     cancel: Cancel,
@@ -662,6 +663,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         content,
         tool_choice,
         allowed_tools,
+        single: input.tool_choice.as_ref().is_some_and(|c| !c.parallel()),
         forced_prefix,
         steps,
         cancel,
@@ -757,7 +759,7 @@ impl Started {
                 content.push(json!({"type": "text", "text": parsed.content}));
             }
             called = !calls.is_empty();
-            for tc in &calls {
+            for tc in calls.iter().take(if self.single { 1 } else { calls.len() }) {
                 content.push(tool_block(tc));
             }
         } else {
@@ -813,7 +815,7 @@ impl Started {
             })
             .flatten();
         let mut events = Vec::new();
-        let mut blocks = Blocks::default();
+        let mut blocks = Blocks::new(self.single);
         let mut raw = String::new();
         let mut spec = None;
         while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
