@@ -1592,6 +1592,82 @@
     },
     {
       "kind": "parse",
+      "name": "qwen35_ref_string_args",
+      "parser": {
+        "format": "qwen35"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "set",
+            "parameters": {
+              "$defs": {
+                "Code": {
+                  "enum": [
+                    "200",
+                    "404"
+                  ],
+                  "type": "string"
+                },
+                "Loop": {
+                  "$ref": "#/$defs/Loop"
+                },
+                "Ver": {
+                  "type": "string"
+                }
+              },
+              "properties": {
+                "version": {
+                  "$ref": "#/$defs/Ver"
+                },
+                "code": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Code"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "tag": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/Ver"
+                    }
+                  ]
+                },
+                "alias": {
+                  "$ref": "#/properties/version"
+                },
+                "loop": {
+                  "$ref": "#/$defs/Loop"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=set>\n<parameter=version>\n3.10\n</parameter>\n<parameter=code>\n200\n</parameter>\n<parameter=tag>\n1.5\n</parameter>\n<parameter=alias>\ntrue\n</parameter>\n<parameter=loop>\n7\n</parameter>\n</function>\n</tool_call><|im_end|>",
+      "chunk_bytes": 1,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "set",
+            "arguments": {
+              "version": "3.10",
+              "code": "200",
+              "tag": "1.5",
+              "alias": "true",
+              "loop": 7
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "qwen35_tagged_parameter_calls",
       "parser": {
         "format": "qwen35"
