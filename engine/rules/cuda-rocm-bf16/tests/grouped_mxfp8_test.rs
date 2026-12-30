@@ -82,7 +82,11 @@ fn grouped_mxfp8_cuda_parity() {
                 let views: Vec<_> = ins.iter().map(Tensor::view).collect();
                 let exp = run(&g, &ref_w, 0, &ins).unwrap().remove(0);
                 let ev = exp.floats().unwrap();
-                let mut modes = vec![(Compute::Exact, "PBF16_W_MXFP8 1", 0.9999f32, 3e-2f32)];
+                // Exact compute keeps f32 x off picked_bf16.
+                let mut modes = Vec::new();
+                if act.name() == "bf16" {
+                    modes.push((Compute::Exact, "PBF16_W_MXFP8 1", 0.9999f32, 3e-2f32));
+                }
                 if plat.mxfp8_tile().is_some() {
                     modes.push((Compute::Bf16, "PBF16_MX8_TC 1", 0.998, 0.25));
                 }
