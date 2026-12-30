@@ -694,6 +694,52 @@ pub fn ranked_guided_mtp() {
     );
 }
 
+/// Guide that forces `span` tokens after every `every`-th pick.
+#[derive(Clone)]
+struct EveryGuide {
+    every: usize,
+    span: u32,
+    seen: usize,
+    due: bool,
+}
+
+impl Guide for EveryGuide {
+    fn allowed(&mut self) -> Result<Allowed, Fault> {
+        Ok(Allowed::Any)
+    }
+
+    fn forced(&mut self) -> Vec<u32> {
+        match std::mem::take(&mut self.due) {
+            true => (1..=self.span).collect(),
+            false => Vec::new(),
+        }
+    }
+
+    fn accept(&mut self, _: u32) -> Result<(), Fault> {
+        self.seen += 1;
+        self.due = self.seen.is_multiple_of(self.every);
+        Ok(())
+    }
+
+    fn fork(&self) -> Option<Box<dyn Guide>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+/// Guided request of `n` prompt rows near the frame end.
+fn edge_req(n: u32, every: usize, span: u32) -> Request {
+    let p: Vec<u32> = (0..n).map(|i| (i % 13) + 1).collect();
+    let mut r = req(&p, 16);
+    let guide = EveryGuide {
+        every,
+        span,
+        seen: 0,
+        due: false,
+    };
+    r.guide = Some(Box::new(guide));
+    r
+}
+
 /// Tiny Qwen4 target and DFlash drafter with `seqs` slots.
 fn bounded_pair(seqs: u64) -> (Graph, Graph) {
     let mut cfg = qwen4_exp::Config::tiny();
@@ -751,6 +797,14 @@ pub fn bounded_dflash_parity() {
     let (evs2, stats2) = super::spec_events(|e| sp.generate(req(&p2, 80), e));
     assert_eq!(collect_ids(&evs2), want2, "bounded dflash req 2 parity");
     assert!(stats2.drafted > 0, "bounded dflash req 2 should speculate");
+
+    // Forced spans at the frame end fit the rows left.
+    let edge = || [edge_req(252, 1, 4), edge_req(250, 2, 5)];
+    for (r, w) in edge().into_iter().zip(edge()) {
+        let want = gen_ids(&mut baseline, w);
+        let (evs, _) = super::spec_events(|e| sp.generate(r, e));
+        assert_eq!(collect_ids(&evs), want, "bounded guided edge parity");
+    }
     drop(sp);
     let st = te.bounded_stats(0).expect("bounded stats");
     assert!(st.compactions >= 1, "expected compaction, got {st:?}");
@@ -777,6 +831,10 @@ pub fn bounded_dflash_parity() {
         .collect();
     for (i, (evs, want)) in run_all(&mut batch, reqs()).iter().zip(wants).enumerate() {
         assert_eq!(collect_ids(evs), want, "batch bounded dflash req {i}");
+    }
+    let wants = edge().map(|r| gen_ids(&mut b_base, r));
+    for (evs, want) in run_all(&mut batch, edge().into()).iter().zip(wants) {
+        assert_eq!(collect_ids(evs), want, "batch bounded guided edge");
     }
     drop(batch);
     let s0 = b_te.bounded_stats(0).expect("slot 0 stats");
