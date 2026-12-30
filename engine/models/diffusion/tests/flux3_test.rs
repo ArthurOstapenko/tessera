@@ -30,20 +30,12 @@ fn config(hidden: u64, heads: u64, ffn: u64, [modes, single]: [u64; 2]) -> Confi
 /// The released transformer holds 5,548,681,984 weights.
 #[test]
 fn released_size() {
-    let c = Config {
-        text_dim: 20480,
-        axes: [32; 4],
-        ..config(3072, 24, 9216, [5, 28])
-    };
+    let mut c = config(3072, 24, 9216, [5, 28]);
+    c.text_dim = 20480;
+    c.axes = [32; 4];
     let g = program(&c);
-    let size = |_| None;
-    let mut total = 0;
-    for w in &g.weights {
-        let dims = w.ty.shape.0.iter();
-        total += dims
-            .map(|e| e.poly(&g.dims).unwrap().eval(&size).unwrap())
-            .product::<u64>();
-    }
+    let size = |w: &tessera_graph::Weight| w.ty.shape.elements(&g.dims).unwrap().as_const();
+    let total: u64 = g.weights.iter().map(|w| size(w).unwrap()).sum();
     assert_eq!(total, 5_548_681_984);
 }
 
@@ -71,9 +63,8 @@ fn silu(x: f32) -> f32 {
 }
 
 fn map(x: &Mat, f: impl Fn(f32) -> f32) -> Mat {
-    x.iter()
-        .map(|r| r.iter().map(|&v| f(v)).collect())
-        .collect()
+    let row = |r: &Vec<f32>| r.iter().map(|&v| f(v)).collect();
+    x.iter().map(row).collect()
 }
 
 fn zip(a: &Mat, b: &Mat, f: impl Fn(f32, f32) -> f32) -> Mat {
@@ -98,9 +89,8 @@ impl Ref<'_> {
         assert_eq!(inn, x[0].len(), "{name}");
         let w = w.floats().unwrap();
         let dot = |r: &Vec<f32>, o: usize| (0..inn).map(|i| r[i] * w[o * inn + i]).sum();
-        x.iter()
-            .map(|r| (0..out).map(|o| dot(r, o)).collect())
-            .collect()
+        let row = |r: &Vec<f32>| (0..out).map(|o| dot(r, o)).collect();
+        x.iter().map(row).collect()
     }
 
     fn rms(&self, x: &[f32], w: Option<&[f32]>) -> Vec<f32> {
@@ -205,10 +195,8 @@ impl Ref<'_> {
             .map(|i| self.lin(&input[i], &format!("{}_in", names[i])))
             .collect();
         for i in 0..3 {
-            let (m, ids) = (
-                self.modulation(temb[i], &format!("{}_early", names[i])),
-                &self.ids[rows[i].clone()],
-            );
+            let m = self.modulation(temb[i], &format!("{}_early", names[i]));
+            let ids = &self.ids[rows[i].clone()];
             for b in 0..self.c.modes {
                 let n = self.modulate(&xs[i], &m);
                 let y = self.parallel(&n, ids, &format!("{}.{b}", names[i]));
@@ -260,16 +248,8 @@ fn matches_reference() {
     };
     let input = [mat(3, 6), mat(4, LATENT as usize), mat(2, LATENT as usize)];
     let time = [(); 3].map(|()| mat(1, TIME as usize));
-    let ids: Vec<[f32; 4]> = (0..9)
-        .map(|i| {
-            [
-                i as f32 * 0.5,
-                (i % 3) as f32 * 0.5,
-                (i / 3) as f32,
-                -(i as f32),
-            ]
-        })
-        .collect();
+    let id = |i: i32, f: f32| [f * 0.5, (i % 3) as f32 * 0.5, (i / 3) as f32, -f];
+    let ids: Vec<[f32; 4]> = (0..9).map(|i| id(i, i as f32)).collect();
     let want = Ref {
         w,
         c: &c,

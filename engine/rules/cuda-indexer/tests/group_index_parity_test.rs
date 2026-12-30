@@ -4,43 +4,22 @@ use tessera_attention as _;
 use tessera_cuda_indexer as _;
 
 use std::collections::BTreeSet;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
-use tessera_graph::DimName::{Context, Rows, Seqs};
+use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
-use tessera_lower::{COMMIT, Device, Limits, PEEK, lower};
-use tessera_rule_cases::testing::cuda::find_step;
+use tessera_lower::{COMMIT, Device, Limits, PEEK, Settings, lower};
+use tessera_rule_cases::testing::assert_bad_knobs;
+use tessera_rule_cases::testing::cuda::{cuda_settings, find_step, with_knobs};
+use tessera_rule_cases::testing::indexer::group_index_graph;
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{GroupStep, group_step};
-use tessera_testkit::{Noise, x_pair_of};
+use tessera_testkit::{Noise, fill_bf16};
 
 const HEADS: u64 = 16;
 const DIM: u64 = 128;
 const RATIO: u64 = 4;
 const ROPE: u64 = 64;
-
-fn index_graph_heads(
-    heads: u64,
-    seqs: u64,
-    capacity: u64,
-    group_topk: u64,
-    cand_topk: u64,
-) -> Graph {
-    group_step(&GroupStep {
-        heads,
-        dim: DIM,
-        seqs,
-        max_rows: 4096,
-        context: capacity,
-        ratio: RATIO,
-        rope: ROPE,
-        group_topk,
-        cand_topk,
-    })
-}
 
 fn cuda_sm120() -> Device {
     let p = Platform::new(Asked {
@@ -64,7 +43,7 @@ fn cuda_sm120() -> Device {
 
 #[test]
 fn group_index_long_context() {
-    let g = index_graph_heads(HEADS, 1, 1_048_576, 512, 2048);
+    let g = group_index_graph(HEADS, 1, 1_048_576, 4096, [512, 2048]);
     for (kept, rows) in [(BF16_FORM, 2048), (BF16_FORM, 1), (FP8_FORM, 128)] {
         let mut dev = cuda_sm120();
         dev.pins = dev.pins.kept(kept);
@@ -77,15 +56,35 @@ fn group_index_long_context() {
     }
 }
 
-fn fill_bf16_exact(shape: Vec<usize>, rng: &mut Noise, scale: f32) -> Tensor {
-    let n: usize = shape.iter().product();
-    let raw = (0..n).map(|_| rng.draw() * scale).collect();
-    x_pair_of(shape, raw, true).0
+fn fp16_runner(g: &Graph, sizes: &[(DimName, u64)]) -> Option<(Settings, Platform)> {
+    let settings = cuda_settings()?;
+    let probe = lower(g, 0, sizes, &Device::guess(&settings)).unwrap();
+    let platform = open(probe, &settings).unwrap().platform();
+    platform
+        .fp16_tile()
+        .is_some()
+        .then_some((settings, platform))
+}
+
+fn index_feeds(heads: u64, rng: &mut Noise, fixed: [&Tensor; 2], ids: &[Vec<u32>]) -> Vec<Tensor> {
+    let (rows, h, d) = (ids[0].len(), heads as usize, DIM as usize);
+    let mut out = Vec::new();
+    for (tail, scale) in [
+        (vec![h, d], 0.4),
+        (vec![h], 0.5),
+        (vec![d], 0.4),
+        (vec![d], 0.4),
+    ] {
+        out.push(fill_bf16([vec![rows], tail].concat(), rng, scale));
+    }
+    out.extend(fixed.map(Tensor::clone));
+    out.extend(ids.iter().map(|v| Tensor::u32(vec![rows], v.clone())));
+    out
 }
 
 #[test]
 fn tc_heads32_launch() {
-    let g = index_graph_heads(32, 1, 1_048_576, 512, 2048);
+    let g = group_index_graph(32, 1, 1_048_576, 4096, [512, 2048]);
     let dev = cuda_sm120();
     let plan = lower(&g, 0, &[(Rows, 128), (Seqs, 1), (Context, 8192)], &dev).unwrap();
     let batch = find_step(&plan, "fast_group_index");
@@ -124,16 +123,10 @@ fn check_group_index_parity(
     eps: f32,
     csa_scores: Option<bool>,
 ) {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
-        return;
-    };
     let csa = csa_scores.is_some();
     let (seqs, ctx, group_topk) = (2u64, 384u64, 6u64);
     let cand_topk = if csa { 27usize } else { 24 };
-    let mut g = index_graph_heads(heads, seqs, ctx, group_topk, cand_topk as u64);
+    let mut g = group_index_graph(heads, seqs, ctx, 4096, [group_topk, cand_topk as u64]);
     for n in &mut g.nodes {
         if let tessera_graph::Op::GroupIndex(c) = &mut n.op {
             if eps < 0.0 || csa {
@@ -151,12 +144,9 @@ fn check_group_index_parity(
         g.entries[0].inputs[5].ty.shape.0.insert(0, 2.into());
     }
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
-
-    let probe = lower(&g, 0, &sizes(1), &Device::guess(&settings)).unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
-    if platform.fp16_tile().is_none() {
+    let Some((settings, platform)) = fp16_runner(&g, &sizes(1)) else {
         return;
-    }
+    };
     let mut pins = Pins::default().kept(kept_form);
     pins.activations = BF16_FORM;
     let mut dev = Device::guess(&settings).on(platform).pinned(pins);
@@ -165,28 +155,16 @@ fn check_group_index_parity(
             .parse(&format!("fast_group_index:bf16_scores={}", u8::from(bf16)))
             .unwrap();
     }
-
     let mut rng = Noise(9001);
-    let ape = fill_bf16_exact(vec![RATIO as usize, DIM as usize], &mut rng, 0.25);
+    let ape = fill_bf16(vec![RATIO as usize, DIM as usize], &mut rng, 0.25);
     let kn_shape = if csa {
         vec![2, DIM as usize]
     } else {
         vec![DIM as usize]
     };
-    let kn = fill_bf16_exact(kn_shape, &mut rng, 0.5);
-    let mut feeds = |slots: Vec<u32>, pos: Vec<u32>| {
-        let rows = slots.len();
-        vec![
-            fill_bf16_exact(vec![rows, heads as usize, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![rows, heads as usize], &mut rng, 0.5),
-            fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![rows, DIM as usize], &mut rng, 0.4),
-            ape.clone(),
-            kn.clone(),
-            Tensor::u32(vec![rows], slots),
-            Tensor::u32(vec![rows], pos),
-        ]
-    };
+    let kn = fill_bf16(kn_shape, &mut rng, 0.5);
+    let mut feeds =
+        |slots: Vec<u32>, pos: Vec<u32>| index_feeds(heads, &mut rng, [&ape, &kn], &[slots, pos]);
     let check = |r: &mut dyn Run, store: &mut Store, inputs: &[Tensor], tag: &str| {
         let want = run_kept(&g, &[], store, 0, inputs).unwrap();
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
@@ -194,7 +172,6 @@ fn check_group_index_parity(
         let (want, got) = (want[0].indices().unwrap(), got[0].indices().unwrap());
         check_candidates(&want, &got, inputs[6].len(), cand_topk, tag, min_overlap);
     };
-
     // Single-slot, multi-chunk, and mixed-slot prefill parity.
     let cases: Vec<(&str, Vec<u32>, Vec<u32>)> = vec![
         ("single_slot_48", vec![0u32; 48], (0u32..48).collect()),
@@ -213,7 +190,6 @@ fn check_group_index_parity(
         let mut r = open(plan, &settings).unwrap();
         check(r.as_mut(), &mut Store::default(), &inputs, tag);
     }
-
     // Multi-step boundary prefill and decode.
     let rows = 22usize; // Non-multiple of 4 spans raw_state boundary.
     let mut r = open(lower(&g, 0, &sizes(rows), &dev).unwrap(), &settings).unwrap();
@@ -251,13 +227,7 @@ fn check_candidates(
     let mut matched = 0usize;
     for r in 0..rows {
         let (rs, gs) = (valid(ref_ids, r), valid(got_ids, r));
-        assert_eq!(
-            rs.len(),
-            gs.len(),
-            "{tag} row {r}: valid count mismatch {} vs {}",
-            rs.len(),
-            gs.len()
-        );
+        assert_eq!(rs.len(), gs.len(), "{tag} row {r}: valid count mismatch");
         total_valid += rs.len();
         matched += rs.intersection(&gs).count();
     }
@@ -271,18 +241,13 @@ fn check_candidates(
 #[test]
 fn group_index_pool_knob() {
     let dev = cuda_sm120();
-    for bad in [
-        "fast_group_index:pool_min_blocks=0",
-        "fast_group_index:pool_min_blocks=13",
-        "fast_group_index:bf16_scores=2",
-    ] {
-        assert!(dev.clone().knobs.parse(bad).is_err(), "{bad} should fail");
+    for kv in ["pool_min_blocks=0", "pool_min_blocks=13", "bf16_scores=2"] {
+        assert_bad_knobs(&dev, &[&format!("fast_group_index:{kv}")]);
     }
-    let g = index_graph_heads(32, 1, 1_048_576, 512, 2048);
+    let g = group_index_graph(32, 1, 1_048_576, 4096, [512, 2048]);
     let sz = [(Rows, 256), (Seqs, 1), (Context, 8192)];
     let p_b16 = lower(&g, 0, &sz, &dev).unwrap();
-    let mut d_f32 = dev.clone();
-    d_f32.knobs.parse("fast_group_index:bf16_scores=0").unwrap();
+    let d_f32 = with_knobs(dev.clone(), "fast_group_index", &["bf16_scores=0"]);
     let p_f32 = lower(&g, 0, &sz, &d_f32).unwrap();
     let b_b16 = find_step(&p_b16, "fast_group_index");
     let b_f32 = find_step(&p_f32, "fast_group_index");
@@ -290,15 +255,10 @@ fn group_index_pool_knob() {
 }
 
 fn tree_index_graph(heads: u64, ctx: u64, group_topk: u64, cand_topk: u64) -> Graph {
-    use tessera_graph::{DType, Dim, DimName, EntryKind::Step, GroupIndex, Port, Role, TensorType};
+    use std::array::from_fn;
+    use tessera_graph::{DType, Dim, EntryKind::Step, GroupIndex, Port, Role, TensorType};
     use tessera_trace::Model;
-    let (ih, id, ir, iraw, igrp) = (
-        DimName::named("IH"),
-        DimName::named("ID"),
-        DimName::named("IR"),
-        DimName::named("IRaw"),
-        DimName::named("IGrp"),
-    );
+    let [ih, id, ir, iraw, igrp] = ["IH", "ID", "IR", "IRaw", "IGrp"].map(DimName::named);
     let m = Model::new(vec![
         Dim::bounded(Rows, 256),
         Dim::fixed(Seqs, 1),
@@ -329,48 +289,33 @@ fn tree_index_graph(heads: u64, ctx: u64, group_topk: u64, cand_topk: u64) -> Gr
         group_cache: None,
         tree: false,
     };
-    let [q, hw, kv, kg, ape, kn, sl, pos] = m.entry(
-        Step,
-        [
-            pt(&[Rows, ih, id], DType::F32),
-            pt(&[Rows, ih], DType::F32),
-            pt(&[Rows, id], DType::F32),
-            pt(&[Rows, id], DType::F32),
-            pt(&[ir, id], DType::F32),
-            pt(&[id], DType::F32),
-            pt(&[Rows], DType::U32),
-            pt(&[Rows], DType::U32),
-        ],
-    );
-    let o0 = m.group_index_rows(
-        cfg,
-        [&q, &hw, &kv, &kg, &ape, &kn],
-        [&sl, &pos],
-        [&raw, &grp],
-    );
+    let entry = |ids: usize| {
+        let floats: [&[DimName]; 6] = [
+            &[Rows, ih, id],
+            &[Rows, ih],
+            &[Rows, id],
+            &[Rows, id],
+            &[ir, id],
+            &[id],
+        ];
+        let mut ports: Vec<Port> = floats.iter().map(|ds| pt(ds, DType::F32)).collect();
+        ports.extend((0..ids).map(|_| pt(&[Rows], DType::U32)));
+        m.entry_many(Step, &ports)
+    };
+    let a = entry(2);
+    let (q, ix) = (from_fn(|i| &a[i]), from_fn(|i| &a[6 + i]));
+    let o0 = m.group_index_rows(cfg, q, ix, [&raw, &grp]);
     let _ = m.finish([(Role::Logits, &o0)]);
-    let [tq, thw, tkv, tkg, tape, tkn, tsl, trp, tkp, tpa] = m.entry(
-        Step,
-        [
-            pt(&[Rows, ih, id], DType::F32),
-            pt(&[Rows, ih], DType::F32),
-            pt(&[Rows, id], DType::F32),
-            pt(&[Rows, id], DType::F32),
-            pt(&[ir, id], DType::F32),
-            pt(&[id], DType::F32),
-            pt(&[Rows], DType::U32),
-            pt(&[Rows], DType::U32),
-            pt(&[Rows], DType::U32),
-            pt(&[Rows], DType::U32),
-        ],
-    );
-    let o1 = m.group_index_tree(
-        cfg,
-        [&tq, &thw, &tkv, &tkg, &tape, &tkn],
-        [&tsl, &trp, &tkp, &tpa],
-        [&raw, &grp],
-    );
+    let b = entry(4);
+    let (q, ix) = (from_fn(|i| &b[i]), from_fn(|i| &b[6 + i]));
+    let o1 = m.group_index_tree(cfg, q, ix, [&raw, &grp]);
     m.finish([(Role::Logits, &o1)])
+}
+
+fn tree_sizes(rows: u64, peek: bool) -> Vec<(DimName, u64)> {
+    let mut sizes = vec![(Rows, rows), (Seqs, 1), (Context, 256)];
+    sizes.extend(peek.then_some((PEEK, 1)));
+    sizes
 }
 
 #[test]
@@ -380,38 +325,18 @@ fn group_tree_cuda_parity() {
         let mut dev = cuda_sm120();
         dev.pins = dev.pins.kept(kept_form);
         // Non-stateful Keeping::Stores plan must be rejected cleanly.
-        assert!(lower(&g, 1, &[(Rows, 10), (Seqs, 1), (Context, 256)], &dev).is_err());
+        assert!(lower(&g, 1, &tree_sizes(10, false), &dev).is_err());
         for nodes in [10u64, 40] {
-            let plan = lower(
-                &g,
-                1,
-                &[(Rows, nodes), (Seqs, 1), (Context, 256), (PEEK, 1)],
-                &dev,
-            )
-            .unwrap();
+            let plan = lower(&g, 1, &tree_sizes(nodes, true), &dev).unwrap();
             let batch = find_step(&plan, "fast_group_tree_index");
             assert_eq!(batch.kernel.needs().fp16_tile, heads % 16 == 0);
             find_step(&plan, "fast_group_tree_pool");
         }
     }
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let g0 = tree_index_graph(32, 256, 6, 24);
+    let Some((settings, platform)) = fp16_runner(&g0, &tree_sizes(1, false)) else {
         return;
     };
-    let g0 = tree_index_graph(32, 256, 6, 24);
-    let probe = lower(
-        &g0,
-        0,
-        &[(Rows, 1), (Seqs, 1), (Context, 256)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let platform = open(probe, &settings).unwrap().platform();
-    if platform.fp16_tile().is_none() {
-        return;
-    }
     for (heads, kept_form, min_ov) in [
         (32u64, BF16_FORM, 0.99),
         (32, FP8_FORM, 0.95),
@@ -422,33 +347,17 @@ fn group_tree_cuda_parity() {
         pins.activations = BF16_FORM;
         let dev = Device::guess(&settings).on(platform.clone()).pinned(pins);
         let mut rng = Noise(9101);
-        let ape = fill_bf16_exact(vec![RATIO as usize, DIM as usize], &mut rng, 0.25);
-        let kn = fill_bf16_exact(vec![DIM as usize], &mut rng, 0.5);
-        let pre_n = 30usize;
-        let pre = vec![
-            fill_bf16_exact(vec![pre_n, heads as usize, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![pre_n, heads as usize], &mut rng, 0.5),
-            fill_bf16_exact(vec![pre_n, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![pre_n, DIM as usize], &mut rng, 0.4),
-            ape.clone(),
-            kn.clone(),
-            Tensor::u32(vec![pre_n], vec![0; pre_n]),
-            Tensor::u32(vec![pre_n], (0..pre_n as u32).collect()),
-        ];
-        let p0 = lower(
-            &g,
-            0,
-            &[(Rows, pre_n as u64), (Seqs, 1), (Context, 256)],
-            &dev,
-        )
-        .unwrap();
+        let ape = fill_bf16(vec![RATIO as usize, DIM as usize], &mut rng, 0.25);
+        let kn = fill_bf16(vec![DIM as usize], &mut rng, 0.5);
+        let (fixed, base) = ([&ape, &kn], 30u32);
+        let pre = index_feeds(heads, &mut rng, fixed, &[vec![0; 30], (0..base).collect()]);
+        let p0 = lower(&g, 0, &tree_sizes(30, false), &dev).unwrap();
         let mut r = open(p0, &settings).unwrap();
         let mut store = Store::default();
         let _ = run_kept(&g, &[], &mut store, 0, &pre).unwrap();
         let v0: Vec<_> = pre.iter().map(Tensor::view).collect();
         let _ = r.run(&v0).unwrap();
         // 40-node tree crossing group boundaries (30..42), leaf 39 padded.
-        let base = pre_n as u32;
         let (mut pa, mut dp) = (Vec::with_capacity(40), Vec::with_capacity(40));
         for i in 0..40u32 {
             if i == 0 {
@@ -464,25 +373,8 @@ fn group_tree_cuda_parity() {
         let kp: Vec<u32> = (0..40u32).map(|i| base + i).collect();
         let mut tree_sl = vec![0u32; 40];
         tree_sl[39] = u32::MAX;
-        let tree_in = vec![
-            fill_bf16_exact(vec![40, heads as usize, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![40, heads as usize], &mut rng, 0.5),
-            fill_bf16_exact(vec![40, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![40, DIM as usize], &mut rng, 0.4),
-            ape.clone(),
-            kn.clone(),
-            Tensor::u32(vec![40], tree_sl),
-            Tensor::u32(vec![40], rp),
-            Tensor::u32(vec![40], kp),
-            Tensor::u32(vec![40], pa),
-        ];
-        let p1 = lower(
-            &g,
-            1,
-            &[(Rows, 40), (Seqs, 1), (Context, 256), (PEEK, 1)],
-            &dev,
-        )
-        .unwrap();
+        let tree_in = index_feeds(heads, &mut rng, fixed, &[tree_sl, rp, kp, pa]);
+        let p1 = lower(&g, 1, &tree_sizes(40, true), &dev).unwrap();
         r.replan(&p1).unwrap();
         let vt: Vec<_> = tree_in.iter().map(Tensor::view).collect();
         r.feed(&vt).unwrap();
@@ -514,17 +406,9 @@ fn group_tree_cuda_parity() {
         let mut tree_cm = tree_in.clone();
         tree_cm[6] = Tensor::u32(vec![40], keep_sl);
         let _ = run_kept(&g, &[], &mut store, 1, &tree_cm).unwrap();
-        let dec = vec![
-            fill_bf16_exact(vec![4, heads as usize, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![4, heads as usize], &mut rng, 0.5),
-            fill_bf16_exact(vec![4, DIM as usize], &mut rng, 0.4),
-            fill_bf16_exact(vec![4, DIM as usize], &mut rng, 0.4),
-            ape,
-            kn,
-            Tensor::u32(vec![4], vec![0; 4]),
-            Tensor::u32(vec![4], (base + 12..base + 16).collect()),
-        ];
-        let p2 = lower(&g, 0, &[(Rows, 4), (Seqs, 1), (Context, 256)], &dev).unwrap();
+        let dec_ids = [vec![0; 4], (base + 12..base + 16).collect()];
+        let dec = index_feeds(heads, &mut rng, fixed, &dec_ids);
+        let p2 = lower(&g, 0, &tree_sizes(4, false), &dev).unwrap();
         r.replan(&p2).unwrap();
         let vd: Vec<_> = dec.iter().map(Tensor::view).collect();
         let got2 = r.run(&vd).unwrap()[0].indices().unwrap();

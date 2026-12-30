@@ -2,7 +2,6 @@
 
 use tessera_rocm_kernels as _;
 
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{
     DType, Dim, EntryKind, Graph, Pairs, PathSeg, Port, Qsa, QsaMrope, Role, TensorType,
@@ -10,8 +9,10 @@ use tessera_graph::{
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Knobs, Pins, lower};
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::rocm::{dev_on, rocm_gpu_setup};
+use tessera_rule_cases::testing::run_step;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_trace::{Model, Norm};
 
 fn build_rocm_qsa(mrope: Option<QsaMrope>) -> Graph {
@@ -84,10 +85,7 @@ fn lcg_f32(shape: Vec<usize>, state: &mut u64) -> Tensor {
 
 #[test]
 fn rocm_qsa_parity() {
-    let Some(settings) = (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
+    let Some((settings, plat)) = rocm_gpu_setup() else {
         return;
     };
     let inter = Some(QsaMrope {
@@ -97,11 +95,7 @@ fn rocm_qsa_parity() {
     for (mrope, rows) in [(None, 4usize), (inter, 4), (inter, 12)] {
         let g = build_rocm_qsa(mrope);
         let dims = [(Context, 48), (Rows, rows as u64)];
-        let probe = lower(&g, 0, &dims, &Device::guess(&settings)).unwrap();
-        let plat = open(probe, &settings).unwrap().platform();
-        let dev = Device::default()
-            .on(plat)
-            .pinned(Pins::default().kept(F32_FORM));
+        let dev = dev_on(&plat, Pins::default().kept(F32_FORM));
         let plan = lower(&g, 0, &dims, &dev).unwrap();
         assert!(plan.steps.iter().any(|s| s.rule == "rocm_qsa"));
 
@@ -128,8 +122,7 @@ fn rocm_qsa_parity() {
                 inputs.push(Tensor::u32(vec![rows, 3], mr));
             }
             let want = run_kept(&g, std::slice::from_ref(&kn_t), &mut store, 0, &inputs).unwrap();
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = runner.run(&views).unwrap().remove(0);
+            let got = run_step(runner.as_mut(), &inputs);
             assert_eq!(
                 got.indices().unwrap(),
                 want[0].indices().unwrap(),
@@ -140,25 +133,18 @@ fn rocm_qsa_parity() {
     }
 }
 
-struct NrCase {
-    positions: usize,
-    heads: usize,
-    width: usize,
-    bf16: bool,
-    weighted: bool,
-    inplace: bool,
-    pairs: Pairs,
-    turned: Option<u32>,
-    theta: f32,
-}
+/// Positions, heads, width, then BF16, weighted and in place.
+type NrCase = ([usize; 3], [bool; 3], Pairs, Option<u32>, f32);
 
-fn build_norm_rope(c: &NrCase) -> Graph {
+fn build_norm_rope(
+    &([positions, heads, width], [_, weighted, inplace], pairs, turned, theta): &NrCase,
+) -> Graph {
     let h = DimName::named("H");
     let d = DimName::named("D");
     let m = Model::new(vec![
-        Dim::bounded(Rows, c.positions as u64),
-        Dim::fixed(h, c.heads as u64),
-        Dim::fixed(d, c.width as u64),
+        Dim::bounded(Rows, positions as u64),
+        Dim::fixed(h, heads as u64),
+        Dim::fixed(d, width as u64),
     ]);
     let ports = [
         Port {
@@ -171,12 +157,12 @@ fn build_norm_rope(c: &NrCase) -> Graph {
         },
     ];
     let e = m.entry_many(EntryKind::Step, &ports);
-    let x = if c.inplace {
+    let x = if inplace {
         e[0].scale(1.0)
     } else {
         e[0].clone()
     };
-    let normed = if c.weighted {
+    let normed = if weighted {
         let w = m.weight(
             &[PathSeg::Field("norm".into())],
             TensorType::new([d], DType::F32),
@@ -185,58 +171,41 @@ fn build_norm_rope(c: &NrCase) -> Graph {
     } else {
         x.rms(1e-6)
     };
-    let out = match c.turned {
-        Some(t) => normed.rope_part(&e[1], c.theta, c.pairs, t),
-        None => normed.rope(&e[1], c.theta, c.pairs),
+    let out = match turned {
+        Some(t) => normed.rope_part(&e[1], theta, pairs, t),
+        None => normed.rope(&e[1], theta, pairs),
     };
     m.finish([(Role::Logits, &out)])
 }
 
 #[test]
 fn rocm_norm_rope_parity() {
-    let Some(settings) = (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
+    let Some((settings, plat)) = rocm_gpu_setup() else {
         return;
     };
-    let cases = [
-        (96, 4, 256, true, true, true, Pairs::Halves, None, 1e4),
-        (96, 4, 512, true, true, true, Pairs::Halves, None, 1e6),
-        (16, 2, 256, true, true, false, Pairs::Halves, Some(64), 1e4),
-        (12, 4, 128, false, false, true, Pairs::Halves, None, 1e4),
-        (8, 2, 192, true, true, false, Pairs::Adjacent, Some(48), 1e4),
+    let knob = |dev: &Device, spec: &str| {
+        let (mut knobs, mut dev) = (Knobs::default(), dev.clone());
+        knobs.parse(spec).unwrap();
+        dev.set_knobs(&knobs);
+        dev
+    };
+    let cases: [NrCase; 5] = cases![
+        ([96, 4, 256], [true, true, true], Pairs::Halves, None, 1e4);
+        ([96, 4, 512], [true, true, true], Pairs::Halves, None, 1e6);
+        ([16, 2, 256], [true, true, false], Pairs::Halves, Some(64), 1e4);
+        ([12, 4, 128], [false, false, true], Pairs::Halves, None, 1e4);
+        ([8, 2, 192], [true, true, false], Pairs::Adjacent, Some(48), 1e4);
     ];
     let mut seed = 0x524F_5045u64;
-    for (idx, &(positions, heads, width, bf16, weighted, inplace, pairs, turned, theta)) in
-        cases.iter().enumerate()
-    {
-        let c = &NrCase {
-            positions,
-            heads,
-            width,
-            bf16,
-            weighted,
-            inplace,
-            pairs,
-            turned,
-            theta,
-        };
+    for (idx, c) in cases.iter().enumerate() {
+        let ([positions, heads, width], [bf16, weighted, _], ..) = *c;
         let g = build_norm_rope(c);
-        let dims = [(Rows, c.positions as u64)];
-        let probe = lower(&g, 0, &dims, &Device::guess(&settings)).unwrap();
-        let plat = open(probe, &settings).unwrap().platform();
-        let form = if c.bf16 { BF16_FORM } else { F32_FORM };
-        let mut dev = Device::default().on(plat.clone()).pinned(
-            Pins::default()
-                .activations(form)
-                .outputs(form)
-                .pin("norm", form),
-        );
+        let dims = [(Rows, positions as u64)];
+        let form = if bf16 { BF16_FORM } else { F32_FORM };
+        let pins = Pins::default().activations(form).outputs(form);
+        let mut dev = dev_on(&plat, pins.pin("norm", form));
         if idx == 1 {
-            let mut otf = Knobs::default();
-            otf.parse("rocm_norm_rope:otf_min_pos=64").unwrap();
-            dev.set_knobs(&otf);
+            dev = knob(&dev, "rocm_norm_rope:otf_min_pos=64");
         }
         let plan = lower(&g, 0, &dims, &dev).unwrap();
         assert!(
@@ -244,10 +213,7 @@ fn rocm_norm_rope_parity() {
             "case {idx} did not select rocm_norm_rope"
         );
         if idx == 0 {
-            let mut off = Knobs::default();
-            off.parse("rocm_norm_rope:enable=0").unwrap();
-            let mut dev_off = dev.clone();
-            dev_off.set_knobs(&off);
+            let dev_off = knob(&dev, "rocm_norm_rope:enable=0");
             let plan_off = lower(&g, 0, &dims, &dev_off).unwrap();
             assert!(
                 !plan_off.steps.iter().any(|s| s.rule == "rocm_norm_rope"),
@@ -255,29 +221,20 @@ fn rocm_norm_rope_parity() {
             );
         }
 
-        let x_t = lcg_f32(vec![c.positions, c.heads, c.width], &mut seed);
-        let pos: Vec<u32> = (0..c.positions)
-            .map(|i| {
-                if i == c.positions - 1 {
-                    4095
-                } else {
-                    (i * 17) as u32
-                }
-            })
-            .collect();
-        let pos_t = Tensor::u32(vec![c.positions], pos);
+        let x_t = lcg_f32(vec![positions, heads, width], &mut seed);
+        let mut pos: Vec<u32> = (0..positions).map(|i| (i * 17) as u32).collect();
+        pos[positions - 1] = 4095;
+        let pos_t = Tensor::u32(vec![positions], pos);
         let mut weights = Vec::new();
         let mut runner = open(plan, &settings).unwrap();
-        if c.weighted {
-            let w_t = lcg_f32(vec![c.width], &mut seed);
+        if weighted {
+            let w_t = lcg_f32(vec![width], &mut seed);
             runner.load(0, w_t.view()).unwrap();
             weights.push(w_t);
         }
         let inputs = [x_t, pos_t];
         let want = run(&g, &weights, 0, &inputs).unwrap().remove(0);
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&views).unwrap().remove(0);
-        let a = got.into_f32().unwrap();
+        let a = run_step(runner.as_mut(), &inputs).into_f32().unwrap();
         let b = want.into_f32().unwrap();
         let mut dot = 0.0f64;
         let mut na = 0.0f64;
@@ -290,8 +247,8 @@ fn rocm_norm_rope_parity() {
             max_abs = max_abs.max((x - y).abs());
         }
         let cos = dot / (na.sqrt() * nb.sqrt());
-        let min_cos = if c.bf16 { 0.9999 } else { 0.999999 };
-        let tol = if c.bf16 { 0.05 } else { 5e-4 };
+        let min_cos = if bf16 { 0.9999 } else { 0.999999 };
+        let tol = if bf16 { 0.05 } else { 5e-4 };
         assert!(
             cos >= min_cos && max_abs <= tol,
             "case {idx} parity failed: cos={cos:.7} max_abs={max_abs:.6}"

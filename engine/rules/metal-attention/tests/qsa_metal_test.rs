@@ -56,18 +56,15 @@ fn graph(cached: bool, budget: u32) -> Graph {
         role,
         ty: TensorType::new(shape, dtype),
     };
+    let tok = |shape: tessera_graph::Shape| p(Role::Tokens, shape, DType::F32);
     let [qi, kr, q, k, v, slots, pos] = m.entry(
         EntryKind::Step,
         [
-            p(
-                Role::Tokens,
-                [Rows, INDEX_HEADS, INDEX_DIM].into(),
-                DType::F32,
-            ),
-            p(Role::Tokens, [Rows, INDEX_DIM].into(), DType::F32),
-            p(Role::Tokens, [Rows, Heads, HeadDim].into(), DType::F32),
-            p(Role::Tokens, [Rows, KvHeads, HeadDim].into(), DType::F32),
-            p(Role::Tokens, [Rows, KvHeads, HeadDim].into(), DType::F32),
+            tok([Rows, INDEX_HEADS, INDEX_DIM].into()),
+            tok([Rows, INDEX_DIM].into()),
+            tok([Rows, Heads, HeadDim].into()),
+            tok([Rows, KvHeads, HeadDim].into()),
+            tok([Rows, KvHeads, HeadDim].into()),
             p(Role::Slots, [Rows].into(), DType::U32),
             p(Role::Positions, [Rows].into(), DType::U32),
         ],
@@ -79,10 +76,8 @@ fn graph(cached: bool, budget: u32) -> Graph {
     let kr_all = kr.append(&kr_kept, by);
     let (k_all, v_all) = (k.append(&k_kept, by), v.append(&v_kept, by));
     let picked = if cached {
-        let bk = m.kept(TensorType::new(
-            [Seqs, Context, INDEX_BLOCK_DIM],
-            DType::F32,
-        ));
+        let bk_ty = TensorType::new([Seqs, Context, INDEX_BLOCK_DIM], DType::F32);
+        let bk = m.kept(bk_ty);
         m.qsa_rows_mrope_cached(cfg(budget), [&qi, &kr_all, &kn], by, None, &bk)
     } else {
         m.qsa_rows_mrope(cfg(budget), [&qi, &kr_all, &kn], by, None)
@@ -137,28 +132,18 @@ impl Lane {
 
 #[test]
 fn qsa_metal_matches() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     // Eight picked blocks, then 300: two gather tiles.
-    check(
-        &settings,
-        16,
-        128,
-        &[
-            &[(0, 0, 48), (1, 0, 33)],
-            &[(0, 48, 1), (1, 33, 1)],
-            &[(0, 49, 4), (1, 34, 3)],
-        ],
-    );
+    let short: &[&[_]] = &[
+        &[(0, 0, 48), (1, 0, 33)],
+        &[(0, 48, 1), (1, 33, 1)],
+        &[(0, 49, 4), (1, 34, 3)],
+    ];
+    check(&settings, 16, 128, short);
     // The context ends inside a tile of blocks.
     check(&settings, 16, 90, &[&[(0, 0, 90), (1, 0, 33)]]);
-    check(
-        &settings,
-        600,
-        1024,
-        &[&[(0, 0, 700), (1, 0, 300)], &[(0, 700, 2), (1, 300, 311)]],
-    );
+    let wide: &[&[_]] = &[&[(0, 0, 700), (1, 0, 300)], &[(0, 700, 2), (1, 300, 311)]];
+    check(&settings, 600, 1024, wide);
     // More blocks than selection stores, so it cuts first.
     let long = [(0, 0, 1024), (0, 1024, 1024), (0, 2048, 1000)].map(|s| [s]);
     check(&settings, 16, 4096, &long.each_ref().map(|s| &s[..]));

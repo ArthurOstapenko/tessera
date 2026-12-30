@@ -3,46 +3,49 @@
 use tessera_attention as _;
 use tessera_rocm_kernels as _;
 
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Graph, Op, PathSeg, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F16_FORM, Load as Stored, Weight};
-use tessera_lower::{Device, Pins, Source, lower};
+use tessera_lower::Pins;
+use tessera_lower::form::{BF16_FORM, F16_FORM, Load as Stored};
+use tessera_rule_cases::testing::has_step;
+use tessera_rule_cases::testing::rocm::{dev_on, fixed_rocm, load_all, packed_ref, rocm_gpu_setup};
+use tessera_rule_cases::testing::trellis::low;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{Near, near, push_node};
 
+/// A near graph with optional bias and SiLU epilogues.
 fn near_graph(
-    batch: u64,
-    pixels: u64,
-    pre_pixels: u64,
-    width: u64,
-    taps: u64,
+    [max_rows, pixels, pre_pixels, width, taps]: [u64; 5],
     with_bias: bool,
+    with_silu: bool,
 ) -> Graph {
     let mut g = near(&Near {
-        max_rows: batch,
+        max_rows,
         pixels,
         taps,
         width,
         pre_pixels,
         bf16_y: false,
     });
-    if !with_bias {
-        return g;
-    }
     let mat = g.entries[0].outputs.last().unwrap().node;
     let ty = g.nodes[mat.0 as usize].ty.clone();
-    let b_ty = TensorType::new(vec![ty.shape.0.last().unwrap().clone()], DType::F32);
-    let w_id = g.weights.len() as u32;
-    g.weights.push(tessera_graph::Weight {
-        path: vec![PathSeg::Field("b".into())],
-        ty: b_ty.clone(),
-    });
-    let b = push_node(&mut g, Op::Weight(w_id), Vec::new(), b_ty);
-    let out = push_node(&mut g, Op::Row(Row(vec![Stage::Add])), vec![mat, b], ty);
+    let mut out = mat;
+    if with_bias {
+        let b_ty = TensorType::new(vec![ty.shape.0.last().unwrap().clone()], DType::F32);
+        let w_id = g.weights.len() as u32;
+        g.weights.push(tessera_graph::Weight {
+            path: vec![PathSeg::Field("b".into())],
+            ty: b_ty.clone(),
+        });
+        let b = push_node(&mut g, Op::Weight(w_id), Vec::new(), b_ty);
+        let add = Op::Row(Row(vec![Stage::Add]));
+        out = push_node(&mut g, add, vec![mat, b], ty.clone());
+    }
+    if with_silu {
+        let silu = Op::Row(Row(vec![Stage::Act(Act::Silu)]));
+        out = push_node(&mut g, silu, vec![out], ty);
+    }
     g.entries[0].outputs.last_mut().unwrap().node = out;
     g
 }
@@ -63,69 +66,34 @@ fn rocm_near_selection() {
         (F16_FORM, "rocm_near_f16", "rocm_mm_f16_near"),
         (BF16_FORM, "rocm_near_bf16", "rocm_mm_bf16_near"),
     ] {
-        let dev = Device::default()
-            .on(plat.clone())
-            .pinned(Pins::default().pin("w", form));
-        for (batch, pixels, pre, width, taps, suf) in [
-            (1u64, 4u64, 6u64, 96u64, 7u64, "r16"),
-            (2, 16, 6, 192, 7, "r32"),
-            (1, 64, 0, 96, 7, "r64"),
-            (8, 256, 6, 96, 7, "r64x128"),
-            (8, 256, 0, 256, 9, "r64x128"),
-            (8, 512, 6, 1024, 2, "r128"),
-            (1, 25, 0, 16, 9, "r32"),
-            (1, 25, 0, 3, 9, "r32"),
+        let dev = dev_on(&plat, Pins::default().pin("w", form));
+        for (dims, suf) in [
+            ([1u64, 4, 6, 96, 7], "r16"),
+            ([2, 16, 6, 192, 7], "r32"),
+            ([1, 64, 0, 96, 7], "r64"),
+            ([8, 256, 6, 96, 7], "r64x128"),
+            ([8, 256, 0, 256, 9], "r64x128"),
+            ([8, 512, 6, 1024, 2], "r128"),
+            ([1, 25, 0, 16, 9], "r32"),
+            ([1, 25, 0, 3, 9], "r32"),
         ] {
-            let mut g = near_graph(batch, pixels, pre, width, taps, true);
-            if width <= 16 {
-                let out = g.entries[0].outputs.last().unwrap().node;
-                let ty = g.nodes[out.0 as usize].ty.clone();
-                let act = push_node(
-                    &mut g,
-                    Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-                    vec![out],
-                    ty,
-                );
-                g.entries[0].outputs.last_mut().unwrap().node = act;
-            }
-            let plan = lower(&g, 0, &[(Rows, batch)], &dev).unwrap();
-            let step = plan
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == rule)
-                .expect("near step");
-            let Source::Fixed { entry, .. } = step.kernel.source() else {
-                panic!("fixed source");
-            };
+            let g = near_graph(dims, true, dims[3] <= 16);
+            let plan = low(&g, dims[0], &dev);
+            let mut steps = plan.steps.iter();
+            let step = steps.find(|s| s.kernel.name() == rule).expect("near step");
+            let entry = fixed_rocm(step.kernel.source()).0;
             assert_eq!(entry, format!("{pfx}_{suf}"));
-            assert!(
-                plan.steps.iter().all(|s| s.kernel.name() != "map"),
-                "bias epilogue was not fused into {rule}: {:?}",
-                plan.steps
-                    .iter()
-                    .map(|s| s.kernel.name())
-                    .collect::<Vec<_>>()
-            );
+            let fused = !has_step(&plan, "map");
+            assert!(fused, "bias epilogue was not fused into {rule}");
         }
     }
 }
 
 #[test]
 fn rocm_near_parity() {
-    let Some(settings) = (picked() == Some(Backend::Rocm))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)))
-        .flatten()
-    else {
+    let Some((settings, plat)) = rocm_gpu_setup() else {
         return;
     };
-    let probe_g = near_graph(1, 4, 0, 32, 2, false);
-    let probe_dev = Device::guess(&settings).pinned(Pins::default().pin("w", F16_FORM));
-    let plat = open(
-        lower(&probe_g, 0, &[(Rows, 1)], &probe_dev).unwrap(),
-        &settings,
-    )
-    .unwrap()
-    .platform();
 
     let mut seed = 0x5EED_4EAF_1234_5678u64;
     let cases: &[(&'static dyn Stored, [u64; 5], bool, bool)] = &[
@@ -139,37 +107,17 @@ fn rocm_near_parity() {
         (F16_FORM, [1, 25, 0, 3, 9], true, true),
         (BF16_FORM, [1, 25, 0, 16, 9], true, true),
     ];
-    for &(form, [batch, pixels, pre, width, taps], with_bias, with_silu) in cases {
-        let mut g = near_graph(batch, pixels, pre, width, taps, with_bias);
-        if with_silu {
-            let out = g.entries[0].outputs.last().unwrap().node;
-            let ty = g.nodes[out.0 as usize].ty.clone();
-            let act = push_node(
-                &mut g,
-                Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-                vec![out],
-                ty,
-            );
-            g.entries[0].outputs.last_mut().unwrap().node = act;
-        }
-        let dev = Device::default()
-            .on(plat.clone())
-            .pinned(Pins::default().pin("w", form));
-        let plan = lower(&g, 0, &[(Rows, batch)], &dev).unwrap();
-        let want_rule = if form.name() == "f16" {
-            "rocm_mm_f16_near"
+    for &(form, dims, with_bias, with_silu) in cases {
+        let [batch, pixels, pre, width, taps] = dims;
+        let g = near_graph(dims, with_bias, with_silu);
+        let plan = low(&g, batch, &dev_on(&plat, Pins::default().pin("w", form)));
+        let (want_rule, min_cos) = if form.name() == "f16" {
+            ("rocm_mm_f16_near", 0.99995)
         } else {
-            "rocm_mm_bf16_near"
+            ("rocm_mm_bf16_near", 0.9995)
         };
-        assert!(plan.steps.iter().any(|s| s.kernel.name() == want_rule));
-        assert!(
-            plan.steps.iter().all(|s| s.kernel.name() != "map"),
-            "epilogue was not fused: {:?}",
-            plan.steps
-                .iter()
-                .map(|s| s.kernel.name())
-                .collect::<Vec<_>>()
-        );
+        assert!(has_step(&plan, want_rule));
+        assert!(!has_step(&plan, "map"), "epilogue was not fused");
         let mut runner = open(plan, &settings).unwrap();
         let in_p = (pre + pixels) as i32;
         let ids_f32: Vec<f32> = (0..pixels as i32)
@@ -187,22 +135,13 @@ fn rocm_near_parity() {
         let ids_w = Tensor::f32(vec![pixels as usize, taps as usize], ids_f32);
         let k = (width * taps) as usize;
         let w_f32 = lcg(width as usize * k, &mut seed);
-        let w_packed = form.pack(&w_f32);
-        let w_ref = Tensor::f32(vec![width as usize, k], form.unpack_all(&w_packed));
+        let (w_ref, w_packed) = packed_ref(form, vec![width as usize, k], &w_f32);
         let b_t = Tensor::f32(vec![width as usize], lcg(width as usize, &mut seed));
         let mut weights = vec![ids_w, w_ref];
         if with_bias {
             weights.push(b_t);
         }
-        for (i, t) in weights.iter().enumerate() {
-            if i == 1 {
-                runner
-                    .load_weight(1, &Weight::Packed(form, w_packed.clone()))
-                    .unwrap();
-            } else {
-                runner.load(i as u32, t.view()).unwrap();
-            }
-        }
+        load_all(runner.as_mut(), &weights, &[None, w_packed]);
         let x_in = Tensor::f32(
             vec![batch as usize, pixels as usize, width as usize],
             lcg((batch * pixels * width) as usize, &mut seed),
@@ -231,11 +170,6 @@ fn rocm_near_parity() {
             max_abs = max_abs.max((a - b).abs());
         }
         let cos = dot / (ng.sqrt() * nw.sqrt()).max(1e-12);
-        let min_cos = if form.name() == "f16" {
-            0.99995
-        } else {
-            0.9995
-        };
         assert!(cos >= min_cos, "cos={cos:.8} max_abs={max_abs:.6}");
     }
 }

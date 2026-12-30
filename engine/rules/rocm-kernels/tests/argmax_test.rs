@@ -1,7 +1,7 @@
 //! Selection and ROCm GPU parity tests for top-k kernels.
 
 use tessera_device::module_text;
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Experts, Hidden, Rows, TopK, Vocab};
 use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Op, PathSeg, Port, Role, TensorType};
@@ -10,12 +10,13 @@ use tessera_kernels::batched::Batched;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::module::module;
 use tessera_lower::{
-    Device, Draft, Kernel, KernelRef, Launch, Limits, Rule, Settings, Source, Step, T, Term, Tree,
-    lower,
+    Device, Draft, Kernel, KernelRef, Launch, Limits, Rule, Source, Step, T, Term, Tree, lower,
 };
 use tessera_rocm_kernels as _;
+use tessera_rule_cases::testing::live::live_runs;
+use tessera_rule_cases::testing::rocm::guess_on;
+use tessera_rule_cases::testing::{gpu_runs, has_step};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::Scratch;
 use tessera_trace::{Embed, Model, Weights};
 
@@ -23,17 +24,19 @@ const WIDTH: DimName = DimName::named("Width");
 const UNPAD: DimName = DimName::named("Unpad");
 
 fn rocm_device(name: &str) -> Device {
-    Device::guess(&Settings::default()).on(Platform {
+    let limits = Limits {
+        lanes: 32,
+        ..Limits::default()
+    };
+    let plat = Platform {
         backend: "rocm".into(),
         name: name.into(),
         memory: 96 << 30,
         integrated: true,
-        limits: Limits {
-            lanes: 32,
-            ..Limits::default()
-        },
+        limits,
         ..Platform::default()
-    })
+    };
+    guess_on(plat, Pins::default())
 }
 
 fn argmax_graph(rows: usize, width: usize, dtype: DType) -> Graph {
@@ -82,13 +85,7 @@ fn rocm_argmax_lowers() {
 
 #[test]
 fn rocm_argmax_parity() {
-    if picked() != Some(Backend::Rocm) {
-        return;
-    }
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| s.backend != tessera_lower::Pick::Host)
-    else {
+    let Some(settings) = live_runs(Backend::Rocm) else {
         return;
     };
     let device = Device::guess(&settings);
@@ -154,28 +151,16 @@ fn rocm_lmhead_lowers() {
         (8, 201_024, 200_058, Some(30.0)),
         (4, 16_384, 16_384, None),
     ] {
-        let plan = lower(
-            &lmhead_graph(rows, 2304, vocab, unpadded, cap),
-            0,
-            &[],
-            &dev,
-        )
-        .unwrap();
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let fused = names.contains(&"rocm_lmhead_part") && names.contains(&"rocm_lmhead_fin");
-        assert!(fused, "rows={rows} got {names:?}");
+        let g = lmhead_graph(rows, 2304, vocab, unpadded, cap);
+        let plan = lower(&g, 0, &[], &dev).unwrap();
+        let fused = has_step(&plan, "rocm_lmhead_part") && has_step(&plan, "rocm_lmhead_fin");
+        assert!(fused, "rows={rows}");
     }
 }
 
 #[test]
 fn rocm_lmhead_parity() {
-    if picked() != Some(Backend::Rocm) {
-        return;
-    }
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| s.backend != tessera_lower::Pick::Host)
-    else {
+    let Some(settings) = live_runs(Backend::Rocm) else {
         return;
     };
     let file = module("kernels/lmhead", tessera_lower::Backend::Rocm).unwrap();
@@ -186,13 +171,8 @@ fn rocm_lmhead_parity() {
         if most.is_some_and(|v| rows > v.parse().unwrap()) {
             continue;
         }
-        let g = lmhead_graph(
-            rows as u64,
-            k as u64,
-            vocab as u64,
-            unpadded as u64,
-            Some(30.0),
-        );
+        let [kd, vd, ud] = [k, vocab, unpadded].map(|d| d as u64);
+        let g = lmhead_graph(rows as u64, kd, vd, ud, Some(30.0));
         let x: Vec<f32> = (0..rows * k)
             .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
             .collect();
@@ -217,8 +197,7 @@ fn rocm_lmhead_parity() {
             dev.knobs.parse(knob).unwrap();
         }
         let plan = lower(&g, 0, &[], &dev).unwrap();
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(names.contains(&"rocm_lmhead_part"), "{tune:?}: {names:?}");
+        assert!(has_step(&plan, "rocm_lmhead_part"), "{tune:?}");
         let mut runner = open(plan, &settings).unwrap();
         runner.load(0, wt.view()).unwrap();
         let got = runner.run(&[xt.view()]).unwrap()[0]
@@ -344,11 +323,8 @@ fn sigmoid_selection() {
             for logit in [false, true] {
                 let plan = lower(&sigmoid_router(logit, form.dtype()), 0, &[], &dev).unwrap();
                 let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                assert_eq!(
-                    names.contains(&"rocm_route_gemv"),
-                    fused,
-                    "{arch} {names:?}"
-                );
+                let got = names.contains(&"rocm_route_gemv");
+                assert_eq!(got, fused, "{arch} {names:?}");
                 if fused {
                     assert_eq!(names.len(), 1);
                 }
@@ -359,7 +335,7 @@ fn sigmoid_selection() {
 
 #[test]
 fn sigmoid_parity() {
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
+    let Some(settings) = gpu_runs(Backend::Rocm) else {
         return;
     };
     let dev = Device::guess(&settings);

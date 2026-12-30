@@ -45,23 +45,19 @@ fn splits(plan: &Plan, reduce: &str) -> usize {
 #[test]
 fn knobs_override_mla_schedule() {
     let g = graphs::mla_attend_rows(&[Dim::bounded(Rows, 64)], 16, 2048, 2);
-    let run_plan = |arch: &str, rows: u64, ctx: u64, spec: &str| {
+    let run_plan = |ctx: u64, spec: &str| {
         let k: &[&str] = if spec.is_empty() { &[] } else { &[spec] };
-        let sizes = [(Seqs, 2), (Rows, rows), (Context, ctx), (Segments, 1)];
-        splits(&lower(&g, 0, &sizes, &metal_dev(arch, k)).unwrap(), MLA)
+        let sizes = [(Seqs, 2), (Rows, 1), (Context, ctx), (Segments, 1)];
+        splits(&lower(&g, 0, &sizes, &metal_dev("apple9", k)).unwrap(), MLA)
     };
-    for (arch, rows, ctx, spec, want) in [
-        ("apple9", 1, 2048, "", 16),
-        ("apple9", 1, 2048, "mla_metal:splits=4", 4),
-        ("apple9", 1, 2048, "mla_metal:split_goal=8", 8),
-        ("apple9", 1, 384, "", 3),
-        ("apple9", 1, 384, "mla_metal:split_min_keys=512", 1),
+    for (ctx, spec, want) in [
+        (2048, "", 16),
+        (2048, "mla_metal:splits=4", 4),
+        (2048, "mla_metal:split_goal=8", 8),
+        (384, "", 3),
+        (384, "mla_metal:split_min_keys=512", 1),
     ] {
-        assert_eq!(
-            run_plan(arch, rows, ctx, spec),
-            want,
-            "{arch} {rows} {spec}"
-        );
+        assert_eq!(run_plan(ctx, spec), want, "{ctx} {spec}");
     }
 }
 
@@ -144,11 +140,29 @@ fn mla_swa_sinks_dispatch() {
     }
 }
 
+type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
+
+/// Q and KV noise times `scale`, then slots and positions.
+fn step_inputs(
+    segs: &[(u32, u32, u32)],
+    [heads, width]: [usize; 2],
+    scale: f32,
+    d: &mut Noise,
+) -> (usize, [Tensor; 4]) {
+    let (slots, positions) = rows(segs);
+    let n = slots.len();
+    let inputs = [
+        d.scaled(&[n, heads, width], false, scale),
+        d.scaled(&[n, 1, width], false, scale),
+        Tensor::u32(vec![n], slots),
+        Tensor::u32(vec![n], positions),
+    ];
+    (n, inputs)
+}
+
 #[test]
 fn mla_bf16_sinks_parity() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     for (heads, width, out_width, back) in [
         (32u64, 576, 512, 127),
         (64, 576, 512, 127),
@@ -156,10 +170,6 @@ fn mla_bf16_sinks_parity() {
     ] {
         let g = mla_sunk_swa_graph(heads, width, out_width, 512, back);
         let mut draws = Noise(409 + heads);
-        let fill = |shape: Vec<usize>, d: &mut Noise| {
-            let len: usize = shape.iter().product();
-            Tensor::f32(shape, (0..len).map(|_| d.draw() * 0.5).collect())
-        };
         let sinks_f32: Vec<f32> = (0..heads).map(|_| draws.draw() * 2.0).collect();
         let sinks_bf16_bytes: Vec<u8> = BF16_FORM.pack(&sinks_f32);
         let sinks_ref: Vec<f32> = (0..heads as usize)
@@ -167,24 +177,16 @@ fn mla_bf16_sinks_parity() {
             .collect();
         let ref_weights = [Tensor::f32(vec![heads as usize], sinks_ref)];
         let sinks_w = Tensor::f32(vec![heads as usize], sinks_f32);
-
         let mut store = Store::default();
         let mut runner = None;
-        type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
         let steps: &[StepCase<'_>] = &[
             (&[(0, 0, 160), (1, 0, 96)], &["mla_metal:splits=1"]),
             (&[(0, 160, 1), (1, 96, 1)], &["mla_metal:splits=2"]),
             (&[(0, 161, 4), (1, 97, 2)], &["mla_metal:splits=1"]),
         ];
         for &(segs, specs) in steps {
-            let (slots, positions) = rows(segs);
-            let n = slots.len();
-            let inputs = [
-                fill(vec![n, heads as usize, width as usize], &mut draws),
-                fill(vec![n, 1, width as usize], &mut draws),
-                Tensor::u32(vec![n], slots),
-                Tensor::u32(vec![n], positions),
-            ];
+            let dims = [heads as usize, width as usize];
+            let (n, inputs) = step_inputs(segs, dims, 0.5, &mut draws);
             let want = run_kept(&g, &ref_weights, &mut store, 0, &inputs).unwrap();
             let mut pins = Pins::default().kept(BF16_FORM);
             pins.weights = BF16_FORM;
@@ -201,9 +203,7 @@ fn mla_bf16_sinks_parity() {
 
 #[test]
 fn mla_nope512_parity() {
-    let Some(settings) = metal() else {
-        return;
-    };
+    let Some(settings) = metal() else { return };
     let f32_form = named("f32").expect("f32 form");
     let int4 = named("int4").expect("int4 form");
     let q_bf = Some(BF16_FORM);
@@ -221,7 +221,6 @@ fn mla_nope512_parity() {
         (64, 576, int4, None, true, "mla_tx_512_int4", 2e-1),
         (32, 512, int4, None, true, "mla_tx32_nope_512_int4", 2e-1),
     ];
-    type StepCase<'a> = (&'a [(u32, u32, u32)], &'a [&'a str]);
     let s0 = &["mla_metal:sg=0", "mla_metal:splits=1"][..];
     let s2 = &[
         "mla_metal:sg=1",
@@ -237,23 +236,13 @@ fn mla_nope512_parity() {
     for (heads, width, kv_form, q_pin, want_tx, want_entry, tol) in cases {
         let g = mla_sunk_swa_graph(heads, width, 512, 512, 511);
         let mut draws = Noise(701 + heads + width);
-        let fill = |shape: Vec<usize>, d: &mut Noise| {
-            let len: usize = shape.iter().product();
-            Tensor::f32(shape, (0..len).map(|_| d.draw() * 0.4).collect())
-        };
         let sinks_w = Tensor::f32(vec![heads as usize], vec![-1e9; heads as usize]);
         let mut store = Store::default();
         let mut runner = None;
         let has_sg = want_entry.starts_with("mla_tx_nope_512_");
         for &(segs, specs) in if has_sg { steps } else { &steps[..2] } {
-            let (slots, positions) = rows(segs);
-            let n = slots.len();
-            let inputs = [
-                fill(vec![n, heads as usize, width as usize], &mut draws),
-                fill(vec![n, 1, width as usize], &mut draws),
-                Tensor::u32(vec![n], slots),
-                Tensor::u32(vec![n], positions),
-            ];
+            let dims = [heads as usize, width as usize];
+            let (n, inputs) = step_inputs(segs, dims, 0.4, &mut draws);
             let want =
                 run_kept(&g, std::slice::from_ref(&sinks_w), &mut store, 0, &inputs).unwrap();
             let mut pins = Pins::default().kept(kv_form);

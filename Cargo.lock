@@ -3156,7 +3156,6 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
- "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4742,6 +4741,7 @@ dependencies = [
  "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",

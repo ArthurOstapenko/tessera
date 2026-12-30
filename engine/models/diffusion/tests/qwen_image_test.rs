@@ -40,8 +40,11 @@ fn real_size_matches() {
     assert_eq!(params * 2, 14_230_249_472);
 }
 
+fn dot(r: &[f32], c: &[f32]) -> f32 {
+    r.iter().zip(c).map(|(a, b)| a * b).sum()
+}
+
 fn lin(x: &[f32], w: &[f32], k: usize) -> Vec<f32> {
-    let dot = |r: &[f32], c: &[f32]| r.iter().zip(c).map(|(a, b)| a * b).sum::<f32>();
     let rows = x.chunks(k);
     rows.flat_map(|r| w.chunks(k).map(move |c| dot(r, c)))
         .collect()
@@ -50,18 +53,12 @@ fn lin(x: &[f32], w: &[f32], k: usize) -> Vec<f32> {
 fn norm(x: &[f32], d: usize, center: bool, gain: Option<&[f32]>) -> Vec<f32> {
     let mut out = Vec::new();
     for r in x.chunks(d) {
-        let mean = if center {
-            r.iter().sum::<f32>() / d as f32
-        } else {
-            0.0
-        };
+        let sum: f32 = if center { r.iter().sum() } else { 0.0 };
+        let mean = sum / d as f32;
         let var = r.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
         let s = (var + EPS).sqrt().recip();
-        out.extend(
-            r.iter()
-                .enumerate()
-                .map(|(i, v)| (v - mean) * s * gain.map_or(1.0, |g| g[i])),
-        );
+        let scaled = |(i, v): (usize, &f32)| (v - mean) * s * gain.map_or(1.0, |g| g[i]);
+        out.extend(r.iter().enumerate().map(scaled));
     }
     out
 }
@@ -100,17 +97,8 @@ fn attention(q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
             let seen: Vec<usize> = (0..n)
                 .filter(|&j| i >= j || (i >= TEXT && j >= TEXT))
                 .collect();
-            let dot = |j: usize| {
-                at(q, i, h)
-                    .iter()
-                    .zip(at(k, j, h))
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>()
-            };
-            let score: Vec<f32> = seen
-                .iter()
-                .map(|&j| dot(j) / (HEAD as f32).sqrt())
-                .collect();
+            let score = |&j: &usize| dot(at(q, i, h), at(k, j, h)) / (HEAD as f32).sqrt();
+            let score: Vec<f32> = seen.iter().map(score).collect();
             let top = score.iter().copied().fold(f32::MIN, f32::max);
             let p: Vec<f32> = score.iter().map(|s| (s - top).exp()).collect();
             let sum: f32 = p.iter().sum();
@@ -205,21 +193,13 @@ fn tiny_block_causal() {
             pos.push([TEXT as f32, centered(GRID[0], r), centered(GRID[1], c)]);
         }
     }
-    let temb = |s: &[f32]| {
-        lin(
-            &silu(&lin(s, w.0["time_in"], TIME as usize)),
-            w.0["time_out"],
-            HID,
-        )
-    };
+    let hidden = |s: &[f32]| silu(&lin(s, w.0["time_in"], TIME as usize));
+    let temb = |s: &[f32]| lin(&hidden(s), w.0["time_out"], HID);
     let modulation = |s: &[f32]| lin(&silu(&temb(s)), w.0["modulation"], HID);
     let mods = [modulation(&zero), modulation(&time)];
     let gain: Vec<f32> = w.0["text_norm"].iter().map(|g| g + 1.0).collect();
-    let t = lin(
-        &norm(&text, TEXT_DIM, false, Some(&gain)),
-        w.0["text_in"],
-        TEXT_DIM,
-    );
+    let normed = norm(&text, TEXT_DIM, false, Some(&gain));
+    let t = lin(&normed, w.0["text_in"], TEXT_DIM);
     let t: Vec<f32> = t
         .iter()
         .map(|v| 0.5 * v * (1.0 + (0.797_884_6 * (v + 0.044_715 * v * v * v)).tanh()))
@@ -256,10 +236,8 @@ fn tiny_block_causal() {
     ];
     let got = run(&g, &weights, 0, &inputs).unwrap();
     let got = got[0].floats().unwrap();
-    assert!(
-        want.iter().any(|v| v.abs() > 0.05),
-        "the check sees nothing"
-    );
+    let seen = want.iter().any(|v| v.abs() > 0.05);
+    assert!(seen, "the check sees nothing");
     assert!(max_abs_diff(got, &want) < 1e-3);
 
     // Cached text-KV entry + image-step entry must match full forward.
@@ -273,11 +251,8 @@ fn tiny_block_causal() {
     let kv = run(&g, &weights, 1, &text_inputs).unwrap();
     let layers = kv.len() / 2;
     let pack = |part: &[Tensor]| -> Tensor {
-        let mut flat = Vec::new();
-        for t in part {
-            flat.extend_from_slice(t.floats().unwrap());
-        }
-        Tensor::f32(vec![layers, 1, TEXT, HID], flat)
+        let flat = part.iter().flat_map(|t| t.floats().unwrap().to_vec());
+        Tensor::f32(vec![layers, 1, TEXT, HID], flat.collect())
     };
     let (k_text, v_text) = (pack(&kv[..layers]), pack(&kv[layers..]));
     let image_inputs = [

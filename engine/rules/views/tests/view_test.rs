@@ -11,17 +11,15 @@ use tessera_graph::DimName::{Context, HeadDim, Hidden, Rows, Seqs, TopK};
 use tessera_graph::{DType, Dim, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
-use tessera_lower::{Device, Limits, Pins, Platform, Shape, lower};
-use tessera_rule_cases::testing::{gap, has_step, parity, reverse_pages, rule_step};
+use tessera_lower::{Device, Pins, Shape, lower};
+use tessera_rule_cases::testing::{
+    gap, has_step, logits, m4_pro, opened, parity, rule_step, run_step,
+};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{floats, ids, unary};
 use tessera_testkit::{Noise, fill, max_abs_diff};
-use tessera_trace::{Act, EntryKind, Model, Role};
-
-fn port(role: Role, ty: TensorType) -> tessera_trace::Port {
-    tessera_trace::Port { role, ty }
-}
+use tessera_trace::{Act, EntryKind, Model, Port, Role};
 
 #[test]
 fn wide_kept_join_matches() {
@@ -45,15 +43,13 @@ fn wide_kept_join_matches() {
         } else {
             TensorType::new([Seqs, Context, right_dim], DType::F32)
         };
-        let [a_in, b_in, slots, pos] = m.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, TensorType::new([Rows, HeadDim], DType::F32)),
-                port(Role::Tokens, b_ty),
-                port(Role::Slots, TensorType::new([Rows], DType::U32)),
-                port(Role::Positions, TensorType::new([Rows], DType::U32)),
-            ],
-        );
+        let ty = TensorType::new([Rows], DType::U32);
+        let [slots, pos] = [Role::Slots, Role::Positions].map(|role| Port {
+            role,
+            ty: ty.clone(),
+        });
+        let ports = [floats([Rows, HeadDim]), logits(b_ty), slots, pos];
+        let [a_in, b_in, slots, pos] = m.entry(EntryKind::Step, ports);
         let ka = m.kept(TensorType::new([Seqs, Context, HeadDim], DType::F32));
         let a = a_in.append(&ka, [&slots, &pos]);
         let b = if both {
@@ -86,7 +82,6 @@ fn wide_kept_join_matches() {
             Tensor::u32(vec![64], slots),
             Tensor::u32(vec![64], pos),
         ];
-        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let want = run_kept(&g, &[], &mut Store::default(), 0, &inputs).unwrap();
         let sizes = [(Seqs, 2), (Rows, 64), (Context, 32)];
         let cases: [(&'static dyn Load, f32); 3] =
@@ -101,10 +96,8 @@ fn wide_kept_join_matches() {
                     let kj = rule_step(&plan, "view", Some("kept_join")).kernel.source();
                     assert_eq!(kj.entry().contains("_x4_"), expect_x4, "{}", kj.entry());
                     assert!(plan.index_table.is_none());
-                    let mut runner = open(plan, &settings).unwrap();
-                    reverse_pages(&mut *runner).unwrap();
-                    let got = runner.run(&views).unwrap();
-                    let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+                    let got = run_step(&mut *opened(plan, &settings, &[]), &inputs);
+                    let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                     assert!(diff < tol, "{left}+{right} {}: {diff:e}", kj.entry());
                 }
             }
@@ -186,13 +179,7 @@ fn tile_launch_coverage() {
 
 #[test]
 fn join_bounds() {
-    let metal = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        ..Platform::assumed(Limits::assumed())
-    };
-    let dev = Device::guess(&host()).on(metal);
+    let dev = Device::guess(&host()).on(m4_pro(false));
     let build = |rows: u64, width: u64| {
         let m = Model::new(vec![Dim::bounded(Rows, rows), Dim::fixed(Hidden, width)]);
         let port = || floats([Rows, Hidden]);
@@ -206,11 +193,7 @@ fn join_bounds() {
     ] {
         let g = build(rows, width);
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "join")
-            .unwrap();
+        let step = rule_step(&plan, "view", Some("join"));
         let launch = &step.launches()[0];
         assert_eq!(launch.shape, Shape::Line(want_threads));
         assert_eq!(launch.args[3].u32(), Some(width as u32));
@@ -243,10 +226,7 @@ fn cast_wide_narrow_match() {
         let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
         let g_u32 = m.finish([(Role::Tokens, &x.act(Act::Relu).cast(DType::U32))]);
         let vals: Vec<f32> = (0..3 * width as usize)
-            .map(|i| match i % 4 {
-                0 => 0.0,
-                _ => (i as f32) * 1.5,
-            })
+            .map(|i| if i % 4 == 0 { 0.0 } else { i as f32 * 1.5 })
             .collect();
         let inp_f = Tensor::f32(vec![3, width as usize], vals);
         let want_u = run(&g_u32, &[], 0, from_ref(&inp_f)).unwrap();

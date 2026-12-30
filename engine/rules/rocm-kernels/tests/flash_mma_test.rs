@@ -9,6 +9,7 @@ use tessera_graph::{DType, Dim, EntryKind, Mask, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, lower};
+use tessera_rule_cases::cases;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -169,33 +170,14 @@ fn rocm_flash_mma_parity() {
         check(s, h, l, mask, y_bf16, None, &mut rng);
     }
     // Contiguous-prefix listed fast path (including empty prefix and mixed lengths).
-    for (lens, h, l, mask, y_bf16) in [
-        (
-            &[137u32, 37, 0][..],
-            [4, 2, 256],
-            [137, 137],
-            Mask::Within(512),
-            true,
-        ),
-        (
-            &[80u32, 19][..],
-            [2, 1, 512],
-            [80, 80],
-            Mask::Bidirectional,
-            true,
-        ),
-        (&[90u32, 24][..], [2, 2, 128], [90, 90], Mask::Causal, false),
+    for (lens, h, l, mask, y_bf16) in cases![
+        (&[137u32, 37, 0][..], [4, 2, 256], [137, 137], Mask::Within(512), true);
+        (&[80u32, 19][..], [2, 1, 512], [80, 80], Mask::Bidirectional, true);
+        (&[90u32, 24][..], [2, 2, 128], [90, 90], Mask::Causal, false);
     ] {
         let ids = prefix_ids(lens, l[0] as usize, l[1] as usize, l[1] as u32);
-        check(
-            lens.len() as u64,
-            h,
-            l,
-            mask,
-            y_bf16,
-            Some((l[1], ids)),
-            &mut rng,
-        );
+        let listed = Some((l[1], ids));
+        check(lens.len() as u64, h, l, mask, y_bf16, listed, &mut rng);
     }
     // Non-contiguous per-row listed fallback path (out-of-order, duplicates, sparse).
     for (h, mask, y_bf16) in [
@@ -214,14 +196,7 @@ fn rocm_flash_mma_parity() {
                 ids.push(v);
             }
         }
-        check(
-            1,
-            h,
-            [q as u64, k as u64],
-            mask,
-            y_bf16,
-            Some((p as u64, ids)),
-            &mut rng,
-        );
+        let listed = Some((p as u64, ids));
+        check(1, h, [q as u64, k as u64], mask, y_bf16, listed, &mut rng);
     }
 }

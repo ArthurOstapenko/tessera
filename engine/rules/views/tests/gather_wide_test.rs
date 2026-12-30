@@ -4,34 +4,17 @@ use tessera_kernels as _;
 use tessera_views as _;
 
 use std::slice::from_ref;
-use tessera_graph::DimName::{Context, Hidden, Rows, Seqs, Vocab};
-use tessera_graph::{DType, Dim, Graph, TensorType};
+use tessera_graph::DimName::{Context, Hidden, Rows, Seqs};
+use tessera_graph::{DType, Dim, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, named};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Device, Pins, lower};
-use tessera_rule_cases::testing::{gap, names, reverse_pages, rule_step};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_lower::{Device, Pins, Shape, lower};
+use tessera_rule_cases::testing::{gap, names, opened, rule_step, run_step, tuned};
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
-
-fn port(role: Role, ty: TensorType) -> Port {
-    Port { role, ty }
-}
-
-fn embed_graph(vocab: u64, width: u64, rows: Dim) -> Graph {
-    let m = Model::new(vec![
-        Dim::fixed(Vocab, vocab),
-        Dim::fixed(Hidden, width),
-        rows,
-    ]);
-    let [ids] = m.entry(EntryKind::Forward, [tessera_testkit::graphs::ids([Rows])]);
-    let seg = [tessera_graph::PathSeg::Field("embed".into())];
-    let table = m.weight(&seg, TensorType::new([Vocab, Hidden], DType::F32));
-    m.finish([(Role::Logits, &table.gather(&ids))])
-}
 
 #[test]
 fn gather_wide_matches_cpu() {
@@ -44,14 +27,13 @@ fn gather_wide_matches_cpu() {
         named("q4_0").unwrap(),
     ];
     for &(vocab, width, rows) in &[(16usize, 64usize, 7usize), (12, 7, 5)] {
-        let g = embed_graph(vocab as u64, width as u64, Dim::bounded(Rows, 32));
+        let g = graphs::table(&[Dim::bounded(Rows, 32)], vocab as u64, width as u64);
         let w_raw = noise.tensor(vec![vocab, width]);
         // Include an out-of-bounds id to verify zero-fill.
         let id_vals = (0..rows)
             .map(|r| if r + 1 == rows { vocab + 2 } else { (r * 3) % vocab } as u32)
             .collect();
         let ids_t = Tensor::u32(vec![rows], id_vals);
-
         for &form in &forms {
             if width == 7 && form.name().starts_with('q') {
                 continue;
@@ -85,15 +67,13 @@ fn kept_gather_wide_matches() {
             Dim::bounded(Context, 32),
             Dim::fixed(Hidden, feat as u64),
         ]);
-        let u32_row = TensorType::new([Rows], DType::U32);
-        let [vals, slots, positions] = model.entry(
-            EntryKind::Step,
-            [
-                port(Role::Tokens, TensorType::new([Rows, Hidden], DType::F32)),
-                port(Role::Slots, u32_row.clone()),
-                port(Role::Positions, u32_row),
-            ],
-        );
+        let ty = TensorType::new([Rows], DType::U32);
+        let [slots, positions] = [Role::Slots, Role::Positions].map(|role| Port {
+            role,
+            ty: ty.clone(),
+        });
+        let ports = [graphs::floats([Rows, Hidden]), slots, positions];
+        let [vals, slots, positions] = model.entry(EntryKind::Step, ports);
         let cache = model.kept(TensorType::new([Seqs, Context, Hidden], DType::F32));
         let out = vals.append(&cache, [&slots, &positions]).gather(&slots);
         let g = model.finish([(Role::Logits, &out)]);
@@ -135,10 +115,7 @@ fn kept_gather_wide_matches() {
                     };
                     assert_eq!(step.kernel.source().entry(), want_entry);
                     assert!(plan.index_table.is_none());
-                    let mut runner = open(plan, &settings).unwrap();
-                    reverse_pages(&mut *runner).unwrap();
-                    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                    let got = runner.run(&views).unwrap().remove(0);
+                    let got = run_step(&mut *opened(plan, &settings, &[]), &inputs);
                     let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                     assert!(
                         diff < tol,
@@ -162,27 +139,20 @@ fn gather_vector_width() {
         (10, 2, "_x2", 2),
         (10, 4, "", 1),
     ] {
-        let g = embed_graph(13, width, Dim::fixed(Rows, 3));
-        let mut dev = Device::guess(&tessera_run_device::testing::host()).favoring("gather");
-        dev.knobs.parse(&format!("gather:vector={vector}")).unwrap();
+        let g = graphs::table(&[Dim::fixed(Rows, 3)], 13, width);
+        let dev = Device::guess(&host()).favoring("gather");
+        let dev = tuned(&dev, &[format!("gather:vector={vector}")]);
         let plan = lower(&g, 0, &[], &dev).unwrap();
         let step = rule_step(&plan, "gather", None);
         assert_eq!(step.kernel.source().entry(), format!("plan_gather{suffix}"));
         let expected = 3 * width as usize / span;
-        assert!(
-            matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == expected)
-        );
-        let (ws, ids) = (
-            [Noise(3).tensor(vec![13, width as usize])],
-            Tensor::u32(vec![3], vec![12, 0, 5]),
-        );
+        assert_eq!(step.kernel.launches(step)[0].shape, Shape::Line(expected));
+        let ws = [Noise(3).tensor(vec![13, width as usize])];
+        let ids = Tensor::u32(vec![3], vec![12, 0, 5]);
         let want = run(&g, &ws, 0, from_ref(&ids)).unwrap();
         for s in runs() {
-            assert_eq!(
-                gap(plan.clone(), &s, &ws, from_ref(&ids), &want),
-                0.0,
-                "{vector}"
-            );
+            let diff = gap(plan.clone(), &s, &ws, from_ref(&ids), &want);
+            assert_eq!(diff, 0.0, "{vector}");
         }
     }
 }
@@ -196,7 +166,7 @@ fn tables_keep_forms() {
     ];
     let sizes = [(Seqs, 2), (Rows, 3), (Context, 5)];
     let g = graphs::table(&dims, 32, 16);
-    let guess = Device::guess(&tessera_run_device::testing::host());
+    let guess = Device::guess(&host());
     let narrow = guess.clone().pinned(Pins::all(BF16_FORM));
     assert!(names(&lower(&g, 0, &sizes, &narrow).unwrap()).contains(&"gather_bf16"));
     // A table pinned f32 stays f32.
