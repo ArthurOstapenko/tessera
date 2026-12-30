@@ -11,6 +11,29 @@
     "tol": {"abs": 0.15, "peak": 0.05}
   },
   {
+    "name": "tmm_g17d_sk_post0_48x384x5120",
+    "graph": {"dense": {"k": 5120, "n": 384, "post": 0, "max_rows": 4096}},
+    "sizes": {"Rows": 48},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64_sk"}}, {"pick": {"kernel": "block_metal_reduce", "entry": "bm_reduce_f1"}}]},
+    "tol": {"abs": 0.03, "peak": 0.01}
+  },
+  {
+    "name": "tmm_g17d_sk_post0_67x100x1088",
+    "graph": {"dense": {"k": 1088, "n": 100, "post": 0, "max_rows": 4096}},
+    "sizes": {"Rows": 67},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64_sk"}}, {"pick": {"kernel": "block_metal_reduce", "entry": "bm_reduce_f1"}}]},
+    "tol": {"abs": 0.03, "peak": 0.01},
+    "reason": "Uneven slices, and rows and columns end in partial tiles."
+  },
+  {
     "name": "tmm_i8_128x64_post0_512x512x1024",
     "graph": {"dense": {"k": 1024, "n": 512, "post": 0, "max_rows": 4096}},
     "sizes": {"Rows": 512},

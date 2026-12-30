@@ -11,6 +11,8 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("dense.metal"),
     "\n",
+    include_str!("cast_bf16.metal"),
+    "\n",
     include_str!("mxfp4.metal"),
     "\n",
     include_str!("mm_metal_int4.metal")

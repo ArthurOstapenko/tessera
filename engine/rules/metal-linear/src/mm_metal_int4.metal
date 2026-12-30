@@ -7,7 +7,6 @@ constant constexpr uint INT4_BK = 32u;
 constant constexpr uint INT4_STRIDE = 40u;
 constant constexpr uint INT4_CAST_THREADS = 128u;
 constant constexpr uint INT4_CAST_PASSES = 4u;
-constant constexpr uint INT4_CAST_GROUP = INT4_CAST_THREADS * INT4_CAST_PASSES * 4u;
 
 // Raw half-block of sixteen int4 weights plus shared scale.
 struct Int4HalfRaw {
@@ -114,16 +113,7 @@ kernel void mm_int4_cast_bf16(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     ulong lim = ulong(total);
-    ulong base = ulong(tgid) * ulong(INT4_CAST_GROUP) + ulong(tid) * 4ul;
-    #pragma unroll
-    for (uint p = 0u; p < INT4_CAST_PASSES; ++p) {
-        ulong i = base + ulong(p) * ulong(INT4_CAST_THREADS * 4u);
-        if (i + 4ul <= lim) {
-            *(device bfloat4 *)(y + i) = bfloat4(*(device const float4 *)(x + i));
-        } else if (i < lim) {
-            for (ulong j = i; j < lim; ++j) y[j] = bfloat(x[j]);
-        }
-    }
+    ml_cast_bf16<false, INT4_CAST_THREADS, INT4_CAST_PASSES>(x, y, lim, lim, tgid, tid);
 }
 
 // Zero-padded F32 to packed BF16 cast for int4 NAX.
@@ -134,27 +124,8 @@ kernel void mm_int4_cast_pad(
     constant uint &total [[buffer(3)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    ulong val = ulong(valid);
-    ulong lim = ulong(total);
-    ulong base = ulong(tgid) * ulong(INT4_CAST_GROUP) + ulong(tid) * 4ul;
-    #pragma unroll
-    for (uint p = 0u; p < INT4_CAST_PASSES; ++p) {
-        ulong i = base + ulong(p) * ulong(INT4_CAST_THREADS * 4u);
-        if (i + 4ul <= val) {
-            *(device bfloat4 *)(y + i) = bfloat4(*(device const float4 *)(x + i));
-        } else if (i + 4ul <= lim) {
-            bfloat4 v = bfloat4(0.0bf);
-            if (i < val) v.x = bfloat(x[i]);
-            if (i + 1ul < val) v.y = bfloat(x[i + 1ul]);
-            if (i + 2ul < val) v.z = bfloat(x[i + 2ul]);
-            if (i + 3ul < val) v.w = bfloat(x[i + 3ul]);
-            *(device bfloat4 *)(y + i) = v;
-        } else if (i < lim) {
-            for (ulong j = i; j < lim; ++j) {
-                y[j] = (j < val) ? bfloat(x[j]) : 0.0bf;
-            }
-        }
-    }
+    ml_cast_bf16<true, INT4_CAST_THREADS, INT4_CAST_PASSES>(
+        x, y, ulong(valid), ulong(total), tgid, tid);
 }
 
 // Single-simdgroup double-buffered BK=64 loop over static-M zero-padded BF16 X.
