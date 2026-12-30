@@ -165,12 +165,9 @@ fn queued_requests() {
     let report = tessera_load::run(&config).unwrap();
     assert_eq!(report.prompt_words, 3);
     assert_eq!(report.prompt_chars, config.prompt.as_ref().unwrap().len());
-    assert!(
-        report
-            .runs
-            .iter()
-            .all(|r| r.requests == 3 && r.tokens == 15)
-    );
+    for run in &report.runs {
+        assert_eq!((run.requests, run.tokens), (3, 15));
+    }
     let bodies = server.state.bodies.lock().unwrap();
     assert_eq!(bodies.len(), 6);
     assert!(bodies.iter().all(|b| b["prompt"] == "Hello café\nworld"));
@@ -215,8 +212,6 @@ fn config_inputs() {
     let config = Config::parse(Vec::new()).unwrap();
     assert_eq!(config.clients, vec![1]);
     assert_eq!(config.rounds, 4);
-    assert_eq!(tessera_load::prompt(32).split_whitespace().count(), 32);
-    assert_eq!(tessera_load::prompt(0), "");
 }
 
 #[test]
@@ -224,9 +219,6 @@ fn nearest_rank() {
     let span = Span::samples((1..=20).rev().map(f64::from).collect());
     assert_eq!(span.p50, 10.0);
     assert_eq!(span.p95, 19.0);
-    let single = Span::samples(vec![7.0]);
-    assert_eq!(single.p50, 7.0);
-    assert_eq!(single.p95, 7.0);
     for n in [0usize, 1, 2, 3, 20, 100, 1000] {
         let vals: Vec<f64> = (0..n).map(|i| ((i * 73 + 17) % n.max(1)) as f64).collect();
         let got = Span::samples(vals.clone());
@@ -234,28 +226,16 @@ fn nearest_rank() {
         sorted.sort_by(f64::total_cmp);
         let rank = |p: f64| match sorted.len() {
             0 => 0.0,
-            len => {
-                sorted[((p * len as f64).ceil() as usize)
-                    .saturating_sub(1)
-                    .min(len - 1)]
-            }
+            len => sorted[((p * len as f64).ceil() as usize).saturating_sub(1)],
         };
         assert_eq!(got.p50.to_bits(), rank(0.50).to_bits(), "n={n}");
         assert_eq!(got.p95.to_bits(), rank(0.95).to_bits(), "n={n}");
     }
-    let words: Vec<_> = tessera_load::prompt(14)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    let sentence = tessera_load::prompt(14);
+    let words: Vec<_> = sentence.split_whitespace().collect();
     for n in [0, 1, 2, 13, 14, 15, 28, 29, 100] {
-        let want = words
-            .iter()
-            .cycle()
-            .take(n)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(tessera_load::prompt(n), want, "words={n}");
+        let want: Vec<_> = words.iter().cycle().take(n).copied().collect();
+        assert_eq!(tessera_load::prompt(n), want.join(" "), "words={n}");
     }
 }
 
@@ -266,34 +246,21 @@ fn cli_errors() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap().trim(),
-        tessera_load::USAGE
-    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.trim(), tessera_load::USAGE);
 }
 
 #[test]
 fn detect_config_classes() {
-    let args = [
-        "--detect",
-        "--image",
-        "frame.jpg",
-        "--clients",
-        "1,4",
-        "--conf",
-        "0.25",
-        "--imgsz",
-        "640",
-        "--classes",
-        "person,paper bag,wheelie bin",
-    ];
-    let cfg = Config::parse(args.into_iter().map(str::to_owned)).unwrap();
+    let flags = "--detect --image frame.jpg --clients 1,4 --conf 0.25 --imgsz 640 --classes";
+    let classes = "person,paper bag,wheelie bin";
+    let args = flags.split_whitespace().chain([classes]);
+    let cfg = Config::parse(args.map(str::to_owned)).unwrap();
     assert!(cfg.detect);
     assert_eq!(cfg.clients, vec![1, 4]);
     assert_eq!(cfg.conf, Some(0.25));
     assert_eq!(cfg.imgsz, Some(640));
-    assert_eq!(cfg.classes.as_deref(), Some("person,paper bag,wheelie bin"));
-
+    assert_eq!(cfg.classes.as_deref(), Some(classes));
     let only_classes = Config::parse(["--classes", "bus,person"].into_iter().map(str::to_owned))
         .expect("--classes enables detect");
     assert!(only_classes.detect);

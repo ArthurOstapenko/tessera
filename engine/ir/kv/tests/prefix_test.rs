@@ -1,11 +1,13 @@
 use tessera_kv::{Oldest, Pool, Prefixes, Tag};
 
+fn wide(h: &[u32]) -> Vec<u128> {
+    h.iter().copied().map(u128::from).collect()
+}
+
 #[test]
 fn longest_newest_wins() {
-    let (mut pool, mut index) = (
-        Pool::new(8, 2, Box::new(Oldest::default())),
-        Prefixes::new(2),
-    );
+    let mut pool = Pool::new(8, 2, Box::new(Oldest::default()));
+    let mut index = Prefixes::new(2);
     let mut runs = Vec::new();
     for history in [vec![1, 2, 3, 4], vec![1, 2, 3, 4, 5], vec![1, 2, 3, 4, 5]] {
         let run = pool.reserve(Tag(0), 4, 4).unwrap();
@@ -23,10 +25,8 @@ fn longest_newest_wins() {
 /// Stale entries of adopted runs stay bounded.
 #[test]
 fn adopted_entries_bounded() {
-    let (mut pool, mut index) = (
-        Pool::new(8, 2, Box::new(Oldest::default())),
-        Prefixes::new(2),
-    );
+    let mut pool = Pool::new(8, 2, Box::new(Oldest::default()));
+    let mut index = Prefixes::new(2);
     for _ in 0..100 {
         let run = match index.find(&pool, Tag(0), &[1, 2, 3, 4, 5], 4) {
             Some((run, skip)) => pool.adopt(run, skip, 4).unwrap(),
@@ -41,7 +41,6 @@ fn adopted_entries_bounded() {
 #[test]
 fn trie_matches_naive() {
     use tessera_kv::begin;
-
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || -> u32 {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -52,16 +51,18 @@ fn trie_matches_naive() {
         let mut index = Prefixes::new(grid);
         let mut naive: Vec<(tessera_kv::RunId, Vec<u32>, usize)> = Vec::new();
         let base: Vec<u32> = (0..64).map(|i| i % 5).collect();
-        for step in 0..40 {
+        let history = |next: &mut dyn FnMut() -> u32| {
             let mut h = base[..(next() as usize % 48)].to_vec();
-            for _ in 0..(next() as usize % 24) {
-                h.push(next() % 4);
-            }
+            h.extend((0..next() % 24).map(|_| next() % 4));
+            h
+        };
+        for step in 0..40 {
+            let h = history(&mut next);
             let valid = (next() as usize % (h.len() + 1)).max(1);
             let tag = Tag((next() % 3).into());
             if let Ok(run) = pool.reserve(tag, 4, 4) {
                 pool.retain(run).unwrap();
-                index.keep(run, h.iter().copied().map(u128::from).collect(), valid);
+                index.keep(run, wide(&h), valid);
                 naive.push((run, h, valid));
             }
             if step % 5 == 4 && !naive.is_empty() {
@@ -69,10 +70,7 @@ fn trie_matches_naive() {
                 let _ = pool.release(naive[drop_at].0);
             }
             for _ in 0..8 {
-                let mut q = base[..(next() as usize % 48)].to_vec();
-                for _ in 0..(next() as usize % 24) {
-                    q.push(next() % 4);
-                }
+                let q = history(&mut next);
                 let limit = next() as usize % 70;
                 let tag = Tag((next() % 3).into());
                 naive.retain(|(r, _, _)| pool.rows(*r).is_ok());
@@ -86,15 +84,7 @@ fn trie_matches_naive() {
                         want = Some((*r, skip));
                     }
                 }
-                assert_eq!(
-                    index.find(
-                        &pool,
-                        tag,
-                        &q.iter().copied().map(u128::from).collect::<Vec<_>>(),
-                        limit
-                    ),
-                    want
-                );
+                assert_eq!(index.find(&pool, tag, &wide(&q), limit), want);
             }
         }
         // High-fanout prefix exercises Small->Many edge promotion and lazy pruning.
@@ -104,7 +94,7 @@ fn trie_matches_naive() {
             h.extend(std::iter::repeat_n(1000 + b, grid * 2));
             if let Ok(run) = pool.reserve(Tag(u64::from(b % 2)), 4, 4) {
                 pool.retain(run).unwrap();
-                index.keep(run, h.iter().copied().map(u128::from).collect(), h.len());
+                index.keep(run, wide(&h), h.len());
                 fan.push((run, h, b));
             }
         }
@@ -114,12 +104,7 @@ fn trie_matches_naive() {
             }
         }
         for &(run, ref h, b) in &fan {
-            let got = index.find(
-                &pool,
-                Tag(u64::from(b % 2)),
-                &h.iter().copied().map(u128::from).collect::<Vec<_>>(),
-                h.len(),
-            );
+            let got = index.find(&pool, Tag(u64::from(b % 2)), &wide(h), h.len());
             if b % 3 != 0 {
                 assert_eq!(got, Some((run, h.len())));
             } else {

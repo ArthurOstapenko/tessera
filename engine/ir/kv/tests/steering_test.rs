@@ -95,23 +95,14 @@ fn directory_selection() {
     for i in 0..9 {
         let sub = dir.join(i.to_string());
         fs::create_dir(&sub).unwrap();
-        fs::write(
-            sub.join("manifest.json"),
-            raw.replace("example", &format!("p{i}")),
-        )
-        .unwrap();
+        let renamed = raw.replace("example", &format!("p{i}"));
+        fs::write(sub.join("manifest.json"), renamed).unwrap();
         fs::write(sub.join("directions.f32"), ROW).unwrap();
         paths.push(sub.to_str().unwrap().to_owned());
     }
     let paths = paths.join(",");
-    assert_eq!(
-        load(&paths, None)
-            .unwrap()
-            .resolve(Some("p8"), None)
-            .unwrap()
-            .slot,
-        8
-    );
+    let plan = load(&paths, None).unwrap();
+    assert_eq!(plan.resolve(Some("p8"), None).unwrap().slot, 8);
     assert!(load(&paths, Some(1.0)).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
@@ -248,7 +239,7 @@ fn glp_controls() {
     assert_eq!(load(&signed, "r1").unwrap().profiles()[0].alphas, [-tiny]);
     signed[scale..scale + 4].copy_from_slice(&5f32.to_le_bytes());
     assert!(load(&signed, "r1").unwrap_err().contains("alphas"));
-    for needle in [
+    for key in [
         "ffn_out_pre_residual",
         "direction.1",
         "glp.rank",
@@ -256,11 +247,8 @@ fn glp_controls() {
         "glp.mode",
     ] {
         let mut bad = data.clone();
-        let i = bad
-            .windows(needle.len())
-            .position(|w| w == needle.as_bytes())
-            .unwrap();
-        bad[i + needle.len() - 1] = b'0';
+        let end = bad.windows(key.len()).position(|w| w == key.as_bytes());
+        bad[end.unwrap() + key.len() - 1] = b'0';
         assert!(load(&bad, "r1").is_err());
     }
     *data.last_mut().unwrap() ^= 1;

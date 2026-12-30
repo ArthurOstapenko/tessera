@@ -1,4 +1,4 @@
-use crate::{Error, Evict, Oldest, PageCopy, Pool, Tag};
+use crate::{Error, Evict, Oldest, Pool, Tag};
 
 const T: Tag = Tag(0);
 
@@ -39,14 +39,7 @@ fn shared_writes_copy() {
     };
     let copies = pool.grow(b, 4).unwrap();
     let to = copies[0].to;
-    assert_eq!(
-        copies,
-        [PageCopy {
-            from: last,
-            to,
-            rows: 1
-        }]
-    );
+    assert_eq!((copies.len(), copies[0].from, copies[0].rows), (1, last, 1));
     assert_eq!(pool.pages(b).unwrap(), [first, to]);
     assert_eq!(pool.grow(a, 4).unwrap(), []);
 }

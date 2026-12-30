@@ -3,9 +3,7 @@ use serde_json::Value;
 use tessera_chat_formats as _;
 
 #[test]
-fn tag_inline_flags() {
-    let base = r"<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter>";
-    assert!(TagDelims::from_pattern(&format!("(?s){base}")).is_some());
+fn tag_capture_allowlist() {
     for name in ["qwen35", "glm53", "deepseek_v41"] {
         let format = crate::FORMATS.iter().find(|f| f.name == name);
         let v: Value = serde_json::from_str(format.expect(name).json).unwrap();
@@ -19,18 +17,7 @@ fn tag_inline_flags() {
         };
         assert!(TagDelims::from_pattern(&compiled).is_some(), "{compiled}");
     }
-    for prefix in ["(?is)", "(?i)", "(?-s)", "(?U)", "(?x)", "(?m)", "(?s)(?i)"] {
-        let pat = format!("{prefix}{base}");
-        assert!(TagDelims::from_pattern(&pat).is_none(), "{pat}");
-    }
-    assert!(
-        TagDelims::from_pattern(r"(?s)<parameter=(?P<key>(?i)[^>]+)>(?P<value>.*?)</parameter>")
-            .is_none()
-    );
-}
-
-#[test]
-fn tag_capture_allowlist() {
+    let base = r"<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter>";
     let allowed = [
         r"(?s)<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?</parameter>",
         r"(?s)<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter>",
@@ -42,6 +29,7 @@ fn tag_capture_allowlist() {
     }
     let rejected = [
         r#"(?s)<parameter=(?P<key>[^>]+)>(?P<value>"[^"]*")</parameter>"#,
+        r"(?s)<parameter=(?P<key>(?i)[^>]+)>(?P<value>.*?)</parameter>",
         r"(?s)<parameter=(?P<key>[^>]+)>(?P<value>.*)</parameter>",
         r"(?s)<parameter=(?P<key>[^>]+)>(?P<value>.+)</parameter>",
         r"(?s)<parameter=(?P<key>[^>]+)>(?P<value>.+?)</parameter>",
@@ -62,7 +50,12 @@ fn tag_capture_allowlist() {
         r"(?s)<parameter=(?P<key>[^>]+)>\n?(?P<value>.*?)\n</parameter>",
         r"(?s)<parameter=(?P<key>[^>]+)>\n?(?P<value>.*?)(?:\n</parameter>|\n</p>)",
     ];
-    for pat in rejected {
+    let flags = ["(?is)", "(?i)", "(?-s)", "(?U)", "(?x)", "(?m)", "(?s)(?i)"];
+    let flagged = flags.map(|f| format!("{f}{base}"));
+    for pat in rejected
+        .into_iter()
+        .chain(flagged.iter().map(String::as_str))
+    {
         assert!(TagDelims::from_pattern(pat).is_none(), "{pat}");
     }
 }

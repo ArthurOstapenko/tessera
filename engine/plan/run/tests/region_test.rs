@@ -112,9 +112,8 @@ fn sized<T>(r: Result<T, Error>) -> bool {
 
 /// Packed and filed loads of `bad` both fail on size.
 fn rejects(runner: &mut Box<dyn Run>, form: &'static dyn Load, bad: &[u8]) {
-    assert!(sized(
-        runner.load_weight(0, &Weight::Packed(form, bad.to_vec()))
-    ));
+    let packed = Weight::Packed(form, bad.to_vec());
+    assert!(sized(runner.load_weight(0, &packed)));
     assert!(sized(runner.load_weight(0, &filed(form, bad))));
 }
 
@@ -140,15 +139,8 @@ fn mix_plan(
     let packed = [shape[0] as u32, shape[1] as u32, shape[2] as u32, 0];
     let weights = (0..slots)
         .map(|i| {
-            let (offset, len, dims, shape) = (i * bytes, elems, 3, packed);
-            let slot = tessera_lower::Slot {
-                buffer: 0,
-                offset,
-                len,
-                form,
-                dims,
-                shape,
-            };
+            let mut slot = tessera_lower::Slot::floats(0, elems);
+            (slot.offset, slot.form, slot.dims, slot.shape) = (i * bytes, form, 3, packed);
             tessera_lower::Loaded {
                 share,
                 ..loaded(0, slot)
@@ -183,25 +175,20 @@ fn mixed_trellis_shards() {
     for (m, &off) in offsets.iter().enumerate() {
         whole[off..off + 32].fill(0x11 * (m as u8 + 1));
     }
-    let expect = form
-        .share(&whole, [1, 4, 128 * 128], [2, 2])
-        .expect("direct slice");
+    let expect = form.share(&whole, [1, 4, 128 * 128], [2, 2]).unwrap();
     assert_eq!(share.of(form, &whole).as_deref(), Some(expect.as_slice()));
 
     // Valid 4x128x128 set shards through packed and filed loads.
     let plan = mix_plan(form, [2, 128, 128], 1, Some(share));
     let s0 = plan.weights[0].slot;
     let mut runner = open(plan, &host()).unwrap();
-    runner
-        .load_weight(0, &Weight::Packed(form, whole.clone()))
-        .unwrap();
+    let packed = |bytes: &[u8]| Weight::Packed(form, bytes.to_vec());
+    runner.load_weight(0, &packed(&whole)).unwrap();
     let loaded = runner.held().bytes(s0).unwrap();
     assert_eq!(&loaded[..expect.len()], expect.as_slice());
 
     // Pre-cut rank-local mixed buffer also loads directly.
-    runner
-        .load_weight(0, &Weight::Packed(form, expect.clone()))
-        .unwrap();
+    runner.load_weight(0, &packed(&expect)).unwrap();
     runner.load_weight(0, &filed(form, &whole)).unwrap();
     let prev = runner.held().bytes(s0).unwrap();
     assert_eq!(&prev[..expect.len()], expect.as_slice());
@@ -219,7 +206,5 @@ fn mixed_trellis_shards() {
     // Widening sharded path rejects invalid input before unpack_all.
     let wide = mix_plan(F32_FORM, [2, 128, 128], 1, Some(share));
     let mut r_wide = open(wide, &host()).unwrap();
-    assert!(sized(
-        r_wide.load_weight(0, &Weight::Packed(form, trunc_whole))
-    ));
+    assert!(sized(r_wide.load_weight(0, &packed(&trunc_whole))));
 }

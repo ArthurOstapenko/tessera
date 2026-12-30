@@ -9,10 +9,8 @@ fn scratch_rounds_in_steps() {
     assert_eq!(scratch_size(1 << 20), 1 << 20);
     assert_eq!(scratch_size(256 << 20), 256 << 20);
     assert_eq!(scratch_size((256 << 20) + 1), 320 << 20);
-    assert_eq!(
-        scratch_size((4 << 30) + (300 << 20)),
-        (4 << 30) + (320 << 20)
-    );
+    let large = (4 << 30) + (300 << 20);
+    assert_eq!(scratch_size(large), (4 << 30) + (320 << 20));
 }
 
 /// Binds `plan` to host buffers.
@@ -121,16 +119,16 @@ fn release_subset_weights() {
     // Direct upload preserves bytes and OverBudget keeps bindings intact.
     let s = host();
     let mut runner = crate::open(base.clone(), &s).unwrap();
-    let raw = vec![0x4bu8; 4096];
+    let (raw, first) = (vec![0x4bu8; 4096], Slot::floats(0, 1024));
     runner
         .held_mut()
-        .mapped_slot(Slot::floats(0, 1024))
+        .mapped_slot(first)
         .unwrap()
         .copy_from_slice(&raw);
     runner.stage_weights(&owned).unwrap();
-    assert_eq!(runner.held().bytes(Slot::floats(0, 1024)).unwrap(), raw);
+    assert_eq!(runner.held().bytes(first).unwrap(), raw);
     runner.drop_extra_weights(&base).unwrap();
-    assert_eq!(runner.held().bytes(Slot::floats(0, 1024)).unwrap(), raw);
+    assert_eq!(runner.held().bytes(first).unwrap(), raw);
     assert_eq!(runner.held().total(), 4096 + 8192);
     drop(runner);
 
@@ -140,7 +138,7 @@ fn release_subset_weights() {
     };
     let mut tight_runner = crate::open(base, &tight).unwrap();
     assert!(tight_runner.stage_weights(&owned).is_err());
-    let kept = tight_runner.held().bytes(Slot::floats(0, 1024)).unwrap();
+    let kept = tight_runner.held().bytes(first).unwrap();
     assert_eq!(kept.len(), 4096);
 }
 
@@ -163,10 +161,8 @@ fn stage_var_disjoint() {
     let reuse = held.reuse_weights(split.as_ref(), |_, _| None).into_owned();
     held.bind(&reuse, alloc).unwrap();
     let [sa, sb] = [reuse.weights[0].slot, reuse.weights[1].slot];
-    assert_ne!(
-        held.bound_indices()[sa.buffer as usize],
-        held.bound_indices()[sb.buffer as usize]
-    );
+    let bound = held.bound_indices();
+    assert_ne!(bound[sa.buffer as usize], bound[sb.buffer as usize]);
     let small = tessera_mem::ec_mxfp8::pack_matrix(&vec![1.0; 64 * 512], 64, 512);
     let buf = Buffer::new(0, Host::new(small.len()));
     held.replace_var_weight(0, sa, buf, &small).unwrap();
@@ -178,16 +174,14 @@ fn stage_var_disjoint() {
     (whole.form, whole.dims, whole.shape) = (ec, 2, [128, 512, 0, 0]);
     let extra = Plan {
         weights: vec![loaded(0, whole)],
-
         buffers: vec![whole.bytes()],
         ..Plan::default()
     };
     held.stage_weights(&extra, alloc).unwrap();
     let big = tessera_mem::ec_mxfp8::pack_matrix(&vec![2.0; 128 * 512], 128, 512);
-    held.replace_var_places(0, whole.bytes(), &big, |z, n| {
-        Ok(Buffer::new(z, Host::new(n)))
-    })
-    .unwrap();
+    let place = |z, n| Ok(Buffer::new(z, Host::new(n)));
+    held.replace_var_places(0, whole.bytes(), &big, place)
+        .unwrap();
     assert_eq!(held.bytes(sa).unwrap(), small);
 }
 
@@ -212,10 +206,8 @@ fn passive_sizing_io() {
     let mut run = crate::sizer::Sizer::open(&plan, &tessera_engine_settings::Settings::default())
         .expect("sizing runner");
     assert!(run.upload_weight(0, slot, &[0u8; 16]).is_ok());
-    assert!(
-        run.upload_held_weight(0, None, slot, 16, &[0u8; 16])
-            .is_ok()
-    );
+    let held = run.upload_held_weight(0, None, slot, 16, &[0u8; 16]);
+    assert!(held.is_ok());
     assert!(run.load_packed(0, &[0u8; 16]).is_ok());
     let input = tessera_lower::Tensor::f32(vec![4], vec![0.0; 4]);
     assert!(sizing(run.write(slot, input.view())));
@@ -258,43 +250,30 @@ fn shared_budget_ledger() {
 
     // Cloned settings share live budget, rollback, and Drop release.
     let plat = tessera_gpukit::Platform::default();
-    let shared = Settings {
-        memory: Memory::Bytes(12288),
+    let base = |s: &Settings| crate::run::Base::for_settings(s, &plat);
+    let bytes = |n| Settings {
+        memory: Memory::Bytes(n),
         ..Default::default()
     };
-    let mut b1 = crate::run::Base::for_settings(&shared, &plat);
+    let shared = bytes(12288);
+    let mut b1 = base(&shared);
     b1.adopt(&scratch_plan(8192));
     b1.sync_ledger(0);
     b1.try_reserve(12288).unwrap();
     b1.sync_ledger(0);
     assert_eq!(b1.reserved_bytes(), 8192);
-    let b2 = crate::run::Base::for_settings(&shared.clone(), &plat);
+    let b2 = base(&shared.clone());
     assert!(b2.try_reserve(4096).is_ok());
-    assert!(matches!(
-        b2.try_reserve(8192),
-        Err(OverBudget {
-            planned: 16384,
-            budget: 12288
-        })
-    ));
+    let Err(OverBudget { planned, budget }) = b2.try_reserve(8192) else {
+        panic!("over budget");
+    };
+    assert_eq!((planned, budget), (16384, 12288));
     let dev1 = Settings {
         device: Some(1),
         ..shared.clone()
     };
-    let fresh = Settings {
-        memory: Memory::Bytes(12288),
-        ..Default::default()
-    };
-    assert!(
-        crate::run::Base::for_settings(&dev1, &plat)
-            .try_reserve(8192)
-            .is_err()
-    );
-    assert!(
-        crate::run::Base::for_settings(&fresh, &plat)
-            .try_reserve(8192)
-            .is_ok()
-    );
+    assert!(base(&dev1).try_reserve(8192).is_err());
+    assert!(base(&bytes(12288)).try_reserve(8192).is_ok());
     drop(b1);
     assert!(b2.try_reserve(8192).is_ok());
     drop(b2);
@@ -317,8 +296,7 @@ fn shared_budget_ledger() {
     // Unified-memory host pool charges against budget and peers.
     let u_cfg = Settings {
         backend: Pick::Cpu,
-        memory: Memory::Bytes(16384),
-        ..Default::default()
+        ..bytes(16384)
     };
     let mut u1 = crate::open(scratch_plan(8192), &u_cfg).unwrap();
     u1.set_host_pool(4096).unwrap();
@@ -326,8 +304,6 @@ fn shared_budget_ledger() {
     assert!(matches!(u1.set_host_pool(12288), Err(OverBudget { .. })));
     assert_eq!(u1.base().host_pool, 4096);
     let u2 = crate::open(scratch_plan(4096), &u_cfg.clone()).unwrap();
-    assert!(matches!(
-        u2.base().try_reserve(8192),
-        Err(OverBudget { .. })
-    ));
+    let over = u2.base().try_reserve(8192);
+    assert!(matches!(over, Err(OverBudget { .. })));
 }

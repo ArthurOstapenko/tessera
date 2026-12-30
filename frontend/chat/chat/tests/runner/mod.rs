@@ -10,7 +10,7 @@ use spec::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_chat::{
     Chat, Message, RenderOptions, ResponseEvent, ResponseParser, Template, ToolCall, choose_effort,
@@ -108,6 +108,18 @@ fn resolve_template(
     }
 }
 
+/// Builds a template that reads a fixed `clock`, if set.
+pub fn clocked(src: String, clock: Option<&str>) -> Result<Template, String> {
+    let tmpl = match clock {
+        Some(ts) => {
+            let fixed: jiff::Zoned = ts.parse().map_err(|e| format!("clock: {e}"))?;
+            Template::with_clock(src, Arc::new(move || fixed.clone()))
+        }
+        None => Template::new(src),
+    };
+    tmpl.map_err(|e| e.to_string())
+}
+
 fn render_once(
     ctx: &mut FileCtx<'_>,
     case: &RenderCase,
@@ -122,14 +134,7 @@ fn render_once(
         load_hf_chat(ctx.root, name)?
     } else {
         let src = resolve_template(ctx, case.template.as_deref(), case.template_ref.as_deref())?;
-        let mut tmpl = match &case.clock {
-            Some(ts) => {
-                let fixed: jiff::Zoned = ts.parse().map_err(|e| format!("clock: {e}"))?;
-                Template::with_clock(src, Arc::new(move || fixed.clone()))
-            }
-            None => Template::new(src),
-        }
-        .map_err(|e| e.to_string())?;
+        let mut tmpl = clocked(src, case.clock.as_deref())?;
         if case.bos_token.is_some() || case.eos_token.is_some() {
             tmpl = tmpl.with_tokens(case.bos_token.clone(), case.eos_token.clone());
         }
@@ -168,11 +173,7 @@ fn render_once(
 fn run_render(ctx: &mut FileCtx<'_>, case: &RenderCase) -> Result<(), String> {
     let want = &case.want;
     if want.error {
-        if want.text.is_some()
-            || want.text_file.is_some()
-            || want.order.is_some()
-            || want.starts_thinking.is_some()
-        {
+        if want.text.is_some() || want.order.is_some() || want.starts_thinking.is_some() {
             return Err("error case must not set text, order, or starts_thinking".into());
         }
         return match render_once(ctx, case) {
@@ -181,12 +182,7 @@ fn run_render(ctx: &mut FileCtx<'_>, case: &RenderCase) -> Result<(), String> {
         };
     }
     let (chat, out, order) = render_once(ctx, case)?;
-    let expected = match (&want.text, &want.text_file) {
-        (Some(t), None) => t.clone(),
-        (None, Some(f)) => read_file(ctx.root, "tests", f)?,
-        _ => return Err("need exactly one of want.text or want.text_file".into()),
-    };
-    check_eq(&out, &expected, "text")?;
+    check_eq(&Some(out.as_str()), &want.text.as_deref(), "text")?;
     if let Some(want_ord) = &want.order {
         check_eq(&order.as_ref(), &Some(want_ord), "order")?;
     }
@@ -232,9 +228,7 @@ fn build_parser(
             set,
             inherit,
         } => {
-            let dir = ctx.root.join("../../../fixtures/hf").join(name);
-            let mut text = std::fs::read_to_string(dir.join("tokenizer_config.json"))
-                .map_err(|e| format!("{name}: {e}"))?;
+            let (dir, mut text) = read_hf(ctx.root, name)?;
             if let Some([from, to]) = replace {
                 text = text.replace(from, to);
             }
@@ -451,10 +445,7 @@ fn run_stream(
             ResponseEvent::Reasoning(s) => reasoning.push_str(s),
             ResponseEvent::Content(s) => content.push_str(s),
             ResponseEvent::Commentary(s) => commentary.push_str(s),
-            ResponseEvent::ToolCall(tc) => calls.push(WantCall {
-                name: tc.function.name.clone(),
-                arguments: tc.function.arguments.clone(),
-            }),
+            ResponseEvent::ToolCall(tc) => calls.push(want_call(tc)),
             ResponseEvent::ToolCallStart { name, .. } => open = Some((name.clone(), String::new())),
             ResponseEvent::ToolCallArgs(frag) => {
                 if let Some((_, raw)) = &mut open {
@@ -481,28 +472,23 @@ fn check_parts(
     want: &ParseWant,
     tag: &str,
 ) -> Result<(), String> {
-    check_eq(
-        &reasoning,
-        &want.reasoning.as_str(),
-        &format!("{tag} reasoning"),
-    )?;
-    check_eq(
-        &commentary,
-        &want.commentary.as_str(),
-        &format!("{tag} commentary"),
-    )?;
-    check_eq(&content, &want.content.as_str(), &format!("{tag} content"))?;
+    for (what, got, want) in [
+        ("reasoning", reasoning, &want.reasoning),
+        ("commentary", commentary, &want.commentary),
+        ("content", content, &want.content),
+    ] {
+        check_eq(&got, &want.as_str(), &format!("{tag} {what}"))?;
+    }
     check_eq(&calls, &want.tool_calls.as_slice(), &format!("{tag} calls"))
 }
 
+fn want_call(tc: &ToolCall) -> WantCall {
+    let (name, arguments) = (tc.function.name.clone(), tc.function.arguments.clone());
+    WantCall { name, arguments }
+}
+
 fn calls_of(calls: &[ToolCall]) -> Vec<WantCall> {
-    calls
-        .iter()
-        .map(|tc| WantCall {
-            name: tc.function.name.clone(),
-            arguments: tc.function.arguments.clone(),
-        })
-        .collect()
+    calls.iter().map(want_call).collect()
 }
 
 fn run_parser(ctx: &mut FileCtx<'_>, case: &ParserCase) -> Result<(), String> {
@@ -623,20 +609,21 @@ fn run_check_effort(ctx: &mut FileCtx<'_>, case: &CheckEffortCase) -> Result<(),
     Ok(())
 }
 
-fn load_hf_chat(root: &Path, name: &str) -> Result<Chat, String> {
+fn read_hf(root: &Path, name: &str) -> Result<(PathBuf, String), String> {
     let dir = root.join("../../../fixtures/hf").join(name);
     let text = std::fs::read_to_string(dir.join("tokenizer_config.json"))
         .map_err(|e| format!("{name}: {e}"))?;
+    Ok((dir, text))
+}
+
+fn load_hf_chat(root: &Path, name: &str) -> Result<Chat, String> {
+    let (dir, text) = read_hf(root, name)?;
     Chat::from_config(&dir, &text).map_err(|e| e.to_string())
 }
 
-fn read_file(root: &Path, dir: &str, name: &str) -> Result<String, String> {
-    let path = root.join(dir).join(name);
-    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
 fn read_format(root: &Path, name: &str) -> Result<Value, String> {
-    let text = read_file(root, "../formats", &format!("{name}.json"))?;
+    let path = root.join("../formats").join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{name}.json: {e}"))
 }
 

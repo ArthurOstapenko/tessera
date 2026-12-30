@@ -57,7 +57,6 @@ fn picks_builtin_format() {
             tested.insert(name);
         }
     }
-
     for format in FORMATS.iter() {
         let stem = format.name;
         assert!(
@@ -82,10 +81,7 @@ fn builtin_tool_grammars() {
         let g: ToolGrammar = parse(f.json).unwrap();
         let body = match g.body {
             JsonObject => "obj".into(),
-            JsonWrapped {
-                name_key: n,
-                args_key: a,
-            } => format!("w:{n}/{a}"),
+            JsonWrapped { name_key, args_key } => format!("w:{name_key}/{args_key}"),
             JsonCustom {
                 unquoted_keys: u,
                 string_delims: d,
@@ -94,11 +90,10 @@ fn builtin_tool_grammars() {
                 pattern: p,
                 xtml_attrs: x,
                 json_tag: j,
-            } => format!(
-                "t:{x}:{j:?}:{}:{}",
-                p.contains("(?P<key>"),
-                p.contains("(?P<value>")
-            ),
+            } => {
+                let (k, v) = (p.contains("(?P<key>"), p.contains("(?P<value>"));
+                format!("t:{x}:{j:?}:{k}:{v}")
+            }
             Atem => "atem".into(),
             Text => "text".into(),
         };

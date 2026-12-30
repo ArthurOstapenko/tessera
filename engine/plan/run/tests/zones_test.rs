@@ -109,21 +109,14 @@ fn links_place_work() {
         assert_eq!(plan.zone(m.write.buffer), m.zone);
         assert!(m.launches().is_empty());
     }
-    assert_eq!(
-        (moves[0].write, moves[1].reads[0]),
-        (top.reads[0], top.write)
-    );
-    let home = |o: &tessera_lower::Output| plan.zone(o.slot.buffer) == 0;
-    assert!(
-        plan.outputs.iter().all(home),
-        "outputs lie where the runner reads"
-    );
+    let ends = (moves[0].write, moves[1].reads[0]);
+    assert_eq!(ends, (top.reads[0], top.write));
+    // Outputs lie where the runner reads.
+    assert!(plan.outputs.iter().all(|o| plan.zone(o.slot.buffer) == 0));
     let cost = device.cost(&plan);
     assert!(cost.seconds.is_finite() && cost.seconds > 0.0);
-    assert!(matches!(
-        open(plan, &host()),
-        Err(tessera_run::Error::Zones)
-    ));
+    let opened = open(plan, &host());
+    assert!(matches!(opened, Err(tessera_run::Error::Zones)));
 }
 
 #[test]
@@ -141,26 +134,19 @@ fn slow_links_stay() {
 #[test]
 fn clusters_are_stored() {
     let device = Device::guess(&host()).zoned(two(2e-6));
-    let file = scratch("tessera-lower-zones-test.json");
-    device.save(&file).unwrap();
-    let loaded = Device::load(&file).unwrap();
-    std::fs::remove_file(&file).unwrap();
-    assert!(loaded == device && loaded.zones() == 2);
-    assert_eq!(loaded.transfer(0, 1, 1_000_000), Some(2e-6 + 1e-6));
-    assert_eq!(loaded.transfer(1, 1, 1_000_000), Some(0.0));
-}
-
-#[test]
-fn stored_runs_alone() {
-    let device = Device::guess(&host()).zoned(two(1e-6));
     let settings = Settings {
         costs: Some(scratch("tessera-lower-zones-costs")),
         ..host()
     };
     let file = Device::path(&settings, &device.platform).unwrap();
     device.save(&file).unwrap();
+    let loaded = Device::load(&file).unwrap();
     let stored = Device::stored(device.platform.clone(), &settings).unwrap();
     std::fs::remove_file(&file).unwrap();
+    assert!(loaded == device && loaded.zones() == 2);
+    assert_eq!(loaded.transfer(0, 1, 1_000_000), Some(2e-6 + 1e-6));
+    assert_eq!(loaded.transfer(1, 1, 1_000_000), Some(0.0));
+    // The stored device runs alone.
     assert_eq!(stored.zones(), 1);
     assert!(!step(&stored).zoned());
 }

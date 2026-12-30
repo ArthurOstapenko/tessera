@@ -71,40 +71,24 @@ fn rounds_ties_even() {
     assert_eq!(format!("{:?}", Bf16::from(2.0)), "Bf16(2)");
 }
 
-fn same_f32(a: f32, b: f32) -> bool {
-    (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
-}
-
 #[test]
 fn widen_matches_format() {
     use crate::scalar::{E8M0, Format};
-
+    let same = |a: f32, b: f32| assert!((a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits());
     for bits in 0..=u16::MAX {
         let b = u32::from(bits);
-        assert!(same_f32(
-            Bf16(bits).to_f32(),
-            Format::<8, 7, true, true>::widen(b)
-        ));
-        assert!(same_f32(
-            F16(bits).to_f32(),
-            Format::<5, 10, true, true>::widen(b)
-        ));
+        same(Bf16(bits).to_f32(), Format::<8, 7, true, true>::widen(b));
+        same(F16(bits).to_f32(), Format::<5, 10, true, true>::widen(b));
     }
     for bits in 0..=u8::MAX {
         let b = u32::from(bits);
-        assert!(same_f32(
-            E4M3(bits).to_f32(),
-            Format::<4, 3, false, true>::widen(b)
-        ));
-        assert!(same_f32(
-            E2M1(bits).to_f32(),
-            Format::<2, 1, false, false>::widen(b)
-        ));
+        same(E4M3(bits).to_f32(), Format::<4, 3, false, true>::widen(b));
+        same(E2M1(bits).to_f32(), Format::<2, 1, false, false>::widen(b));
         let want = match bits {
             0xFF => f32::NAN,
             n => f64::from_bits(((1023 + i32::from(n) - 127) as u64) << 52) as f32,
         };
-        assert!(same_f32(f32::from(E8M0(bits)), want));
+        same(f32::from(E8M0(bits)), want);
     }
 }
 

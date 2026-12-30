@@ -8,7 +8,7 @@ use tessera_http::{Body, Limits, Response, base64, base64_decode, run};
 use tessera_load::live::audio::{RATE, Voiced, parse_wav, voiced_turns};
 use tessera_load::live::score::{Anchor, Event, Seen, Server, Wait, score};
 use tessera_load::live::wer::{wer, words};
-use tessera_load::live::{Config, Secret, run_pcm};
+use tessera_load::live::{Config, Report, Secret, run_pcm};
 use tessera_ws::{Message, WebSocket, WsSender, accept};
 
 fn tone(ms: usize) -> Vec<i16> {
@@ -40,32 +40,19 @@ fn wav(channels: u16, pcm: &[i16]) -> Vec<u8> {
 #[test]
 fn finds_turns_and_wer() {
     let mut pcm = [tone(50), silence(200), tone(50), silence(700)].concat();
-    pcm.extend(tone(20));
-    pcm.extend(silence(1500));
-    pcm.extend(tone(100));
+    pcm.extend([tone(20), silence(1500), tone(100)].concat());
     let bytes = wav(1, &pcm);
     assert_eq!(parse_wav(&bytes).unwrap(), pcm);
-    assert!(
-        parse_wav(&wav(2, &pcm))
-            .unwrap_err()
-            .to_string()
-            .contains("mono")
-    );
+    let stereo = parse_wav(&wav(2, &pcm)).unwrap_err().to_string();
+    assert!(stereo.contains("mono"), "{stereo}");
     // The click is dropped. The 200 ms gap merges.
     let turns = voiced_turns(&pcm, -45.0, 1000);
     let at = |ms: usize| ms * RATE / 1000;
-    let want = [
-        Voiced {
-            start: 0,
-            end: at(300),
-        },
-        Voiced {
-            start: at(2520),
-            end: at(2620),
-        },
-    ];
-    assert_eq!(turns, want);
-
+    let voiced = |start, end| Voiced {
+        start: at(start),
+        end: at(end),
+    };
+    assert_eq!(turns, [voiced(0, 300), voiced(2520, 2620)]);
     assert_eq!(words("Hello, World! it's"), ["hello", "world", "it's"]);
     let hyp = words("the cat sat the mat dog");
     let w = wer(&words("the cat sat on the mat"), &hyp);
@@ -156,10 +143,8 @@ fn scores_turns() {
     assert_eq!(second.error, Some("no_first_audio"));
     assert!(!second.pending, "response.done without audio is final");
     let third = &turns[2];
-    assert_eq!(
-        (third.error, third.bad_responses),
-        (Some("response_cancelled"), 1)
-    );
+    assert_eq!(third.error, Some("response_cancelled"));
+    assert_eq!(third.bad_responses, 1);
     // Audio ends a first-audio wait, not a response wait.
     assert!(score(&anchors, &events[..6], Wait::ResponseDone)[0].pending);
     assert!(!score(&anchors, &events[..6], Wait::FirstAudio)[0].pending);
@@ -306,6 +291,12 @@ fn clip() -> Vec<i16> {
     [silence(40), tone(200)].concat()
 }
 
+fn run_once(behavior: Behavior, reply_at: usize) -> Report {
+    let mut cfg = config(serve(behavior, reply_at).0);
+    cfg.runs = 1;
+    run_pcm(&cfg, clip()).unwrap()
+}
+
 #[test]
 fn replays_paced_audio() {
     // Reply two chunks after the last voiced sample.
@@ -339,10 +330,7 @@ fn replays_paced_audio() {
             t.first_audio_ms,
             t.response_done_ms,
         ];
-        assert!(
-            t.last_sent_ms >= t.audio_end_ms,
-            "sent no earlier than spoken"
-        );
+        assert!(t.last_sent_ms >= t.audio_end_ms);
         assert!(order[0].unwrap() > 0.0, "reply follows later audio");
         assert!(
             order.windows(2).all(|w| w[0].unwrap() <= w[1].unwrap()),
@@ -364,20 +352,10 @@ fn reports_failures() {
     cfg.session = Some(json!({"output_modalities":["text"]}));
     let report = run_pcm(&cfg, clip()).unwrap();
     assert!(!report.failed(), "{report:?}");
-    assert_eq!(
-        report.profiles[0].summary.first_text_ms.as_ref().unwrap().n,
-        2
-    );
+    let first_text = report.profiles[0].summary.first_text_ms.as_ref();
+    assert_eq!(first_text.unwrap().n, 2);
 
-    let (addr, _) = serve(Behavior::Cancelled, 3840 + 640);
-    let report = run_pcm(
-        &Config {
-            runs: 1,
-            ..config(addr)
-        },
-        clip(),
-    )
-    .unwrap();
+    let report = run_once(Behavior::Cancelled, 3840 + 640);
     let turn = &report.profiles[0].runs[0].turns[0];
     assert_eq!(turn.error, Some("response_cancelled"));
     assert!(turn.first_audio_ms.is_some() && turn.server.is_some());
@@ -387,26 +365,10 @@ fn reports_failures() {
     assert!(summary.server.is_empty());
     assert_eq!(summary.wer.as_ref().unwrap().n, 1);
 
-    let (addr, _) = serve(Behavior::Silent, 0);
-    let report = run_pcm(
-        &Config {
-            runs: 1,
-            ..config(addr)
-        },
-        clip(),
-    )
-    .unwrap();
+    let report = run_once(Behavior::Silent, 0);
     assert_eq!(report.profiles[0].runs[0].turns[0].error, Some("no_final"));
 
-    let (addr, _) = serve(Behavior::Refuse, 0);
-    let report = run_pcm(
-        &Config {
-            runs: 1,
-            ..config(addr)
-        },
-        clip(),
-    )
-    .unwrap();
+    let report = run_once(Behavior::Refuse, 0);
     let error = report.profiles[0].runs[0].error.as_ref().unwrap();
     assert!(error.starts_with("connect: upgrade refused"), "{error}");
     assert!(report.failed());
@@ -433,10 +395,8 @@ fn baseline_sends_bearer() {
     };
     let report = run_pcm(&wrong, clip()).unwrap();
     let error = report.profiles[0].runs[0].error.as_ref().unwrap();
-    assert!(
-        error.contains("401") && !error.contains("wrong-token"),
-        "{error}"
-    );
+    assert!(error.contains("401"), "{error}");
+    assert!(!error.contains("wrong-token"), "{error}");
 
     let split = Config {
         bearer: Some(Secret("a\r\nX: y".into())),

@@ -29,18 +29,14 @@ fn ple_pool_partial_startup() {
 
     for allow in [1usize, 0] {
         let mut spawned = 0usize;
-        let pool = ReadPool::new_with(
-            4,
-            |f| {
-                if spawned < allow {
-                    spawned += 1;
-                    std::thread::Builder::new().spawn(f)
-                } else {
-                    Err(io::Error::other("injected spawn failure"))
-                }
-            },
-            drain_spans,
-        );
+        let spawn = |f: Box<dyn FnOnce() + Send>| {
+            spawned += 1;
+            if spawned > allow {
+                return Err(io::Error::other("injected spawn failure"));
+            }
+            std::thread::Builder::new().spawn(f)
+        };
+        let pool = ReadPool::new_with(4, spawn, drain_spans);
         assert_eq!(pool.worker_count(), allow);
         let mut buf = vec![0u8; raw.len()];
         let spans = multi_spans(&file, &mut buf, 16, 16);

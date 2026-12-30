@@ -13,15 +13,9 @@ fn cuts_hit_layers() {
     assert_eq!(cuts.len(), 2);
     assert!(plan_slices(&layered_plan(6, 4, 0.5), usize::MAX / 2 + 1).is_none());
     // SSA layer_live spans take precedence over fallback analysis.
-    let mut ssa = layered_plan(6, 4, 0.5);
-    ssa.layer_live = vec![
-        (4, vec![(0, 0, 16), (1, 0, 16)]),
-        (8, vec![(0, 0, 16), (1, 0, 16)]),
-    ];
-    assert_eq!(
-        plan_slices(&ssa, 3).unwrap()[0].spans,
-        vec![(0, 0, 16), (1, 0, 16)]
-    );
+    let (mut ssa, spans) = (layered_plan(6, 4, 0.5), vec![(0, 0, 16), (1, 0, 16)]);
+    ssa.layer_live = vec![(4, spans.clone()), (8, spans.clone())];
+    assert_eq!(plan_slices(&ssa, 3).unwrap()[0].spans, spans);
     for cut in &cuts {
         assert_eq!(cut.step % 2, 0);
         assert!(cut.spans.iter().map(|s| s.2).sum::<usize>() >= 32);

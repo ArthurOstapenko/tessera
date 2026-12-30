@@ -106,6 +106,11 @@ fn ran(plan: Plan, weights: &[Tensor], inputs: &[Tensor]) -> Tensor {
     runner.run(&feeds).unwrap().remove(0)
 }
 
+/// Rounds `t` through `form`.
+fn rounded(t: &Tensor, form: &dyn Load) -> Tensor {
+    Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap()))
+}
+
 fn gate() -> Map {
     Map::plain(vec![MapStage::Act(Act::Silu), MapStage::Mul])
 }
@@ -124,9 +129,7 @@ fn maps_match_cpu() {
     ];
     for (stored, acts, tol) in cases {
         // The reference sees the weights in the plan's stored form.
-        let kept: Vec<Tensor> = (weights.iter())
-            .map(|t| Tensor::f32(t.shape.clone(), stored.roundtrip(t.floats().unwrap())))
-            .collect();
+        let kept: Vec<Tensor> = weights.iter().map(|t| rounded(t, stored)).collect();
         let want = run(&g, &kept, 0, &inputs).unwrap();
         let pins = Pins::all(stored).activations(acts).outputs(acts);
         let plan = lower(&g, 0, &SIZES, &Device::guess(&host()).pinned(pins)).unwrap();
@@ -136,13 +139,8 @@ fn maps_match_cpu() {
         assert_eq!(plan.outputs[0].slot.bytes(), acts.bytes(2 * 3 * 16));
         let got = ran(plan, &kept, &inputs);
         let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        let on = host().backend;
-        assert!(
-            off < tol,
-            "{}/{} on {on:?}: off by {off:e}",
-            stored.name(),
-            acts.name()
-        );
+        let (s, a) = (stored.name(), acts.name());
+        assert!(off < tol, "{s}/{a}: off by {off:e}");
     }
 }
 
@@ -157,10 +155,7 @@ fn buffers_are_shared() {
         assert_eq!(in_place, s.kernel.overwrites());
     }
     let values = plan.weights.len() + plan.inputs.len() + plan.steps.len();
-    assert!(
-        plan.buffers.len() < values,
-        "dead values free their buffers"
-    );
+    assert!(plan.buffers.len() < values, "dead values free buffers");
     let unsized_rows = lower(&g, 0, &[(Seqs, 2)], &Device::guess(&host()));
     assert!(matches!(unsized_rows, Err(Error::Size(_))));
 }
@@ -193,10 +188,8 @@ fn dialects_agree() {
     let Source::Made(body) = gate().source() else {
         panic!("maps are generated");
     };
-    let (metal, cuda) = (
-        body.text().render(Dialect::Metal),
-        body.text().render(Dialect::Cuda),
-    );
+    let metal = body.text().render(Dialect::Metal);
+    let cuda = body.text().render(Dialect::Cuda);
     // Buffers, then scalars, in one order for both.
     assert!(metal.contains("device const float *a0 [[buffer(1)]]"));
     assert!(metal.contains("constant u32 &len [[buffer(3)]]"));
@@ -302,16 +295,13 @@ fn chip() -> Fit {
 fn models_fill_gaps() {
     let (step, fit) = (mapped(64), chip());
     let seconds = |d: &Device| d.seconds(&*step.kernel, 64);
-    let device = Device::guess(&host()).fitted(fit);
+    let (guess, device) = (Device::guess(&host()), Device::guess(&host()).fitted(fit));
     let load = step.kernel.load(64).unwrap();
     let modelled = fit.pool("fitted").estimate(&load).seconds;
     assert_eq!(seconds(&device), modelled);
-    assert!(
-        seconds(&Device::guess(&host())) != modelled,
-        "a bare guess differs"
-    );
+    assert!(seconds(&guess) != modelled, "a bare guess differs");
     let bound = device.bound(&*step.kernel, 64).unwrap();
-    assert!(bound <= modelled && Device::guess(&host()).bound(&*step.kernel, 64).is_none());
+    assert!(bound <= modelled && guess.bound(&*step.kernel, 64).is_none());
     // A sample of the kernel outranks the model.
     let mut timed = device.clone();
     timed.fit([(&step, 5e-3)]);
@@ -372,10 +362,8 @@ fn pinned_weights_narrow() {
     assert_eq!(count(&plan, "widen"), 0);
     // Block forms still widen once before maps.
     let block = named("nvfp4").unwrap();
-    assert_eq!(
-        count(&pinned(Pins::all(block).pin("a", F32_FORM)), "widen"),
-        1
-    );
+    let one_wide = pinned(Pins::all(block).pin("a", F32_FORM));
+    assert_eq!(count(&one_wide, "widen"), 1);
     assert_eq!(count(&pinned(Pins::all(block)), "widen"), 2);
     let wide = lower(&g, 0, &SIZES, &Device::guess(&host())).unwrap();
     assert_eq!(count(&wide, "widen"), 0);
@@ -425,9 +413,8 @@ fn plans_are_cached() {
     let again = cache.lower(&g, 0, &SIZES, &device).unwrap();
     assert!(first == again && cache.hits == 1 && cache.len() == 1);
     // Other sizes, or a device that changed, lower afresh.
-    cache
-        .lower(&g, 0, &[(Seqs, 1), (Rows, 3)], &device)
-        .unwrap();
+    let few = [(Seqs, 1), (Rows, 3)];
+    cache.lower(&g, 0, &few, &device).unwrap();
     let favored = device.clone().favoring("map");
     assert!(favored.generation() != device.generation());
     // Two devices changed alike are still two devices.
@@ -452,10 +439,8 @@ fn trips_are_counted() {
     let trip = |k: &dyn Kernel| k.load(64).unwrap().trip;
     // One thread per element reads a new line each time.
     let map = trip(&Map::plain(vec![MapStage::Add, MapStage::Act(Act::Silu)]));
-    assert_eq!(
-        (map.loads, map.stores, map.special, map.fresh),
-        (2.0, 1.0, 1.0, 1.0)
-    );
+    let got = (map.loads, map.stores, map.special, map.fresh);
+    assert_eq!(got, (2.0, 1.0, 1.0, 1.0));
 }
 
 #[test]
@@ -478,12 +463,9 @@ fn uncovered_is_named() {
 
 #[test]
 fn unlinked_rules_fail() {
-    let all = rules();
-    assert!(tessera_lower::linked(&all).is_ok());
-    let own: Vec<_> = all
-        .into_iter()
-        .filter(|r| r.module.starts_with("tessera_lower::"))
-        .collect();
+    let mut own = rules();
+    assert!(tessera_lower::linked(&own).is_ok());
+    own.retain(|r| r.module.starts_with("tessera_lower::"));
     let Err(Error::Unsupported(what)) = tessera_lower::linked(&own) else {
         panic!("the linked rules were all this crate's");
     };
@@ -515,10 +497,8 @@ fn mixed_weights_pack() {
     let sizes = [(Seqs, 1), (Rows, 2)];
     let (weights, inputs) = filled(&g, &sizes, 9);
     let forms = [F32_FORM, BF16_FORM, q4];
-    let kept: Vec<Tensor> = weights
-        .iter()
-        .zip(forms)
-        .map(|(t, f)| Tensor::f32(t.shape.clone(), f.roundtrip(t.floats().unwrap())))
+    let kept: Vec<Tensor> = (weights.iter().zip(forms))
+        .map(|(t, f)| rounded(t, f))
         .collect();
     let want = run(&g, &kept, 0, &inputs).unwrap();
     let pins = Pins::all(F32_FORM).pin("b", BF16_FORM).pin("c", q4);
@@ -619,11 +599,8 @@ fn arenas_pack_zones() {
     let z0 = plan.zones.iter().filter(|&&z| z == 0).count();
     let z1 = plan.zones.iter().filter(|&&z| z == 1).count();
     assert!(z0 <= 5 && z1 <= 2, "zones: {z0}, {z1}");
-    let w0: Vec<_> = plan
-        .weights
-        .iter()
-        .filter(|l| plan.zone(l.slot.buffer) == 0)
-        .collect();
+    let mut w0 = plan.weights.clone();
+    w0.retain(|l| plan.zone(l.slot.buffer) == 0);
     let placed: Vec<_> = w0.iter().map(|l| (l.weight, l.slot.offset)).collect();
     assert_eq!(placed, [(0, 0), (1, 256), (2, 512)]);
     assert!(w0.iter().all(|l| l.slot.buffer == w0[0].slot.buffer));
@@ -772,29 +749,19 @@ fn reuse_split_weights() {
 
 #[test]
 fn router_side_lane_guards() {
-    use tessera_lower::{ByBackend, Launch, Op, Selected, Val, assign_side};
+    use tessera_lower::{Op, Selected, Val, assign_side};
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, Kernel)]
+    #[launch(
+        name = self.name,
+        sizes = [],
+        source = Map::plain(Vec::new()).source(),
+        launches = Vec::new(),
+        side_route = self.side_route,
+    )]
     struct SideStub {
         name: &'static str,
         side_route: bool,
-    }
-    impl Kernel for SideStub {
-        fn name(&self) -> &'static str {
-            self.name
-        }
-        fn source(&self) -> Source {
-            Source::Fixed {
-                entry: self.name,
-                text: ByBackend::default(),
-            }
-        }
-        fn launches(&self, _: &Step) -> Vec<Launch> {
-            Vec::new()
-        }
-        fn side_route(&self) -> bool {
-            self.side_route
-        }
     }
 
     let op = |name, side_route, r: &[u32], w, also: &[u32]| Op {
@@ -817,11 +784,8 @@ fn router_side_lane_guards() {
         ..Selected::default()
     };
     let lanes = |s: &Selected, order: &[usize]| -> Vec<u8> {
-        assign_side(s, order, true)
-            .steps
-            .iter()
-            .map(|st| st.lane)
-            .collect()
+        let plan = assign_side(s, order, true);
+        plan.steps.iter().map(|st| st.lane).collect()
     };
 
     // Non-side "cuda_moe_route" stays on lane 0.
@@ -881,30 +845,23 @@ fn rebind_kept_alloc() {
     let d1 = Device::guess(&host()).with_kept_alloc(Some(32));
     let d2 = d1.clone().with_kept_alloc(Some(64));
     let mut cache = tessera_lower::Cache::default();
-    let (p1, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 1)], &[], &d1)
-        .unwrap();
-    let (p2, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 2)], &[], &d1)
-        .unwrap();
+    let want = |cache: &mut tessera_lower::Cache, rows, d: &Device| {
+        let sizes = [(Rows, rows)];
+        cache
+            .wanting_shared(&g, 0, Wants::ALL, &sizes, &[], d)
+            .unwrap()
+            .0
+    };
+    let (p1, p2) = (want(&mut cache, 1, &d1), want(&mut cache, 2, &d1));
     assert_eq!(cache.len(), 2);
-    assert_eq!(
-        cache.rebind_kept_alloc(d1.generation(), d2.generation(), 64),
-        2
-    );
-    assert_eq!(cache.len(), 2);
+    let rebound = cache.rebind_kept_alloc(d1.generation(), d2.generation(), 64);
+    assert_eq!((rebound, cache.len()), (2, 2));
     let hits_before = cache.hits;
-    let (p1_new, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 1)], &[], &d2)
-        .unwrap();
-    let (p2_new, _) = cache
-        .wanting_shared(&g, 0, Wants::ALL, &[(Rows, 2)], &[], &d2)
-        .unwrap();
+    let (p1_new, p2_new) = (want(&mut cache, 1, &d2), want(&mut cache, 2, &d2));
     assert_eq!(cache.hits, hits_before + 2);
-    assert_ne!(p1_new.id, p1.id);
-    assert_ne!(p2_new.id, p2.id);
-    assert_eq!(*p1_new, *p1);
-    assert_eq!(*p2_new, *p2);
+    for (new, old) in [(&p1_new, &p1), (&p2_new, &p2)] {
+        assert!(new.id != old.id && **new == **old);
+    }
     // Static paged plans without caps fail closed.
     let mut static_paged = (*p1).clone();
     static_paged.table = Some(Slot::floats(0, 16));

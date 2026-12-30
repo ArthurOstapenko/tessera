@@ -33,13 +33,10 @@ fn split_cases() -> Vec<Bad> {
         start: 0.into(),
         len: 4.into(),
     };
+    let norm = row(Stage::RmsNorm { eps: 1e-5 });
     vec![
         (row(Stage::Add), &[5, 9], ErrorKind::Placement),
-        (
-            row(Stage::RmsNorm { eps: 1e-5 }),
-            &[9, 2],
-            ErrorKind::Placement,
-        ),
+        (norm, &[9, 2], ErrorKind::Placement),
         (Op::View(slice), &[7], ErrorKind::Placement),
     ]
 }
@@ -57,6 +54,22 @@ const TAMPER: &[(Edit, Option<u32>)] = &[
     (|g| g.nodes[6].ty.shape = Shape::from([Rows, Ffn]), Some(6)),
     (|g| g.nodes[6].args[0] = NodeId(9), Some(6)),
     (|g| g.dims.truncate(g.dims.len() - 1), None),
+];
+
+/// Edits to `mlp()` weights, and the error kind.
+const WEIGHT_EDITS: &[(Edit, ErrorKind)] = &[
+    (
+        |g| g.weights[1].ty.shape = Shape::from([Rows]),
+        ErrorKind::Shape,
+    ),
+    (
+        |g| g.weights[0].ty.placement = Placement::Owned { axis: 2 },
+        ErrorKind::Placement,
+    ),
+    (
+        |g| g.weights[0].ty.shape = Shape(vec![DimExpr::Const(u64::MAX) + DimExpr::Const(1)]),
+        ErrorKind::Shape,
+    ),
 ];
 
 #[test]
@@ -104,20 +117,11 @@ fn verify_catches_tampering() {
         edit(&mut g);
         assert_eq!(verify(&g).unwrap_err().node, *node);
     }
-}
-
-#[test]
-fn owned_axis_checked() {
-    let mut g = mlp();
-    g.weights[0].ty.placement = Placement::Owned { axis: 2 };
-    assert_eq!(verify(&g).unwrap_err().error.kind, ErrorKind::Placement);
-}
-
-#[test]
-fn shape_overflow_refused() {
-    let mut g = mlp();
-    g.weights[0].ty.shape = Shape(vec![DimExpr::Const(u64::MAX) + DimExpr::Const(1)]);
-    assert_eq!(verify(&g).unwrap_err().error.kind, ErrorKind::Shape);
+    for (edit, kind) in WEIGHT_EDITS {
+        let mut g = mlp();
+        edit(&mut g);
+        assert_eq!(verify(&g).unwrap_err().error.kind, *kind);
+    }
 }
 
 #[test]

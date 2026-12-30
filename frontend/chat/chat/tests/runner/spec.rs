@@ -75,7 +75,6 @@ pub struct Multimodal {
 #[serde(default, deny_unknown_fields)]
 pub struct RenderWant {
     pub text: Option<String>,
-    pub text_file: Option<String>,
     pub error: bool,
     pub order: Option<Vec<usize>>,
     pub starts_thinking: Option<bool>,

@@ -168,15 +168,11 @@ fn limits_bar_kernels() {
     assert_eq!(names(&plan(&device)), ["tall"]);
     // 512 elements need a grid 204800 high.
     let big = [(Seqs, 4), (Rows, 8)];
-    assert_eq!(
-        names(&lower(&chain(), 0, &big, &device).unwrap()),
-        ["cheap"]
-    );
+    let tall = lower(&chain(), 0, &big, &device).unwrap();
+    assert_eq!(names(&tall), ["cheap"]);
     let report = explain(&chain(), 0, &big, &device).unwrap().format(10);
-    assert!(
-        report.contains("grid height 204800 exceeds 65535"),
-        "{report}"
-    );
+    let barred = "grid height 204800 exceeds 65535";
+    assert!(report.contains(barred), "{report}");
 }
 
 #[test]
@@ -555,23 +551,16 @@ fn shared_gather_mixed_forms() {
         .ranked(vec![0, 0])
         .as_rank(0);
 
+    let row = |g: &mut Graph, stage, args, ty: &TensorType| {
+        push_node(g, Op::Row(Row(vec![stage])), args, ty.clone())
+    };
     for (pin_first, want_reads) in [(false, ("f32", "bf16")), (true, ("bf16", "f32"))] {
         let mut g = Graph::new(Vec::new());
         let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], to.clone());
         let y = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], to.clone());
-        let src = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Add])),
-            vec![x, y],
-            to.clone(),
-        );
+        let src = row(&mut g, Stage::Add, vec![x, y], &to);
         let gather = |g: &mut Graph| {
-            let id = push_node(
-                g,
-                Op::Row(Row(vec![Stage::GatherRows])),
-                vec![src],
-                tr.clone(),
-            );
+            let id = row(g, Stage::GatherRows, vec![src], &tr);
             g.nodes[id.0 as usize].numerics = Some(Numerics {
                 wire: Some(DType::F32),
                 ..Default::default()
@@ -579,79 +568,37 @@ fn shared_gather_mixed_forms() {
             id
         };
         let (g0, g1, g2) = (gather(&mut g), gather(&mut g), gather(&mut g));
-        let add = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Add])),
-            vec![g0, g1],
-            tr.clone(),
-        );
+        let add = row(&mut g, Stage::Add, vec![g0, g1], &tr);
         let tapped = if pin_first { g0 } else { g1 };
+        let input = Port {
+            role: Role::Tokens,
+            ty: to.clone(),
+        };
+        let outs = [(Role::Logits, add), (Role::Taps, tapped), (Role::Taps, g2)];
         g.entries.push(Entry {
             kind: EntryKind::Forward,
-            inputs: vec![
-                Port {
-                    role: Role::Tokens,
-                    ty: to.clone(),
-                },
-                Port {
-                    role: Role::Tokens,
-                    ty: to.clone(),
-                },
-            ],
-            outputs: vec![
-                Output {
-                    role: Role::Logits,
-                    node: add,
-                },
-                Output {
-                    role: Role::Taps,
-                    node: tapped,
-                },
-                Output {
-                    role: Role::Taps,
-                    node: g2,
-                },
-            ],
+            inputs: vec![input; 2],
+            outputs: outs.map(|(role, node)| Output { role, node }).to_vec(),
         });
         verify(&g).unwrap();
         let plan = lower(&g, 0, &[], &dev).unwrap();
         let cnt = |k| plan.steps.iter().filter(|s| s.kernel.name() == k).count();
-        assert_eq!(cnt("gather_rows"), 1, "pin_first={pin_first}");
-        assert_eq!(cnt("narrow"), 1, "pin_first={pin_first}");
-        assert_eq!(cnt("widen"), 0, "pin_first={pin_first}");
+        let casts = (cnt("gather_rows"), cnt("narrow"), cnt("widen"));
+        assert_eq!(casts, (1, 1, 0), "pin_first={pin_first}");
         for step in &plan.steps {
             for (i, r) in step.reads.iter().enumerate() {
-                assert!(
-                    step.kernel.accepts(i, r.form),
-                    "pin_first={pin_first} step={} input={i} form={}",
-                    step.kernel.name(),
-                    r.form.name(),
-                );
+                let what = (step.kernel.name(), r.form.name());
+                assert!(step.kernel.accepts(i, r.form), "{pin_first} {what:?} {i}");
             }
         }
-        let add_step = plan
-            .steps
-            .iter()
-            .rfind(|s| s.kernel.name() == "map")
-            .expect("add map step");
-        assert_eq!(
-            (add_step.reads[0].form.name(), add_step.reads[1].form.name()),
-            want_reads,
-            "pin_first={pin_first}",
-        );
-        assert_eq!(add_step.write.form, F3, "pin_first={pin_first}");
-        assert_eq!(
-            add_step.reads[usize::from(pin_first)],
-            named_step(&plan, "gather_rows").write,
-            "pin_first={pin_first}",
-        );
-        assert_eq!(
-            add_step.reads[usize::from(!pin_first)],
-            plan.outputs[1].slot,
-            "pin_first={pin_first}",
-        );
-        assert_eq!(plan.outputs[1].slot.form, BF, "pin_first={pin_first}");
-        assert_eq!(plan.outputs[2].slot.form, BF, "pin_first={pin_first}");
+        let last = plan.steps.iter().rfind(|s| s.kernel.name() == "map");
+        let (reads, write) = (&last.unwrap().reads, last.unwrap().write);
+        let [a, b] = [0, 1].map(|i| reads[i].form.name());
+        assert_eq!(((a, b), write.form), (want_reads, F3));
+        let (gathered, tap) = (named_step(&plan, "gather_rows").write, plan.outputs[1].slot);
+        assert_eq!(reads[usize::from(pin_first)], gathered);
+        assert_eq!(reads[usize::from(!pin_first)], tap);
+        assert_eq!(tap.form, BF, "pin_first={pin_first}");
         assert_eq!(plan.outputs[1].slot, plan.outputs[2].slot);
     }
 }
@@ -663,11 +610,8 @@ fn rejects_cyclic_also() {
         fn at(&self, t: &Tree, at: T) -> Option<Vec<Draft>> {
             let a = t.node(at).args.first().copied()?;
             let p = t.node(a).args.first().copied()?;
-            let n = t.elements(at);
-            let k = Priced {
-                len: n,
-                guess: 1e-15,
-            };
+            let (n, guess) = (t.elements(at), 1e-15);
+            let k = Priced { len: n, guess };
             Some(vec![
                 Draft::new(k, [a], n).also(a, n).also(p, n).choice(0),
                 Draft::new(k, [at], n).choice(1),
@@ -681,14 +625,7 @@ fn rejects_cyclic_also() {
     };
     let mk = |keep_mid| {
         let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 8)]);
-        let ty = TensorType::new([Rows, Hidden], DType::F32);
-        let [x] = m.entry(
-            EntryKind::Forward,
-            [Port {
-                role: Role::Logits,
-                ty,
-            }],
-        );
+        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
         let y = x.scale(1.5).scale(2.0);
         let z = y.scale(3.0);
         if keep_mid {

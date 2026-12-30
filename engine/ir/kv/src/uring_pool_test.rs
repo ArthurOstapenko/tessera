@@ -14,25 +14,20 @@ fn make_spans(
     count: usize,
     shift: usize,
 ) -> Vec<SpanIo> {
-    let direct_ptr = direct.map(|f| f as *const File);
-    let mut out = Vec::with_capacity(count + 1);
-    out.push(SpanIo {
+    let direct = direct.map(|f| f as *const File);
+    let span = |at, bytes, dst| SpanIo {
         file,
-        direct: direct_ptr,
-        at: 0,
-        bytes: 0,
-        dst: buf.as_mut_ptr(),
-    });
+        direct,
+        at,
+        bytes,
+        dst,
+    };
+    let mut out = vec![span(0, 0, buf.as_mut_ptr())];
     for i in 0..count {
         let row = (i * 7 + shift) % FILE_ROWS;
-        out.push(SpanIo {
-            file,
-            direct: direct_ptr,
-            at: (row * ROW_BYTES) as u64,
-            bytes: ROW_BYTES,
-            // SAFETY: Each span writes a disjoint `ROW_BYTES` slice of `buf`.
-            dst: unsafe { buf.as_mut_ptr().add(i * ROW_BYTES) },
-        });
+        // SAFETY: Each span writes a disjoint `ROW_BYTES` slice of `buf`.
+        let dst = unsafe { buf.as_mut_ptr().add(i * ROW_BYTES) };
+        out.push(span((row * ROW_BYTES) as u64, ROW_BYTES, dst));
     }
     out
 }
@@ -47,7 +42,7 @@ fn check_rows(raw: &[u8], buf: &[u8], count: usize, shift: usize) {
 
 #[test]
 #[expect(clippy::disallowed_methods, reason = "scratch file in OS temp dir")]
-fn batch_multi_round_fidelity() {
+fn multi_round_fidelity() {
     let path = std::env::temp_dir().join(format!("tessera-up-batch-{}", std::process::id()));
     let raw: Vec<u8> = (0..FILE_ROWS * ROW_BYTES)
         .map(|i| ((i * 29 + 11) % 251) as u8)
@@ -86,16 +81,12 @@ fn batch_multi_round_fidelity() {
 fn linux_check(file: &Arc<File>, direct: Option<&File>, raw: &[u8]) {
     use crate::uring_pool::linux::{DirectRing, POOL, UringPool, spawn_helper, spawn_helper_with};
     use crate::uring_pool::try_read_batch;
-
-    let tids_now = || {
-        POOL.get().map_or_else(Vec::new, |m| {
-            m.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .helpers
-                .iter()
-                .map(|h| h.tid)
-                .collect()
-        })
+    let tids_now = || -> Vec<_> {
+        let Some(m) = POOL.get() else {
+            return Vec::new();
+        };
+        let pool = m.lock().unwrap_or_else(|e| e.into_inner());
+        pool.helpers.iter().map(|h| h.tid).collect()
     };
     let mut buf = vec![0u8; 2560 * ROW_BYTES];
     let spans = make_spans(file, direct, &mut buf, 2560, 5);
@@ -129,7 +120,6 @@ fn linux_check(file: &Arc<File>, direct: Option<&File>, raw: &[u8]) {
             ring.read_all(&dspans).unwrap();
             check_rows(raw, &dbuf, count, shift);
         }
-        let _ = ring.is_buf_registered();
     }
     let mut pbuf = vec![0u8; 32 * ROW_BYTES];
     let pspans = make_spans(file, None, &mut pbuf, 32, 3);

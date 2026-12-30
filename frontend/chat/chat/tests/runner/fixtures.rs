@@ -5,8 +5,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-use tessera_chat::{Chat, ChatSettings, Message, RenderOptions, ResponseParser, Template};
+use tessera_chat::{Chat, ChatSettings, Message, RenderOptions, ResponseParser};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,17 +94,15 @@ fn check_model(ws_root: &Path, dir: &Path) -> Result<(), String> {
     if prov.files.is_empty() {
         return Err("files map is empty".into());
     }
-    check_hashes(dir, &prov.files)?;
+    for (rel, want) in &prov.files {
+        read_hashed(dir, rel, want)?;
+    }
     check_unlisted(dir, &prov)?;
     if !prov.rendered.is_empty() && prov.transformers_version.is_none() {
         return Err("rendered entries require transformers_version".into());
     }
     for (rel, entry) in &prov.rendered {
-        let raw = std::fs::read(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
-        let got_hash = sha256_hex(&raw);
-        if got_hash != entry.sha256 {
-            return Err(format!("{rel}: sha256 {got_hash}, want {}", entry.sha256));
-        }
+        let raw = read_hashed(dir, rel, &entry.sha256)?;
         let want = String::from_utf8(raw).map_err(|e| format!("{rel}: {e}"))?;
         let got = render_fixture(ws_root, dir, entry)?;
         if got != want {
@@ -124,10 +121,7 @@ fn render_fixture(ws_root: &Path, dir: &Path, entry: &RenderedEntry) -> Result<S
         Some(ts) => {
             let cfg = ChatSettings::read(dir, &tok_text).map_err(|e| e.to_string())?;
             let src = cfg.source.ok_or("missing chat template")?;
-            let fixed: jiff::Zoned = ts.parse().map_err(|e| format!("clock: {e}"))?;
-            let tmpl = Template::with_clock(src, Arc::new(move || fixed.clone()))
-                .map_err(|e| e.to_string())?
-                .with_tokens(cfg.bos_token, cfg.eos_token);
+            let tmpl = super::clocked(src, Some(ts))?.with_tokens(cfg.bos_token, cfg.eos_token);
             let own = ResponseParser::from_config(&tok_text).map_err(|e| e.to_string())?;
             Chat::with_parser(Some(tmpl), own).map_err(|e| e.to_string())?
         }
@@ -148,39 +142,34 @@ fn render_fixture(ws_root: &Path, dir: &Path, entry: &RenderedEntry) -> Result<S
         .map_err(|e| format!("render: {e}"))
 }
 
-fn check_hashes(dir: &Path, files: &BTreeMap<String, String>) -> Result<(), String> {
-    for (rel, want) in files {
-        let raw = std::fs::read(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
-        let got = sha256_hex(&raw);
-        if &got != want {
-            return Err(format!("{rel}: sha256 {got}, want {want}"));
-        }
+fn read_hashed(dir: &Path, rel: &str, want: &str) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+    let digest = Sha256::digest(&raw);
+    let got: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if got != want {
+        return Err(format!("{rel}: sha256 {got}, want {want}"));
     }
-    Ok(())
+    Ok(raw)
+}
+
+fn names(dir: &Path) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let item = item.map_err(|e| e.to_string())?;
+        out.push(item.file_name().to_string_lossy().into_owned());
+    }
+    Ok(out)
 }
 
 fn check_unlisted(dir: &Path, prov: &Provenance) -> Result<(), String> {
-    for item in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let name = item
-            .map_err(|e| e.to_string())?
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
-        if name == "provenance.json" || name == "rendered" {
-            continue;
-        }
-        if !prov.files.contains_key(&name) {
+    for name in names(dir)? {
+        if name != "provenance.json" && name != "rendered" && !prov.files.contains_key(&name) {
             return Err(format!("unlisted file {name}"));
         }
     }
     let rend = dir.join("rendered");
     if rend.is_dir() {
-        for item in std::fs::read_dir(&rend).map_err(|e| e.to_string())? {
-            let name = item
-                .map_err(|e| e.to_string())?
-                .file_name()
-                .to_string_lossy()
-                .into_owned();
+        for name in names(&rend)? {
             let key = format!("rendered/{name}");
             if !prov.rendered.contains_key(&key) {
                 return Err(format!("unlisted rendered file {key}"));
@@ -188,13 +177,4 @@ fn check_unlisted(dir: &Path, prov: &Provenance) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }

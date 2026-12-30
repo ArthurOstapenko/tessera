@@ -1,7 +1,4 @@
-use crate::{
-    ContentFormat, FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, Template,
-    ToolCall,
-};
+use crate::{ContentFormat, Message, RenderOptions, ResponseParser, Template};
 use serde_json::json;
 
 const BLOCK_TMPL: &str = "{% for m in messages %}{% if m.content is string %}\
@@ -14,32 +11,18 @@ fn parts_format_overrides() {
     let mut tmpl = Template::new(BLOCK_TMPL.into()).unwrap();
     assert!(tmpl.accepts_parts("system") && tmpl.accepts_parts("assistant"));
     tmpl.with_tool_prompt("TOOLS:{{ tools | length }}").unwrap();
-    let sys = Message::parts(
-        "system",
-        vec![
-            MessagePart::Text { text: "s1".into() },
-            MessagePart::Text { text: "s2".into() },
-        ],
-    );
-    let asst = Message {
-        role: "assistant".into(),
-        parts: Some(vec![
-            MessagePart::Text { text: "a1".into() },
-            MessagePart::Text { text: "a2".into() },
-        ]),
-        tool_calls: Some(vec![ToolCall {
-            id: Some("c1".into()),
-            kind: "function".into(),
-            function: FunctionCall {
-                name: "go".into(),
-                arguments: json!({"x": 1}),
-            },
-        }]),
-        ..Message::default()
-    };
+    let messages: Vec<Message> = serde_json::from_value(json!([
+        {"role": "system", "parts": [{"type": "text", "text": "s1"}, {"type": "text", "text": "s2"}]},
+        {
+            "role": "assistant",
+            "parts": [{"type": "text", "text": "a1"}, {"type": "text", "text": "a2"}],
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "go", "arguments": {"x": 1}}}]
+        }
+    ]))
+    .unwrap();
     let cfg = r#"{"response_template":{"fields":{"tool_calls":{"open":"<call>","close":"</call>","content":"json"}}}}"#;
     let parser = ResponseParser::from_config(cfg).unwrap().unwrap();
-    let inlined = parser.inline_calls(&[sys, asst]);
+    let inlined = parser.inline_calls(&messages);
     let tools = [json!({"type": "function", "function": {"name": "go"}})];
     let opts = RenderOptions {
         tools: &tools,

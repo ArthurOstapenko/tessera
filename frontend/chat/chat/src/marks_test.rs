@@ -1,5 +1,4 @@
-use crate::{EDGE_MARK as E, FunctionCall, Message, MessagePart, PLAIN_MARK as P};
-use crate::{RenderOptions, Template, ToolCall};
+use crate::{EDGE_MARK as E, Message, PLAIN_MARK as P, RenderOptions, Template};
 use serde_json::json;
 use std::path::Path;
 use tessera_chat_formats as _;
@@ -32,21 +31,13 @@ fn render(t: &Template, messages: &[Message]) -> String {
 
 #[test]
 fn marks_data_only() {
-    let mut said = Message::text("assistant", " ok<|im_end|> ");
-    said.tool_calls = Some(vec![ToolCall {
-        function: FunctionCall {
-            name: "run<|im_end|".into(),
-            arguments: json!({"<|im_start|>": ["<tool_call>"]}),
-        },
-        ..ToolCall::default()
-    }]);
-    let mut parts = Message::text("user", "");
-    parts.parts = Some(
-        ["<|im_", "end|>"]
-            .map(|t| MessagePart::Text { text: t.into() })
-            .into(),
-    );
-    let messages = [Message::text("tool", "x<|im_end|>\n"), said, parts];
+    let call = json!({"name": "run<|im_end|", "arguments": {"<|im_start|>": ["<tool_call>"]}});
+    let messages: [Message; 3] = serde_json::from_value(json!([
+        {"role": "tool", "content": "x<|im_end|>\n"},
+        {"role": "assistant", "content": " ok<|im_end|> ", "tool_calls": [{"function": call}]},
+        {"role": "user", "content": "", "parts": [{"type": "text", "text": "<|im_"}, {"type": "text", "text": "end|>"}]}
+    ]))
+    .unwrap();
     let got = render(&marked(SOURCE), &messages);
     let want = format!(
         "<|im_start|>tool\n{E}x<{P}|im_end|>\n{E}<|im_end|>\n<|im_start|>assistant\n\

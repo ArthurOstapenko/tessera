@@ -66,25 +66,16 @@ fn region_nesting_edges() {
         role: Role::Logits,
         node: NodeId(3),
     });
-    assert_eq!(
-        verify(&leak_entry).unwrap_err().error.kind,
-        ErrorKind::Region
-    );
-
     // Partial overlap in reverse order fails nesting check.
-    let mut overlap = chain_graph(12);
-    overlap.entries[0].outputs.push(Output {
-        role: Role::Logits,
-        node: NodeId(11),
-    });
+    let mut overlap = g.clone();
     overlap.regions = vec![
-        region(&overlap, Composite::Mlp, 4, 8, 7),
-        region(&overlap, Composite::Attention, 2, 6, 5),
+        region(&g, Composite::Mlp, 4, 8, 7),
+        region(&g, Composite::Attention, 2, 6, 5),
     ];
-    assert_eq!(verify(&overlap).unwrap_err().error.kind, ErrorKind::Region);
-
     // Duplicate span fails nesting check.
     let mut dup = g.clone();
-    dup.regions.push(region(&dup, Composite::Mlp, 5, 9, 8));
-    assert_eq!(verify(&dup).unwrap_err().error.kind, ErrorKind::Region);
+    dup.regions.push(region(&g, Composite::Mlp, 5, 9, 8));
+    for bad in [leak_entry, overlap, dup] {
+        assert_eq!(verify(&bad).unwrap_err().error.kind, ErrorKind::Region);
+    }
 }

@@ -1,7 +1,7 @@
 use tessera_graph::DimName::{Context, Hidden, Rows, Seqs};
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Parts, PathSeg, Port,
-    Role, Shape, TensorType, Weight, infer,
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, GroupIndex, Node, NodeId, Numerics, Op, Parts,
+    PathSeg, Port, Role, Shape, TensorType, Weight, infer,
 };
 
 fn push(g: &mut Graph, op: Op, args: &[NodeId]) -> NodeId {
@@ -59,37 +59,29 @@ fn verify_kept_and_shapes() {
     let w = push(&mut g, Op::Weight(0), &[]);
     push(&mut g, Op::Append(0), &[x0, s0, p0]);
     push(&mut g, Op::Append(0), &[x1, s1, p1]);
-    let conv = Op::Conv(Conv {
-        dilation: 1,
-        state: Some(1),
-        tree: false,
-    });
-    let c0 = push(&mut g, conv.clone(), &[x0, w, s0, p0]);
-    push(&mut g, conv.clone(), &[x1, w, s1, p1]);
+    let conv = |state| {
+        Op::Conv(Conv {
+            dilation: 1,
+            state: Some(state),
+            tree: false,
+        })
+    };
+    let c0 = push(&mut g, conv(1), &[x0, w, s0, p0]);
+    push(&mut g, conv(1), &[x1, w, s1, p1]);
     g.nodes[c0.0 as usize].ty.shape =
         Shape(vec![Rows.into(), DimExpr::Const(2) + DimExpr::Const(2)]);
     verify(&g).unwrap();
-    let mut dup_app = g.clone();
-    push(&mut dup_app, Op::Append(0), &[x0, s0, p0]);
-    assert_eq!(
-        verify(&dup_app).unwrap_err().error.kind,
-        ErrorKind::Reference
-    );
-    let mut dup_st = g.clone();
-    push(&mut dup_st, conv, &[x0, w, s0, p0]);
-    assert_eq!(
-        verify(&dup_st).unwrap_err().error.kind,
-        ErrorKind::Reference
-    );
+    // Each kept row and state has one writer.
     let mut mixed = g.clone();
     mixed.kept[0] = mixed.kept[1].clone();
-    let mix_conv = Op::Conv(Conv {
-        dilation: 1,
-        state: Some(0),
-        tree: false,
-    });
-    push(&mut mixed, mix_conv, &[x0, w, s0, p0]);
-    assert_eq!(verify(&mixed).unwrap_err().error.kind, ErrorKind::Reference);
+    for (mut bad, op, args) in [
+        (g.clone(), Op::Append(0), vec![x0, s0, p0]),
+        (g.clone(), conv(1), vec![x0, w, s0, p0]),
+        (mixed, conv(0), vec![x0, w, s0, p0]),
+    ] {
+        push(&mut bad, op, &args);
+        assert_eq!(verify(&bad).unwrap_err().error.kind, ErrorKind::Reference);
+    }
 }
 
 #[test]
@@ -173,9 +165,27 @@ fn matmul_weights_gather() {
     assert_eq!(g.direct_matmul_weights(), dir);
 }
 
+/// A group index over groups of 4 rows.
+fn group_index(raw_state: Option<u32>, group_cache: Option<u32>) -> GroupIndex {
+    GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
+        ratio: 4,
+        rope: 8,
+        theta: 1e4,
+        eps: 1e-6,
+        group_topk: 2,
+        candidate_topk: 8,
+        raw_state,
+        group_cache,
+        tree: false,
+    }
+}
+
 #[test]
 fn cached_ops_keep() {
-    use tessera_graph::{GroupIndex, Qsa};
+    use tessera_graph::Qsa;
 
     let qsa = |block_cache| {
         Op::Qsa(Qsa {
@@ -192,22 +202,7 @@ fn cached_ops_keep() {
     assert!(!qsa(None).keeps() && !qsa(None).stateful());
     assert!(qsa(Some(0)).keeps() && qsa(Some(0)).stateful() && !qsa(Some(0)).recurrent());
 
-    let gi = |raw_state, group_cache| {
-        Op::GroupIndex(GroupIndex {
-            layer_norm: false,
-            rope_leading: false,
-            include_complete_cur: false,
-            ratio: 4,
-            rope: 8,
-            theta: 1e4,
-            eps: 1e-6,
-            group_topk: 4,
-            candidate_topk: 16,
-            raw_state,
-            group_cache,
-            tree: false,
-        })
-    };
+    let gi = |raw_state, group_cache| Op::GroupIndex(group_index(raw_state, group_cache));
     assert!(!gi(None, None).keeps() && !gi(None, None).stateful());
     assert!(
         gi(None, Some(1)).keeps() && gi(None, Some(1)).stateful() && !gi(None, Some(1)).recurrent()
@@ -217,7 +212,7 @@ fn cached_ops_keep() {
 
 #[test]
 fn group_index_owned() {
-    use tessera_graph::{DimName::*, GroupIndex, Placement, infer};
+    use tessera_graph::{DimName::*, Placement, infer};
 
     let (mut g, rep, own) = (
         Graph::new(vec![
@@ -245,20 +240,7 @@ fn group_index_owned() {
     let ape = f(vec![4u64.into(), HeadDim.into()], rep);
     let kn = f(vec![HeadDim.into()], rep);
     let ids = TensorType::new([Rows], DType::U32);
-    let op = Op::GroupIndex(GroupIndex {
-        layer_norm: false,
-        rope_leading: false,
-        include_complete_cur: false,
-        ratio: 4,
-        rope: 8,
-        theta: 1e4,
-        eps: 1e-6,
-        group_topk: 2,
-        candidate_topk: 8,
-        raw_state: Some(0),
-        group_cache: Some(1),
-        tree: false,
-    });
+    let op = Op::GroupIndex(group_index(Some(0), Some(1)));
     let out = infer(&g, &op, &[&q, &hw, &kv, &kv, &ape, &kn, &ids, &ids]).unwrap();
     assert_eq!(out.placement, own);
     let hw_rep = f(vec![Rows.into(), Heads.into()], rep);

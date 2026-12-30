@@ -2,7 +2,8 @@
 
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::{
-    Home, KernelRef, Op, Plan, Selected, Slot, Val, assign, assign_waves, schedule, schedule_waves,
+    Home, KernelRef, Op, Plan, Selected, Slot, Val, Value, assign, assign_waves, schedule,
+    schedule_waves,
 };
 use tessera_mem::Tensor;
 use tessera_run::testing::{op, slice_parity, value as fval};
@@ -25,6 +26,31 @@ fn add() -> KernelRef {
     KernelRef::new(Map::plain(vec![MapStage::Add]))
 }
 
+/// Reads `Val(0)` and writes `out`, with strips `edges` and `inner`.
+fn selected(
+    values: Vec<Value>,
+    ops: Vec<Op>,
+    out: u32,
+    edges: &[(usize, usize)],
+    inner: &[bool],
+) -> Selected {
+    Selected {
+        values,
+        ops,
+        inputs: vec![Val(0)],
+        outputs: vec![(Val(out), vec![16])],
+        strip_edges: edges.to_vec(),
+        strip_interior: inner.to_vec(),
+        ..Selected::default()
+    }
+}
+
+/// Eight-element strips of `of`, at 0 then at 8.
+fn strips(of: &[u32]) -> Vec<Value> {
+    let at = |at| of.iter().map(move |&v| fval(8, Home::Slice(Val(v), at)));
+    at(0).chain(at(8)).collect()
+}
+
 fn covers(spans: &[(u32, usize, usize)], slot: Slot) -> bool {
     let (lo, hi) = (slot.offset, slot.offset + slot.bytes());
     spans
@@ -33,20 +59,12 @@ fn covers(spans: &[(u32, usize, usize)], slot: Slot) -> bool {
 }
 
 fn clobber_plan() -> Plan {
-    let sel = Selected {
-        values: vec![
-            fval(16, Home::Input(0)),
-            fval(16, Home::Temp),
-            fval(16, Home::Temp),
-        ],
-        ops: vec![
-            mop(scale(-9.5), "layer.0.c", vec![Val(0)], Val(1), vec![]),
-            mop(scale(-9.5), "layer.1.c", vec![Val(1)], Val(2), vec![]),
-        ],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(2), vec![16])],
-        ..Selected::default()
-    };
+    let (inp, temp) = (fval(16, Home::Input(0)), fval(16, Home::Temp));
+    let ops = vec![
+        mop(scale(-9.5), "layer.0.c", vec![Val(0)], Val(1), vec![]),
+        mop(scale(-9.5), "layer.1.c", vec![Val(1)], Val(2), vec![]),
+    ];
+    let sel = selected(vec![inp, temp, temp], ops, 2, &[], &[]);
     assign(&sel, &schedule(&sel))
 }
 
@@ -59,29 +77,15 @@ fn check_slice_parity(plan: &Plan, slices: usize) {
 #[test]
 fn sliced_layer_live_parity() {
     // Layer 0 writes `mid` via `Home::Slice` strips.
-    let sel = Selected {
-        values: vec![
-            fval(16, Home::Input(0)),        // 0: inp
-            fval(16, Home::Temp),            // 1: mid
-            fval(8, Home::Slice(Val(0), 0)), // 2: inp[0..8]
-            fval(8, Home::Slice(Val(1), 0)), // 3: mid[0..8]
-            fval(8, Home::Slice(Val(0), 8)), // 4: inp[8..16]
-            fval(8, Home::Slice(Val(1), 8)), // 5: mid[8..16]
-            fval(16, Home::Temp),            // 6: h1
-            fval(16, Home::Temp),            // 7: out
-        ],
-        ops: vec![
-            mop(scale(2.0), "layer.0.s0", vec![Val(2)], Val(3), vec![]),
-            mop(scale(2.0), "layer.0.s1", vec![Val(4)], Val(5), vec![]),
-            mop(add(), "layer.1.a", vec![Val(1), Val(0)], Val(6), vec![]),
-            mop(scale(0.5), "layer.2.b", vec![Val(6)], Val(7), vec![]),
-        ],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(7), vec![16])],
-        strip_edges: vec![(0, 1)],
-        strip_interior: vec![false, true, false, false],
-        ..Selected::default()
-    };
+    let (inp, temp) = (fval(16, Home::Input(0)), fval(16, Home::Temp));
+    let values = [vec![inp, temp], strips(&[0, 1]), vec![temp; 2]].concat();
+    let ops = vec![
+        mop(scale(2.0), "layer.0.s0", vec![Val(2)], Val(3), vec![]),
+        mop(scale(2.0), "layer.0.s1", vec![Val(4)], Val(5), vec![]),
+        mop(add(), "layer.1.a", vec![Val(1), Val(0)], Val(6), vec![]),
+        mop(scale(0.5), "layer.2.b", vec![Val(6)], Val(7), vec![]),
+    ];
+    let sel = selected(values, ops, 7, &[(0, 1)], &[false, true, false, false]);
     for plan in [
         assign(&sel, &schedule(&sel)),
         assign_waves(&sel, &schedule_waves(&sel)),
@@ -91,31 +95,14 @@ fn sliced_layer_live_parity() {
         check_slice_parity(&plan, 2);
     }
 
-    // Verify `op.also` sliced outputs are also tracked.
-    let also_sel = Selected {
-        values: vec![
-            fval(16, Home::Input(0)),        // 0: inp
-            fval(16, Home::Temp),            // 1: primary
-            fval(16, Home::Temp),            // 2: extra (`also`)
-            fval(8, Home::Slice(Val(0), 0)), // 3
-            fval(8, Home::Slice(Val(1), 0)), // 4
-            fval(8, Home::Slice(Val(2), 0)), // 5
-            fval(8, Home::Slice(Val(0), 8)), // 6
-            fval(8, Home::Slice(Val(1), 8)), // 7
-            fval(8, Home::Slice(Val(2), 8)), // 8
-            fval(16, Home::Temp),            // 9: out
-        ],
-        ops: vec![
-            mop(scale(2.0), "layer.0.s0", vec![Val(3)], Val(4), vec![Val(5)]),
-            mop(scale(2.0), "layer.0.s1", vec![Val(6)], Val(7), vec![Val(8)]),
-            mop(add(), "layer.1.a", vec![Val(1), Val(2)], Val(9), vec![]),
-        ],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(9), vec![16])],
-        strip_edges: vec![(0, 1)],
-        strip_interior: vec![false, true, false],
-        ..Selected::default()
-    };
+    // Sliced `op.also` outputs are tracked too.
+    let values = [vec![inp, temp, temp], strips(&[0, 1, 2]), vec![temp]].concat();
+    let ops = vec![
+        mop(scale(2.0), "layer.0.s0", vec![Val(3)], Val(4), vec![Val(5)]),
+        mop(scale(2.0), "layer.0.s1", vec![Val(6)], Val(7), vec![Val(8)]),
+        mop(add(), "layer.1.a", vec![Val(1), Val(2)], Val(9), vec![]),
+    ];
+    let also_sel = selected(values, ops, 9, &[(0, 1)], &[false, true, false]);
     let aplan = assign(&also_sel, &schedule(&also_sel));
     let (acut, aspans) = &aplan.layer_live[0];
     assert!(covers(aspans, aplan.steps[*acut].reads[0]));
@@ -125,33 +112,21 @@ fn sliced_layer_live_parity() {
 #[test]
 fn cross_layer_strip_cuts() {
     // Cross-layer strip spans `layer.0` and `layer.1`.
-    let cross = Selected {
-        values: vec![
-            fval(16, Home::Input(0)),        // 0: inp
-            fval(16, Home::Temp),            // 1: ext
-            fval(8, Home::Slice(Val(0), 0)), // 2: inp[0..8]
-            fval(8, Home::Temp),             // 3: t0
-            fval(8, Home::Slice(Val(1), 0)), // 4: ext[0..8]
-            fval(8, Home::Slice(Val(0), 8)), // 5: inp[8..16]
-            fval(8, Home::Temp),             // 6: t1
-            fval(8, Home::Slice(Val(1), 8)), // 7: ext[8..16]
-            fval(16, Home::Temp),            // 8: h1
-            fval(16, Home::Temp),            // 9: out
-        ],
-        ops: vec![
-            mop(scale(2.0), "layer.0.s0", vec![Val(2)], Val(3), vec![]),
-            mop(scale(3.0), "layer.1.s0", vec![Val(3)], Val(4), vec![]),
-            mop(scale(2.0), "layer.0.s1", vec![Val(5)], Val(6), vec![]),
-            mop(scale(3.0), "layer.1.s1", vec![Val(6)], Val(7), vec![]),
-            mop(add(), "layer.1.post", vec![Val(1), Val(0)], Val(8), vec![]),
-            mop(scale(0.5), "layer.2.end", vec![Val(8)], Val(9), vec![]),
-        ],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(9), vec![16])],
-        strip_edges: vec![(0, 1), (1, 2), (2, 3)],
-        strip_interior: vec![false, true, true, true, false, false],
-        ..Selected::default()
-    };
+    let (inp, temp) = (fval(16, Home::Input(0)), fval(16, Home::Temp));
+    let strip = |v, at| fval(8, Home::Slice(Val(v), at));
+    let half = |at| vec![strip(0, at), fval(8, Home::Temp), strip(1, at)];
+    let values = [vec![inp, temp], half(0), half(8), vec![temp; 2]].concat();
+    let ops = vec![
+        mop(scale(2.0), "layer.0.s0", vec![Val(2)], Val(3), vec![]),
+        mop(scale(3.0), "layer.1.s0", vec![Val(3)], Val(4), vec![]),
+        mop(scale(2.0), "layer.0.s1", vec![Val(5)], Val(6), vec![]),
+        mop(scale(3.0), "layer.1.s1", vec![Val(6)], Val(7), vec![]),
+        mop(add(), "layer.1.post", vec![Val(1), Val(0)], Val(8), vec![]),
+        mop(scale(0.5), "layer.2.end", vec![Val(8)], Val(9), vec![]),
+    ];
+    let edges = [(0, 1), (1, 2), (2, 3)];
+    let inner = [false, true, true, true, false, false];
+    let cross = selected(values, ops, 9, &edges, &inner);
     let cplan = assign(&cross, &schedule(&cross));
     let cut_steps: Vec<usize> = cplan.layer_live.iter().map(|&(s, _)| s).collect();
     assert_eq!(cut_steps, vec![4, 5]);

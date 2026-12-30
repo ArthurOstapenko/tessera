@@ -33,10 +33,8 @@ fn fixed_by_value() {
     let d = dims();
     let heads = Shape::from([Rows, Heads, HeadDim]);
     assert_eq!(heads.elements(&d), Shape::from([Rows, Hidden]).elements(&d));
-    assert_ne!(
-        heads.elements(&d),
-        Shape::from([Context, Hidden]).elements(&d)
-    );
+    let other = Shape::from([Context, Hidden]);
+    assert_ne!(heads.elements(&d), other.elements(&d));
 }
 
 #[test]
@@ -47,17 +45,13 @@ fn undeclared_dim() {
 #[test]
 fn poly_overflow_explicit() {
     let d = dims();
-    let sum = (DimExpr::Const(u64::MAX) + DimExpr::Const(1))
-        .poly(&d)
-        .unwrap();
+    let over = DimExpr::Const(u64::MAX) + DimExpr::Const(1);
+    let sum = over.poly(&d).unwrap();
     assert_eq!(sum.as_const(), None);
     assert_eq!(sum.eval(&|_| None), None);
-    let product = (DimExpr::Const(u64::MAX) * DimExpr::Const(2))
-        .poly(&d)
-        .unwrap();
-    assert_eq!(product.as_const(), None);
-    let expr = DimExpr::Const(u64::MAX) + DimExpr::Const(1);
-    assert_eq!(expr.value(&d, &|_| None), None);
+    assert_eq!(over.value(&d, &|_| None), None);
+    let product = DimExpr::Const(u64::MAX) * DimExpr::Const(2);
+    assert_eq!(product.poly(&d).unwrap().as_const(), None);
 }
 
 #[test]

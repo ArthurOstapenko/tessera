@@ -12,20 +12,14 @@ fn poly_algebra_spill() {
         Dim::bounded(Segments, 2),
         Dim::fixed(Hidden, 64),
     ];
-    let expr =
-        (DimExpr::Dim(Rows) + DimExpr::Dim(Context)) * (DimExpr::Dim(Rows) + DimExpr::Const(2));
-    let p = expr.poly(&dims).unwrap();
-    let expected = (DimExpr::Dim(Rows) * DimExpr::Dim(Rows)
-        + DimExpr::Dim(Rows) * DimExpr::Dim(Context)
-        + DimExpr::Const(2) * DimExpr::Dim(Rows)
-        + DimExpr::Const(2) * DimExpr::Dim(Context))
-    .poly(&dims)
-    .unwrap();
+    let poly = |e: DimExpr| e.poly(&dims).unwrap();
+    let p = poly((Rows + Context) * (Rows + 2));
+    let expected = poly(Rows * Rows + Rows * Context + DimExpr::Const(2) * Rows + Context * 2);
     assert_eq!(p, expected);
-    assert!(p.covers(&DimExpr::Dim(Rows).poly(&dims).unwrap()));
-    assert!(!p.covers(&DimExpr::Const(1).poly(&dims).unwrap()));
-    assert_eq!(DimExpr::Const(0).poly(&dims).unwrap().as_const(), Some(0));
-    assert_eq!(DimExpr::Const(42).poly(&dims).unwrap().as_const(), Some(42));
+    assert!(p.covers(&poly(Rows.into())));
+    assert!(!p.covers(&poly(DimExpr::Const(1))));
+    assert_eq!(poly(DimExpr::Const(0)).as_const(), Some(0));
+    assert_eq!(poly(DimExpr::Const(42)).as_const(), Some(42));
     assert_eq!(p.as_const(), None);
     // Five bounded factors spill past the 4-factor inline monomial.
     let big = Shape::from([Segments, Picks, Context, Rows, Seqs])

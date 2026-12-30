@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use tessera_graph::DimName;
 use tessera_lower::cache_test::scale_add_device;
+use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::{Cache, Wants};
 use tessera_run::{PlanSpec, wanting_batch};
@@ -24,19 +25,14 @@ fn batch_matches_serial() {
         .map(Result::unwrap)
         .collect();
     assert!(Arc::ptr_eq(&got[1], &got[3]));
+    let shape = |p: &tessera_lower::Plan| (p.steps.len(), p.scratch());
     for (p, s) in got.iter().zip(&specs) {
         let (exp, _) = seq
             .wanting_shared(&g, 0, s.wants, &s.sizes, s.upto, &dev)
             .unwrap();
-        assert_eq!(
-            (p.steps.len(), p.scratch()),
-            (exp.steps.len(), exp.scratch())
-        );
+        assert_eq!(shape(p), shape(&exp));
     }
-    let hit = wanting_batch(&mut par, &[spec(2)], &dev)[0]
-        .as_ref()
-        .unwrap()
-        .clone();
+    let hit = wanting_batch(&mut par, &[spec(2)], &dev).remove(0).unwrap();
     assert!(Arc::ptr_eq(&hit, &got[1]));
 }
 
@@ -92,34 +88,22 @@ fn source_key_cache() {
     let (sc, sh) = (|_: &str| Arg::count(16), LShape::Line(16));
     let exp = Launch::of(&body(), &step, false, &sc, sh);
     let builds = AtomicUsize::new(0);
-    let mk = || {
-        Launch::of_cached(
-            TypeId::of::<Keyed<0>>(),
-            Some(source_key(("lt", 1u32))),
-            || {
-                builds.fetch_add(1, Ordering::Relaxed);
-                body()
-            },
-            &step,
-            false,
-            &sc,
-            sh,
-        )
+    let build = || {
+        builds.fetch_add(1, Ordering::Relaxed);
+        body()
     };
+    let (ty, key) = (TypeId::of::<Keyed<0>>(), || Some(source_key(("lt", 1u32))));
+    let mk = || Launch::of_cached(ty, key(), build, &step, false, &sc, sh);
     assert!(mk() == exp && mk() == exp && builds.load(Ordering::Relaxed) == 1);
 
-    let (f32_f, bf16_f) = (
-        tessera_lower::form::F32_FORM,
-        tessera_lower::form::BF16_FORM,
-    );
     let join = |n| {
         KernelRef::new(Join {
             left: n,
             right: n,
             rows: Extent::Fixed(4),
-            a_form: f32_f,
-            b_form: bf16_f,
-            out_form: bf16_f,
+            a_form: F32_FORM,
+            b_form: BF16_FORM,
+            out_form: BF16_FORM,
         })
     };
     let ks = [

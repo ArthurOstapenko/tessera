@@ -194,11 +194,6 @@ pub(crate) mod linux {
             self.slab.ptr
         }
 
-        #[cfg(test)]
-        pub(crate) fn is_buf_registered(&self) -> bool {
-            self.buf_reg
-        }
-
         pub(crate) fn read_all(&mut self, spans: &[SpanIo]) -> io::Result<()> {
             if spans.is_empty() {
                 return Ok(());

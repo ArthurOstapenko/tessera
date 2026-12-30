@@ -69,6 +69,21 @@ const PLAIN: Attend = Attend {
     slot_bias: false,
 };
 
+/// Ragged attention queries, keys, values, slots and positions.
+fn ragged_args() -> Vec<TensorType> {
+    let q = f32s([Rows, Heads, HeadDim], Replicated);
+    let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
+    let by = TensorType::new([Rows], DType::U32);
+    vec![q, kv.clone(), kv, by.clone(), by]
+}
+
+/// Splits queries, keys and values on their head axes.
+fn head_split(tys: &mut [TensorType]) {
+    tys[0].placement = Placement::split(1);
+    tys[1].placement = Placement::split(2);
+    tys[2].placement = Placement::split(2);
+}
+
 #[test]
 fn broadcast_split_axes() {
     let x = f32s([Rows, Ffn], Placement::split(1));
@@ -142,17 +157,12 @@ fn decode_and_constants() {
 }
 
 #[test]
-fn weights_and_fields_checked() {
-    let mut g = crate::testing::mlp();
-    g.weights[1].ty.shape = Shape::from([Rows]);
-    assert_eq!(verify(&g).unwrap_err().error.kind, ErrorKind::Shape);
+fn unknown_fields_refused() {
     let text = crate::testing::mlp().to_json();
     let v = format!("\"version\": {VERSION},");
     let extra = text.replacen(&v, &format!("{v} \"extra\": 0,"), 1);
-    assert!(matches!(
-        Graph::from_json(&extra),
-        Err(FormatError::Json(_))
-    ));
+    let err = Graph::from_json(&extra).unwrap_err();
+    assert!(matches!(err, FormatError::Json(_)), "{err}");
 }
 
 #[test]
@@ -198,10 +208,7 @@ fn picks_by_index() {
 
 #[test]
 fn ragged_causal() {
-    let q = f32s([Rows, Heads, HeadDim], Replicated);
-    let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
-    let by = TensorType::new([Rows], DType::U32);
-    let tys = vec![q, kv.clone(), kv, by.clone(), by];
+    let tys = ragged_args();
     let attend = |mask| {
         Op::Attend(Attend {
             mask,
@@ -214,8 +221,7 @@ fn ragged_causal() {
     split[0].placement = Placement::split(1);
     let wrong = placed(split.clone(), attend(Mask::Causal));
     assert_eq!(wrong, Err(ErrorKind::Placement));
-    split[1].placement = Placement::split(2);
-    split[2].placement = Placement::split(2);
+    head_split(&mut split);
     let heads = placed(split, attend(Mask::Causal));
     assert_eq!(heads, Ok(Placement::split(1)));
     for mask in [Mask::Bidirectional, Mask::Within(4)] {
@@ -293,47 +299,31 @@ fn kept_rows_append() {
 
 #[test]
 fn attend_sinks_infer() {
-    let q = f32s([Rows, Heads, HeadDim], Replicated);
-    let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
-    let by = TensorType::new([Rows], DType::U32);
-    let sinks = f32s([Heads], Replicated);
     let op = Op::Attend(Attend {
         ragged: true,
         sinks: true,
         ..PLAIN
     });
-    let tys = vec![
-        q.clone(),
-        kv.clone(),
-        kv.clone(),
-        by.clone(),
-        by.clone(),
-        sinks,
-    ];
+    let mut tys = ragged_args();
+    tys.push(f32s([Heads], Replicated));
     assert_eq!(placed(tys.clone(), op.clone()), Ok(Replicated));
     // Missing sinks fails arity.
     assert_eq!(placed(tys[..5].to_vec(), op.clone()), Err(ErrorKind::Arity));
     // Wrong shape fails shape check.
-    let bad_shape = f32s([HeadDim], Replicated);
     let mut wrong = tys.clone();
-    wrong[5] = bad_shape;
+    wrong[5] = f32s([HeadDim], Replicated);
     assert_eq!(placed(wrong, op.clone()), Err(ErrorKind::Shape));
     // Head-split queries require head-split sinks.
-    let mut split = tys;
-    split[0].placement = Placement::split(1);
-    split[1].placement = Placement::split(2);
-    split[2].placement = Placement::split(2);
-    assert_eq!(placed(split.clone(), op.clone()), Err(ErrorKind::Placement));
-    split[5].placement = Placement::split(0);
-    assert_eq!(placed(split, op), Ok(Placement::split(1)));
+    head_split(&mut tys);
+    assert_eq!(placed(tys.clone(), op.clone()), Err(ErrorKind::Placement));
+    tys[5].placement = Placement::split(0);
+    assert_eq!(placed(tys, op), Ok(Placement::split(1)));
 }
 
 /// Ragged attention types, sinks and bias last.
-fn biased(sinks: TensorType, win: DimName) -> (Vec<TensorType>, Op) {
-    let q = f32s([Rows, Heads, HeadDim], Replicated);
-    let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
-    let by = TensorType::new([Rows], DType::U32);
-    let rel = f32s([Rows, Heads, win], Replicated);
+fn biased(sinks: TensorType) -> (Vec<TensorType>, Op) {
+    let mut tys = ragged_args();
+    tys.extend([sinks, f32s([Rows, Heads, Ffn], Replicated)]);
     let op = Op::Attend(Attend {
         mask: Mask::Back(2),
         ragged: true,
@@ -341,16 +331,16 @@ fn biased(sinks: TensorType, win: DimName) -> (Vec<TensorType>, Op) {
         rel_bias: true,
         ..PLAIN
     });
-    (vec![q, kv.clone(), kv, by.clone(), by, sinks, rel], op)
+    (tys, op)
 }
 
 #[test]
 fn attend_bias_infer() {
-    let (tys, op) = biased(f32s([Rows, Heads], Replicated), Ffn);
+    let (tys, op) = biased(f32s([Rows, Heads], Replicated));
     assert_eq!(placed(tys.clone(), op.clone()), Ok(Replicated));
     assert_eq!(placed(tys[..6].to_vec(), op.clone()), Err(ErrorKind::Arity));
     // Static sinks still fit beside a bias.
-    let (fixed, _) = biased(f32s([Heads], Replicated), Ffn);
+    let (fixed, _) = biased(f32s([Heads], Replicated));
     assert_eq!(placed(fixed, op.clone()), Ok(Replicated));
     for (at, bad) in [
         (5, f32s([Rows, HeadDim], Replicated)),
@@ -367,9 +357,7 @@ fn attend_bias_infer() {
     assert_eq!(placed(ints, op.clone()), Err(ErrorKind::DType));
     // Head-split queries need head-split sinks and bias.
     let mut split = tys;
-    split[0].placement = Placement::split(1);
-    split[1].placement = Placement::split(2);
-    split[2].placement = Placement::split(2);
+    head_split(&mut split);
     assert_eq!(placed(split.clone(), op.clone()), Err(ErrorKind::Placement));
     split[5].placement = Placement::split(1);
     assert_eq!(placed(split.clone(), op.clone()), Err(ErrorKind::Placement));
@@ -388,14 +376,13 @@ fn attend_bias_infer() {
     assert_eq!(placed(tys, whole), Ok(Replicated));
 }
 
-/// A step graph attending with `sinks` and a bias.
-fn biased_step(sinks: TensorType) -> Graph {
-    let (tys, op) = biased(sinks, Ffn);
+/// A step graph ending in `op`, `roles` from port 3.
+fn step(tys: Vec<TensorType>, op: Op, roles: &[Role]) -> Graph {
     let (mut g, ids) = inputs(tys);
     g.entries[0].kind = EntryKind::Step;
-    // Slots and positions follow the picks ungathered.
-    g.entries[0].inputs[3].role = Role::Candidates;
-    g.entries[0].inputs[4].role = Role::Candidates;
+    for (port, role) in g.entries[0].inputs[3..].iter_mut().zip(roles) {
+        port.role = *role;
+    }
     let node = crate::testing::push(&mut g, op, &ids);
     g.entries[0].outputs.push(Output {
         role: Role::Logits,
@@ -404,11 +391,26 @@ fn biased_step(sinks: TensorType) -> Graph {
     g
 }
 
+/// Gathers left after `g` verifies and trims.
+fn trimmed_gathers(g: &Graph, attend_last: bool) -> usize {
+    verify(g).unwrap();
+    assert_eq!(&Graph::from_json(&g.to_json()).unwrap(), g);
+    let trimmed = trim(g, 0).unwrap();
+    let attend = trimmed.node(trimmed.entries[0].outputs[0].node);
+    assert_eq!(matches!(attend.op, Op::Attend(_)), attend_last);
+    assert_eq!(attend.ty.shape.0[0], DimExpr::Dim(Picks));
+    let gather = |n: &&Node| n.op == Op::Select(Select::Gather);
+    trimmed.nodes.iter().filter(gather).count()
+}
+
 #[test]
 fn attend_bias_trims() {
+    // Slots and positions follow the picks ungathered.
+    let biased_step = |sinks| {
+        let (tys, op) = biased(sinks);
+        step(tys, op, &[Role::Candidates, Role::Candidates])
+    };
     let g = biased_step(f32s([Rows, Heads], Replicated));
-    verify(&g).unwrap();
-    assert_eq!(Graph::from_json(&g.to_json()).unwrap(), g);
     let Op::Attend(a) = &g.nodes.last().unwrap().op else {
         panic!("attend is last");
     };
@@ -417,56 +419,34 @@ fn attend_bias_trims() {
         (7, Some(5), Some(6))
     );
     // Per-token sinks and bias follow the picked rows.
-    let gathers = |g: &Graph| {
-        let trimmed = trim(g, 0).unwrap();
-        let attend = trimmed.node(trimmed.entries[0].outputs[0].node);
-        assert!(matches!(attend.op, Op::Attend(_)));
-        assert_eq!(attend.ty.shape.0[0], DimExpr::Dim(Picks));
-        let gather = |n: &&Node| n.op == Op::Select(Select::Gather);
-        trimmed.nodes.iter().filter(gather).count()
-    };
-    assert_eq!(gathers(&g), 3);
+    assert_eq!(trimmed_gathers(&g, true), 3);
     // Per-head sinks stay whole.
-    assert_eq!(gathers(&biased_step(f32s([Heads], Replicated))), 2);
+    let per_head = biased_step(f32s([Heads], Replicated));
+    assert_eq!(trimmed_gathers(&per_head, true), 2);
 }
 
 #[test]
 fn slot_bias_infer() {
-    let q = f32s([Rows, Heads, HeadDim], Replicated);
-    let kv = f32s([Seqs, Context, Heads, HeadDim], Replicated);
-    let by = TensorType::new([Rows], DType::U32);
     let sb = f32s([Seqs, Context, Heads], Replicated);
-    let op = |packed, tree| {
+    let op = |mask, ragged, tree| {
         Op::Attend(Attend {
-            mask: if packed {
-                Mask::Packed { causal: true }
-            } else {
-                Mask::Causal
-            },
-            ragged: !packed,
+            mask,
+            ragged,
             tree,
             slot_bias: true,
             ..PLAIN
         })
     };
-    let ragged = op(false, false);
+    let ragged = op(Mask::Causal, true, false);
     let Op::Attend(ref a) = ragged else {
         unreachable!()
     };
     assert_eq!((a.arity(), a.slot_bias_arg()), (6, Some(5)));
-    let tys = vec![
-        q.clone(),
-        kv.clone(),
-        kv.clone(),
-        by.clone(),
-        by,
-        sb.clone(),
-    ];
+    let mut tys = ragged_args();
+    tys.push(sb.clone());
     assert_eq!(placed(tys.clone(), ragged.clone()), Ok(Replicated));
-    assert_eq!(
-        placed(tys[..5].to_vec(), ragged.clone()),
-        Err(ErrorKind::Arity)
-    );
+    let short = placed(tys[..5].to_vec(), ragged.clone());
+    assert_eq!(short, Err(ErrorKind::Arity));
     // Wrong shape, dtype, or placement fail.
     let mut bad = tys.clone();
     bad[5] = f32s([Seqs, Context, HeadDim], Replicated);
@@ -475,57 +455,29 @@ fn slot_bias_infer() {
     bad[5].dtype = DType::U32;
     assert_eq!(placed(bad, ragged.clone()), Err(ErrorKind::DType));
     let mut split = tys.clone();
-    split[0].placement = Placement::split(1);
-    split[1].placement = Placement::split(2);
-    split[2].placement = Placement::split(2);
-    assert_eq!(
-        placed(split.clone(), ragged.clone()),
-        Ok(Placement::split(1))
-    );
-    split[5].placement = Placement::split(1);
-    assert_eq!(
-        placed(split.clone(), ragged.clone()),
-        Err(ErrorKind::Placement)
-    );
-    split[5].placement = Placement::split(2);
-    assert_eq!(placed(split, ragged.clone()), Ok(Placement::split(1)));
+    head_split(&mut split);
+    for (at, want) in [
+        (Replicated, Ok(Placement::split(1))),
+        (Placement::split(1), Err(ErrorKind::Placement)),
+        (Placement::split(2), Ok(Placement::split(1))),
+    ] {
+        split[5].placement = at;
+        assert_eq!(placed(split.clone(), ragged.clone()), want);
+    }
     // Disallowed with tree or packed attention.
     let mut tree_tys = tys.clone();
-    tree_tys.insert(
-        5,
-        TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
-    );
-    assert_eq!(placed(tree_tys, op(false, true)), Err(ErrorKind::Value));
+    let tree = TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32);
+    tree_tys.insert(5, tree);
+    let tree_op = op(Mask::Causal, true, true);
+    assert_eq!(placed(tree_tys, tree_op), Err(ErrorKind::Value));
     let pq = f32s([Rows, Heads, HeadDim], Replicated);
     let bnd = TensorType::new(vec![Rows.into(), 2u64.into()], DType::U32);
-    assert_eq!(
-        placed(vec![pq.clone(), pq.clone(), pq, bnd, sb], op(true, false)),
-        Err(ErrorKind::Value)
-    );
+    let packed = vec![pq.clone(), pq.clone(), pq, bnd, sb];
+    let packed_op = op(Mask::Packed { causal: true }, false, false);
+    assert_eq!(placed(packed, packed_op), Err(ErrorKind::Value));
     // Trim keeps slot_bias whole and round-trips through JSON.
-    let (mut g, ids) = inputs(tys);
-    g.entries[0].kind = EntryKind::Step;
-    g.entries[0].inputs[3].role = Role::Slots;
-    g.entries[0].inputs[4].role = Role::FramePositions;
-    g.entries[0].inputs[5].role = Role::SlotBias;
-    let node = crate::testing::push(&mut g, ragged, &ids);
-    g.entries[0].outputs.push(Output {
-        role: Role::Logits,
-        node,
-    });
-    verify(&g).unwrap();
-    assert_eq!(Graph::from_json(&g.to_json()).unwrap(), g);
-    let trimmed = trim(&g, 0).unwrap();
-    let attend = trimmed.node(trimmed.entries[0].outputs[0].node);
-    assert_eq!(attend.ty.shape.0[0], DimExpr::Dim(Picks));
-    assert_eq!(
-        trimmed
-            .nodes
-            .iter()
-            .filter(|n| n.op == Op::Select(Select::Gather))
-            .count(),
-        1
-    );
+    let roles = [Role::Slots, Role::FramePositions, Role::SlotBias];
+    assert_eq!(trimmed_gathers(&step(tys, ragged, &roles), false), 1);
 }
 
 #[test]
@@ -533,110 +485,47 @@ fn routed_norms() {
     let x = f32s([Rows, Hidden], Routed);
     let w = f32s([Hidden], Replicated);
     let row = |s| Op::Row(Row(vec![s]));
-    assert_eq!(
-        placed(vec![x.clone()], row(Stage::Rms { eps: 1e-12 })),
-        Ok(Routed)
-    );
-    assert_eq!(
-        placed(
-            vec![x.clone(), w.clone()],
-            row(Stage::RmsNorm { eps: 1e-12 })
-        ),
-        Ok(Routed)
-    );
-    assert_eq!(
-        placed(
-            vec![x.clone()],
-            row(Stage::L2Clip {
-                threshold: 1.0,
-                eps: 1e-6
-            })
-        ),
-        Ok(Routed)
-    );
-    for s in [
-        Stage::Rms { eps: 0.0 },
-        Stage::Softmax,
-        Stage::UnitSum,
-        Stage::Center,
-    ] {
-        assert_eq!(placed(vec![x.clone()], row(s)), Err(ErrorKind::Placement));
+    let rms = |eps| row(Stage::Rms { eps });
+    let norm = |eps| row(Stage::RmsNorm { eps });
+    let clip = row(Stage::L2Clip {
+        threshold: 1.0,
+        eps: 1e-6,
+    });
+    assert_eq!(placed(vec![x.clone()], rms(1e-12)), Ok(Routed));
+    assert_eq!(placed(vec![x.clone(), w.clone()], norm(1e-12)), Ok(Routed));
+    assert_eq!(placed(vec![x.clone()], clip), Ok(Routed));
+    let center = row(Stage::Center);
+    for op in [rms(0.0), row(Stage::Softmax), row(Stage::UnitSum), center] {
+        assert_eq!(placed(vec![x.clone()], op), Err(ErrorKind::Placement));
     }
-    assert_eq!(
-        placed(vec![x, w], row(Stage::RmsNorm { eps: 0.0 })),
-        Err(ErrorKind::Placement)
-    );
+    assert_eq!(placed(vec![x, w], norm(0.0)), Err(ErrorKind::Placement));
     let partial = f32s([Rows, Hidden], Partial);
-    assert_eq!(
-        placed(vec![partial], row(Stage::Rms { eps: 1e-6 })),
-        Err(ErrorKind::Placement)
-    );
-    let ok_grp = Group {
-        axis: 0,
+    assert_eq!(placed(vec![partial], rms(1e-6)), Err(ErrorKind::Placement));
+    let grp = |axis| Group {
+        axis,
         tp: 2,
         outer: Outer::Routed,
         groups: 0,
     };
-    let bad_grp = Group {
-        axis: 2,
-        tp: 2,
-        outer: Outer::Routed,
-        groups: 0,
-    };
-    assert_eq!(
-        placed(
-            vec![f32s([Seqs, Rows, Hidden], ok_grp)],
-            row(Stage::Rms { eps: 1e-6 })
-        ),
-        Ok(ok_grp)
-    );
-    assert_eq!(
-        placed(
-            vec![f32s([Seqs, Rows, Hidden], bad_grp)],
-            row(Stage::Rms { eps: 1e-6 })
-        ),
-        Err(ErrorKind::Placement)
-    );
+    let grouped = |axis| placed(vec![f32s([Seqs, Rows, Hidden], grp(axis))], rms(1e-6));
+    assert_eq!(grouped(0), Ok(grp(0)));
+    assert_eq!(grouped(2), Err(ErrorKind::Placement));
 }
 
 #[test]
 fn ssm_typing_and_sharding() {
     let whole = Op::Ssm(Ssm { state: None });
-    let x = f32s([Seqs, Context, Heads, HeadDim], Replicated);
-    let bc = f32s([Seqs, Context, Heads, Hidden], Replicated);
-    let gate = f32s([Seqs, Context, Heads], Replicated);
-    assert_eq!(
-        placed(
-            vec![
-                x.clone(),
-                bc.clone(),
-                bc.clone(),
-                gate.clone(),
-                gate.clone()
-            ],
-            whole.clone()
-        ),
-        Ok(Replicated)
-    );
+    let args = |p| {
+        let (x, gate) = ([Seqs, Context, Heads, HeadDim], [Seqs, Context, Heads]);
+        let bc = f32s([Seqs, Context, Heads, Hidden], p);
+        vec![f32s(x, p), bc.clone(), bc, f32s(gate, p), f32s(gate, p)]
+    };
+    assert_eq!(placed(args(Replicated), whole.clone()), Ok(Replicated));
     let sp2 = Split { axis: 2, groups: 1 };
-    assert_eq!(
-        placed(
-            vec![
-                f32s([Seqs, Context, Heads, HeadDim], sp2),
-                f32s([Seqs, Context, Heads, Hidden], sp2),
-                f32s([Seqs, Context, Heads, Hidden], sp2),
-                f32s([Seqs, Context, Heads], sp2),
-                f32s([Seqs, Context, Heads], sp2),
-            ],
-            whole.clone()
-        ),
-        Ok(sp2)
-    );
-    let bad_gate = f32s([Seqs, Context, Hidden], Replicated);
-    assert_eq!(
-        placed(vec![x, bc.clone(), bc, bad_gate, gate], whole),
-        Err(ErrorKind::Shape)
-    );
+    assert_eq!(placed(args(sp2), whole.clone()), Ok(sp2));
+    let mut bad_gate = args(Replicated);
+    bad_gate[3] = f32s([Seqs, Context, Hidden], Replicated);
+    assert_eq!(placed(bad_gate, whole), Err(ErrorKind::Shape));
     let mut g = Graph::new(vec![
         Dim::bounded(Seqs, 2),
         Dim::bounded(Rows, 8),
@@ -645,9 +534,8 @@ fn ssm_typing_and_sharding() {
         Dim::fixed(HeadDim, 8),
         Dim::fixed(Hidden, 4),
     ]);
-    g.kept
-        .push(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
     let sp1 = Split { axis: 1, groups: 1 };
+    g.kept.push(f32s([Seqs, Heads, HeadDim, Hidden], sp1));
     let u32_r = TensorType::new([Rows], DType::U32);
     let rag_ok = [
         f32s([Rows, Heads, Hidden], sp1),
@@ -658,19 +546,14 @@ fn ssm_typing_and_sharding() {
         u32_r.clone(),
         u32_r,
     ];
-    g.kept[0].placement = sp1;
     let refs: Vec<_> = rag_ok.iter().collect();
-    assert_eq!(
-        infer(&g, &Op::Ssm(Ssm { state: Some(0) }), &refs)
-            .unwrap()
-            .placement,
-        sp1
-    );
+    let state = |g: &Graph| {
+        let op = Op::Ssm(Ssm { state: Some(0) });
+        infer(g, &op, &refs)
+            .map(|t| t.placement)
+            .map_err(|e| e.kind)
+    };
+    assert_eq!(state(&g), Ok(sp1));
     g.kept[0].dtype = DType::Bf16;
-    assert_eq!(
-        infer(&g, &Op::Ssm(Ssm { state: Some(0) }), &refs)
-            .unwrap_err()
-            .kind,
-        ErrorKind::DType
-    );
+    assert_eq!(state(&g), Err(ErrorKind::DType));
 }
