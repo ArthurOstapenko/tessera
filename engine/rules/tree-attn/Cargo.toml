@@ -16,6 +16,7 @@ tessera-lower = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-mem = { workspace = true }
+tessera-rule-cases = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }
