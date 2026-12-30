@@ -186,6 +186,7 @@ pub struct Options {
     /// Compiled kernel image cache directory, or `off`.
     pub kernel_cache: Option<String>,
     pub max_connections: usize,
+    pub(crate) max_connections_explicit: bool,
     /// Optional HTTP request body byte cap for all routes.
     pub max_body: Option<usize>,
     /// Optional API key required on non-health routes.
@@ -267,6 +268,7 @@ impl Default for Options {
             attic: false,
             kernel_cache: None,
             max_connections: 64,
+            max_connections_explicit: false,
             max_body: None,
             api_key: None,
             key_from_file: false,
@@ -448,7 +450,10 @@ impl Options {
                 self.kv_system_after = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--loop-guard" => LoopGuard::add(&mut self.loop_guards, value)?,
-            "--max-connections" => self.max_connections = value.parse().ok()?,
+            "--max-connections" => {
+                self.max_connections = value.parse().ok()?;
+                self.max_connections_explicit = true;
+            }
             "--max-body" => self.max_body = Some(tessera_http::parse_size(&value)?),
             "--api-key" if !self.key_from_file => {
                 self.api_key = Some((!value.is_empty()).then_some(value)?)
@@ -680,10 +685,21 @@ fn write_port(path: &Path, port: u16) -> std::io::Result<()> {
     std::fs::write(&part, format!("{port}\n")).and_then(|()| std::fs::rename(&part, path))
 }
 
+/// Effective HTTP connection limit, scaling default up with `slots`.
+impl Options {
+    pub(crate) fn effective_max_connections(&self) -> usize {
+        if self.max_connections_explicit {
+            self.max_connections
+        } else {
+            self.max_connections.max(self.slots.saturating_mul(2))
+        }
+    }
+}
+
 /// Builds HTTP connection and body limits from `probe`.
 pub(crate) fn http_limits(probe: &Options) -> tessera_http::Limits {
     let mut limits = tessera_http::Limits {
-        gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
+        gate: Arc::new(tessera_http::Capped::new(probe.effective_max_connections())),
         cors: probe.cors_origin.clone(),
         ..Default::default()
     };

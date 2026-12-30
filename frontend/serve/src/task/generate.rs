@@ -311,15 +311,16 @@ pub(crate) fn spec_warm_rows(
     base.max(high)
 }
 
-/// Speculative decode warm cap accounting for `spec.suffix_max`.
+/// Speculative decode warm cap across suffix, wide, and slots.
 pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
     let knob = engine.knob_reader();
     let suf = usize::from(knob("spec", "suffix_min").unwrap_or(4) > 0)
         * knob("spec", "suffix_max").unwrap_or(15);
-    let cap = engine
-        .chunk(o.max_batch_rows)
-        .min(engine.context().min(256));
-    spec_warm_rows(o.slots, draft_k, own, suf, cap)
+    let wb = knob("spec", "wide_block").unwrap_or(0);
+    let vr = knob("batch", "verify_rows").unwrap_or(0);
+    let (k, hi) = super::spec_warm_ceiling(o.slots, (draft_k, wb), (suf, vr));
+    let cap = engine.chunk(o.max_batch_rows).min(engine.context().min(hi));
+    spec_warm_rows(o.slots, k, own, suf, cap)
 }
 
 /// Offline checks always cover all buckets.

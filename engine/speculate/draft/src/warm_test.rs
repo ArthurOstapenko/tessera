@@ -42,6 +42,22 @@ fn warm_drafter_deep_sampled() {
     dr.run_taps_batch(&[job(0, 1, 20012, 20000), job(1, 2, 7012, 7000)], w_mixed)
         .unwrap();
     assert_eq!(dr.cached_plans(), warmed);
+    assert!(crate::warm::warm_slot_counts(0).is_empty());
+    for n in 1..=8 {
+        assert_eq!(
+            crate::warm::warm_slot_counts(n),
+            (1..=n).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        crate::warm::warm_slot_counts(12),
+        [1, 2, 3, 4, 5, 6, 7, 8, 12]
+    );
+    let s128 = crate::warm::warm_slot_counts(128);
+    assert_eq!(
+        s128,
+        [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128]
+    );
 }
 
 #[test]

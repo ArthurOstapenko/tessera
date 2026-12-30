@@ -587,6 +587,29 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
     warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
 }
 
+/// Multi-slot verify ceiling for wide blocks and suffix bursts.
+pub(crate) fn spec_warm_ceiling(
+    slots: usize,
+    (draft_k, wide_block): (usize, usize),
+    (suf, verify): (usize, usize),
+) -> (usize, usize) {
+    let k = draft_k.max(wide_block.saturating_sub(1));
+    let eff = if slots > 1 && suf > 0 {
+        k.max(suf.min(31))
+    } else {
+        k
+    };
+    let max_hi = if slots > 64 { 1024 } else { 512 };
+    let hi = if slots > 1 {
+        verify
+            .max(slots.saturating_mul(eff.saturating_add(1)))
+            .clamp(256, max_hi)
+    } else {
+        256
+    };
+    (eff, hi)
+}
+
 pub(super) fn warm_rows_with(
     slots: usize,
     extra: Option<usize>,

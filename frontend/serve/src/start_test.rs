@@ -107,6 +107,10 @@ fn loading_flags() {
     let custom = crate::start::http_limits(&o);
     let custom = ["/v1/chat/completions", "/v1/diarize"].map(|p| custom.body_limit(p));
     assert_eq!(custom, [1024, 1024]);
+    assert_eq!(o.effective_max_connections(), 64);
+    assert!(o.flag("--slots", "128".into()).is_some() && o.effective_max_connections() == 256);
+    assert!(o.flag("--max-connections", "32".into()).is_some());
+    assert_eq!(o.effective_max_connections(), 32);
     let h = crate::start::help();
     assert!(h.contains("/v1/chat/completions") && h.contains("/v1/audio/transcriptions"));
     assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));

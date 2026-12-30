@@ -121,6 +121,28 @@ fn warm_rank(
     }
 }
 
+/// Compact slot counts warmed for multi-slot drafter plans.
+pub(crate) fn warm_slot_counts(slots: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let direct = slots.min(8);
+    out.extend(1..=direct);
+    let mut step = 8usize;
+    while step < slots {
+        let mid = step.saturating_add(step >> 1);
+        if mid < slots {
+            out.push(mid);
+        }
+        step = step.saturating_mul(2);
+        if step < slots {
+            out.push(step);
+        }
+    }
+    if slots > direct {
+        out.push(slots);
+    }
+    out
+}
+
 /// Unique `Context` buckets covering `base_end` plus deep checkpoints.
 pub(crate) fn warm_contexts(base_end: usize, max_ctx: usize, deep: bool) -> Vec<u64> {
     let mut out = vec![context_bucket(base_end, max_ctx)];
@@ -215,7 +237,8 @@ impl Drafter {
         let solo_wants = self.warm_wants(false);
         let multi_wants = self.warm_wants(true);
         let mut items: Vec<WarmItem> = Vec::new();
-        for j in 1..=slots {
+        let slot_counts = warm_slot_counts(slots);
+        for &j in &slot_counts {
             let decode_hi = j
                 .saturating_mul(per_slot)
                 .min(prefill_cap.max(j.saturating_mul(block)));
@@ -261,7 +284,7 @@ impl Drafter {
                 rows.reverse();
                 rows
             };
-            for j in 1..=slots {
+            for &j in &slot_counts {
                 let decode_hi = j.saturating_mul(per_slot.max(wb + 1)).min(max_rows);
                 let wants_list = if j == 1 { &w_solo } else { &w_multi };
                 for f in w_buckets(decode_hi) {

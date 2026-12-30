@@ -299,6 +299,7 @@ impl Drafter {
         let end = cap.saturating_add(self.max_block()).min(self.core.context);
         let contexts = crate::warm::warm_contexts(end, self.core.context, true);
         let wide_wants = self.wide_cached.then(|| self.warm_wants_entry(4, false));
+        let slot_counts = crate::warm::warm_slot_counts(slots);
         for &ctx in &contexts {
             let mut r = cap;
             loop {
@@ -308,7 +309,7 @@ impl Drafter {
                 }
                 r = (r * 2).min(pre_cap);
             }
-            for picks in 1..=slots {
+            for &picks in &slot_counts {
                 for &wants in wants_list {
                     let q_sizes = vec![
                         (Seqs, slots as u64),

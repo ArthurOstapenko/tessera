@@ -21,7 +21,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
         host: options.host.clone(),
         port: options.port,
         port_file: options.port_file.take(),
-        max_connections: options.max_connections,
+        max_connections: options.effective_max_connections(),
+        max_connections_explicit: options.max_connections_explicit,
+        slots: options.slots,
         max_body: options.max_body,
         cors_origin: options.cors_origin.clone(),
         api_key: options.api_key.take(),
@@ -103,7 +105,7 @@ where
     let limits = http_limits(&probe);
     let key = probe.api_key.take();
     let progress = probe.progress.clone();
-    let max_connections = probe.max_connections;
+    let max_connections = probe.effective_max_connections();
     let drain = limits.drain.clone();
 
     tessera_http::Drain::catch_stop();

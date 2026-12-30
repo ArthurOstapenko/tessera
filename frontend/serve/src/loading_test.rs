@@ -88,6 +88,9 @@ fn warm_rows_buckets() {
     assert!(sw(4, 15, 64, 128, 256) == 129 && sw(4, 15, 64, 128, 64) == 64);
     assert!(sw(16, 12, 64, 128, 256) == 208 && mw(16, 3, 64, 256) == 64);
     assert!(mw(16, 3, 0, 256) == 64 && mw(128, 3, 0, 256) == 256);
+    let sc = crate::task::spec_warm_ceiling;
+    assert!(sc(1, (7, 0), (15, 0)) == (7, 256) && sc(32, (3, 7), (15, 0)) == (15, 512));
+    assert!(sc(128, (3, 7), (15, 0)) == (15, 1024) && sc(128, (3, 7), (0, 0)) == (6, 896));
     let ord = warm::warm_plan_buckets(2048, false, &many);
     let mut exp: Vec<_> = base.iter().map(|&r| (true, r)).collect();
     exp.extend(many.iter().map(|&r| (false, r)));
