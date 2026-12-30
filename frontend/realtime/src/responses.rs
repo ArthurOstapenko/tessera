@@ -655,8 +655,8 @@ fn execute(backend: Backend, spec: RunSpec, inbox: Sender<Input>) {
         };
         if let Some(s) = &mut stream {
             s.push(&piece, &mut events);
-            if done.is_some() {
-                s.finish(&mut events);
+            if let Some((finish, ..)) = done {
+                s.finish_with(finish == Finish::Stop, &mut events);
             }
         } else if !piece.is_empty() {
             events.push(ResponseEvent::Content(piece));

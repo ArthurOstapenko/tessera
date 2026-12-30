@@ -1,4 +1,4 @@
-use crate::delegate::{Delegator, Outcome, ResponsesConfig, RunSpec, parse_update};
+use crate::delegate::{Backend, Delegator, Outcome, ResponsesConfig, RunSpec, parse_update};
 use crate::live::{Input, close, create};
 use crate::live_test::{PATH, body, caller, dial, listen, post, refused, speak, wait};
 use crate::prefill_test::{VisLog, shown};
@@ -234,6 +234,27 @@ fn responses_delegation() {
     let hangup = format!("{PATH}/{}/close", session["id"].as_str().unwrap());
     assert_eq!(close(&post(&hangup, &json!({}))).status, 200);
     assert_eq!(wait(&heard, "session.closed")["reason"], "close_requested");
+}
+
+#[test]
+fn delegated_atem_call() {
+    let format = include_str!("../../chat/formats/muse_glimmer.json");
+    let atem = ResponseParser::from_config(&format!(r#"{{"response_template":{format}}}"#));
+    let (m, replies) = caller(|_| Arc::new(ToolChat(atem.unwrap().unwrap())), false, None);
+    let backend = Backend::from_model(&m, m.chat.clone().unwrap(), m.generator.clone().unwrap());
+    let raw = json!({"model":"m","tools":[fn_tool("ping")]});
+    let config = ResponsesConfig::parse(&raw, |n| n == "m").unwrap();
+    let mut del = Delegator::new("s".into(), config);
+    let run = del.delegated("d".into(), 0, vec![]).run.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::responses::spawn(backend, run, tx).unwrap();
+    let (_, mut sink) = replies.recv_timeout(Duration::from_secs(20)).unwrap();
+    // The stop token ends the call, without `<|eot|>`.
+    sink(done_step(
+        r#" to=ping<|message|><atem:function_calls><atem:invoke name="ping"></atem:invoke></atem:function_calls>"#,
+    ));
+    let called = |i| matches!(i, Input::BackendEvent { call: Some(_), .. });
+    assert!(rx.iter().any(called), "the run ended without a call");
 }
 
 #[test]
