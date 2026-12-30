@@ -4,9 +4,6 @@
 mod codebooks;
 #[cfg(test)]
 mod codebooks_test;
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-#[allow(dead_code)]
-mod interpreter;
 #[cfg_attr(not(test), allow(dead_code))]
 mod lut;
 #[cfg(test)]

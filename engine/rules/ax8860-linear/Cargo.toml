@@ -7,7 +7,7 @@ publish.workspace = true
 description = "AX8860P Neutron v7 linear matmul lowering rules"
 
 [dependencies]
-ax_tinyc = { package = "open-ax8860-tinyc", version = "0.2.2" }
+ax_tinyc = { package = "open-ax8860-tinyc", version = "0.3.0" }
 tessera-ax8860 = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

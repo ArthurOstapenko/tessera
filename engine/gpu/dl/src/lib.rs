@@ -105,7 +105,7 @@ impl Library {
     }
 
     /// Open `path` so later opens of its soname reuse it.
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "ax8860"))]
     pub fn open_global(path: &str) -> Result<Self, String> {
         sys::open(path, true)
             .map(Self)

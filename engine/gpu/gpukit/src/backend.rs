@@ -100,7 +100,7 @@ fn present(backend: Backend) -> bool {
         Backend::Rocm => any(&["/dev/kfd"]),
         // Common Intel display devices must not stop a CPU run.
         Backend::Intel => false,
-        Backend::Ax8860 => any(&["/opt/lib/libax_engine.so"]),
+        Backend::Ax8860 => any(&["/opt/lib/libax_interpreter.so"]),
     }
 }
 

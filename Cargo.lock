@@ -1634,7 +1634,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8256acae0b5525f22cbccb02a2562db40dabfcb17cfa983855c9428937d66dc"
 dependencies = [
- "open-ax8860-tinyc",
+ "open-ax8860-tinyc 0.2.2",
 ]
 
 [[package]]
@@ -1642,6 +1642,15 @@ name = "open-ax8860-tinyc"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "387b3d0bb49fb51b4b81717bf7c6c216eddc4161135a093889e55066a3b62de3"
+dependencies = [
+ "flatbuffers",
+]
+
+[[package]]
+name = "open-ax8860-tinyc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c847ffc9ab0c2d51c9cac96333bace19c19eb4d7e00f8a3c555bcf992bd4d318"
 dependencies = [
  "flatbuffers",
 ]
@@ -2616,8 +2625,7 @@ version = "0.1.0"
 name = "tessera-ax8860"
 version = "0.1.0"
 dependencies = [
- "libc",
- "open-ax8860-tinyc",
+ "open-ax8860-tinyc 0.3.0",
  "serde_json",
  "tessera-gpukit",
  "tessera-mem",
@@ -2628,7 +2636,7 @@ name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
  "open-ax8860-sim",
- "open-ax8860-tinyc",
+ "open-ax8860-tinyc 0.3.0",
  "tessera-ax8860",
  "tessera-gpukit",
  "tessera-graph",
@@ -3832,7 +3840,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "open-ax8860-tinyc",
+ "open-ax8860-tinyc 0.3.0",
  "serde_json",
  "tessera-dl",
  "tessera-platform",

@@ -8,6 +8,7 @@ description = "dlopen for the runtimes that load at run time"
 
 [features]
 default = []
-# The global-open path. CUDA and ROCm RTC preloads need it.
+# The global-open path. CUDA, ROCm, and AX8860 preloads need it.
 cuda = []
 rocm = []
+ax8860 = []
