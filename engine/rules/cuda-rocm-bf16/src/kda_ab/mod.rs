@@ -26,7 +26,7 @@ tessera_lower::knob_table! {
     warps = 2, knob 1..=8;
     warps = 4, rows 33..=u64::MAX, chip "sm_120";
     warps = 4, chip "sm_121";
-    min_blocks = 4, knob 1..=16;
+    min_blocks, knob 1..=16, dynamic;
     tc_min_rows = 33, knob 1..=65536;
     fast_exp = 0, knob 0..=1;
     fast_exp = 1, chip "sm_120";
@@ -188,6 +188,9 @@ fn dec_source(k: &KdaDecay) -> tessera_lower::Source {
         .into_iter()
         .chain(mx8_code(k.w_form))
         .chain(planar.then_some(("KDA_DEC_PLANAR", 1)))
+        .chain(planar.then_some(("KDA_DEC_RM", rm)))
+        .chain(planar.then_some(("KDA_DEC_X_BF16", usize::from((k.flags & KD_X_BF16) != 0))))
+        .chain((planar && k.k.is_multiple_of(512)).then_some(("KDA_DEC_NO_T256", 1)))
         .chain(
             (!k.tc && w_mx8 && !planar && k.k.is_multiple_of(1024)).then_some(("KDA_DEC_K1024", 1)),
         )
@@ -292,14 +295,20 @@ fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
         op
     } else if mx8_dec {
         let (loads, width, held, int_ops, sh_ops) = if planar {
-            let x_b = if x_bf { 8.0 } else { 16.0 };
-            let x_loads = 4.0 * r;
+            let x_loads = if x_bf { 2.0 * r } else { 4.0 * r };
             let total = 1.03125 + x_loads;
-            let bytes = 16.5 + x_loads * x_b;
+            let bytes = 16.5 + x_loads * 16.0;
+            let p_held = match (x_bf, rm) {
+                (true, 1) => 40.0,
+                (true, 4) => 64.0,
+                (true, _) => 80.0,
+                (false, 1) => 48.0,
+                (false, _) => 80.0,
+            };
             (
                 total,
                 bytes / total,
-                if rm == 1 { 48.0 } else { 80.0 },
+                p_held,
                 24.0 + (2.0 * r) / trips,
                 r / (32.0 * trips),
             )
@@ -594,11 +603,18 @@ fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
     let alog_bf16 = is_bf16(plain(tree.node(a_log).form))?;
     let exp_bf16 = is_bf16(exp.form)?;
     let tune = DecayTune::at(&tree.knobs, plan_target(tree, m));
-    let (warps, min_blocks) = (tune.warps(), tune.min_blocks());
+    let warps = tune.warps();
     let tc = !is_mx8(w_form)
         && m >= tune.tc_min_rows()
         && tree.compute_at(at) == Compute::Bf16
         && decay_smem(m, warps, true, false, false) <= tree.group_bytes;
+    let rm = decay_rm(m, tc);
+    let default_blk = if !tc && is_planar(w_form) && x_bf16 && rm <= 4 {
+        8usize.min((sm_threads(&tree.chip) / (warps * 32)).max(1))
+    } else {
+        4
+    };
+    let min_blocks = tune.min_blocks(|| default_blk);
     (m <= tune.max_rows() && warps * 32 * min_blocks <= sm_threads(&tree.chip)).then_some(())?;
     check_decay_bounds(m, n, k, head_dim, warps)?;
     if !tc && is_mx8(w_form) {

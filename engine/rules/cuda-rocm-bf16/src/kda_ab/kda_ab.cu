@@ -323,6 +323,96 @@ TESSERA_FN void kd_decay_tc_body(
 #endif
 }
 
+TESSERA_FN float kd_fma4_bf16(float4 w, u32 x0, u32 x1, float acc) {
+    return fmaf(w.x, __uint_as_float(x0 << 16u),
+           fmaf(w.y, __uint_as_float(x0 & 0xFFFF0000u),
+           fmaf(w.z, __uint_as_float(x1 << 16u),
+           fmaf(w.w, __uint_as_float(x1 & 0xFFFF0000u), acc))));
+}
+template <u32 RM, bool X_BF16>
+TESSERA_FN void kd_planar_accum8(float acc[RM], const u8* __restrict__ x, u64 m0, u32 active_m,
+                                 u64 col, u32 k, u32 q0, u32 q1, float sc) {
+    float4 w0 = kd_scale_w4(q0, sc);
+    if constexpr (X_BF16) {
+        float4 w1 = kd_scale_w4(q1, sc);
+        const u16* x16 = reinterpret_cast<const u16*>(x) + m0 * u64(k) + col;
+        constexpr u32 CH = (RM <= 2u) ? RM : 2u;
+#pragma unroll
+        for (u32 rb = 0u; rb < RM; rb += CH) {
+            uint4 xh[CH];
+#pragma unroll
+            for (u32 j = 0u; j < CH; j++) {
+                u32 r = rb + j;
+                xh[j] = (RM == 1u || r < active_m)
+                    ? __ldg(reinterpret_cast<const uint4*>(x16 + u64(r) * u64(k)))
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (u32 j = 0u; j < CH; j++) {
+                u32 r = rb + j;
+                acc[r] = kd_fma4_bf16(w0, xh[j].x, xh[j].y, acc[r]);
+                acc[r] = kd_fma4_bf16(w1, xh[j].z, xh[j].w, acc[r]);
+            }
+        }
+    } else {
+        const float* xf = reinterpret_cast<const float*>(x) + m0 * u64(k) + col;
+#pragma unroll
+        for (u32 r = 0u; r < RM; r++) if (RM == 1u || r < active_m) {
+            float4 xa = __ldg(reinterpret_cast<const float4*>(xf + u64(r) * u64(k)));
+            acc[r] = fmaf(w0.x, xa.x, fmaf(w0.y, xa.y, fmaf(w0.z, xa.z, fmaf(w0.w, xa.w, acc[r]))));
+        }
+        float4 w1 = kd_scale_w4(q1, sc);
+#pragma unroll
+        for (u32 r = 0u; r < RM; r++) if (RM == 1u || r < active_m) {
+            float4 xb = __ldg(reinterpret_cast<const float4*>(xf + u64(r) * u64(k) + 4u));
+            acc[r] = fmaf(w1.x, xb.x, fmaf(w1.y, xb.y, fmaf(w1.z, xb.z, fmaf(w1.w, xb.w, acc[r]))));
+        }
+    }
+}
+template <u32 RM, bool X_BF16>
+TESSERA_FN void kd_planar_loop(float acc[RM], const u8* __restrict__ x, const u8* __restrict__ w,
+                               u32 row, u64 m0, u32 active_m, u32 k, u32 warp, u32 lane) {
+    u64 count = __ldg(reinterpret_cast<const unsigned long long*>(w));
+    u32 chunks = k >> 9u;
+    const u8* cp = w + 128ull + u64(row) * u64(k) + u64(lane << 4u);
+    const u8* sp = w + 128ull + count + u64(row) * u64(k >> 5u) + u64(lane >> 1u);
+    uint4 q0;
+    u32 e0;
+    auto load = [&](u32 ch) {
+        q0 = kd_ld_cs4(cp + (u64(ch) << 9u));
+        e0 = __ldg(sp + (u64(ch) << 4u));
+    };
+    if (warp < chunks) load(warp);
+    for (u32 ch = warp; ch < chunks; ch += KDA_DEC_WARPS) {
+        uint4 c0 = q0;
+        u32 s0 = e0;
+        if (ch + KDA_DEC_WARPS < chunks) load(ch + KDA_DEC_WARPS);
+        u64 col = (u64(ch) << 9u) + u64(lane << 4u);
+        float sc = kd_e8m0(s0);
+        if constexpr (X_BF16) {
+            kd_planar_accum8<RM, true>(acc, x, m0, active_m, col, k, c0.x, c0.y, sc);
+            kd_planar_accum8<RM, true>(acc, x, m0, active_m, col + 8u, k, c0.z, c0.w, sc);
+        } else {
+#pragma unroll 1
+            for (u32 h = 0u; h < 2u; h++) {
+                u32 w0 = (h == 0u) ? c0.x : c0.z;
+                u32 w1 = (h == 0u) ? c0.y : c0.w;
+                kd_planar_accum8<RM, false>(acc, x, m0, active_m, col + u64(h << 3u), k, w0, w1, sc);
+            }
+        }
+    }
+#if !defined(KDA_DEC_NO_T256)
+    if ((k & 256u) != 0u && warp == 0u) {
+        u64 col = (u64(chunks) << 9u) + u64(lane << 3u);
+        const u8* cp2 = w + 128ull + u64(row) * u64(k) + col;
+        const u8* sp2 = w + 128ull + count + u64(row) * u64(k >> 5u) + (u64(chunks) << 4u) + u64(lane >> 2u);
+        uint2 c2 = __ldg(reinterpret_cast<const uint2*>(cp2));
+        float sc = kd_e8m0(__ldg(sp2));
+        kd_planar_accum8<RM, X_BF16>(acc, x, m0, active_m, col, k, c2.x, c2.y, sc);
+    }
+#endif
+}
+
 template <bool W_MX8, u32 RM>
 TESSERA_FN void kd_decay_body(
     const u8* __restrict__ x, const u8* __restrict__ w, const u8* __restrict__ dt_bias,
@@ -335,27 +425,15 @@ TESSERA_FN void kd_decay_body(
         u64 m0 = u64(blockIdx.y) * u64(RM);
         if (row >= n || m0 >= u64(m)) return;
         u32 active_m = (RM == 1u) ? 1u : static_cast<u32>(min(u64(RM), u64(m) - m0));
-        bool x_bf16 = (flags & KD_X_BF16) != 0u;
-        u64 count = __ldg(reinterpret_cast<const unsigned long long*>(w));
-        const u8* cp = w + 128ull + u64(row) * u64(k);
-        const u8* sp = w + 128ull + count + u64(row) * u64(k >> 5u);
-        u64 pol = kd_evict_pol();
-        bool cp_a16 = (reinterpret_cast<u64>(cp) & 15ull) == 0ull;
         float acc[RM];
 #pragma unroll
         for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
-        for (u64 col = u64(warp << 9u) + u64(lane << 4u); col < u64(k); col += u64(KDA_DEC_WARPS << 9u)) {
-            float sc = kd_e8m0(__ldg(sp + (col >> 5u)));
-            uint4 qv = kd_ld_evict4_safe(cp, col, u64(k), pol, cp_a16);
-            float4 w0 = kd_scale_w4(qv.x, sc), w1 = kd_scale_w4(qv.y, sc);
-            float4 w2 = kd_scale_w4(qv.z, sc), w3 = kd_scale_w4(qv.w, sc);
-#pragma unroll
-            for (u32 r = 0u; r < RM; r++) if (r < active_m) {
-                u64 x_idx = (m0 + u64(r)) * u64(k) + col;
-                acc[r] = kd_fma8(acc[r], w0, w1, kd_ld4(x, x_idx, x_bf16), kd_ld4(x, x_idx + 4ull, x_bf16));
-                acc[r] = kd_fma8(acc[r], w2, w3, kd_ld4(x, x_idx + 8ull, x_bf16), kd_ld4(x, x_idx + 12ull, x_bf16));
-            }
-        }
+#if defined(KDA_DEC_X_BF16)
+        kd_planar_loop<RM, (KDA_DEC_X_BF16 != 0)>(acc, x, w, row, m0, active_m, k, warp, lane);
+#else
+        if ((flags & KD_X_BF16) != 0u) kd_planar_loop<RM, true>(acc, x, w, row, m0, active_m, k, warp, lane);
+        else kd_planar_loop<RM, false>(acc, x, w, row, m0, active_m, k, warp, lane);
+#endif
 #else
         __shared__ alignas(16) u32 sm_buf[KDA_DEC_WARPS][268];
         __shared__ float part[RM][KDA_DEC_WARPS];
@@ -600,9 +678,15 @@ using tessera::u8;
     const u8* __restrict__ x, const u8* __restrict__ w, const u8* __restrict__ b, const u8* __restrict__ a, \
     u8* __restrict__ o, u32 m, u32 n, u32 k, u32 hd, float s, u32 f) { kd_decay_body<MX8, RM>(x, w, b, a, o, m, n, k, hd, s, f); }
 #if defined(KDA_DEC_PLANAR)
+#if !defined(KDA_DEC_RM) || KDA_DEC_RM == 1
 KD_DEC_ENTRY(cuda_kda_dec_mx8p_m1, true, 1u)
+#endif
+#if !defined(KDA_DEC_RM) || KDA_DEC_RM == 4
 KD_DEC_ENTRY(cuda_kda_dec_mx8p_m4, true, 4u)
+#endif
+#if !defined(KDA_DEC_RM) || KDA_DEC_RM == 8
 KD_DEC_ENTRY(cuda_kda_dec_mx8p_m8, true, 8u)
+#endif
 #else
 KD_DEC_ENTRY(cuda_kda_dec_mx8_m1, true, 1u)
 KD_DEC_ENTRY(cuda_kda_dec_mx8_m4, true, 4u)
