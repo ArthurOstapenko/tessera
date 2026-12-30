@@ -6,11 +6,11 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Shape, Source, Step,
-    T, Tree,
+    Arg, ByBackend, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Read, Shape, Source,
+    Step, T, Tree,
 };
 
-const TCONV_THREADS: usize = 128;
+const TCONV_THREADS: usize = 32;
 
 tessera_lower::knob_table! {
     kernel "cuda_tree_conv" as TreeConvTune;
@@ -35,11 +35,12 @@ fn conv_source() -> Source {
     order = Order::Fixed,
     accepts = conv_accepts,
     emits = conv_emits,
-    needs = needs(Backend::Cuda, 4096, TCONV_THREADS),
+    needs = needs(Backend::Cuda, 3584, TCONV_THREADS),
     source = conv_source(),
     launches = conv_launches,
     commit = conv_commit,
     no_spare,
+    pdl,
 )]
 struct CudaTreeConv {
     seqs: usize,
@@ -47,6 +48,7 @@ struct CudaTreeConv {
     width: usize,
     taps: usize,
     fast_math: bool,
+    early: bool,
     keeping: Keeping,
     bf16_mask: u32,
 }
@@ -70,9 +72,23 @@ fn conv_commit(k: &CudaTreeConv) -> Option<KernelRef> {
 }
 
 fn conv_launches(k: &CudaTreeConv, step: &Step) -> Vec<Launch> {
+    let vec4 = k.width.is_multiple_of(4) && k.taps == 4;
+    let cols = if vec4 { k.width / 4 } else { k.width };
+    let col_blocks = cols.div_ceil(TCONV_THREADS).max(1);
+    let r_chunks = if k.keeping == Keeping::Commits || k.seqs >= 4 || k.rows.most() < 4 {
+        1
+    } else {
+        let target = if k.rows.most() >= 32 { 1536 } else { 768 };
+        let cap = (target / (k.seqs * col_blocks).max(1)).clamp(1, 16);
+        cap.min(k.rows.most()).min(65_535 / k.seqs.max(1)).max(1)
+    };
     let store_flags = usize::from(k.keeping != Keeping::Peeks)
         | (usize::from(k.fast_math) << 1)
-        | ((k.bf16_mask as usize) << 8);
+        | (usize::from(k.keeping == Keeping::Commits) << 2)
+        | (usize::from(k.early) << 3)
+        | (usize::from(vec4) << 4)
+        | ((k.bf16_mask as usize) << 8)
+        | (r_chunks << 16);
     let mut args: Vec<Arg> = (0..6).map(|i| step.read(i)).collect();
     args.extend([
         step.out(),
@@ -87,8 +103,8 @@ fn conv_launches(k: &CudaTreeConv, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
-            across: k.width.div_ceil(TCONV_THREADS).max(1),
-            down: k.seqs.clamp(1, 65_535),
+            across: col_blocks,
+            down: (k.seqs * r_chunks).clamp(1, 65_535),
             threads: TCONV_THREADS,
         },
     }]
@@ -103,12 +119,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             chip: &tree.chip,
         },
     );
+    let early = matches!(sp.reads.get(1), Some(&Read::Node(w)) if tree.weighed(w));
     let kernel = CudaTreeConv {
         seqs: sp.seqs,
         rows: sp.rows,
         width: sp.width,
         taps: sp.taps,
         fast_math: sp.fast_math && tune.fast_math() != 0,
+        early,
         keeping: sp.keeping,
         bf16_mask: sp.bf16_mask,
     };

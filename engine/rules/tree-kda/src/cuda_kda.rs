@@ -13,10 +13,13 @@ use tessera_lower::{
 tessera_lower::knob_table! {
     kernel "cuda_tree_kda" as TreeKdaTune;
     v_tile = 8, knob 8..=32;
+    v_tile = 32, chip "sm_120";
     v_tile = 32, chip "sm_121";
-    cow_slots = 5, knob 2..=5;
+    cow_slots = 5, knob 1..=5;
+    cow_slots = 2, chip "sm_120";
     cow_slots = 2, chip "sm_121";
     min_blocks = 4, knob 1..=8;
+    min_blocks = 2, chip "sm_120";
     min_blocks = 2, chip "sm_121";
     fast_math = 1, knob 0..=1;
 }
@@ -40,22 +43,45 @@ fn norm_v_tile(v: usize, width: usize) -> usize {
     }
 }
 
-fn kda_smem(v_tile: usize, cow_slots: usize) -> usize {
+fn kda_k_slots(key_width: usize) -> usize {
+    if key_width <= 64 { 16 } else { 32 }
+}
+
+fn kda_smem(
+    v_tile: usize,
+    cow_slots: usize,
+    k_slots: usize,
+    commit_only: bool,
+    vector_decay: bool,
+) -> usize {
+    let red_rows = if v_tile == 16 { 2 } else { 4 };
+    let red = 2 * red_rows * v_tile * 4;
+    if commit_only {
+        let kg = (1 + usize::from(vector_decay)) * 4 * k_slots * 4;
+        let meta = 8 + 8 * MAX_NODES + 2 * MAX_NODES;
+        return (kg + red + meta).next_multiple_of(16);
+    }
     let threads = 4 * v_tile;
-    let cow = cow_slots * 32 * threads * 4;
-    let qkg = 3 * 4 * 32 * 4;
-    let red = 2 * 4 * v_tile * 4;
-    let meta = 8 + 4 + 7 * MAX_NODES;
+    let cow = cow_slots * k_slots * threads * 4;
+    let qkg = (2 + usize::from(vector_decay)) * 4 * k_slots * 4;
+    let meta = 24 + 4 * MAX_NODES;
     (cow + qkg + red + meta).next_multiple_of(16)
 }
 
-fn kda_source(v_tile: usize, cow_slots: usize, min_blocks: usize) -> Source {
+fn kda_source(k: &CudaTreeKda) -> Source {
+    let k_slots = kda_k_slots(k.key_width);
+    let commit_only = usize::from(k.keeping == Keeping::Commits);
+    let slots = if commit_only != 0 { 1 } else { k.cow_slots };
     let text = tessera_device::cuda_prefixed(
         kda_text(),
         [
-            ("TKDA_V_TILE", v_tile),
-            ("TKDA_MAX_SLOTS", cow_slots),
-            ("TKDA_MIN_BLOCKS", min_blocks),
+            ("TKDA_V_TILE", k.v_tile),
+            ("TKDA_MAX_SLOTS", slots),
+            ("TKDA_MIN_BLOCKS", k.min_blocks),
+            ("TKDA_K_SLOTS", k_slots),
+            ("TKDA_COMMIT_ONLY", commit_only),
+            ("TKDA_FAST", usize::from(k.fast_math)),
+            ("TKDA_VEC_DECAY", usize::from(k.vector_decay)),
         ],
     );
     Source::Fixed {
@@ -65,8 +91,10 @@ fn kda_source(v_tile: usize, cow_slots: usize, min_blocks: usize) -> Source {
 }
 
 fn kda_needs(k: &CudaTreeKda) -> Needs {
+    let k_slots = kda_k_slots(k.key_width);
+    let commit_only = k.keeping == Keeping::Commits;
     Needs {
-        dynamic_shared: kda_smem(k.v_tile, k.cow_slots),
+        dynamic_shared: kda_smem(k.v_tile, k.cow_slots, k_slots, commit_only, k.vector_decay),
         ..needs(Backend::Cuda, 0, 4 * k.v_tile)
     }
 }
@@ -81,10 +109,11 @@ fn kda_needs(k: &CudaTreeKda) -> Needs {
     accepts = kda_accepts,
     emits = kda_emits,
     needs = kda_needs(self),
-    source = kda_source(self.v_tile, self.cow_slots, self.min_blocks),
+    source = kda_source(self),
     launches = kda_launches,
     commit = kda_commit,
     no_spare,
+    pdl,
 )]
 struct CudaTreeKda {
     scale: f32,
@@ -134,6 +163,7 @@ fn kda_launches(k: &CudaTreeKda, step: &Step) -> Vec<Launch> {
     };
     let store_flags = usize::from(k.keeping != Keeping::Peeks)
         | (usize::from(k.fast_math) << 1)
+        | (usize::from(k.keeping == Keeping::Commits) << 2)
         | ((k.bf16_mask as usize) << 8);
     let mut args: Vec<Arg> = (0..9).map(|i| step.read(i)).collect();
     args.extend([
@@ -166,16 +196,45 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if sp.householder != 1 {
         return None;
     }
-    let tune = TreeKdaTune::at(
-        &tree.knobs,
-        Target {
-            rows: sp.rows.most() as u64,
-            chip: &tree.chip,
-        },
-    );
+    let target = Target {
+        rows: sp.rows.most() as u64,
+        chip: &tree.chip,
+    };
+    let tune = TreeKdaTune::at(&tree.knobs, target);
     let v_tile = norm_v_tile(tune.v_tile(), sp.width);
-    let cow_slots = tune.cow_slots().clamp(2, 5);
-    let min_blocks = tune.min_blocks().clamp(1, 8);
+    let fast_math = sp.fast_math && tune.fast_math() != 0;
+    let k_slots = kda_k_slots(sp.key_width);
+    let mut cow_slots = tune.cow_slots().clamp(1, 5);
+    let mut min_blocks = tune.min_blocks().clamp(1, 8);
+    let pin_slots = tree
+        .knobs
+        .lookup_at("cuda_tree_kda", "cow_slots", &target)
+        .is_some();
+    let pin_blocks = tree
+        .knobs
+        .lookup_at("cuda_tree_kda", "min_blocks", &target)
+        .is_some();
+    let ctas = sp.seqs * sp.heads * sp.width.div_ceil(v_tile);
+    if v_tile == 32 && !pin_blocks && k_slots == 16 && min_blocks < 4 {
+        min_blocks = 4;
+    } else if v_tile == 32
+        && k_slots == 32
+        && fast_math
+        && !pin_slots
+        && !pin_blocks
+        && cow_slots == 2
+        && min_blocks == 2
+    {
+        let wave2 = match tree.chip.as_str() {
+            "sm_120" => 340,
+            "sm_121" => 96,
+            _ => usize::MAX,
+        };
+        if ctas > wave2 {
+            cow_slots = 1;
+            min_blocks = 3;
+        }
+    }
     let kernel = CudaTreeKda {
         scale: sp.scale,
         seqs: sp.seqs,
@@ -185,7 +244,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         key_width: sp.key_width,
         width: sp.width,
         vector_decay: sp.vector_decay,
-        fast_math: sp.fast_math && tune.fast_math() != 0,
+        fast_math,
         keeping: sp.keeping,
         bf16_mask: sp.bf16_mask,
         v_tile,
