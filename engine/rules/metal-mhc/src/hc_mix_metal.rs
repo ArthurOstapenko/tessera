@@ -535,4 +535,4 @@ tessera_lower::rule!(
     why = why,
     lacks = LACKS
 );
-mod mhc;
+pub(crate) mod mhc;

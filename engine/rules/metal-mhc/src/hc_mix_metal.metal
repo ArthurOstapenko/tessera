@@ -170,176 +170,318 @@ MHCM_DI_KERNEL(mhcm_down_inj_m4, 1u, 4u)
 MHCM_DI_KERNEL(mhcm_down_inj_gen, 1u, 0u)
 MHCM_DI_KERNEL(mhcm_down_inj_2c4, 2u, 0u)
 
+static inline ushort mhc_f32_to_bf16(float x) {
+    uint u = as_type<uint>(x);
+    return ushort((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+static inline float mhc_load1(device const uchar *p, ulong off, uint bf16) {
+    return bf16 ? as_type<float>(uint(*(device const ushort *)(p + (off << 1u))) << 16u)
+                : *(device const float *)(p + (off << 2u));
+}
+
 static inline void mhc_store1(device uchar *p, ulong off, float v, uint bf16) {
-    if (bf16 != 0u) ((device ushort *)p)[off] = to_bf16(v); else ((device float *)p)[off] = v;
+    if (bf16) *(device ushort *)(p + (off << 1u)) = mhc_f32_to_bf16(v);
+    else *(device float *)(p + (off << 2u)) = v;
 }
+
+static inline float4 mhc_load4(device const uchar *p, ulong off, uint bf16) {
+    return bf16 ? as_type<float4>(uint4(*(device const ushort4 *)(p + (off << 1u))) << 16u)
+                : *(device const float4 *)(p + (off << 2u));
+}
+
 static inline void mhc_load8(device const uchar *p, ulong off, uint bf16, thread float4 &v0, thread float4 &v1) {
-    if (bf16 != 0u) mhcm_load8((device const ushort *)(p + (off << 1u)), v0, v1);
-    else { device const float *fp = (device const float *)(p + (off << 2u)); v0 = *(device const float4 *)fp; v1 = *(device const float4 *)(fp + 4u); }
-}
-static inline void mhc_store4(device uchar *p, ulong off, float4 v, uint bf16) {
-    if (bf16 != 0u) *(device ushort4 *)(p + (off << 1u)) = ushort4(to_bf16(v.x), to_bf16(v.y), to_bf16(v.z), to_bf16(v.w));
-    else *(device float4 *)(p + (off << 2u)) = v;
+    if (bf16) {
+        mhcm_load8((device const ushort *)(p + (off << 1u)), v0, v1);
+    } else {
+        device const float *fp = (device const float *)(p + (off << 2u));
+        v0 = *(device const float4 *)fp;
+        v1 = *(device const float4 *)(fp + 4u);
+    }
 }
 
 // Single-pass RMSNorm, 24-column bf16 projection, scale, and bias.
 kernel void metal_mhc_rms_proj(
-    device const uchar *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
+    device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
     device const uchar *scale [[buffer(2)]], device const uchar *base [[buffer(3)]],
-    device uchar *out [[buffer(4)]], constant uint &rows [[buffer(5)]], constant uint &k [[buffer(6)]],
-    constant float &eps [[buffer(7)]], constant uint &bm [[buffer(8)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    device uchar *out [[buffer(4)]], constant uint &rows [[buffer(5)]],
+    constant uint &k [[buffer(6)]], constant float &eps [[buffer(7)]],
+    constant uint &bf16_mask [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
     uint col = tg.x, row = tg.y;
     if (col >= 24u || row >= rows) return;
-    uint sg = tid >> 5u, lane = tid & 31u, xb = bm & 1u;
-    device const ushort *wp = w + ulong(col) * k;
-    ulong xb0 = ulong(row) * k;
-    float da = 0.0f, sa = 0.0f;
+    uint sg = tid >> 5u, lane = tid & 31u;
+    uint x_bf16 = (bf16_mask >> 0u) & 1u, w_bf16 = (bf16_mask >> 4u) & 1u;
+    ulong w_base = ulong(col) * ulong(k), x_base = ulong(row) * ulong(k);
+    float dot_acc = 0.0f, sq_acc = 0.0f;
     for (uint i = tid * 8u; i < k; i += MHCM_DI_THREADS * 8u) {
-        float4 w0, w1, x0, x1; mhcm_load8(wp + i, w0, w1); mhc_load8(x, xb0 + i, xb, x0, x1);
-        da += dot(x0, w0) + dot(x1, w1); sa += dot(x0, x0) + dot(x1, x1);
+        float4 w0, w1, x0, x1;
+        mhc_load8(w, w_base + ulong(i), w_bf16, w0, w1);
+        mhc_load8(x, x_base + ulong(i), x_bf16, x0, x1);
+        dot_acc += dot(x0, w0) + dot(x1, w1);
+        sq_acc += dot(x0, x0) + dot(x1, x1);
     }
-    float ds = simd_sum(da), ss = simd_sum(sa);
-    threadgroup float wd[MHCM_DI_SIMDS], ws[MHCM_DI_SIMDS];
-    if (lane == 0u) { wd[sg] = ds; ws[sg] = ss; }
+    float ds = simd_sum(dot_acc), ss = simd_sum(sq_acc);
+    threadgroup float ws_dot[MHCM_DI_SIMDS], ws_sq[MHCM_DI_SIMDS];
+    if (lane == 0u) { ws_dot[sg] = ds; ws_sq[sg] = ss; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        float dt = 0.0f, st = 0.0f;
+        float d_tot = 0.0f, s_tot = 0.0f;
         #pragma unroll
-        for (uint i = 0u; i < MHCM_DI_SIMDS; i++) { dt += wd[i]; st += ws[i]; }
+        for (uint i = 0u; i < MHCM_DI_SIMDS; i++) { d_tot += ws_dot[i]; s_tot += ws_sq[i]; }
+        float inv_rms = rsqrt(s_tot / float(k) + eps);
         uint si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
-        float sv = load1(scale, ulong(si), ((bm >> 1u) & 1u) != 0u), bv = load1(base, ulong(col), ((bm >> 2u) & 1u) != 0u);
-        mhc_store1(out, ulong(row) * 24ul + col, fma(dt * rsqrt(st / float(k) + eps), sv, bv), (bm >> 3u) & 1u);
+        float sv = mhc_load1(scale, ulong(si), (bf16_mask >> 1u) & 1u);
+        float bv = mhc_load1(base, ulong(col), (bf16_mask >> 2u) & 1u);
+        mhc_store1(out, ulong(row) * 24ul + ulong(col), fma(d_tot * inv_rms, sv, bv), (bf16_mask >> 3u) & 1u);
     }
 }
 
-// Wide-batch RMSNorm + 24-col bf16 projection + scale/bias.
-kernel void metal_mhc_rms_wide(
-    device const uchar *x [[buffer(0)]], device const ushort *w [[buffer(1)]],
-    device const uchar *scale [[buffer(2)]], device const uchar *base [[buffer(3)]],
-    device uchar *out [[buffer(4)]], constant uint &rows [[buffer(5)]], constant uint &k [[buffer(6)]],
-    constant float &eps [[buffer(7)]], constant uint &bm [[buffer(8)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint hi = tg.x, row = tg.y;
-    if (hi >= 2u || row >= rows) return;
-    uint sg = tid >> 5u, lane = tid & 31u, c0 = hi * 12u + sg * 3u, xb = bm & 1u;
-    ulong xb0 = ulong(row) * k;
-    device const ushort *w0p = w + ulong(c0) * k, *w1p = w + ulong(c0 + 1u) * k, *w2p = w + ulong(c0 + 2u) * k;
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, sq = 0.0f;
-    for (uint i = lane * 8u; i < k; i += 256u) {
-        float4 x0, x1, wa, wb; mhc_load8(x, xb0 + i, xb, x0, x1); sq += dot(x0, x0) + dot(x1, x1);
-        mhcm_load8(w0p + i, wa, wb); d0 += dot(x0, wa) + dot(x1, wb);
-        mhcm_load8(w1p + i, wa, wb); d1 += dot(x0, wa) + dot(x1, wb);
-        mhcm_load8(w2p + i, wa, wb); d2 += dot(x0, wa) + dot(x1, wb);
+static inline void mhc_load_sb3(
+    device const uchar *scale, device const uchar *base, uint c0, uint bf16_mask,
+    thread float &sv0, thread float &sv1, thread float &sv2,
+    thread float &bv0, thread float &bv1, thread float &bv2
+) {
+    uint s_bf16 = (bf16_mask >> 1u) & 1u, b_bf16 = (bf16_mask >> 2u) & 1u;
+    sv0 = mhc_load1(scale, ulong((c0 < 4u) ? 0u : ((c0 < 8u) ? 1u : 2u)), s_bf16);
+    sv1 = mhc_load1(scale, ulong((c0 + 1u < 4u) ? 0u : ((c0 + 1u < 8u) ? 1u : 2u)), s_bf16);
+    sv2 = mhc_load1(scale, ulong((c0 + 2u < 4u) ? 0u : ((c0 + 2u < 8u) ? 1u : 2u)), s_bf16);
+    bv0 = mhc_load1(base, ulong(c0), b_bf16);
+    bv1 = mhc_load1(base, ulong(c0 + 1u), b_bf16);
+    bv2 = mhc_load1(base, ulong(c0 + 2u), b_bf16);
+}
+
+// Row-tiled RMSNorm + 24-col projection + scale/bias.
+template <uint RM, bool FULL = false>
+static inline void metal_mhc_rms_wide_body(
+    device const uchar *x, device const uchar *w, device const uchar *scale,
+    device const uchar *base, device uchar *out, uint rows, uint k, float eps,
+    uint bf16_mask, uint2 tg, uint tid
+) {
+    uint half_idx = FULL ? 0u : tg.x, row0 = tg.y * RM;
+    if ((!FULL && half_idx >= 2u) || row0 >= rows) return;
+    uint sg = tid >> 5u, lane = tid & 31u, c0 = half_idx * 12u + sg * 3u;
+    uint x_bf16 = (bf16_mask >> 0u) & 1u, w_bf16 = (bf16_mask >> 4u) & 1u;
+    ulong w_base = ulong(c0) * ulong(k);
+    uint nr = min(RM, rows - row0);
+
+    float d0[RM], d1[RM], d2[RM], sq[RM];
+    #pragma unroll
+    for (uint r = 0u; r < RM; r++) {
+        d0[r] = 0.0f; d1[r] = 0.0f; d2[r] = 0.0f; sq[r] = 0.0f;
     }
-    float ir = rsqrt(simd_sum(sq) / float(k) + eps);
-    float dots[3] = { simd_sum(d0), simd_sum(d1), simd_sum(d2) };
-    if (lane == 0u) {
-        ulong ob = ulong(row) * 24ul;
+
+    for (uint i = lane * 8u; i < k; i += 256u) {
+        float4 wa0, wa1, wb0, wb1, wc0, wc1;
+        mhc_load8(w, w_base + ulong(i), w_bf16, wa0, wa1);
+        mhc_load8(w, w_base + ulong(k) + ulong(i), w_bf16, wb0, wb1);
+        mhc_load8(w, w_base + 2ul * ulong(k) + ulong(i), w_bf16, wc0, wc1);
         #pragma unroll
-        for (uint j = 0u; j < 3u; j++) {
-            uint col = c0 + j, si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
-            float sv = load1(scale, ulong(si), ((bm >> 1u) & 1u) != 0u), bv = load1(base, ulong(col), ((bm >> 2u) & 1u) != 0u);
-            mhc_store1(out, ob + col, fma(dots[j] * ir, sv, bv), (bm >> 3u) & 1u);
+        for (uint r = 0u; r < RM; r++) {
+            if (RM == 1u || r < nr) {
+                float4 x0, x1;
+                mhc_load8(x, ulong(row0 + r) * ulong(k) + ulong(i), x_bf16, x0, x1);
+                sq[r] += dot(x0, x0) + dot(x1, x1);
+                d0[r] += dot(x0, wa0) + dot(x1, wa1);
+                d1[r] += dot(x0, wb0) + dot(x1, wb1);
+                d2[r] += dot(x0, wc0) + dot(x1, wc1);
+            }
+        }
+    }
+
+    float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f, bv0 = 0.0f, bv1 = 0.0f, bv2 = 0.0f;
+    if (lane == 0u) mhc_load_sb3(scale, base, c0, bf16_mask, sv0, sv1, sv2, bv0, bv1, bv2);
+    uint o_bf16 = (bf16_mask >> 3u) & 1u;
+    #pragma unroll
+    for (uint r = 0u; r < RM; r++) {
+        if (RM == 1u || r < nr) {
+            float inv_rms = rsqrt(simd_sum(sq[r]) / float(k) + eps);
+            float s0 = simd_sum(d0[r]), s1 = simd_sum(d1[r]), s2 = simd_sum(d2[r]);
+            if (lane == 0u) {
+                ulong ob = ulong(row0 + r) * 24ul + ulong(c0);
+                mhc_store1(out, ob + 0ul, fma(s0 * inv_rms, sv0, bv0), o_bf16);
+                mhc_store1(out, ob + 1ul, fma(s1 * inv_rms, sv1, bv1), o_bf16);
+                mhc_store1(out, ob + 2ul, fma(s2 * inv_rms, sv2, bv2), o_bf16);
+            }
         }
     }
 }
 
-// Fused sigmoid, shift, and 4-stream collapse.
-kernel void metal_mhc_pre_mix(
-    device const uchar *hyper [[buffer(0)]], device const uchar *src [[buffer(1)]],
-    device uchar *out [[buffer(2)]], constant uint &rows [[buffer(3)]], constant uint &dim [[buffer(4)]],
-    constant uint &ss [[buffer(5)]], constant uint &so [[buffer(6)]], constant float &eps [[buffer(7)]],
-    constant uint &bm [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint row = tg.y;
-    if (row >= rows) return;
-    bool hb = (bm & 1u) != 0u, sb = ((bm >> 1u) & 1u) != 0u;
-    uint ob = (bm >> 2u) & 1u;
-    threadgroup float sp[4];
-    if (tid < 4u) {
-        sp[tid] = 1.0f / (1.0f + exp(-load1(src, ulong(row) * ss + so + tid, sb))) + eps;
+// Single-pass float4-staged row-tiled RMSNorm and 24-col projection.
+template <uint RM>
+static inline void metal_mhc_rms_wide_sp_body(
+    device const uchar *x, device const uchar *w, device const uchar *scale,
+    device const uchar *base, device uchar *out, uint rows, uint k, float eps,
+    uint bf16_mask, uint2 tg, uint tid,
+    threadgroup float4 sm_x[RM][64], threadgroup float *sm_sq
+) {
+    uint row0 = tg.y * RM;
+    if (row0 >= rows) return;
+    uint sg = tid >> 5u, lane = tid & 31u, c0 = sg * 3u, nr = min(RM, rows - row0);
+    uint x_bf16 = (bf16_mask >> 0u) & 1u, w_bf16 = (bf16_mask >> 4u) & 1u;
+    float d0[RM], d1[RM], d2[RM], sq = 0.0f;
+    #pragma unroll
+    for (uint r = 0u; r < RM; r++) { d0[r] = 0.0f; d1[r] = 0.0f; d2[r] = 0.0f; }
+
+    for (uint k0 = 0u; k0 < k; k0 += 256u) {
+        uint i = k0 + lane * 8u, rd = lane * 2u;
+        if constexpr (RM == 8u) {
+            float4 lx0 = float4(0.0f), lx1 = float4(0.0f);
+            if (sg < nr && i < k) {
+                mhc_load8(x, ulong(row0 + sg) * ulong(k) + ulong(i), x_bf16, lx0, lx1);
+                sq += dot(lx0, lx0) + dot(lx1, lx1);
+            }
+            sm_x[sg][rd] = lx0;
+            sm_x[sg][rd + 1u] = lx1;
+        } else {
+            uint lr = sg >> 1u, sm_wr = (sg & 1u) * 32u + lane, x_i = k0 + sm_wr * 4u;
+            float4 lx = (lr < nr && x_i < k)
+                ? mhc_load4(x, ulong(row0 + lr) * ulong(k) + ulong(x_i), x_bf16)
+                : float4(0.0f);
+            sq += dot(lx, lx);
+            sm_x[lr][sm_wr] = lx;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 wa0 = float4(0.0f), wa1 = float4(0.0f), wb0 = float4(0.0f), wb1 = float4(0.0f), wc0 = float4(0.0f), wc1 = float4(0.0f);
+        if (i < k) {
+            ulong wb = ulong(c0) * ulong(k) + ulong(i);
+            mhc_load8(w, wb, w_bf16, wa0, wa1);
+            mhc_load8(w, wb + ulong(k), w_bf16, wb0, wb1);
+            mhc_load8(w, wb + 2ul * ulong(k), w_bf16, wc0, wc1);
+        }
+        #pragma unroll
+        for (uint r = 0u; r < RM; r++) {
+            float4 x0 = sm_x[r][rd], x1 = sm_x[r][rd + 1u];
+            d0[r] += dot(x0, wa0) + dot(x1, wa1);
+            d1[r] += dot(x0, wb0) + dot(x1, wb1);
+            d2[r] += dot(x0, wc0) + dot(x1, wc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float ss = simd_sum(sq);
+    if (lane == 0u) sm_sq[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f, bv0 = 0.0f, bv1 = 0.0f, bv2 = 0.0f;
+    if (lane == 0u) mhc_load_sb3(scale, base, c0, bf16_mask, sv0, sv1, sv2, bv0, bv1, bv2);
+    uint o_bf16 = (bf16_mask >> 3u) & 1u;
+    #pragma unroll
+    for (uint r = 0u; r < RM; r++) {
+        if (r < nr) {
+            float s0 = simd_sum(d0[r]), s1 = simd_sum(d1[r]), s2 = simd_sum(d2[r]);
+            if (lane == 0u) {
+                float sq_tot = (RM == 8u) ? sm_sq[r] : (sm_sq[r * 2u] + sm_sq[r * 2u + 1u]);
+                float inv_rms = rsqrt(sq_tot / float(k) + eps);
+                ulong ob = ulong(row0 + r) * 24ul + ulong(c0);
+                mhc_store1(out, ob + 0ul, fma(s0 * inv_rms, sv0, bv0), o_bf16);
+                mhc_store1(out, ob + 1ul, fma(s1 * inv_rms, sv1, bv1), o_bf16);
+                mhc_store1(out, ob + 2ul, fma(s2 * inv_rms, sv2, bv2), o_bf16);
+            }
+        }
+    }
+}
+
+// Coalesced row-and-column tiled RMSNorm + 24-col projection.
+template <uint RM, uint NC, uint NT, bool X_BF, bool W_BF>
+static inline void mhcm_rms_tile_loop(
+    device const uchar *x, device const uchar *w, uint c0, uint row0, uint nr,
+    uint k, uint tid, thread float (&d)[NC][RM], thread float (&sq)[RM]
+) {
+    for (uint i = tid * 8u; i < k; i += NT * 8u) {
+        float4 w0[NC], w1[NC];
+        #pragma unroll
+        for (uint c = 0u; c < NC; c++)
+            mhc_load8(w, ulong(c0 + c) * ulong(k) + ulong(i), uint(W_BF), w0[c], w1[c]);
+        #pragma unroll
+        for (uint r = 0u; r < RM; r++) {
+            if (r < nr) {
+                float4 x0, x1;
+                mhc_load8(x, ulong(row0 + r) * ulong(k) + ulong(i), uint(X_BF), x0, x1);
+                sq[r] += dot(x0, x0) + dot(x1, x1);
+                #pragma unroll
+                for (uint c = 0u; c < NC; c++)
+                    d[c][r] += dot(x0, w0[c]) + dot(x1, w1[c]);
+            }
+        }
+    }
+}
+
+template <uint RM, uint NC, uint NT>
+static inline void mhcm_rms_tile_body(
+    device const uchar *x, device const uchar *w, device const uchar *scale,
+    device const uchar *base, device uchar *out, uint rows, uint k, float eps,
+    uint bf16_mask, uint2 tg, uint tid, threadgroup float *ws
+) {
+    constexpr uint NSG = NT >> 5u;
+    uint c0 = tg.x * NC, row0 = tg.y * RM;
+    if (c0 >= 24u || row0 >= rows) return;
+    uint sg = tid >> 5u, lane = tid & 31u, nr = min(RM, rows - row0);
+    float d[NC][RM], sq[RM];
+    #pragma unroll
+    for (uint r = 0u; r < RM; r++) {
+        sq[r] = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < NC; c++) d[c][r] = 0.0f;
+    }
+    uint fmt = (bf16_mask & 1u) | (((bf16_mask >> 4u) & 1u) << 1u);
+    if (fmt == 0u) mhcm_rms_tile_loop<RM, NC, NT, false, false>(x, w, c0, row0, nr, k, tid, d, sq);
+    else if (fmt == 2u) mhcm_rms_tile_loop<RM, NC, NT, false, true>(x, w, c0, row0, nr, k, tid, d, sq);
+    else if (fmt == 1u) mhcm_rms_tile_loop<RM, NC, NT, true, false>(x, w, c0, row0, nr, k, tid, d, sq);
+    else mhcm_rms_tile_loop<RM, NC, NT, true, true>(x, w, c0, row0, nr, k, tid, d, sq);
+    #pragma unroll
+    for (uint r = 0u; r < RM; r++) {
+        float ss = simd_sum(sq[r]);
+        if (lane == 0u) ws[r * NSG + sg] = ss;
+        #pragma unroll
+        for (uint c = 0u; c < NC; c++) {
+            float ds = simd_sum(d[c][r]);
+            if (lane == 0u) ws[((c + 1u) * RM + r) * NSG + sg] = ds;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3];
-    ulong hbase = ulong(row) * 4ul * dim, obase = ulong(row) * dim;
-    for (uint d4 = tid << 2u; d4 < dim; d4 += MHCM_DI_THREADS << 2u) {
-        ulong h0b = hbase + d4;
-        float4 r = fma(float4(p0), load4(hyper, h0b, hb),
-            fma(float4(p1), load4(hyper, h0b + dim, hb),
-            fma(float4(p2), load4(hyper, h0b + 2ul * dim, hb),
-                float4(p3) * load4(hyper, h0b + 3ul * dim, hb))));
-        mhc_store4(out, obase + d4, r, ob);
+    if (tid < RM * NC) {
+        uint c = tid / RM, r = tid - c * RM;
+        if (r < nr) {
+            float s_tot = 0.0f, d_tot = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < NSG; s++) {
+                s_tot += ws[r * NSG + s];
+                d_tot += ws[((c + 1u) * RM + r) * NSG + s];
+            }
+            float inv_rms = rsqrt(s_tot / float(k) + eps);
+            uint col = c0 + c, si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
+            float sv = mhc_load1(scale, ulong(si), (bf16_mask >> 1u) & 1u);
+            float bv = mhc_load1(base, ulong(col), (bf16_mask >> 2u) & 1u);
+            mhc_store1(out, ulong(row0 + r) * 24ul + ulong(col),
+                       fma(d_tot * inv_rms, sv, bv), (bf16_mask >> 3u) & 1u);
+        }
     }
 }
 
-// 16 lanes per row, 8 rows per threadgroup.
-kernel void metal_mhc_sinkhorn(
-    device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]], constant uint &rows [[buffer(2)]],
-    constant uint &iters [[buffer(3)]], constant float &eps [[buffer(4)]], constant uint &ib [[buffer(5)]],
-    constant uint &ob [[buffer(6)]], constant uint &ss [[buffer(7)]], constant uint &so [[buffer(8)]],
-    uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint row = tg * 8u + (tid >> 4u), loc = tid & 15u, r = loc >> 2u, c = loc & 3u;
-    float v = (row < rows) ? load1(src, ulong(row) * ss + so + loc, ib != 0u) : 0.0f;
-    float mx = max(v, simd_shuffle_xor(v, 1u)); mx = max(mx, simd_shuffle_xor(mx, 2u));
-    float e = exp(v - mx), s = e + simd_shuffle_xor(e, 1u); v = (e / (s + simd_shuffle_xor(s, 2u))) + eps;
-    float cs = v + simd_shuffle_xor(v, 4u); v /= (cs + simd_shuffle_xor(cs, 8u) + eps);
-    for (uint it = 1u; it < iters; it++) {
-        float rs = v + simd_shuffle_xor(v, 1u); v /= (rs + simd_shuffle_xor(rs, 2u) + eps);
-        float c2 = v + simd_shuffle_xor(v, 4u); v /= (c2 + simd_shuffle_xor(c2, 8u) + eps);
-    }
-    if (row < rows) mhc_store1(dst, ulong(row) * 16ul + c * 4u + r, v, ob);
-}
+#define MHCM_RMS_WIDE_ARGS                                                                    \
+    device const uchar *x [[buffer(0)]], device const uchar *w [[buffer(1)]],                 \
+    device const uchar *scale [[buffer(2)]], device const uchar *base [[buffer(3)]],          \
+    device uchar *out [[buffer(4)]], constant uint &rows [[buffer(5)]],                       \
+    constant uint &k [[buffer(6)]], constant float &eps [[buffer(7)]],                        \
+    constant uint &bf16_mask [[buffer(8)]],                                                   \
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+#define MHCM_RMS_WIDE_KERNEL(NAME, RM, FULL) \
+    kernel void NAME(MHCM_RMS_WIDE_ARGS) { metal_mhc_rms_wide_body<RM, FULL>(x, w, scale, base, out, rows, k, eps, bf16_mask, tg, tid); }
+#define MHCM_RMS_WIDE_SP_KERNEL(NAME, RM) \
+    kernel void NAME(MHCM_RMS_WIDE_ARGS) { threadgroup float4 sm_x[RM][64]; threadgroup float sm_sq[8]; metal_mhc_rms_wide_sp_body<RM>(x, w, scale, base, out, rows, k, eps, bf16_mask, tg, tid, sm_x, sm_sq); }
+#define MHCM_RMS_TILE_KERNEL(NAME, RM, NC, NT) \
+    kernel void NAME(MHCM_RMS_WIDE_ARGS) { threadgroup float ws[((NC) + 1u) * (RM) * ((NT) >> 5u)]; mhcm_rms_tile_body<RM, NC, NT>(x, w, scale, base, out, rows, k, eps, bf16_mask, tg, tid, ws); }
 
-// Four-stream vectorized post-mix (1 TG per row).
-kernel void metal_mhc_post_mix(
-    device const uchar *hyper [[buffer(0)]], device const uchar *y [[buffer(1)]],
-    device const uchar *post [[buffer(2)]], device const uchar *ct [[buffer(3)]], device uchar *out [[buffer(4)]],
-    constant uint &rows [[buffer(5)]], constant uint &dim [[buffer(6)]], constant uint &bm [[buffer(7)]],
-    constant uint &ps [[buffer(8)]], constant uint &po [[buffer(9)]], constant float &psc [[buffer(10)]],
-    constant uint &psig [[buffer(11)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint row = tg.y;
-    if (row >= rows) return;
-    bool hb = (bm & 1u) != 0u, yb = ((bm >> 1u) & 1u) != 0u, pb = ((bm >> 2u) & 1u) != 0u, cb = ((bm >> 3u) & 1u) != 0u;
-    uint ob = (bm >> 4u) & 1u;
-    threadgroup float sp[4], sc[16];
-    if (tid < 4u) {
-        float pi = load1(post, ulong(row) * ps + po + tid, pb);
-        if (psig != 0u) pi = (1.0f / (1.0f + exp(-pi))) * psc;
-        sp[tid] = pi;
-    }
-    if (tid < 16u) {
-        sc[tid] = load1(ct, ulong(row) * 16ul + tid, cb);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3];
-    float c00 = sc[0], c01 = sc[1], c02 = sc[2], c03 = sc[3];
-    float c10 = sc[4], c11 = sc[5], c12 = sc[6], c13 = sc[7];
-    float c20 = sc[8], c21 = sc[9], c22 = sc[10], c23 = sc[11];
-    float c30 = sc[12], c31 = sc[13], c32 = sc[14], c33 = sc[15];
-    ulong ybase = ulong(row) * dim, hbase = ulong(row) * 4ul * dim;
-    for (uint d4 = tid << 2u; d4 < dim; d4 += MHCM_DI_THREADS << 2u) {
-        float4 yv = load4(y, ybase + d4, yb);
-        ulong hb0 = hbase + d4;
-        float4 h0 = load4(hyper, hb0, hb), h1 = load4(hyper, hb0 + dim, hb);
-        float4 h2 = load4(hyper, hb0 + 2ul * dim, hb), h3 = load4(hyper, hb0 + 3ul * dim, hb);
-        mhc_store4(out, hb0, fma(float4(p0), yv, fma(float4(c00), h0, fma(float4(c01), h1, fma(float4(c02), h2, float4(c03) * h3)))), ob);
-        mhc_store4(out, hb0 + dim, fma(float4(p1), yv, fma(float4(c10), h0, fma(float4(c11), h1, fma(float4(c12), h2, float4(c13) * h3)))), ob);
-        mhc_store4(out, hb0 + 2ul * dim, fma(float4(p2), yv, fma(float4(c20), h0, fma(float4(c21), h1, fma(float4(c22), h2, float4(c23) * h3)))), ob);
-        mhc_store4(out, hb0 + 3ul * dim, fma(float4(p3), yv, fma(float4(c30), h0, fma(float4(c31), h1, fma(float4(c32), h2, float4(c33) * h3)))), ob);
-    }
-}
-
-// Fused mHC 24-column projection scale and bias.
-kernel void metal_mhc_scale_bias(
-    device const uchar *proj [[buffer(0)]], device const uchar *scale [[buffer(1)]],
-    device const uchar *base [[buffer(2)]], device uchar *out [[buffer(3)]], constant uint &rows [[buffer(4)]],
-    constant uint &bm [[buffer(5)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    ulong idx = ulong(tg) * MHCM_DI_THREADS + tid;
-    if (idx >= ulong(rows) * 24ul) return;
-    uint col = uint(idx % 24ul), si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
-    float pv = load1(proj, idx, (bm & 1u) != 0u), sv = load1(scale, ulong(si), ((bm >> 1u) & 1u) != 0u);
-    mhc_store1(out, idx, fma(pv, sv, load1(base, ulong(col), ((bm >> 2u) & 1u) != 0u)), (bm >> 3u) & 1u);
-}
+MHCM_RMS_TILE_KERNEL(metal_mhc_rms_t2x1, 2u, 1u, 256u)
+MHCM_RMS_TILE_KERNEL(metal_mhc_rms_t4x1, 4u, 1u, 256u)
+MHCM_RMS_TILE_KERNEL(metal_mhc_rms_wide, 2u, 3u, 256u)
+MHCM_RMS_TILE_KERNEL(metal_mhc_rms_t4x3, 4u, 3u, 256u)
+MHCM_RMS_TILE_KERNEL(metal_mhc_rms_t8x2, 8u, 2u, 256u)
+MHCM_RMS_WIDE_KERNEL(metal_mhc_rms_wide4, 4u, false)
+MHCM_RMS_WIDE_KERNEL(metal_mhc_rms_wide_1p2, 2u, true)
+MHCM_RMS_WIDE_SP_KERNEL(metal_mhc_rms_wide_sp4, 4u)
+MHCM_RMS_WIDE_SP_KERNEL(metal_mhc_rms_wide_sp8, 8u)
 
 #if __METAL_VERSION__ >= 400
 kernel void mhcm_cast_bf16(
@@ -431,17 +573,42 @@ static inline void mhcm_up_nax_body(
 MHCM_NAX_KERNEL(mhcm_up_nax_16x64, float, 16u, 64u, 2u, 1u)
 MHCM_NAX_KERNEL(mhcm_up_nax_64x64, bfloat, 64u, 64u, 8u, 8u)
 
+template <typename Acc>
+static inline void mhcm_zero_acc(thread Acc &acc) {
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+}
+
+// Stores scaled and biased NAX RMS projection accumulators.
+template <typename Acc>
+static inline void mhcm_nax_rms_store(
+    thread Acc &acc, threadgroup const float *s_ir,
+    device const uchar *scale, device const uchar *base, device uchar *out,
+    uint row0, uint rows, uint bm) {
+    uint sc_bf = (bm >> 1u) & 1u, bs_bf = (bm >> 2u) & 1u, out_bf = (bm >> 3u) & 1u;
+    float sc0 = mhc_load1(scale, 0ul, sc_bf);
+    float sc1 = mhc_load1(scale, 1ul, sc_bf);
+    float sc2 = mhc_load1(scale, 2ul, sc_bf);
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto at = acc.get_multidimensional_index(i);
+        uint col = uint(at[0]), row = uint(at[1]);
+        if (col < 24u && row0 + row < rows) {
+            float sv = (col < 4u) ? sc0 : ((col < 8u) ? sc1 : sc2);
+            float bv = mhc_load1(base, ulong(col), bs_bf);
+            mhc_store1(out, ulong(row0 + row) * 24ul + col,
+                       fma(acc[i] * s_ir[row], sv, bv), out_bf);
+        }
+    }
+}
+
 // Metal 4 NAX RMSNorm and 24-col bf16 projection.
-kernel void metal_mhc_rms_nax(
-    device const uchar *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
-    device const uchar *scale [[buffer(2)]], device const uchar *base [[buffer(3)]],
-    device uchar *out [[buffer(4)]], constant uint &rows [[buffer(5)]], constant uint &k [[buffer(6)]],
-    constant float &eps [[buffer(7)]], constant uint &bm [[buffer(8)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+kernel void metal_mhc_rms_nax(MHCM_RMS_WIDE_ARGS) {
+    device const bfloat *wb = (device const bfloat *)w;
     uint row0 = tg.y * 32u;
     if (row0 >= rows) return;
-    uint xb = bm & 1u, out_bf = (bm >> 3u) & 1u;
-    bool sc_bf = ((bm >> 1u) & 1u) != 0u, bs_bf = ((bm >> 2u) & 1u) != 0u;
+    uint xb = bf16_mask & 1u;
     uint lr = tid >> 3u, lc = (tid & 7u) * 8u;
     uint r_a = row0 + lr, r_b = row0 + lr + 16u;
     bool ok_a = r_a < rows, ok_b = r_b < rows;
@@ -456,8 +623,7 @@ kernel void metal_mhc_rms_nax(
         32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto acc = op.template get_destination_cooperative_tensor<TgA, DevB, float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    mhcm_zero_acc(acc);
 
     float sq_a = 0.0f, sq_b = 0.0f;
     uint step = 0u;
@@ -481,7 +647,7 @@ kernel void metal_mhc_rms_nax(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         TgA ta(xb_s, extents<int32_t, 64, 32>(), array<int32_t, 2>({1, 72}));
-        DevB tb((device bfloat *)(w + k0), dextents<int32_t, 2>(64, 24),
+        DevB tb((device bfloat *)(wb + k0), dextents<int32_t, 2>(64, 24),
                 array<int32_t, 2>({1, int(k)}));
         op.run(ta, tb, acc);
     }
@@ -497,22 +663,110 @@ kernel void metal_mhc_rms_nax(
         s_ir[lr + 16u] = rsqrt(sq_b / float(k) + eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    mhcm_nax_rms_store(acc, s_ir, scale, base, out, row0, rows, bf16_mask);
+}
 
-    float sc0 = load1(scale, 0ul, sc_bf);
-    float sc1 = load1(scale, 1ul, sc_bf);
-    float sc2 = load1(scale, 2ul, sc_bf);
-    #pragma unroll
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) {
-            auto at = acc.get_multidimensional_index(i);
-            uint col = uint(at[0]), row = uint(at[1]);
-            if (col < 24u && row0 + row < rows) {
-                float sv = (col < 4u) ? sc0 : ((col < 8u) ? sc1 : sc2);
-                float bv = load1(base, ulong(col), bs_bf);
-                mhc_store1(out, ulong(row0 + row) * 24ul + col,
-                           fma(acc[i] * s_ir[row], sv, bv), out_bf);
+// Metal 4 NAX RMSNorm and 24-col f32 projection.
+kernel void mhcm_rms_nax_f32w(MHCM_RMS_WIDE_ARGS) {
+    device const float *wf = (device const float *)w;
+    uint row0 = tg.y * 16u;
+    if (row0 >= rows) return;
+    uint xb = bf16_mask & 1u;
+    uint lr = tid >> 3u, lc = (tid & 7u) * 8u, wr0 = tid >> 4u, wc = (tid & 15u) * 4u;
+    uint r_a = row0 + lr;
+    bool ok_a = r_a < rows;
+    ulong off_a = ulong(r_a) * k, k8 = ulong(k) * 8ul;
+    ulong w_off0 = ulong(wr0) * k + wc, w_off1 = w_off0 + k8, w_off2 = w_off1 + k8;
+
+    constexpr uint XS = 136u, WS = 136u;
+    threadgroup bfloat xs[2][16u * XS];
+    threadgroup bfloat ws[2][24u * WS];
+    threadgroup float s_ir[16u];
+
+    using TgA = tensor<threadgroup bfloat, extents<int32_t, 128, 16>, tensor_inline>;
+    using TgB = tensor<threadgroup bfloat, extents<int32_t, 128, 24>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<TgA, TgB, float>();
+    mhcm_zero_acc(acc);
+
+    float sq_a = 0.0f;
+    {
+        bool hi = 64u < k;
+        float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+        if (ok_a) {
+            mhc_load8(x, off_a + lc, xb, a0, a1);
+            sq_a += dot(a0, a0) + dot(a1, a1);
+            if (hi) { mhc_load8(x, off_a + 64u + lc, xb, a2, a3); sq_a += dot(a2, a2) + dot(a3, a3); }
+        }
+        float4 fw0 = *(device const float4 *)(wf + w_off0);
+        float4 fw1 = *(device const float4 *)(wf + w_off1);
+        float4 fw2 = *(device const float4 *)(wf + w_off2);
+        float4 fw3 = hi ? *(device const float4 *)(wf + 64u + w_off0) : float4(0.0f);
+        float4 fw4 = hi ? *(device const float4 *)(wf + 64u + w_off1) : float4(0.0f);
+        float4 fw5 = hi ? *(device const float4 *)(wf + 64u + w_off2) : float4(0.0f);
+        *(threadgroup bfloat4 *)(xs[0] + lr * XS + lc) = bfloat4(a0);
+        *(threadgroup bfloat4 *)(xs[0] + lr * XS + lc + 4u) = bfloat4(a1);
+        *(threadgroup bfloat4 *)(xs[0] + lr * XS + lc + 64u) = bfloat4(a2);
+        *(threadgroup bfloat4 *)(xs[0] + lr * XS + lc + 68u) = bfloat4(a3);
+        *(threadgroup bfloat4 *)(ws[0] + wr0 * WS + wc) = bfloat4(fw0);
+        *(threadgroup bfloat4 *)(ws[0] + (wr0 + 8u) * WS + wc) = bfloat4(fw1);
+        *(threadgroup bfloat4 *)(ws[0] + (wr0 + 16u) * WS + wc) = bfloat4(fw2);
+        *(threadgroup bfloat4 *)(ws[0] + wr0 * WS + wc + 64u) = bfloat4(fw3);
+        *(threadgroup bfloat4 *)(ws[0] + (wr0 + 8u) * WS + wc + 64u) = bfloat4(fw4);
+        *(threadgroup bfloat4 *)(ws[0] + (wr0 + 16u) * WS + wc + 64u) = bfloat4(fw5);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint step = 0u;
+    for (uint k0 = 0u; k0 < k; k0 += 128u, ++step) {
+        uint cur = step & 1u, nxt = cur ^ 1u;
+        bool more = (k0 + 128u) < k;
+        float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+        float4 fw0 = float4(0.0f), fw1 = float4(0.0f), fw2 = float4(0.0f);
+        float4 fw3 = float4(0.0f), fw4 = float4(0.0f), fw5 = float4(0.0f);
+        if (more) {
+            uint kn = k0 + 128u;
+            bool hi = (kn + 64u) < k;
+            if (ok_a) {
+                mhc_load8(x, off_a + kn + lc, xb, a0, a1);
+                if (hi) mhc_load8(x, off_a + kn + 64u + lc, xb, a2, a3);
+            }
+            device const float *wp = wf + kn;
+            fw0 = *(device const float4 *)(wp + w_off0);
+            fw1 = *(device const float4 *)(wp + w_off1);
+            fw2 = *(device const float4 *)(wp + w_off2);
+            if (hi) {
+                fw3 = *(device const float4 *)(wp + 64u + w_off0);
+                fw4 = *(device const float4 *)(wp + 64u + w_off1);
+                fw5 = *(device const float4 *)(wp + 64u + w_off2);
             }
         }
+        TgA ta(xs[cur], extents<int32_t, 128, 16>(), array<int32_t, 2>({1, int(XS)}));
+        TgB tb(ws[cur], extents<int32_t, 128, 24>(), array<int32_t, 2>({1, int(WS)}));
+        op.run(ta, tb, acc);
+        if (more) {
+            sq_a += dot(a0, a0) + dot(a1, a1) + dot(a2, a2) + dot(a3, a3);
+            threadgroup bfloat *xb_n = xs[nxt];
+            threadgroup bfloat *wb_n = ws[nxt];
+            *(threadgroup bfloat4 *)(xb_n + lr * XS + lc) = bfloat4(a0);
+            *(threadgroup bfloat4 *)(xb_n + lr * XS + lc + 4u) = bfloat4(a1);
+            *(threadgroup bfloat4 *)(xb_n + lr * XS + lc + 64u) = bfloat4(a2);
+            *(threadgroup bfloat4 *)(xb_n + lr * XS + lc + 68u) = bfloat4(a3);
+            *(threadgroup bfloat4 *)(wb_n + wr0 * WS + wc) = bfloat4(fw0);
+            *(threadgroup bfloat4 *)(wb_n + (wr0 + 8u) * WS + wc) = bfloat4(fw1);
+            *(threadgroup bfloat4 *)(wb_n + (wr0 + 16u) * WS + wc) = bfloat4(fw2);
+            *(threadgroup bfloat4 *)(wb_n + wr0 * WS + wc + 64u) = bfloat4(fw3);
+            *(threadgroup bfloat4 *)(wb_n + (wr0 + 8u) * WS + wc + 64u) = bfloat4(fw4);
+            *(threadgroup bfloat4 *)(wb_n + (wr0 + 16u) * WS + wc + 64u) = bfloat4(fw5);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
+
+    for (uint s = 1u; s < 8u; s <<= 1u) sq_a += simd_shuffle_xor(sq_a, s);
+    if ((tid & 7u) == 0u) s_ir[lr] = rsqrt(sq_a / float(k) + eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mhcm_nax_rms_store(acc, s_ir, scale, base, out, row0, rows, bf16_mask);
 }
 #endif

@@ -8,7 +8,7 @@ use tessera_metal_mhc as _;
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Source, lower};
 use tessera_rule_cases::testing::metal::metal;
 use tessera_rule_cases::testing::{logits, rounded};
@@ -491,7 +491,7 @@ fn full_mhc_graph(dim: u64, iters: usize) -> Graph {
     m.finish([(Role::Logits, &collapsed), (Role::Logits, &updated)])
 }
 
-/// Lowers `g` and checks all 4 fused mHC steps.
+/// Lowers `g` and checks all 3 fused mHC steps.
 fn assert_full_mhc_plan(
     g: &Graph,
     dev: &Device,
@@ -500,14 +500,13 @@ fn assert_full_mhc_plan(
 ) -> tessera_lower::Plan {
     let plan = lower(g, 0, &[(Rows, rows)], dev).unwrap();
     let entries = plan_entries(&plan);
-    assert_eq!(plan.steps.len(), 4, "rows={rows}: extra steps {entries:?}");
-    assert_eq!(entries.len(), 4, "rows={rows}: got {entries:?}");
-    for want in [
-        want_proj,
-        "metal_mhc_pre_mix",
-        "metal_mhc_sinkhorn",
-        "metal_mhc_post_mix",
-    ] {
+    assert_eq!(plan.steps.len(), 3, "rows={rows}: extra steps {entries:?}");
+    assert_eq!(entries.len(), 3, "rows={rows}: got {entries:?}");
+    assert!(
+        !entries.contains(&"metal_mhc_sinkhorn"),
+        "rows={rows}: standalone sinkhorn remained in {entries:?}"
+    );
+    for want in [want_proj, "metal_mhc_pre_mix", "metal_mhc_post_mix"] {
         assert!(
             entries.contains(&want),
             "rows={rows}: missing {want} in {entries:?}"
@@ -525,9 +524,102 @@ fn mhc_full_fusion_plan() {
         ..Platform::assumed(Limits::assumed())
     };
     let dev = Device::guess(&host()).on(plat).pinned(Pins::all(BF16_FORM));
-    for (rows, want_proj) in [(1u64, "metal_mhc_rms_proj"), (64u64, "metal_mhc_rms_wide")] {
+    for (rows, want_proj) in [
+        (1u64, "metal_mhc_rms_proj"),
+        (5, "metal_mhc_rms_t2x1"),
+        (12, "metal_mhc_rms_t4x1"),
+        (20, "metal_mhc_rms_wide"),
+        (64, "metal_mhc_rms_t4x3"),
+        (96, "metal_mhc_rms_t8x2"),
+    ] {
         assert_full_mhc_plan(&g, &dev, rows, want_proj);
     }
+    let m4 = Platform {
+        backend: "metal".into(),
+        arch: "applegpu_g17d".into(),
+        ..Platform::assumed(Limits {
+            msl_bfloat: true,
+            tensor_ops: true,
+            ..Limits::assumed()
+        })
+    };
+    let dev_bf = Device::guess(&host())
+        .on(m4.clone())
+        .pinned(Pins::all(BF16_FORM));
+    let dev_f32 = Device::guess(&host()).on(m4).pinned(Pins::all(F32_FORM));
+    assert_full_mhc_plan(&g, &dev_bf, 128, "metal_mhc_rms_nax");
+    assert_full_mhc_plan(&g, &dev_f32, 128, "mhcm_rms_nax_f32w");
+}
+
+fn full_mhc_proj_rule(rows: usize, nax_ok: bool, nax_rule: &'static str) -> &'static str {
+    if rows >= 64 && nax_ok {
+        nax_rule
+    } else if rows <= 4 {
+        "metal_mhc_rms_proj"
+    } else if rows <= 6 {
+        "metal_mhc_rms_t2x1"
+    } else if rows <= 16 {
+        "metal_mhc_rms_t4x1"
+    } else if rows <= 32 {
+        "metal_mhc_rms_wide"
+    } else {
+        "metal_mhc_rms_t4x3"
+    }
+}
+
+fn check_full_mhc_parity(
+    g: &Graph,
+    dev: &Device,
+    settings: &Settings,
+    ws: &[Tensor],
+    xs: &[Tensor],
+    want_proj: &str,
+    tag: &str,
+) {
+    let rows = xs[0].shape[0];
+    let plan = assert_full_mhc_plan(g, dev, rows as u64, want_proj);
+    let cpu = run(g, ws, 0, xs).unwrap();
+    let mut runner = open(plan, settings).unwrap();
+    ws.iter()
+        .enumerate()
+        .for_each(|(i, w)| runner.load(i as u32, w.view()).unwrap());
+    let gpu = runner.run(&[xs[0].view(), xs[1].view()]).unwrap();
+    for (idx, (got, want)) in gpu.iter().zip(&cpu).enumerate() {
+        let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+        assert!(off < 5e-3, "{tag}out[{idx}] rows={rows}: off={off:e}");
+    }
+}
+
+fn run_full_mhc_sweep(
+    settings: &Settings,
+    form: &'static dyn Load,
+    seed: u64,
+    base_rows: &[usize],
+    nax_rows: &[usize],
+    nax_rule: &'static str,
+    tag: &str,
+) -> (Noise, Graph, [Tensor; 3], Device) {
+    let (mut rng, g) = (Noise(seed), full_mhc_graph(64, 4));
+    let ws = [
+        rounded(form, &rng.scaled(&[24, 256], false, 0.25)),
+        rounded(form, &rng.scaled(&[3], false, 0.5)),
+        rounded(form, &rng.scaled(&[24], false, 0.5)),
+    ];
+    let dev = Device::guess(settings).pinned(Pins::all(form));
+    let nax_ok = dev.platform.limits.tensor_ops && dev.platform.limits.msl_bfloat;
+    let mut cases = base_rows.to_vec();
+    if nax_ok {
+        cases.extend_from_slice(nax_rows);
+    }
+    for rows in cases {
+        let want_proj = full_mhc_proj_rule(rows, nax_ok, nax_rule);
+        let xs = [
+            rng.scaled(&[rows, 4, 64], false, 0.5),
+            rng.scaled(&[rows, 64], false, 0.5),
+        ];
+        check_full_mhc_parity(&g, &dev, settings, &ws, &xs, want_proj, tag);
+    }
+    (rng, g, ws, dev)
 }
 
 #[test]
@@ -535,60 +627,92 @@ fn mhc_full_fusion_parity() {
     let Some(settings) = metal() else {
         return;
     };
-    let (mut rng, g) = (Noise(0x51A0_0004), full_mhc_graph(64, 4));
-    let ws = [
-        rounded(BF16_FORM, &rng.scaled(&[24, 256], false, 0.25)),
-        rounded(BF16_FORM, &rng.scaled(&[3], false, 0.5)),
-        rounded(BF16_FORM, &rng.scaled(&[24], false, 0.5)),
-    ];
-    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
-    let nax_ok = dev.platform.limits.tensor_ops && dev.platform.limits.msl_bfloat;
-    let mut cases = vec![1usize, 4, 20, 64];
-    if nax_ok {
-        cases.extend([128usize, 133usize]);
-    }
-    for rows in cases {
-        let want_proj = if rows >= 64 && nax_ok {
-            "metal_mhc_rms_nax"
-        } else if rows <= 16 {
-            "metal_mhc_rms_proj"
-        } else {
-            "metal_mhc_rms_wide"
-        };
-        let plan = assert_full_mhc_plan(&g, &dev, rows as u64, want_proj);
-        let xs = [
-            rng.scaled(&[rows, 4, 64], false, 0.5),
-            rng.scaled(&[rows, 64], false, 0.5),
+    run_full_mhc_sweep(
+        &settings,
+        BF16_FORM,
+        0x51A0_0004,
+        &[1, 4, 20, 64],
+        &[128, 133],
+        "metal_mhc_rms_nax",
+        "",
+    );
+}
+
+#[test]
+fn mhc_f32w_parity() {
+    let Some(settings) = metal() else {
+        return;
+    };
+    let (mut rng, g, ws, dev) = run_full_mhc_sweep(
+        &settings,
+        F32_FORM,
+        0x51A0_0005,
+        &[1, 20, 64],
+        &[128, 133, 256],
+        "mhcm_rms_nax_f32w",
+        "f32w ",
+    );
+    if dev.platform.limits.tensor_ops {
+        let rows = 133usize;
+        let g_wide = full_mhc_graph(5120, 4);
+        let ws_wide = [
+            rng.scaled(&[24, 20480], false, 0.02),
+            rng.scaled(&[3], false, 0.5),
+            rng.scaled(&[24], false, 0.5),
         ];
-        let cpu = run(&g, &ws, 0, &xs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        ws.iter()
-            .enumerate()
-            .for_each(|(i, w)| runner.load(i as u32, w.view()).unwrap());
-        let gpu = runner.run(&[xs[0].view(), xs[1].view()]).unwrap();
-        for (idx, (got, want)) in gpu.iter().zip(&cpu).enumerate() {
-            let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-            assert!(off < 5e-3, "out[{idx}] rows={rows}: off={off:e}");
-        }
-    }
-    if nax_ok {
-        let mut dev32 = dev.clone();
-        dev32.knobs.parse("metal_mhc:nax_rms_rows=32").unwrap();
-        let plan = assert_full_mhc_plan(&g, &dev32, 32, "metal_mhc_rms_nax");
-        let xs = [
-            rng.scaled(&[32, 4, 64], false, 0.5),
-            rng.scaled(&[32, 64], false, 0.5),
+        let xs_wide = [
+            rng.scaled(&[rows, 4, 5120], false, 0.5),
+            rng.scaled(&[rows, 5120], false, 0.5),
         ];
-        let cpu = run(&g, &ws, 0, &xs).unwrap();
-        let mut runner = open(plan, &settings).unwrap();
-        ws.iter()
-            .enumerate()
-            .for_each(|(i, w)| runner.load(i as u32, w.view()).unwrap());
-        let gpu = runner.run(&[xs[0].view(), xs[1].view()]).unwrap();
-        for (idx, (got, want)) in gpu.iter().zip(&cpu).enumerate() {
-            let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-            assert!(off < 5e-3, "out[{idx}] rows=32: off={off:e}");
-        }
+        check_full_mhc_parity(
+            &g_wide,
+            &dev,
+            &settings,
+            &ws_wide,
+            &xs_wide,
+            "mhcm_rms_nax_f32w",
+            "wide f32w ",
+        );
+
+        let g_odd = full_mhc_graph(48, 4);
+        let ws_odd = [
+            rng.scaled(&[24, 192], false, 0.25),
+            rng.scaled(&[3], false, 0.5),
+            rng.scaled(&[24], false, 0.5),
+        ];
+        let xs_odd = [
+            rng.scaled(&[rows, 4, 48], false, 0.5),
+            rng.scaled(&[rows, 48], false, 0.5),
+        ];
+        check_full_mhc_parity(
+            &g_odd,
+            &dev,
+            &settings,
+            &ws_odd,
+            &xs_odd,
+            "mhcm_rms_nax_f32w",
+            "odd64 f32w ",
+        );
+
+        let dev_mix = Device::guess(&settings).pinned(Pins::all(BF16_FORM).pin("proj_w", F32_FORM));
+        let ws_mix = [
+            ws[0].clone(),
+            rounded(BF16_FORM, &ws[1]),
+            rounded(BF16_FORM, &ws[2]),
+        ];
+        let xs_mix = [
+            rng.scaled(&[128, 4, 64], false, 0.5),
+            rng.scaled(&[128, 64], false, 0.5),
+        ];
+        check_full_mhc_parity(
+            &g,
+            &dev_mix,
+            &settings,
+            &ws_mix,
+            &xs_mix,
+            "mhcm_rms_nax_f32w",
+            "mix f32w ",
+        );
     }
 }
 
