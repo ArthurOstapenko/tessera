@@ -197,10 +197,12 @@ fn sizing_ranges() {
         let include = last["include"].as_array().unwrap();
         assert!(include.contains(&json!("config.json")) && !include.contains(&json!(path)));
         assert_eq!(last["ranges"], json!([{"path":path,"ranges":ranges}]));
+        let n = asks.lock().unwrap().len();
         let full = snapshot(&loader, SPEC, None, None, file, WHOLE, &p).unwrap();
         assert_eq!(full, dir);
-        let whole = asks.lock().unwrap().last().cloned().unwrap();
-        assert!(whole["include"].as_array().unwrap().contains(&json!(path)));
+        // Sizing lease renewals can follow the whole ask.
+        let whole = |a: &Value| a["include"].as_array().unwrap().contains(&json!(path));
+        assert!(asks.lock().unwrap()[n..].iter().any(whole));
     }
 }
 
