@@ -14,14 +14,22 @@ use tessera_lower::{
 const ATTN_SRC: &str = include_str!("attend.cu");
 const ATTN_MX8_CUH: &str = include_str!("attend_mx8.cuh");
 const ATTN_MX8_64_CUH: &str = include_str!("attend_mx8_64.cuh");
+const ATTN_MX8_32_CUH: &str = include_str!("attend_mx8_32.cuh");
+const ATTN_MX8_16_CUH: &str = include_str!("attend_mx8_16.cuh");
 const ATTN_LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", tessera_cuda_attention::MLA_COMMON_CUH),
     ("attend_mx8.cuh", ATTN_MX8_CUH),
     ("attend_mx8_64.cuh", ATTN_MX8_64_CUH),
+    ("attend_mx8_32.cuh", ATTN_MX8_32_CUH),
+    ("attend_mx8_16.cuh", ATTN_MX8_16_CUH),
 ];
 const THREADS: usize = 256;
 const MERGE_THREADS: usize = 128;
 const THREADS_W16: usize = 512;
+const SMEM_MX8_16: usize = 43 * 1024;
+const SMEM_MX8_16_W16: usize = 68 * 1024;
+const SMEM_MX8_32: usize = 48 * 1024;
+const SMEM_MX8_32_W16: usize = 80 * 1024;
 const SMEM_MX8_64: usize = 71 * 1024;
 const SMEM_MX8_64_W16: usize = 92 * 1024;
 const WIDTH: usize = 512;
@@ -44,6 +52,8 @@ tessera_lower::knob_table! {
     hg64 = 0, knob 0..=2;
     hg64 = 2, rows 64..=u64::MAX, chip "sm_120";
     hg64 = 2, rows 64..=u64::MAX, chip "sm_121";
+    hg32 = 0, knob 0..=2;
+    hg16 = 0, knob 0..=2;
     fuse_rope = 0, knob 0..=1;
     fuse_rope = 1, chip "sm_120";
     fuse_rope = 1, chip "sm_121";
@@ -67,6 +77,14 @@ fn da_entry(mode: u8, out_mx8: bool) -> &'static str {
         (5, true) => "tessera_ds41_da_mx8n64_mx8",
         (6, false) => "tessera_ds41_da_mx8n64_w16",
         (6, true) => "tessera_ds41_da_mx8n64_w16_mx8",
+        (7, false) => "tessera_ds41_da_mx8n32",
+        (7, true) => "tessera_ds41_da_mx8n32_mx8",
+        (8, false) => "tessera_ds41_da_mx8n32_w16",
+        (8, true) => "tessera_ds41_da_mx8n32_w16_mx8",
+        (9, false) => "tessera_ds41_da_mx8n16",
+        (9, true) => "tessera_ds41_da_mx8n16_mx8",
+        (10, false) => "tessera_ds41_da_mx8n16_w16",
+        (10, true) => "tessera_ds41_da_mx8n16_w16_mx8",
         _ => "tessera_ds41_da_gen",
     }
 }
@@ -127,11 +145,15 @@ fn da_needs(k: &Ds41DaStep) -> Needs {
         4 => (43 * 1024, 0, THREADS),
         5 => (0, SMEM_MX8_64, THREADS),
         6 => (0, SMEM_MX8_64_W16, THREADS_W16),
+        7 => (0, SMEM_MX8_32, THREADS),
+        8 => (0, SMEM_MX8_32_W16, THREADS_W16),
+        9 => (0, SMEM_MX8_16, THREADS),
+        10 => (0, SMEM_MX8_16_W16, THREADS),
         _ => (64, 0, THREADS),
     };
     Needs {
         fp16_tile: k.mode == 1,
-        mxfp8_tile: matches!(k.mode, 3..=6),
+        mxfp8_tile: matches!(k.mode, 3..=10),
         dynamic_shared: dyn_smem,
         ..needs(Backend::Cuda, smem, thr)
     }
@@ -194,8 +216,9 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
     let rows = k.total_rows.most().max(1);
     let blocks = match k.mode {
         0 => rows * k.splits,
-        1 | 3 | 4 => rows * (k.heads / 16) * k.splits,
+        1 | 3 | 4 | 9 | 10 => rows * (k.heads / 16) * k.splits,
         5 | 6 => rows * (k.heads / 64) * k.splits,
+        7 | 8 => rows * (k.heads / 32) * k.splits,
         _ => rows * k.heads,
     };
     let mut args = vec![
@@ -237,7 +260,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
             usize::from(k.out_bf16)
         }),
     ];
-    if matches!(k.mode, 5 | 6) {
+    if matches!(k.mode, 5..=10) {
         let cos_i = 5 + 2 * usize::from(k.ragged) + usize::from(k.has_dep);
         let (cos_arg, sin_arg) = if k.rope_flags != 0 {
             (step.read(cos_i), step.read(cos_i + 1))
@@ -251,7 +274,11 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
             Arg::count(k.rope_cos_off),
         ]);
     }
-    let thr = if k.mode == 6 { THREADS_W16 } else { THREADS };
+    let thr = if matches!(k.mode, 6 | 8) {
+        THREADS_W16
+    } else {
+        THREADS
+    };
     vec![Launch {
         args,
         shape: Shape::grid((blocks.max(1), 1), thr),
@@ -590,6 +617,14 @@ fn build_da(
                     6
                 } else if tune.hg64() != 0 && heads.is_multiple_of(64) {
                     5
+                } else if tune.hg32() >= 2 && heads.is_multiple_of(32) {
+                    8
+                } else if tune.hg32() != 0 && heads.is_multiple_of(32) {
+                    7
+                } else if tune.hg16() >= 2 && heads.is_multiple_of(16) {
+                    10
+                } else if tune.hg16() != 0 && heads.is_multiple_of(16) {
+                    9
                 } else {
                     3
                 }
@@ -606,11 +641,12 @@ fn build_da(
     };
     let groups = match mode {
         0 => rows,
-        1 | 3 | 4 => rows * (heads / 16),
+        1 | 3 | 4 | 9 | 10 => rows * (heads / 16),
         5 | 6 => rows * (heads / 64),
+        7 | 8 => rows * (heads / 32),
         _ => rows * heads,
     };
-    let wave = if matches!(mode, 5 | 6) {
+    let wave = if matches!(mode, 5..=10) {
         tune.hg64_split_wave()
             .or_else(|| tune.split_wave())
             .unwrap_or(192)
@@ -625,11 +661,11 @@ fn build_da(
         wave_splits(groups, seen, wave, tune.split_cap(), tune.split_min_keys())
     };
     if let Some(r) = &rope
-        && (!matches!(mode, 5 | 6) || splits != 1 || r.rows != total_rows || r.heads != heads)
+        && (!matches!(mode, 5..=10) || splits != 1 || r.rows != total_rows || r.heads != heads)
     {
         return None;
     }
-    if out_mx8 && (!matches!(mode, 5 | 6) || splits != 1) {
+    if out_mx8 && (!matches!(mode, 5..=10) || splits != 1) {
         return None;
     }
     let mut reads = vec![

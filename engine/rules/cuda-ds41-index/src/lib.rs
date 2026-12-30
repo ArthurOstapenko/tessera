@@ -48,3 +48,4 @@ pub fn resolve_cache(tree: &Tree, id: T) -> Option<KeptCache> {
 }
 
 mod index;
+mod prune;

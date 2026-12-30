@@ -5,6 +5,8 @@
 #include "index_mx8.cuh"
 #include "index_sel11.cuh"
 #include "index_fused.cuh"
+#include "index_prune_cert.cuh"
+#include "index_prune.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -719,6 +721,40 @@ extern "C" __global__ __launch_bounds__(DSI_FUSED_THREADS, DSI_FUSED_MIN_BLK) vo
 #else
     (void)q; (void)w; (void)k_buf; (void)slots; (void)positions; (void)out; (void)scores; (void)pt;
     (void)mode; (void)tile_cols; (void)nm; (void)live_rows; (void)seqs; (void)live_ctx;
+    (void)max_cols; (void)ratio; (void)kd; (void)topk; (void)ctopk; (void)ragged; (void)ctx_param;
+    (void)pshift; (void)q_fmt; (void)w_fmt;
+#endif
+}
+#endif
+
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_PRUNE_NVF4)
+extern "C" __global__ __launch_bounds__(DSI_FUSED_THREADS, DSI_FUSED_MIN_BLK) void tessera_dsi_prune_nvf4(DSI_BATCH_ARGS) {
+    (void)cand; (void)ih; (void)id; (void)has_cand;
+    (void)cand_stride; (void)cand_off; (void)cand_len; (void)bs; (void)k_fmt;
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    extern __shared__ uint4 dsi_raw[];
+    auto& sm = *reinterpret_cast<DsIdxPruneSmem*>(dsi_raw);
+    if (mode == 3u) {
+        dsi_prune_slot_klen(slots, positions, scores, m0, nm, live_rows, seqs, live_ctx, max_cols,
+                            tile_cols, ratio, topk, ctopk, ragged);
+        return;
+    }
+    if (mode == 2u) {
+        dsi_prune_build_certs(k_buf, pt, scores, seqs, max_cols, tile_cols, ratio, kd, topk, ctopk,
+                              ragged, ctx_param, pshift, sm);
+        return;
+    }
+    if (mode == 1u) {
+        dsi_fused_merge(slots, positions, out, scores, nm, live_rows, seqs, live_ctx, max_cols,
+                        tile_cols, ratio, topk, ctopk, ragged, sm);
+        return;
+    }
+    dsi_prune_nvf4(q, w, k_buf, slots, positions, out, scores, pt, nm, live_rows, seqs, live_ctx,
+                   max_cols, tile_cols, ratio, kd, topk, ctopk, ragged, ctx_param, pshift, q_fmt,
+                   w_fmt, sm);
+#else
+    (void)q; (void)w; (void)k_buf; (void)slots; (void)positions; (void)out; (void)scores; (void)pt;
+    (void)mode; (void)m0; (void)tile_cols; (void)nm; (void)live_rows; (void)seqs; (void)live_ctx;
     (void)max_cols; (void)ratio; (void)kd; (void)topk; (void)ctopk; (void)ragged; (void)ctx_param;
     (void)pshift; (void)q_fmt; (void)w_fmt;
 #endif

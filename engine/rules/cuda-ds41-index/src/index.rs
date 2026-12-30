@@ -15,11 +15,15 @@ const IDX_SRC: &str = include_str!("index.cu");
 const IDX_MX8_CUH: &str = include_str!("index_mx8.cuh");
 const IDX_SEL11_CUH: &str = include_str!("index_sel11.cuh");
 const IDX_FUSED_CUH: &str = include_str!("index_fused.cuh");
+const IDX_PRUNE_CERT_CUH: &str = include_str!("index_prune_cert.cuh");
+const IDX_PRUNE_CUH: &str = include_str!("index_prune.cuh");
 const IDX_LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", tessera_cuda_attention::MLA_COMMON_CUH),
     ("index_mx8.cuh", IDX_MX8_CUH),
     ("index_sel11.cuh", IDX_SEL11_CUH),
     ("index_fused.cuh", IDX_FUSED_CUH),
+    ("index_prune_cert.cuh", IDX_PRUNE_CERT_CUH),
+    ("index_prune.cuh", IDX_PRUNE_CUH),
 ];
 const SCORE_THREADS: usize = 128;
 const MX8_THREADS: usize = 256;
@@ -30,6 +34,7 @@ const MAX_PICK: usize = 2048;
 const SEL11_SMEM: usize = 24_640;
 const NVF4_SMEM: usize = 29_248;
 const FUSED_SMEM: usize = 37_376;
+const PRUNE_SMEM: usize = 48_128;
 const FUSED_CAND_SMEM: usize = 46_592;
 const FUSED_FCAP: usize = 2_624;
 const FUSED_CCAP: usize = 2_568;
@@ -54,25 +59,38 @@ tessera_lower::knob_table! {
     l2_mb = 88, chip "sm_120";
     stream_ctas, knob 16..=1024, dynamic;
     fused = 1, knob 0..=1;
+    prune = 1, knob 0..=1;
+    prune_cols, knob 4096..=4194304, dynamic;
+    prune_rows = 64, knob 1..=2048;
 }
 
 fn idx_entry_source(entry: &'static str, tag: &'static str) -> Source {
     ds41_idx_with(entry, [("DSI_ONLY", 1), (tag, 1)])
 }
 
-fn idx_source(mx8: bool, nvf4: bool, has_cand: bool, stream: bool, fused: bool) -> Source {
-    let (entry, tag) = match (fused, stream, nvf4, mx8, has_cand) {
-        (true, _, _, _, true) => ("tessera_dsi_fused_cand_nvf4", "DSI_ONLY_FUSED_CAND_NVF4"),
-        (true, _, _, _, false) => ("tessera_dsi_fused_nvf4", "DSI_ONLY_FUSED_NVF4"),
-        (false, true, true, _, false) => ("tessera_dsi_tiled_nvf4", "DSI_ONLY_TILED_NVF4"),
-        (false, true, false, true, false) => ("tessera_dsi_tiled_mx8", "DSI_ONLY_TILED_MX8"),
-        (false, true, _, _, _) => ("tessera_dsi_tiled_tc", "DSI_ONLY_TILED_TC"),
-        (false, false, true, _, false) => ("tessera_dsi_batch_nvf4", "DSI_ONLY_BATCH_NVF4"),
-        (false, false, _, true, true) => {
+fn idx_source(
+    mx8: bool,
+    nvf4: bool,
+    has_cand: bool,
+    stream: bool,
+    fused: bool,
+    prune: bool,
+) -> Source {
+    let (entry, tag) = match (prune, fused, stream, nvf4, mx8, has_cand) {
+        (true, _, _, _, _, _) => ("tessera_dsi_prune_nvf4", "DSI_ONLY_PRUNE_NVF4"),
+        (false, true, _, _, _, true) => ("tessera_dsi_fused_cand_nvf4", "DSI_ONLY_FUSED_CAND_NVF4"),
+        (false, true, _, _, _, false) => ("tessera_dsi_fused_nvf4", "DSI_ONLY_FUSED_NVF4"),
+        (false, false, true, true, _, false) => ("tessera_dsi_tiled_nvf4", "DSI_ONLY_TILED_NVF4"),
+        (false, false, true, false, true, false) => ("tessera_dsi_tiled_mx8", "DSI_ONLY_TILED_MX8"),
+        (false, false, true, _, _, _) => ("tessera_dsi_tiled_tc", "DSI_ONLY_TILED_TC"),
+        (false, false, false, true, _, false) => ("tessera_dsi_batch_nvf4", "DSI_ONLY_BATCH_NVF4"),
+        (false, false, false, _, true, true) => {
             ("tessera_ds41_idx_batch_cand_mx8", "DSI_ONLY_BATCH_CAND_MX8")
         }
-        (false, false, _, true, false) => ("tessera_ds41_idx_batch_mx8", "DSI_ONLY_BATCH_MX8"),
-        (false, false, _, false, _) => ("tessera_ds41_idx_batch", "DSI_ONLY_BATCH_TC"),
+        (false, false, false, _, true, false) => {
+            ("tessera_ds41_idx_batch_mx8", "DSI_ONLY_BATCH_MX8")
+        }
+        (false, false, false, _, false, _) => ("tessera_ds41_idx_batch", "DSI_ONLY_BATCH_TC"),
     };
     idx_entry_source(entry, tag)
 }
@@ -257,10 +275,10 @@ impl IdxCore {
     emits = idx_emits,
     needs = idx_needs(self),
     order = Order::PerConfig,
-    source = idx_source(self.c.mx8, self.nvf4, self.c.has_cand, self.stream_cols > 0, self.fused_ctas > 0),
+    source = idx_source(self.c.mx8, self.nvf4, self.c.has_cand, self.stream_cols > 0, self.fused_ctas > 0, self.prune),
     launches = idx_launches,
     load = idx_load,
-    load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk, self.radix11, self.nvf4, self.stream_cols, self.fused_ctas)),
+    load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk, self.radix11, self.nvf4, self.stream_cols, self.fused_ctas, self.prune, self.prune_rows)),
     unproven,
     pdl,
 )]
@@ -273,12 +291,16 @@ struct Ds41IdxStep {
     nvf4: bool,
     stream_cols: usize,
     fused_ctas: usize,
+    prune: bool,
+    prune_rows: usize,
 }
 
 fn idx_needs(k: &Ds41IdxStep) -> Needs {
     Needs {
         fp16_tile: k.c.tc,
-        dynamic_shared: if k.fused_ctas > 0 && k.c.has_cand {
+        dynamic_shared: if k.prune {
+            PRUNE_SMEM
+        } else if k.fused_ctas > 0 && k.c.has_cand {
             FUSED_CAND_SMEM
         } else if k.fused_ctas > 0 {
             FUSED_SMEM
@@ -352,10 +374,22 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
                 shape: Shape::grid((rows, 1), SEL_THREADS),
             }];
         }
-        let mut out = vec![Launch {
+        let mut out = Vec::new();
+        if k.prune {
+            let build_ctas = crate::prune::build_ctas(c.seqs, c.max_cols, k.fused_ctas);
+            out.push(Launch {
+                args: build_args(3, k.prune_rows, rows, 0, 0),
+                shape: Shape::grid((1, 1), FUSED_THREADS),
+            });
+            out.push(Launch {
+                args: build_args(2, 0, rows, 0, 0),
+                shape: Shape::grid((build_ctas, 1), FUSED_THREADS),
+            });
+        }
+        out.push(Launch {
             args: build_args(0, 0, rows, 0, 0),
             shape: Shape::grid((k.fused_ctas, 1), FUSED_THREADS),
-        }];
+        });
         if c.total_rows.runtime() || !rows.div_ceil(FUSED_ROWS).is_multiple_of(k.fused_ctas) {
             out.push(Launch {
                 args: build_args(1, 0, rows, 0, 0),
@@ -818,6 +852,11 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && (ctopk == 0 || bs == 8)
         && (ctopk > 0 || max_cols > 4 * stream_cols || n_groups * 2 >= fused_wave);
     let fused = fused_full || fused_cand;
+    let prune_min_cols = tune
+        .prune_cols(|| crate::prune::auto_cols(&tree.chip, ctopk))
+        .max(crate::prune::min_cols(ctopk));
+    let prune_rows = tune.prune_rows();
+    let prune = fused_full && tune.prune() != 0 && max_cols >= prune_min_cols && rows >= prune_rows;
     let fused_ctas = if fused_cand {
         rows
     } else if fused_full {
@@ -875,7 +914,13 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     } else if fused_full {
         let work_u64 = fused_ctas * FUSED_ROWS * fused_row_u64;
         let part_u64 = (2 * fused_ctas) * FUSED_ROWS * fused_part_u64;
-        ((work_u64 + part_u64) * 2).max(1)
+        let wp_u64 = work_u64 + part_u64;
+        let cert_u64 = if prune {
+            crate::prune::cert_u64(inp.seqs, max_cols, wp_u64, fused_ctas)
+        } else {
+            0
+        };
+        ((wp_u64 + cert_u64) * 2).max(1)
     } else if stream_cols > 0 {
         (batch * stream_cols).next_multiple_of(4) + batch * state_words
     } else {
@@ -939,6 +984,8 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         nvf4,
         stream_cols,
         fused_ctas,
+        prune,
+        prune_rows,
     };
     Some(Ok(vec![Draft::new(step, reads, out_len).scratch(sc_len)]))
 }

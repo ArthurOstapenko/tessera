@@ -781,8 +781,8 @@ TESSERA_FN void dsi_q2_nvf4(
     out1 = dsi_q8_res_nvf4(l, h, out0, sf, sb1);
 }
 TESSERA_FN void dsi_load_q_nvf4(
-    const void* q, const void* w, u32 m, u32 rg, u32 t, u32 q_fmt, u32 w_fmt, DsiNvf4QReg& qr) {
-    u32 grp = rg << 2u, odd = t & 1u;
+    const void* q, const void* w, u32 m, u32 rg, u32 t, u32 q_fmt, u32 w_fmt, DsiNvf4QReg& qr, bool* q_fin_out = nullptr) {
+    u32 grp = rg << 2u, odd = t & 1u; bool q_fin = true;
 #pragma unroll
     for (u32 h = 0u; h < 2u; h++) {
         u64 b0 = u64(m) * 4096ull + u64(h * 16u + rg) * 128ull;
@@ -794,7 +794,7 @@ TESSERA_FN void dsi_load_q_nvf4(
             m8 = max(m8, max(mma::umax4(dsi_ld_f4(q, b0 + 1024u + o, q_fmt)), mma::umax4(dsi_ld_f4(q, b0 + 1024u + o + 4u, q_fmt))));
         }
         m0 = max(m0, __shfl_xor_sync(0xFFFFFFFFu, m0, 1u)); m0 = max(m0, __shfl_xor_sync(0xFFFFFFFFu, m0, 2u));
-        m8 = max(m8, __shfl_xor_sync(0xFFFFFFFFu, m8, 1u)); m8 = max(m8, __shfl_xor_sync(0xFFFFFFFFu, m8, 2u));
+        m8 = max(m8, __shfl_xor_sync(0xFFFFFFFFu, m8, 1u)); m8 = max(m8, __shfl_xor_sync(0xFFFFFFFFu, m8, 2u)); q_fin = q_fin && (m0 < 0x7F800000u) && (m8 < 0x7F800000u);
         float a0 = (m0 > 0u && m0 < 0x7F800000u) ? __uint_as_float(m0) : 0.0f;
         float a8 = (m8 > 0u && m8 < 0x7F800000u) ? __uint_as_float(m8) : 0.0f;
         float g0 = a0 > 0.0f ? (64.0f / a0) : 0.0f, g8 = a8 > 0.0f ? (64.0f / a8) : 0.0f;
@@ -815,7 +815,7 @@ TESSERA_FN void dsi_load_q_nvf4(
             qr.qs[1][h][k] = odd ? q8 : q0;
         }
     }
-}
+    if (q_fin_out != nullptr) *q_fin_out = q_fin; }
 TESSERA_FN DsiKPref dsi_pref_k_nvf4(
     const void* k_buf, u32 c, u32 lane, u32 tok, bool ok_in,
     u32 ragged, const u32* pt, u32 slot, u32 ratio, u32 ctx_param, u32 pshift, u32 kd) {

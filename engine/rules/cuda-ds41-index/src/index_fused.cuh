@@ -74,8 +74,26 @@ TESSERA_FN void dsi_warp_bitonic(Val* arr, u32 n, u32 lane, Val pad) {
     u32 pow2 = 1u; while (pow2 < n) pow2 <<= 1u;
     for (u32 i = n + lane; i < pow2; i += 32u) arr[i] = pad;
     __syncwarp();
-    for (u32 k = 2u; k <= pow2; k <<= 1u)
-        for (u32 j = k >> 1u; j > 0u; j >>= 1u) { for (u32 i = lane; i < pow2; i += 32u) dsi_cas(arr, i, j, k); __syncwarp(); }
+    u32 k_lim = min(pow2, 32u);
+    for (u32 base = 0u; base < pow2; base += 32u) {
+        u32 i = base + lane; Val v = (i < pow2) ? arr[i] : pad;
+        for (u32 k = 2u; k <= k_lim; k <<= 1u) {
+            bool asc = ((i & k) == 0u);
+            for (u32 j = k >> 1u; j > 0u; j >>= 1u) dsi_shfl_cas(v, lane, j, asc);
+        }
+        if (i < pow2) arr[i] = v;
+    }
+    __syncwarp();
+    for (u32 k = 64u; k <= pow2; k <<= 1u) {
+        for (u32 j = k >> 1u; j >= 32u; j >>= 1u) { for (u32 i = lane; i < pow2; i += 32u) dsi_cas(arr, i, j, k); __syncwarp(); }
+        for (u32 base = 0u; base < pow2; base += 32u) {
+            u32 i = base + lane; Val v = arr[i]; bool asc = ((i & k) == 0u);
+#pragma unroll
+            for (u32 j = 16u; j > 0u; j >>= 1u) dsi_shfl_cas(v, lane, j, asc);
+            arr[i] = v;
+        }
+        __syncwarp();
+    }
 }
 
 template <typename Fn>
@@ -107,52 +125,56 @@ TESSERA_FN void dsi_warp_rx_find(const u32 hist[256], u32 lane, u32 rem, u32& ou
     out_tb = __shfl_sync(0xFFFFFFFFu, tb, lead); out_gt = __shfl_sync(0xFFFFFFFFu, gt, lead); out_cnt = __shfl_sync(0xFFFFFFFFu, cnt, lead);
 }
 
-TESSERA_FN u64 dsi_warp_find_thr(const u64* state, u32 k, const u64* B, u32 nB, u32 lane, u32 hist[256]) {
-    u32 lm = (1u << lane) - 1u, my_sent = 0u;
-    for (u32 i = lane; i < 256u; i += 32u) hist[i] = 0u;
-    __syncwarp();
+TESSERA_FN u64 dsi_warp_find_thr(const u64* state, u32 k, const u64* B, u32 nB, u32 lane, u32 hist[256], u64 hint = 0xFFFFFFFFFFFFFFFFull) {
+    u32 lm = (1u << lane) - 1u, my_sent = 0u, lo_o = (hint != 0xFFFFFFFFFFFFFFFFull) ? ((~u32(hint >> 32u)) & ~0xFFFFu) : 0u;
+    bool use_win = (lo_o >= 0xB8000000u) && (lo_o <= 0xFF000000u);
+    for (u32 i = lane; i < 256u; i += 32u) hist[i] = 0u; __syncwarp();
     dsi_warp_visit(state, k, B, nB, lane, [&](u32 s, bool ok, u64 kv, bool v_ok) {
         if (s == 0u && ok && !v_ok) my_sent++;
-        dsi_hist_add(hist, v_ok ? u32((~kv) >> 56u) : 0u, v_ok, lane);
+        u32 bin = v_ok ? u32((~kv) >> 56u) : 0u;
+        if (use_win && v_ok) { u32 o = u32((~kv) >> 32u); bin = (o >= lo_o) ? min(1u + ((o - lo_o) >> 16u), 255u) : 0u; }
+        dsi_hist_add(hist, bin, v_ok, lane);
     });
     __syncwarp();
 #pragma unroll
     for (u32 o = 16u; o > 0u; o >>= 1u) my_sent += __shfl_xor_sync(0xFFFFFFFFu, my_sent, o);
     if (nB <= my_sent) return 0xFFFFFFFFFFFFFFFEull;
-    u32 tb, gt, cnt_tb, cur_sh = 56u;
-    dsi_warp_rx_find(hist, lane, k, tb, gt, cnt_tb);
-    u64 pref = u64(tb) << 56u;
+    u32 tb, gt, cnt_tb, cur_sh = 56u; dsi_warp_rx_find(hist, lane, k, tb, gt, cnt_tb); u64 pref = u64(tb) << 56u;
+    if (use_win && tb >= 1u && tb <= 254u) { cur_sh = 48u; pref = u64(lo_o + ((tb - 1u) << 16u)) << 32u; }
+    else if (use_win) {
+        __syncwarp(); for (u32 i = lane; i < 256u; i += 32u) hist[i] = 0u; __syncwarp();
+        dsi_warp_visit(state, k, B, nB, lane, [&](u32, bool, u64 kv, bool v_ok) { dsi_hist_add(hist, v_ok ? u32((~kv) >> 56u) : 0u, v_ok, lane); });
+        __syncwarp(); dsi_warp_rx_find(hist, lane, k, tb, gt, cnt_tb); cur_sh = 56u; pref = u64(tb) << 56u;
+    }
     while (gt + cnt_tb > k && cur_sh > 0u) {
         u64 pmask = ~((1ull << cur_sh) - 1ull);
         if (cnt_tb <= 128u) {
-            __syncwarp();
-            u64* tbuf = reinterpret_cast<u64*>(hist); u32 nt = 0u;
+            __syncwarp(); u64* tbuf = reinterpret_cast<u64*>(hist); u32 nt = 0u;
             dsi_warp_visit(state, k, B, nB, lane, [&](u32, bool, u64 kv, bool v_ok) {
                 bool hit = v_ok && (((~kv) & pmask) == pref); u32 m = __ballot_sync(0xFFFFFFFFu, hit);
-                if (hit) { u32 pos = nt + __popc(m & lm); if (pos < 128u) tbuf[pos] = kv; }
-                nt += __popc(m);
+                if (hit) { u32 pos = nt + __popc(m & lm); if (pos < 128u) tbuf[pos] = kv; } nt += __popc(m);
             });
-            __syncwarp();
-            dsi_warp_bitonic<u64>(tbuf, min(nt, 128u), lane, 0xFFFFFFFFFFFFFFFFull);
-            return tbuf[k - gt - 1u];
+            __syncwarp(); dsi_warp_bitonic<u64>(tbuf, min(nt, 128u), lane, 0xFFFFFFFFFFFFFFFFull); return tbuf[k - gt - 1u];
         }
-        u32 sh = cur_sh - 8u, l_tb, l_gt, l_cnt;
-        __syncwarp();
-        for (u32 i = lane; i < 256u; i += 32u) hist[i] = 0u;
-        __syncwarp();
+        u32 sh = (cur_sh > 8u) ? (cur_sh - 8u) : 0u, l_tb, l_gt, l_cnt; u64 m_or = 0ull, m_and = 0xFFFFFFFFFFFFFFFFull;
+        __syncwarp(); for (u32 i = lane; i < 256u; i += 32u) hist[i] = 0u; __syncwarp();
         dsi_warp_visit(state, k, B, nB, lane, [&](u32, bool, u64 kv, bool v_ok) {
-            u64 desc = ~kv; bool m = v_ok && ((desc & pmask) == pref);
+            u64 desc = ~kv; bool m = v_ok && ((desc & pmask) == pref); if (m) { m_or |= desc; m_and &= desc; }
             dsi_hist_add(hist, m ? u32((desc >> sh) & 0xFFu) : 0u, m, lane);
         });
-        __syncwarp();
-        dsi_warp_rx_find(hist, lane, k - gt, l_tb, l_gt, l_cnt);
-        pref |= u64(l_tb) << sh; gt += l_gt; cnt_tb = l_cnt; cur_sh = sh;
+        __syncwarp(); dsi_warp_rx_find(hist, lane, k - gt, l_tb, l_gt, l_cnt); pref |= u64(l_tb) << sh; gt += l_gt; cnt_tb = l_cnt; cur_sh = sh;
+        if (gt + cnt_tb > k && cnt_tb > 128u && cur_sh > 8u) {
+#pragma unroll
+            for (u32 o = 16u; o > 0u; o >>= 1u) { m_or |= __shfl_xor_sync(0xFFFFFFFFu, m_or, o); m_and &= __shfl_xor_sync(0xFFFFFFFFu, m_and, o); }
+            u64 vary = m_or ^ m_and; if (vary == 0ull) return ~m_and;
+            u32 nsh = (63u - u32(__clzll(static_cast<long long>(vary))) + 8u) & ~7u; if (nsh < cur_sh) { cur_sh = nsh; pref = m_and & ~((1ull << cur_sh) - 1ull); }
+        }
     }
     return ~pref;
 }
 
-TESSERA_FN u64 dsi_warp_rx_rep(u64* state, u32 k, u64* B, u32 nB, u32 lane, u32 hist[256]) {
-    u64 thr = dsi_warp_find_thr(state, k, B, nB, lane, hist), my_max = 0ull;
+TESSERA_FN u64 dsi_warp_rx_rep(u64* state, u32 k, u64* B, u32 nB, u32 lane, u32 hist[256], u64 hint = 0xFFFFFFFFFFFFFFFFull) {
+    u64 thr = dsi_warp_find_thr(state, k, B, nB, lane, hist, hint), my_max = 0ull;
     u32 lm = (1u << lane) - 1u, n_in = 0u, r_pos = 0u;
     for (u32 j0 = 0u; j0 < nB; j0 += 32u) {
         u32 j = j0 + lane; u64 kv = (j < nB) ? B[j] : 0xFFFFFFFFFFFFFFFFull;
@@ -176,6 +198,7 @@ TESSERA_FN u64 dsi_warp_rx_rep(u64* state, u32 k, u64* B, u32 nB, u32 lane, u32 
 }
 
 struct DsiKPrefAl8 { uint2 v, vt; };
+TESSERA_FN uint2 dsi_ld_u2_256(const uint2* p) { uint2 v; asm("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p)); return v; }
 
 TESSERA_FN DsiKPrefAl8 dsi_pref_k_al8(
     const u8* k_base, u32 c, u32 lane, u32 tok0, u32 lim, const DsIdxFusedSmem& sm, u32 ratio, u32 kd, u32 pshift) {
@@ -191,7 +214,7 @@ TESSERA_FN DsiKPrefAl8 dsi_pref_k_al8(
     u32 k_loc = lane >> 3u; uint2 v = make_uint2(0u, 0u), vt = make_uint2(0u, 0u);
     if (tok0 + k_loc < lim) {
         const uint2* rp = reinterpret_cast<const uint2*>(addr0 + u64(k_loc * 72u));
-        v = __ldg(rp + c); if (c == 7u) vt = __ldg(rp + 8u);
+        v = dsi_ld_u2_256(rp + c); if (c == 7u) vt = dsi_ld_u2_256(rp + 8u);
     }
     return {v, vt};
 }
@@ -211,8 +234,7 @@ TESSERA_FN void dsi_nvf4_pair_s(u32 k_s, u32 ksc_s, const DsiNvf4QReg& qr, u32 r
     u32 ba[4], bb[4];
     dsi_ldm_x4_s(ba, k_s); dsi_ldm_x4_s(bb, k_s + 512u);
     uint2 ka = dsi_lds_u2_s(ksc_s), kb = dsi_lds_u2_s(ksc_s + 64u);
-    bool hi1 = (rg & 1u) != 0u, hi2 = (rg & 2u) != 0u, hi4 = (rg & 4u) != 0u;
-    float q00 = 0.0f, q01 = 0.0f, q10 = 0.0f, q11 = 0.0f, prev0 = 0.0f, prev1 = 0.0f;
+    float q00 = 0.0f, q01 = 0.0f, prev0 = 0.0f, prev1 = 0.0f;
 #pragma unroll 1
     for (u32 q = 0u; q < 4u; q++) {
         float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {}, a[2], b[2];
@@ -223,21 +245,33 @@ TESSERA_FN void dsi_nvf4_pair_s(u32 k_s, u32 ksc_s, const DsiNvf4QReg& qr, u32 r
         dsi_mma_nvf4_v(s0, qr.qa1[0][0], ba,      qr.qs[1][0][0], ka.x); dsi_mma_nvf4_v(s1, qr.qa1[1][0], ba,      qr.qs[1][1][0], ka.x);
         dsi_mma_nvf4_v(s2, qr.qa1[0][0], bb,      qr.qs[1][0][0], kb.x); dsi_mma_nvf4_v(s3, qr.qa1[1][0], bb,      qr.qs[1][1][0], kb.x);
         dsi_mma_nvf4_v(s0, qr.qa1[0][1], ba + 2u, qr.qs[1][0][1], ka.y); dsi_mma_nvf4_v(s1, qr.qa1[1][1], ba + 2u, qr.qs[1][1][1], ka.y);
-        if (q < 3u) { dsi_ldm_x4_s(ba, k_s + ((q + 1u) << 10u)); ka = dsi_lds_u2_s(ksc_s + ((q + 1u) << 7u)); }
+        u32 qn = min(q + 1u, 3u);
+        dsi_ldm_x4_s(ba, k_s + (qn << 10u)); ka = dsi_lds_u2_s(ksc_s + (qn << 7u));
         dsi_mma_nvf4_v(s2, qr.qa1[0][1], bb + 2u, qr.qs[1][0][1], kb.y); dsi_mma_nvf4_v(s3, qr.qa1[1][1], bb + 2u, qr.qs[1][1][1], kb.y);
-        if (q < 3u) { dsi_ldm_x4_s(bb, k_s + ((q + 1u) << 10u) + 512u); kb = dsi_lds_u2_s(ksc_s + ((q + 1u) << 7u) + 64u); }
+        dsi_ldm_x4_s(bb, k_s + (qn << 10u) + 512u); kb = dsi_lds_u2_s(ksc_s + (qn << 7u) + 64u);
         dsi_nvf4_finish(s0, s1, qr, a); dsi_nvf4_finish(s2, s3, qr, b);
+        bool hi1 = (rg & 1u) != 0u;
         float p0 = (hi1 ? b[0] : a[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[0] : b[0], 4u);
         float p1 = (hi1 ? b[1] : a[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[1] : b[1], 4u);
         if ((q & 1u) == 0u) { prev0 = p0; prev1 = p1; }
         else {
+            bool hi2 = (rg & 2u) != 0u;
             float t0 = (hi2 ? p0 : prev0) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? prev0 : p0, 8u);
             float t1 = (hi2 ? p1 : prev1) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? prev1 : p1, 8u);
-            if (q == 1u) { q00 = t0; q01 = t1; } else { q10 = t0; q11 = t1; }
+            if (q == 1u) { q00 = t0; q01 = t1; }
+            else { bool hi4 = (rg & 4u) != 0u; w0 = (hi4 ? t0 : q00) + __shfl_xor_sync(0xFFFFFFFFu, hi4 ? q00 : t0, 16u); w1 = (hi4 ? t1 : q01) + __shfl_xor_sync(0xFFFFFFFFu, hi4 ? q01 : t1, 16u); }
         }
     }
-    w0 = (hi4 ? q10 : q00) + __shfl_xor_sync(0xFFFFFFFFu, hi4 ? q00 : q10, 16u);
-    w1 = (hi4 ? q11 : q01) + __shfl_xor_sync(0xFFFFFFFFu, hi4 ? q01 : q11, 16u);
+}
+
+TESSERA_FN void dsi_nvf4_pair_stage(
+    const DsIdxNvf4Stage& st, const DsiNvf4QReg& qr, u32 lane, float& w0, float& w1) {
+    u32 rg = lane >> 2u;
+    u32 r_ld = lane & 7u;
+    u32 c_ld = ((lane >> 3u) << 2u) ^ ((lane & 6u) << 1u);
+    u32 k_s = u32(__cvta_generic_to_shared(&st.k[r_ld][c_ld]));
+    u32 ksc_s = u32(__cvta_generic_to_shared(&st.ksc[rg]));
+    dsi_nvf4_pair_s(k_s, ksc_s, qr, rg, w0, w1);
 }
 
 TESSERA_FN void dsi_warp_push2(bool h0, bool h1, u32 o0, u32 o1, u32 kc0, u32 lane, u64* f_sv, u32& fc_cnt) {
@@ -330,30 +364,46 @@ TESSERA_FN void dsi_emit_sort_big(
         u32* arr = sm.u.pick_c[grp4];
         if (do_sort) {
             u64* st = cta_buf + u64(w) * u64(row_u64) + (kind ? u64(c_off) : 0ull);
-            for (u32 o = lane; o < chunk; o += 32u) {
-                u32 i = w_base + o; u64 kv = (i < k) ? st[i] : 0xFFFFFFFFFFFFFFFFull;
-                arr[i] = (kv != 0xFFFFFFFFFFFFFFFFull) ? u32(kv) : 0xFFFFFFFFu;
+            for (u32 o = 0u; o < chunk; o += 32u) {
+                u32 i = w_base + o + lane; u64 kv = (i < k) ? st[i] : 0xFFFFFFFFFFFFFFFFull;
+                u32 v = (kv != 0xFFFFFFFFFFFFFFFFull) ? u32(kv) : 0xFFFFFFFFu;
+#pragma unroll
+                for (u32 ks = 2u; ks <= 32u; ks <<= 1u) {
+                    bool asc = ((i & ks) == 0u);
+#pragma unroll
+                    for (u32 j = ks >> 1u; j > 0u; j >>= 1u) dsi_shfl_cas(v, lane, j, asc);
+                }
+                arr[i] = v;
             }
         }
         __syncwarp();
-        for (u32 ks = 2u; ks <= pow2; ks <<= 1u) {
-            if (ks > chunk) prim::block_sync();
-            for (u32 j = ks >> 1u; j > 0u; j >>= 1u) {
-                if (j >= chunk) { if (do_sort) for (u32 i = stid; i < pow2; i += 128u) dsi_cas(arr, i, j, ks); prim::block_sync(); }
-                else { if (do_sort) for (u32 o = lane; o < chunk; o += 32u) dsi_cas(arr, w_base + o, j, ks); __syncwarp(); }
+        auto grp_sync = [&]() { asm volatile("bar.sync %0, 128;" :: "r"(grp4 + 1u) : "memory"); };
+        for (u32 ks = 64u; ks <= pow2; ks <<= 1u) {
+            if (ks > chunk) grp_sync();
+            u32 half_p = pow2 >> 1u, half_c = chunk >> 1u;
+            for (u32 j = ks >> 1u; j >= 32u; j >>= 1u) {
+                u32 jm1 = j - 1u;
+                if (j >= chunk) { if (do_sort) for (u32 p = stid; p < half_p; p += 128u) { u32 i = ((p & ~jm1) << 1u) | (p & jm1), ixj = i | j, a = arr[i], b = arr[ixj]; if (((i & ks) == 0u) ? (a > b) : (a < b)) { arr[i] = b; arr[ixj] = a; } } grp_sync(); }
+                else { if (do_sort) for (u32 p = lane; p < half_c; p += 32u) { u32 i = w_base + (((p & ~jm1) << 1u) | (p & jm1)), ixj = i | j, a = arr[i], b = arr[ixj]; if (((i & ks) == 0u) ? (a > b) : (a < b)) { arr[i] = b; arr[ixj] = a; } } __syncwarp(); }
             }
+            if (do_sort) {
+                u32* dst = out + u64(m) * u64(out_w) + (kind ? topk : 0u); bool is_last = (ks == pow2);
+                for (u32 o = 0u; o < chunk; o += 32u) {
+                    u32 i = w_base + o + lane; u32 v = arr[i]; bool asc = ((i & ks) == 0u);
+#pragma unroll
+                    for (u32 j = 16u; j > 0u; j >>= 1u) dsi_shfl_cas(v, lane, j, asc);
+                    if (is_last) { if (i < k) dst[i] = v; } else arr[i] = v;
+                }
+            }
+            __syncwarp();
         }
-        if (do_sort) {
-            u32* dst = out + u64(m) * u64(out_w) + (kind ? topk : 0u);
-            for (u32 o = lane; o < chunk; o += 32u) if (w_base + o < k) dst[w_base + o] = arr[w_base + o];
-        }
-        prim::block_sync();
+        grp_sync();
     }
 }
 
 TESSERA_FN void dsi_emit_small(u64* st, u32 k, u32 pend, u32* dst, u32* pf, u32 lane) {
     u64* B = st + u64(k + 1u);
-    u64 thr = (pend > 0u) ? dsi_warp_find_thr(st, k, B, pend, lane, pf) : 0xFFFFFFFFFFFFFFFEull;
+    u64 thr = (pend > 0u) ? dsi_warp_find_thr(st, k, B, pend, lane, pf, st[k]) : 0xFFFFFFFFFFFFFFFEull;
     if (pend > 0u) __syncwarp();
     u32 lm = (1u << lane) - 1u, cnt = 0u;
     dsi_warp_visit(st, k, B, pend, lane, [&](u32, bool ok, u64 kv, bool) {
@@ -380,7 +430,7 @@ TESSERA_FN void dsi_fused_emit(
             u32 pend = (kind == 0u) ? (fc_cnt & 0xFFFFu) : (fc_cnt >> 16u);
             if (n_avail <= k) for (u32 i = lane; i < k; i += 32u) dst[i] = (i < n_avail) ? i : 0xFFFFFFFFu;
             else if (k <= 512u) dsi_emit_small(st, k, pend, dst, pf, lane);
-            else if (pend > 0u) dsi_warp_rx_rep(st, k, st + u64(k + 1u), pend, lane, pf);
+            else if (pend > 0u) dsi_warp_rx_rep(st, k, st + u64(k + 1u), pend, lane, pf, st[k]);
         }
     }
     if (topk > 512u || ctopk > 512u) {
@@ -390,6 +440,7 @@ TESSERA_FN void dsi_fused_emit(
     }
 }
 
+template <bool FULL_SCAN = false>
 TESSERA_FN void dsi_fused_save_part(
     DsIdxFusedSmem& sm, u32 topk, u32 ctopk, u32 warp, u32 lane, u32 fc_cnt) {
     if (warp >= sm.nr) return;
@@ -405,7 +456,9 @@ TESSERA_FN void dsi_fused_save_part(
         u64* pdst = prow + (kind ? u64(topk + 1u) : 0ull);
         if (n_avail <= k || s_avail == 0u) { if (lane == 0u) pdst[k] = 0ull; continue; }
         u64* st = wp + (kind ? u64(c_off) : 0ull);
-        u32 pend = (kind == 0u) ? (fc_cnt & 0xFFFFu) : (fc_cnt >> 16u), init_n = min(s_avail, k), cnt = 0u;
+        u32 pend = (kind == 0u) ? (fc_cnt & 0xFFFFu) : (fc_cnt >> 16u);
+        u32 init_n = FULL_SCAN ? k : min(s_avail, k);
+        u32 cnt = 0u;
         if (pend > 0u) dsi_warp_rx_rep(st, k, st + u64(k + 1u), pend, lane, hist);
         for (u32 i0 = 0u; i0 < init_n; i0 += 32u) {
             u32 i = i0 + lane; bool ok = i < init_n; u64 kv = ok ? st[i] : 0xFFFFFFFFFFFFFFFFull;
@@ -468,11 +521,8 @@ TESSERA_FN void dsi_fused_scan_loop(
                 bool has_nh = (jh + 256u) < p_end;
                 PrefT p0 = has_nh ? do_pref(jh + 256u, p_end) : PrefT{};
                 if (active && jh < my_end) {
-                    u32 rg = lane >> 2u, r_ld = lane & 7u, c_ld = ((lane >> 3u) << 2u) ^ ((lane & 6u) << 1u);
-                    u32 k_s = u32(__cvta_generic_to_shared(&sm.u.st[cur][h].k[r_ld][c_ld]));
-                    u32 ksc_s = u32(__cvta_generic_to_shared(&sm.u.st[cur][h].ksc[rg]));
                     float w0 = 0.0f, w1 = 0.0f;
-                    dsi_nvf4_pair_s(k_s, ksc_s, qr, rg, w0, w1);
+                    dsi_nvf4_pair_stage(sm.u.st[cur][h], qr, lane, w0, w1);
                     if (l_off >= k_req && (jh + 64u) < my_end) {
                         if (__any_sync(0xFFFFFFFFu, fmaxf(w0, w1) > any_cut_f)) {
                             u64* my_row = warp_row();
@@ -613,33 +663,36 @@ TESSERA_FN void dsi_fused_merge(
     }
 }
 
-TESSERA_FN void dsi_fused_nvf4(
-    const void* q, const void* w, const void* k_buf, const u32* slots, const u32* positions,
-    u32* out, float* scores, const u32* pt, u32 nm, u32 live_rows, u32 seqs, u32 live_ctx,
-    u32 max_cols, u32 ratio, u32 kd, u32 topk, u32 ctopk, u32 ragged, u32 ctx_param, u32 pshift, u32 q_fmt, u32 w_fmt, DsIdxFusedSmem& sm) {
-    u32 rows = min(nm, live_rows); if (rows == 0u) return;
+template <bool DYN_GRP = false, typename Fn>
+TESSERA_FN void dsi_fused_dispatch(
+    float* scores, u32 rows, u32 max_cols, u32 w_ctas, u32 topk, u32 ctopk, DsIdxFusedSmem& sm,
+    Fn&& run_group, u32* grp_ctr = nullptr) {
+    if (rows == 0u) return;
     if (threadIdx.x == 0u) {
-        u32 w_ctas = gridDim.x, row_u64 = dsi_fused_stride(topk, ctopk);
+        u32 row_u64 = dsi_fused_stride(topk, ctopk);
         u32 n_groups = (rows + DSI_FUSED_ROWS - 1u) / DSI_FUSED_ROWS, full_groups = (n_groups / w_ctas) * w_ctas;
         u64* base_u64 = reinterpret_cast<u64*>(scores);
         sm.cta_buf = base_u64 + u64(blockIdx.x) * u64(DSI_FUSED_ROWS) * u64(row_u64);
         sm.row_u64 = row_u64;
-        sm.grp = blockIdx.x; sm.tg = 0u; sm.full_groups = full_groups; sm.tail_groups = n_groups - full_groups;
+        sm.grp = DYN_GRP ? 0u : blockIdx.x; sm.tg = 0u; sm.full_groups = full_groups; sm.tail_groups = n_groups - full_groups;
         sm.part_row_u64 = dsi_fused_part_stride(topk, ctopk);
         sm.part_base = base_u64 + u64(w_ctas) * u64(DSI_FUSED_ROWS) * u64(row_u64);
     }
     prim::block_sync();
     for (;;) {
         if (threadIdx.x == 0u) {
-            u32 grp = sm.grp, full_groups = sm.full_groups;
-            if (grp < full_groups) {
-                u32 r0 = grp * DSI_FUSED_ROWS;
+            u32 full_groups = sm.full_groups;
+            u32 g = DYN_GRP ? ((sm.grp == 0u && full_groups > 0u) ? atomicAdd(grp_ctr, 1u) : full_groups) : sm.grp;
+            if (g < full_groups) {
+                u32 grp = DYN_GRP ? ((full_groups - 1u) - g) : g, r0 = grp * DSI_FUSED_ROWS;
                 sm.r0 = r0; sm.nr = min(rows - r0, DSI_FUSED_ROWS);
-                sm.k_start = 0u; sm.k_end = max_cols; sm.part_out = nullptr; sm.grp = grp + gridDim.x;
+                sm.k_start = 0u; sm.k_end = max_cols; sm.part_out = nullptr;
+                if constexpr (!DYN_GRP) sm.grp = grp + w_ctas;
             } else {
+                if constexpr (DYN_GRP) sm.grp = 1u;
                 u32 tail_groups = sm.tail_groups, k_blks = (max_cols + 63u) >> 6u;
                 u64 total_work = u64(tail_groups) * u64(k_blks);
-                u32 w_eff = (tail_groups > 0u) ? u32(min(u64(gridDim.x), total_work)) : 0u, b = blockIdx.x;
+                u32 w_eff = (tail_groups > 0u) ? u32(min(u64(w_ctas), total_work)) : 0u, b = blockIdx.x;
                 if (b >= w_eff) { sm.nr = 0u; }
                 else {
                     u64 lo_b = (u64(b) * total_work) / u64(w_eff), hi_b = (u64(b + 1u) * total_work) / u64(w_eff);
@@ -659,9 +712,19 @@ TESSERA_FN void dsi_fused_nvf4(
         }
         prim::block_sync();
         if (sm.nr == 0u) break;
+        run_group();
+    }
+}
+
+TESSERA_FN void dsi_fused_nvf4(
+    const void* q, const void* w, const void* k_buf, const u32* slots, const u32* positions,
+    u32* out, float* scores, const u32* pt, u32 nm, u32 live_rows, u32 seqs, u32 live_ctx,
+    u32 max_cols, u32 ratio, u32 kd, u32 topk, u32 ctopk, u32 ragged, u32 ctx_param, u32 pshift, u32 q_fmt, u32 w_fmt, DsIdxFusedSmem& sm) {
+    u32 rows = min(nm, live_rows);
+    dsi_fused_dispatch(scores, rows, max_cols, gridDim.x, topk, ctopk, sm, [&]() {
         dsi_fused_group(q, w, k_buf, slots, positions, out, pt, rows, seqs, live_ctx,
                         max_cols, ratio, kd, topk, ctopk, ragged, ctx_param, pshift, q_fmt, w_fmt, sm);
-    }
+    });
 }
 
 constexpr u32 DSI_FCAND_THREADS = 256u;

@@ -77,6 +77,12 @@ TESSERA_FN void dsi_hist_add(u32* hist, u32 bin, bool ok, u32 lane) {
     if (lane == (__ffs(eq) - 1u)) atomicAdd(&hist[bin], __popc(eq));
 }
 
+template <typename Val>
+TESSERA_FN void dsi_shfl_cas(Val& v, u32 lane, u32 j, bool asc) {
+    Val other = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+    v = (asc == ((lane & j) != 0u)) ? max(v, other) : min(v, other);
+}
+
 template <bool WIN>
 TESSERA_FN void dsi_hist_f32(
     const float* sc, u32 n_cols, u32 nblk, bool do_c, bool l2, u32 tid, u32 lane, DsIdxSel11Smem& sm) {

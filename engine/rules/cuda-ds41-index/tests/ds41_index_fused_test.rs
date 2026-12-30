@@ -11,7 +11,7 @@ use tessera_graph::{
 };
 use tessera_interp::Tensor;
 use tessera_lower::{
-    Cache,
+    Cache, Device,
     form::{BF16_FORM, NVFP4_FORM, Pins},
     kept::{self, Layout},
     lower,
@@ -75,12 +75,82 @@ fn ds41_fused_cand_gate() {
 }
 
 #[test]
+fn ds41_prune_gate() {
+    let mut dev = gb10_dev(NVFP4_FORM);
+    dev.knobs.parse("fast_ds41_index:mx8=2").unwrap();
+    let g_r2 = idx_graph(262_144, 2048, 2, 512, 0, None, 8);
+    let g_l20 = idx_graph(1_048_576, 2048, 1, 512, 2048, None, 8);
+    let entry_of = |g: &Graph, rows: u64, ctx: u64, d: &Device| {
+        let plan = lower(g, 0, &[(Rows, rows), (Seqs, 1), (Context, ctx)], d).unwrap();
+        find_step(&plan, "fast_ds41_index")
+            .kernel
+            .source()
+            .entry()
+            .to_owned()
+    };
+    assert_ne!(
+        entry_of(&g_l20, 8, 1_048_576, &dev),
+        "tessera_dsi_prune_nvf4"
+    );
+    assert_eq!(
+        entry_of(&g_r2, 2048, 65_536, &dev),
+        "tessera_dsi_fused_nvf4"
+    );
+    assert_eq!(
+        entry_of(&g_l20, 2048, 524_288, &dev),
+        "tessera_dsi_fused_nvf4"
+    );
+    let p_lg = lower(
+        &g_r2,
+        0,
+        &[(Rows, 2048), (Seqs, 1), (Context, 131_072)],
+        &dev,
+    )
+    .unwrap();
+    let st = find_step(&p_lg, "fast_ds41_index");
+    assert_eq!(
+        (st.kernel.source().entry(), st.kernel.needs().dynamic_shared),
+        ("tessera_dsi_prune_nvf4", 48_128)
+    );
+    assert_eq!(
+        entry_of(&g_l20, 2048, 1_048_576, &dev),
+        "tessera_dsi_prune_nvf4"
+    );
+    let mut no_p = dev.clone();
+    no_p.knobs.parse("fast_ds41_index:prune=0").unwrap();
+    assert_eq!(
+        entry_of(&g_l20, 2048, 1_048_576, &no_p),
+        "tessera_dsi_fused_nvf4"
+    );
+    let mut dev120 = dev.clone();
+    dev120.platform.arch = "sm_120".into();
+    let g_r2_512 = idx_graph(524_288, 2048, 2, 512, 0, None, 8);
+    let g_l20_2m = idx_graph(2_097_152, 2048, 1, 512, 2048, None, 8);
+    assert_eq!(
+        entry_of(&g_r2, 2048, 262_144, &dev120),
+        "tessera_dsi_fused_nvf4"
+    );
+    assert_eq!(
+        entry_of(&g_r2_512, 2048, 524_288, &dev120),
+        "tessera_dsi_prune_nvf4"
+    );
+    assert_eq!(
+        entry_of(&g_l20_2m, 2048, 1_048_576, &dev120),
+        "tessera_dsi_fused_nvf4"
+    );
+    assert_eq!(
+        entry_of(&g_l20_2m, 2048, 2_097_152, &dev120),
+        "tessera_dsi_prune_nvf4"
+    );
+}
+
+#[test]
 #[rustfmt::skip]
 fn ds41_fused_streamk_parity() {
     let (cap, nr, live) = (20_480u64, 1024usize, 200usize);
     let (g_r1, g_r2) = (idx_graph(cap, nr as u64, 1, 64, 128, None, 8), idx_graph(cap, nr as u64, 2, 64, 0, None, 8));
     with_cuda(true, |plat, base_dev, launch| {
-        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 37_376 { return; }
+        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 48_128 { return; }
         let (mut rng, pins) = (Noise(0x3E57_2026), Pins::default().kept(NVFP4_FORM).activations(BF16_FORM));
         let (zq, zw) = (fill_bf16(vec![nr, 32, 128], &mut rng, 0.2), fill_bf16(vec![nr, 32], &mut rng, 0.2));
         let (sq_off, pz) = (Tensor::u32(vec![nr], vec![99; nr]), Tensor::u32(vec![nr], vec![0; nr]));
@@ -102,15 +172,18 @@ fn ds41_fused_streamk_parity() {
                             Tensor::u32(vec![nr], (0..nr as u32).collect()), sq_off.clone(), pz.clone()]);
             let query = [qq.clone(), qw.clone(), fill_bf16(vec![nr, kd], &mut rng, 0.2), Tensor::u32(vec![nr], vec![1; nr]),
                          Tensor::u32(vec![nr], vec![0; nr]), qs_t.clone(), qp_t.clone()];
-            let eval = |fused: u32, s_ctas: u32| {
+            let eval = |fused: u32, prune: u32, s_ctas: u32| {
                 let mut dev = base_dev.clone().pinned(pins.clone());
                 dev.kept = layout;
-                for kv in ["mx8=2".into(), "stream_tile=8192".into(), format!("fused={fused}"), format!("stream_ctas={s_ctas}")] {
+                for kv in ["mx8=2".into(), "stream_tile=8192".into(), "prune_cols=4096".into(), format!("fused={fused}"), format!("prune={prune}"), format!("stream_ctas={s_ctas}")] {
                     dev.knobs.parse(&format!("fast_ds41_index:{kv}")).unwrap();
                 }
                 let mut cache = Cache::default();
                 let plan = cache.upto(g, 0, &[(Rows, nr as u64), (Seqs, 2), (Context, cap)], &[Rows], &dev).unwrap().0.clone();
-                if fused == 1 { assert_eq!(find_step(&plan, "fast_ds41_index").kernel.source().entry(), "tessera_dsi_fused_nvf4"); }
+                if fused == 1 {
+                    let want_entry = if prune == 1 { "tessera_dsi_prune_nvf4" } else { "tessera_dsi_fused_nvf4" };
+                    assert_eq!(find_step(&plan, "fast_ds41_index").kernel.source().entry(), want_entry);
+                }
                 let mut exe = launch(plan);
                 for i in 0..exe.plan().steps.len() { assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0, "{tag} spill {i}"); }
                 exe.bind(Rows, nr as u32);
@@ -118,9 +191,128 @@ fn ds41_fused_streamk_parity() {
                 exe.bind(Rows, live as u32);
                 exe.run(&query.iter().map(Tensor::view).collect::<Vec<_>>()).unwrap().remove(0).indices().unwrap()[..live * out_w].to_vec()
             };
-            let want = eval(0, 32);
-            for s_ctas in [16u32, 32, 128] { assert_eq!(eval(1, s_ctas), want, "{tag} s={s_ctas}"); }
+            let want = eval(0, 0, 32);
+            for s_ctas in [16u32, 32, 128] {
+                assert_eq!(eval(1, 0, s_ctas), want, "{tag} fused s={s_ctas}");
+                assert_eq!(eval(1, 1, s_ctas), want, "{tag} prune s={s_ctas}");
+            }
         }
+    });
+}
+
+#[test]
+fn ds41_prune_adversarial_parity() {
+    let (cap, nr) = (16_384u64, 128usize);
+    let g = idx_graph(cap, nr as u64, 1, 64, 128, None, 8);
+    with_cuda(true, |plat, base_dev, launch| {
+        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 48_128 {
+            return;
+        }
+        let mut rng = Noise(0x52E0_2026);
+        let pins = Pins::default().kept(NVFP4_FORM).activations(BF16_FORM);
+        let zq = fill_bf16(vec![nr, 32, 128], &mut rng, 0.2);
+        let zw = fill_bf16(vec![nr, 32], &mut rng, 0.2);
+        let sq_off = Tensor::u32(vec![nr], vec![99; nr]);
+        let pz = Tensor::u32(vec![nr], vec![0; nr]);
+        let cone: Vec<f32> = (0..128).map(|_| rng.draw() * 0.25).collect();
+        let fills: Vec<Vec<Tensor>> = (0..128u32)
+            .map(|c| {
+                let topic: Vec<f32> = (0..128).map(|_| rng.draw() * 0.25).collect();
+                let kv: Vec<f32> = (0..nr * 128)
+                    .map(|i| cone[i & 127] + topic[i & 127] + rng.draw() * 0.03)
+                    .collect();
+                let pos = Tensor::u32(vec![nr], (c * nr as u32..(c + 1) * nr as u32).collect());
+                vec![
+                    zq.clone(),
+                    zw.clone(),
+                    x_pair_of(vec![nr, 128], kv, true).0,
+                    Tensor::u32(vec![nr], vec![0; nr]),
+                    pos,
+                    sq_off.clone(),
+                    pz.clone(),
+                ]
+            })
+            .collect();
+        let mut qv: Vec<f32> = (0..nr * 4096)
+            .map(|i| -cone[i & 127] + rng.draw() * 0.15)
+            .collect();
+        let mut wv: Vec<f32> = (0..nr * 32)
+            .map(|i| {
+                if (i & 3) == 0 {
+                    -0.3
+                } else {
+                    0.4 + rng.draw() * 0.2
+                }
+            })
+            .collect();
+        qv[0..4096].fill(0.0);
+        wv[0..32].fill(0.0);
+        wv[32..64].fill(-0.5);
+        qv[2 * 4096 + 7] = f32::NAN;
+        qv[3 * 4096 + 11] = f32::INFINITY;
+        wv[4 * 32 + 3] = f32::NAN;
+        wv[5 * 32 + 5] = f32::NEG_INFINITY;
+        for h in 0..32 {
+            qv[6 * 4096 + h * 128] = 500.0;
+        }
+        let qs = vec![0u32; nr];
+        let mut qp = vec![16_383u32; nr];
+        for (i, &p) in [0u32, 63, 64, 511, 8191, 8192, 16_381, 16_382]
+            .iter()
+            .enumerate()
+        {
+            qp[i] = p;
+        }
+        let query = [
+            x_pair_of(vec![nr, 32, 128], qv, true).0,
+            x_pair_of(vec![nr, 32], wv, true).0,
+            fill_bf16(vec![nr, 128], &mut rng, 0.1),
+            Tensor::u32(vec![nr], vec![1; nr]),
+            Tensor::u32(vec![nr], vec![0; nr]),
+            Tensor::u32(vec![nr], qs),
+            Tensor::u32(vec![nr], qp),
+        ];
+        let run_m = |prune: u32| {
+            let mut dev = base_dev.clone().pinned(pins.clone());
+            dev.kept = &kept::PAGED16;
+            for kv in [
+                "mx8=2",
+                "stream_tile=8192",
+                "prune_cols=4096",
+                &format!("prune={prune}"),
+            ] {
+                dev.knobs.parse(&format!("fast_ds41_index:{kv}")).unwrap();
+            }
+            let plan = lower(&g, 0, &[(Rows, nr as u64), (Seqs, 2), (Context, cap)], &dev).unwrap();
+            let want_entry = if prune == 1 {
+                "tessera_dsi_prune_nvf4"
+            } else {
+                "tessera_dsi_fused_nvf4"
+            };
+            assert_eq!(
+                find_step(&plan, "fast_ds41_index").kernel.source().entry(),
+                want_entry
+            );
+            let mut exe = launch(plan);
+            for i in 0..exe.plan().steps.len() {
+                assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0, "adv spill {i}");
+            }
+            for f in &fills {
+                exe.run(&f.iter().map(Tensor::view).collect::<Vec<_>>())
+                    .unwrap();
+            }
+            exe.run(&query.iter().map(Tensor::view).collect::<Vec<_>>())
+                .unwrap()
+                .remove(0)
+                .indices()
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(
+            run_m(1),
+            run_m(0),
+            "prune vs fused 0-ULP adversarial mismatch"
+        );
     });
 }
 

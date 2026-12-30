@@ -33,6 +33,7 @@ struct alignas(128) DaMx8Smem64W16 {
     u8 q_sc[64u][16u];
     u8 valid_b[2u][64u];
     alignas(16) u64 rp_next[64u];
+    alignas(16) u32 ids_buf[64u];
 };
 static_assert(sizeof(DaMx8Smem64W16) <= DA64_W16_SMEM_B, "da64 w16 smem");
 
@@ -88,12 +89,40 @@ TESSERA_FN void da64_st_bf4(void* out, u64 base, u32 d0, u32 t, float4 v) {
     *reinterpret_cast<uint2*>(static_cast<u16*>(out) + base + d0 + off) =
         (t & 1u) ? make_uint2(peer, p1) : make_uint2(p0, peer);
 }
-TESSERA_FN void da64_st_fp8(u8* dst, u32 d0, u32 t, float4 v, float qi) {
-    u32 p0 = mma::f2_e4m3x2(v.x * qi, v.y * qi), p1 = mma::f2_e4m3x2(v.z * qi, v.w * qi);
-    u32 peer = __shfl_xor_sync(0xFFFFFFFFu, (t & 1u) ? p0 : p1, 1u, 4);
-    u32 off = ((t & 1u) << 3u) | ((t & 2u) << 1u);
-    *reinterpret_cast<u32*>(dst + d0 + off) =
-        (t & 1u) ? (peer | (p1 << 16u)) : (p0 | (peer << 16u));
+TESSERA_FN u32 da64_bmax2(u32 a, u32 b) {
+    u32 r;
+    asm("max.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+TESSERA_FN float da64_bf16_max(uint4 rw) {
+    u32 m0 = da64_bmax2(rw.x & 0x7FFF7FFFu, rw.y & 0x7FFF7FFFu);
+    u32 m1 = da64_bmax2(rw.z & 0x7FFF7FFFu, rw.w & 0x7FFF7FFFu);
+    u32 m2 = da64_bmax2(m0, m1);
+    return fmaxf(__uint_as_float(m2 << 16u), __uint_as_float(m2 & 0xFFFF0000u));
+}
+TESSERA_FN float da64_f4_max(float4 a, float4 b) {
+    float m0 = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+    float m1 = fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w)));
+    return fmaxf(m0, m1);
+}
+TESSERA_FN u32 da64_quad_scale(float mx, float& inv) {
+    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1u, 4));
+    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2u, 4));
+    return mma::mx_scale(mx, inv);
+}
+TESSERA_FN void da64_st_fp8x2(u8* dst, u32 d0, u32 t, float4 va, float4 vb, float qi, u64 o_pol) {
+    u32 pa0 = mma::f2_e4m3x2(va.x * qi, va.y * qi), pa1 = mma::f2_e4m3x2(va.z * qi, va.w * qi);
+    u32 pb0 = mma::f2_e4m3x2(vb.x * qi, vb.y * qi), pb1 = mma::f2_e4m3x2(vb.z * qi, vb.w * qi);
+    bool odd = (t & 1u) != 0u;
+    u32 pea = __shfl_xor_sync(0xFFFFFFFFu, odd ? pa0 : pa1, 1u, 4);
+    u32 peb = __shfl_xor_sync(0xFFFFFFFFu, odd ? pb0 : pb1, 1u, 4);
+    u32 wa = odd ? (pea | (pa1 << 16u)) : (pa0 | (pea << 16u));
+    u32 wb = odd ? (peb | (pb1 << 16u)) : (pb0 | (peb << 16u));
+    bool hi2 = (t & 2u) != 0u;
+    u32 peer = __shfl_xor_sync(0xFFFFFFFFu, hi2 ? wa : wb, 2u, 4);
+    u32 v0 = hi2 ? peer : wa, v1 = hi2 ? wb : peer;
+    asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+                 :: "l"(dst + d0 + (t << 3u)), "r"(v0), "r"(v1), "l"(o_pol) : "memory");
 }
 
 template <u32 HPW, typename Smem>
@@ -112,6 +141,55 @@ TESSERA_FN void da64_quant_q(
         q_cb = da64_ld_cs2(rp.cos_buf, cs_row + pa + 2u, c_bf16); q_sb = da64_ld_cs2(rp.sin_buf, cs_row + pa + 2u, s_bf16);
     }
     const u16* q_u16 = static_cast<const u16*>(a.q);
+    if constexpr (HPW <= 4u) {
+        if (q_bf16) {
+            u64 q_pol;
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(q_pol));
+            auto ld_q4_ev = [&](const void* p) -> uint4 {
+                uint4 v;
+                asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                    : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(q_pol));
+                return v;
+            };
+            uint4 rw[HPW][2];
+            u32 off0 = (g << 5u) + (t << 3u), off1 = ((8u + g) << 5u) + (t << 3u);
+#pragma unroll
+            for (u32 hi = 0u; hi < HPW; hi++) {
+                u64 qr = qb + u64(h0 + warp * HPW + hi) * u64(DA_D);
+                rw[hi][0] = ld_q4_ev(q_u16 + qr + off0);
+                rw[hi][1] = ld_q4_ev(q_u16 + qr + off1);
+            }
+            bool rot1 = fuse_q && (g >= 6u);
+#pragma unroll
+            for (u32 hi = 0u; hi < HPW; hi++) {
+                u32 lh = warp * HPW + hi, h7 = lh & 7u;
+#pragma unroll
+                for (u32 half = 0u; half < 2u; half++) {
+                    u32 st = (half << 3u) + g, ch0 = st << 1u;
+                    uint4 r = rw[hi][half];
+                    float4 va = make_float4(__uint_as_float(r.x << 16u), __uint_as_float(r.x & 0xFFFF0000u),
+                                            __uint_as_float(r.y << 16u), __uint_as_float(r.y & 0xFFFF0000u));
+                    float4 vb = make_float4(__uint_as_float(r.z << 16u), __uint_as_float(r.z & 0xFFFF0000u),
+                                            __uint_as_float(r.w << 16u), __uint_as_float(r.w & 0xFFFF0000u));
+                    float mx;
+                    if (half == 1u && rot1) {
+                        va = da64_rot4(va, q_ca, q_sa, -1.0f); vb = da64_rot4(vb, q_cb, q_sb, -1.0f);
+                        mx = da64_f4_max(va, vb);
+                    } else {
+                        mx = da64_bf16_max(r);
+                    }
+                    float inv;
+                    u32 sc = da64_quad_scale(mx, inv);
+                    u32 dst_o = (((ch0 | (t >> 1u)) ^ h7) << 4u) + ((t & 1u) << 3u);
+                    *reinterpret_cast<uint2*>(&sm.q[lh][dst_o]) = make_uint2(mla_pack4_fp8(va, inv), mla_pack4_fp8(vb, inv));
+                    if (t == 0u) sm.q_sc[lh][st] = u8(sc);
+                }
+            }
+            attn_cp_wait0();
+            prim::block_sync();
+            return;
+        }
+    }
 #pragma unroll
     for (u32 hi = 0u; hi < HPW; hi++) {
         u32 lh = warp * HPW + hi, h7 = lh & 7u;
@@ -120,25 +198,34 @@ TESSERA_FN void da64_quant_q(
         for (u32 half = 0u; half < 2u; half++) {
             u32 st = (half << 3u) + g, off = (st << 5u) + (t << 3u), ch0 = st << 1u;
             float4 va, vb;
+            float mx;
             if (q_bf16) {
                 uint4 rw = *reinterpret_cast<const uint4*>(q_u16 + qr + off);
                 va = make_float4(__uint_as_float(rw.x << 16u), __uint_as_float(rw.x & 0xFFFF0000u),
                                  __uint_as_float(rw.y << 16u), __uint_as_float(rw.y & 0xFFFF0000u));
                 vb = make_float4(__uint_as_float(rw.z << 16u), __uint_as_float(rw.z & 0xFFFF0000u),
                                  __uint_as_float(rw.w << 16u), __uint_as_float(rw.w & 0xFFFF0000u));
+                if (fuse_q && half == 1u && g >= 6u) {
+                    va = da64_rot4(va, q_ca, q_sa, -1.0f); vb = da64_rot4(vb, q_cb, q_sb, -1.0f);
+                    mx = da64_f4_max(va, vb);
+                } else {
+                    mx = da64_bf16_max(rw);
+                }
             } else {
                 va = da_ld_q4(a.q, qr + off, a.q_fmt); vb = da_ld_q4(a.q, qr + off + 4u, a.q_fmt);
-            }
-            if (fuse_q && half == 1u && g >= 6u) {
-                va = da64_rot4(va, q_ca, q_sa, -1.0f); vb = da64_rot4(vb, q_cb, q_sb, -1.0f);
+                if (fuse_q && half == 1u && g >= 6u) {
+                    va = da64_rot4(va, q_ca, q_sa, -1.0f); vb = da64_rot4(vb, q_cb, q_sb, -1.0f);
+                }
+                mx = da64_f4_max(va, vb);
             }
             float inv;
-            u32 sc = mla_max4_scale(va, vb, inv);
+            u32 sc = da64_quad_scale(mx, inv);
             u32 dst_o = (((ch0 | (t >> 1u)) ^ h7) << 4u) + ((t & 1u) << 3u);
             *reinterpret_cast<uint2*>(&sm.q[lh][dst_o]) = make_uint2(mla_pack4_fp8(va, inv), mla_pack4_fp8(vb, inv));
             if (t == 0u) sm.q_sc[lh][st] = u8(sc);
         }
     }
+    if constexpr (HPW <= 4u) attn_cp_wait0();
     prim::block_sync();
 }
 
@@ -152,13 +239,23 @@ TESSERA_FN void da64_rescale_o(float (&o)[NT_LIM][4], float c0, float c1) {
     }
 }
 
+template <u32 NT_LIM, u32 OFF>
+TESSERA_FN void da64_rescale_o_half(float (&o)[NT_LIM][4], float c) {
+    if (__any_sync(0xFFFFFFFFu, c != 1.0f)) {
+#pragma unroll
+        for (u32 nt = 0u; nt < NT_LIM; nt++) {
+            o[nt][OFF] *= c; o[nt][OFF + 1u] *= c;
+        }
+    }
+}
+
 TESSERA_FN u32 da64_kv_sc4(const DaMx8Smem64& sm, u32, u32 idx) { return *reinterpret_cast<const u32*>(&sm.kv_sc[idx]); }
 TESSERA_FN u32 da64_kv_sc4(const DaMx8Smem64W16& sm, u32 half, u32 idx) { return *reinterpret_cast<const u32*>(&sm.kv_sc[half][idx]); }
 
 template <u32 NT_LIM, u32 P_OFF, u32 HALF, typename Smem>
 TESSERA_FN void da64_pv_mma_k32(
     const Smem& sm, float (&o)[NT_LIM][4], u32 hg, u32 g, u32 t,
-    u32 sb0, u32 vr7_16, u32 v_base_d, u32 sa) {
+    u32 sb0, u32 vr7_16, u32 v_base_d, u32 sa, bool sb_hi2 = false) {
     u32 pa[4] = {
         *reinterpret_cast<const u32*>(&sm.p8[hg][g][P_OFF + (t << 1u)]),
         *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][P_OFF + (t << 1u)]),
@@ -166,6 +263,7 @@ TESSERA_FN void da64_pv_mma_k32(
         *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][P_OFF + 8u + (t << 1u)]),
     };
     u32 vb_lo = da64_kv_sc4(sm, HALF, sb0);
+    if constexpr (NT_LIM == 8u) { if (sb_hi2) vb_lo >>= 16u; }
     u32 vb_hi = (NT_LIM > 16u) ? da64_kv_sc4(sm, HALF, sb0 + 4u) : 0u;
     u32 raw[4], raw_n[4];
     da64_ldm_b8t(raw, v_base_d + vr7_16);
@@ -220,13 +318,13 @@ TESSERA_FN void da64_store_o(
     }
 }
 
-template <u32 NTH>
+template <u32 NTH, u32 HEADS = 64u>
 TESSERA_FN void da64_zero_mx8(const DaArgs& a, u32 row, u32 h0, u32 tid) {
     u8* row_p = static_cast<u8*>(a.out) + u64(row) * u64(a.heads) * 528ull;
     u32* d_p = reinterpret_cast<u32*>(row_p + u64(h0) * 512ull);
-    for (u32 i = tid; i < 64u * 128u; i += NTH) d_p[i] = 0u;
+    for (u32 i = tid; i < HEADS * 128u; i += NTH) d_p[i] = 0u;
     u32* s_p = reinterpret_cast<u32*>(row_p + u64(a.heads) * 512ull + u64(h0) * 16ull);
-    for (u32 i = tid; i < 64u * 4u; i += NTH) s_p[i] = 0x7F7F7F7Fu;
+    for (u32 i = tid; i < HEADS * 4u; i += NTH) s_p[i] = 0x7F7F7F7Fu;
 }
 
 template <u32 NT_LIM>
@@ -241,19 +339,35 @@ TESSERA_FN void da64_store_o_mx8(
     bool fuse_o = (rp.flags & 2u) != 0u;
     u32 c_bf16 = (rp.flags >> 2u) & 1u, s_bf16 = (rp.flags >> 3u) & 1u;
     u64 cs_row = u64(rp.cos_off + row) * 32ull;
-    u32 sc0_pk[NT_LIM >> 4u] = {}, sc1_pk[NT_LIM >> 4u] = {};
+    u64 o_pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(o_pol));
+    constexpr u32 SC_WORDS = (NT_LIM >= 16u) ? (NT_LIM >> 4u) : 1u;
+    u32 sc0_pk[SC_WORDS] = {}, sc1_pk[SC_WORDS] = {};
 #pragma unroll
     for (u32 bi = 0u; bi < (NT_LIM >> 2u); bi++) {
         u32 nt = bi << 2u, d0 = d_base + nt * 8u;
+        bool do_rot = fuse_o && (d0 >= 448u);
+        float2 ca = make_float2(1.0f, 1.0f), sa = make_float2(0.0f, 0.0f);
+        float2 cb = ca, sb = sa;
+        if (do_rot) {
+            u32 po = ((d0 - 448u) >> 1u) + t;
+            ca = make_float2(da64_ld_cs1(rp.cos_buf, cs_row + po, c_bf16),
+                             da64_ld_cs1(rp.cos_buf, cs_row + po + 4u, c_bf16));
+            sa = make_float2(da64_ld_cs1(rp.sin_buf, cs_row + po, s_bf16),
+                             da64_ld_cs1(rp.sin_buf, cs_row + po + 4u, s_bf16));
+            cb = make_float2(da64_ld_cs1(rp.cos_buf, cs_row + po + 8u, c_bf16),
+                             da64_ld_cs1(rp.cos_buf, cs_row + po + 12u, c_bf16));
+            sb = make_float2(da64_ld_cs1(rp.sin_buf, cs_row + po + 8u, s_bf16),
+                             da64_ld_cs1(rp.sin_buf, cs_row + po + 12u, s_bf16));
+        }
         auto rot_st = [&](u8* dp, float4 va, float4 vb) -> u32 {
-            if (fuse_o && d0 >= 448u) {
-                u32 po = ((d0 - 448u) >> 1u) + t;
-                va = da64_rot_o4(rp, cs_row, po, c_bf16, s_bf16, va);
-                vb = da64_rot_o4(rp, cs_row, po + 8u, c_bf16, s_bf16, vb);
+            if (do_rot) {
+                va = da64_rot4(va, ca, sa, 1.0f);
+                vb = da64_rot4(vb, cb, sb, 1.0f);
             }
             float qi;
             u32 s = mla_max4_scale(va, vb, qi) & 0xFFu;
-            da64_st_fp8(dp, d0, t, va, qi); da64_st_fp8(dp, d0 + 16u, t, vb, qi);
+            da64_st_fp8x2(dp, d0, t, va, vb, qi, o_pol);
             return s;
         };
         u32 s0 = rot_st(
@@ -266,13 +380,24 @@ TESSERA_FN void da64_store_o_mx8(
         sc1_pk[bi >> 2u] |= s1 << ((bi & 3u) << 3u);
     }
     if (t == 0u) {
-        u32* s0_p = reinterpret_cast<u32*>(row_p + u64(a.heads) * 512ull + u64(lh0) * 16ull);
-        u32* s1_p = reinterpret_cast<u32*>(row_p + u64(a.heads) * 512ull + u64(lh1) * 16ull);
-        u32 sw_w = sw * (NT_LIM >> 4u);
+        u8* s0_b = row_p + u64(a.heads) * 512ull + u64(lh0) * 16ull;
+        u8* s1_b = row_p + u64(a.heads) * 512ull + u64(lh1) * 16ull;
+        if constexpr (NT_LIM == 8u) {
+            u32 off = sw << 1u;
+            asm volatile("st.global.L2::cache_hint.u16 [%0], %1, %2;"
+                         :: "l"(s0_b + off), "h"(u16(sc0_pk[0])), "l"(o_pol) : "memory");
+            asm volatile("st.global.L2::cache_hint.u16 [%0], %1, %2;"
+                         :: "l"(s1_b + off), "h"(u16(sc1_pk[0])), "l"(o_pol) : "memory");
+        } else {
+            u32 *s0_p = reinterpret_cast<u32*>(s0_b), *s1_p = reinterpret_cast<u32*>(s1_b);
+            u32 sw_w = sw * (NT_LIM >> 4u);
 #pragma unroll
-        for (u32 w = 0u; w < (NT_LIM >> 4u); w++) {
-            s0_p[sw_w + w] = sc0_pk[w];
-            s1_p[sw_w + w] = sc1_pk[w];
+            for (u32 w = 0u; w < (NT_LIM >> 4u); w++) {
+                asm volatile("st.global.L2::cache_hint.u32 [%0], %1, %2;"
+                             :: "l"(s0_p + sw_w + w), "r"(sc0_pk[w]), "l"(o_pol) : "memory");
+                asm volatile("st.global.L2::cache_hint.u32 [%0], %1, %2;"
+                             :: "l"(s1_p + sw_w + w), "r"(sc1_pk[w]), "l"(o_pol) : "memory");
+            }
         }
     }
 }
@@ -286,11 +411,12 @@ struct Da64State {
     float old_m0, old_m1, old_l0, old_l1;
 };
 
+template <u32 HB_SHIFT = 6u>
 TESSERA_FN bool da64_init_row(const DaArgs& a, Da64State& st, bool& in_bounds) {
-    u32 hb_cnt = a.heads >> 6u;
+    u32 hb_cnt = a.heads >> HB_SHIFT;
     st.sp = blockIdx.x % a.splits;
     u32 rh = blockIdx.x / a.splits;
-    st.h0 = (rh % hb_cnt) << 6u;
+    st.h0 = (rh % hb_cnt) << HB_SHIFT;
     st.row = rh / hb_cnt;
     u32 limit = (a.ragged != 0u) ? a.rows : (a.seqs * a.live_ctx);
     in_bounds = (st.row < limit);
@@ -340,34 +466,148 @@ TESSERA_FN void da64_softmax_rescale(
     psc1 = mma::mx_scale((mx1 >= nm1) ? 1.0f : attn_exp2(mx1 - nm1), pinv1);
 }
 
-TESSERA_FN void da64_resolve_w16_bk64(
-    DaMx8Smem64W16& sm, const DaArgs& a, const Da64State& st,
-    u32 k0, u32 warp, u32 lane, u32 vbuf) {
-    u32 kt = (k0 < st.ke) ? min(st.ke - k0, 64u) : 0u;
-    if (lane < 4u) {
-        u32 idx = (warp << 2u) + lane;
-        u64 id_base = u64(st.row) * u64(a.id_stride);
-        const u8* kp = a.swa;
-        u64 kb = 0ull;
-        u32 kf = 0u;
-        bool ok = (idx < kt) && da_resolve_key(a, st.s, st.lo, st.n_swa, st.klen, id_base, k0 + idx, kp, kb, kf);
-        sm.valid_b[vbuf][idx] = ok ? 1u : 0u;
-        sm.rp_next[idx] = ok ? reinterpret_cast<u64>(kp + (kb >> 4u) * 9ull) : 0ull;
+TESSERA_FN void da64_cp_async4(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 a = u32(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(a), "l"(src) : "memory");
+#else
+    *reinterpret_cast<u32*>(dst) = *reinterpret_cast<const u32*>(src);
+#endif
+}
+
+template <u32 BK = 64u, typename Smem>
+TESSERA_FN void da64_prefetch_ids_w16(
+    Smem& sm, const DaArgs& a, const Da64State& st, u32 k0, u32 warp, u32 lane) {
+    if (warp != 0u || k0 >= st.ke || k0 + BK <= st.n_swa) return;
+    u64 id_base = u64(st.row) * u64(a.id_stride);
+    if (k0 >= st.n_swa && k0 + BK <= st.ke) {
+        const u32* p0 = a.ids + id_base + u64(k0 - st.n_swa);
+        if ((reinterpret_cast<u64>(p0) & 15ull) == 0ull) {
+            if (lane < (BK >> 2u)) attn_cp_async16(&sm.ids_buf[lane << 2u], p0 + (lane << 2u), 16u);
+        } else {
+            da64_cp_async4(&sm.ids_buf[lane], p0 + lane);
+            if constexpr (BK == 64u) da64_cp_async4(&sm.ids_buf[32u + lane], p0 + 32u + lane);
+        }
+        return;
+    }
+    u32 k_lo = k0 + lane;
+    if (k_lo >= st.n_swa && k_lo < st.ke) {
+        da64_cp_async4(&sm.ids_buf[lane], a.ids + id_base + u64(k_lo - st.n_swa));
+    }
+    if constexpr (BK == 64u) {
+        u32 k_hi = k0 + 32u + lane;
+        if (k_hi >= st.n_swa && k_hi < st.ke) {
+            da64_cp_async4(&sm.ids_buf[32u + lane], a.ids + id_base + u64(k_hi - st.n_swa));
+        }
     }
 }
 
-TESSERA_FN void da64_issue_w16_bk64(DaMx8Smem64W16& sm, const DaArgs& a, u32 warp, u32 lane) {
+TESSERA_FN u64 da64_swa_sr(const DaArgs& a, const Da64State& st, u32 t) {
+    if (a.ragged == 0u) return u64(st.s) * u64(a.live_ctx) + u64(t);
+    if (a.swa_mode == 0u) {
+        u32 tm = (t < a.swa_stride) ? t : (t % a.swa_stride);
+        return u64(st.s) * u64(a.swa_stride) + u64(tm);
+    }
+    if (a.swa_mode == 1u) return u64(t) * u64(a.seqs) + u64(st.s);
+    if (a.swa_pshift == 0u) return u64(st.s) * u64(a.swa_stride) + u64(t);
+    if (a.swa_pshift == 32u) {
+        u32 tm = (t < a.swa_stride) ? t : (t % a.swa_stride);
+        return u64(st.s) * u64(a.swa_stride) + u64(tm);
+    }
+    return kv_row_at(a.swa_pt, st.s, t, a.swa_stride, a.swa_pshift);
+}
+
+TESSERA_FN u64 da64_comp_cr(const DaArgs& a, const Da64State& st, u32 j) {
+    u32 jr = j * a.ratio;
+    if (a.ragged == 0u) return u64(st.s) * u64(a.live_ctx) + u64(jr + a.ratio - 1u);
+    if (a.comp_pshift == 0u) return u64(st.s) * u64(a.comp_ctx) + u64(jr);
+    if (a.comp_pshift == 32u) {
+        u32 jm = (jr < a.comp_ctx) ? jr : (jr % a.comp_ctx);
+        return u64(st.s) * u64(a.comp_ctx) + u64(jm);
+    }
+    u32 pe = __ldg(&a.comp_pt[u64(st.s) * u64(a.comp_ctx) + u64(jr >> a.comp_pshift)]);
+    return (u64(pe & 0x3FFFFFFFu) << a.comp_pshift) | u64(jr & ((1u << a.comp_pshift) - 1u));
+}
+
+template <bool USE_SMEM_IDS, u32 BK = 64u, typename Smem>
+TESSERA_FN void da64_resolve_w16_bk64(
+    Smem& sm, const DaArgs& a, const Da64State& st,
+    u32 k0, u32 warp, u32 lane, u32 vbuf) {
+    u32 kt = (k0 < st.ke) ? min(st.ke - k0, BK) : 0u;
+    if (lane >= 4u) return;
+    u32 idx = (warp << 2u) + lane;
+    if (kt == BK && k0 + BK <= st.n_swa) {
+        u64 swa_rb = (u64(a.dim) >> 4u) * 9ull;
+        u32 t0 = st.lo + k0;
+        u64 sr;
+        if (a.ragged != 0u && a.swa_stride >= BK
+            && (a.swa_mode == 0u || (a.swa_mode >= 2u && a.swa_pshift == 32u))) {
+            u32 t0_m = (t0 < a.swa_stride) ? t0 : (t0 % a.swa_stride);
+            u32 tm = t0_m + idx;
+            if (tm >= a.swa_stride) tm -= a.swa_stride;
+            sr = u64(st.s) * u64(a.swa_stride) + u64(tm);
+        } else {
+            sr = da64_swa_sr(a, st, t0 + idx);
+        }
+        sm.valid_b[vbuf][idx] = 1u;
+        sm.rp_next[idx] = reinterpret_cast<u64>(a.swa + sr * swa_rb);
+        return;
+    }
+    if (kt == BK && k0 >= st.n_swa) {
+        u32 j = USE_SMEM_IDS
+            ? sm.ids_buf[idx]
+            : __ldg(&a.ids[u64(st.row) * u64(a.id_stride) + u64(k0 - st.n_swa + idx)]);
+        bool ok = j < st.klen;
+        u64 rp = 0ull;
+        if (ok) {
+            u64 comp_rb = (u64((a.ragged != 0u) ? a.cd : a.dim) >> 4u) * 9ull;
+            rp = reinterpret_cast<u64>(a.comp + da64_comp_cr(a, st, j) * comp_rb);
+        }
+        sm.valid_b[vbuf][idx] = ok ? 1u : 0u;
+        sm.rp_next[idx] = rp;
+        return;
+    }
+    bool ok = false;
+    u64 rp = 0ull;
+    if (idx < kt) {
+        u32 k = k0 + idx;
+        if (k < st.n_swa) {
+            u64 swa_rb = (u64(a.dim) >> 4u) * 9ull;
+            rp = reinterpret_cast<u64>(a.swa + da64_swa_sr(a, st, st.lo + k) * swa_rb);
+            ok = true;
+        } else {
+            u32 j = USE_SMEM_IDS
+                ? sm.ids_buf[idx]
+                : __ldg(&a.ids[u64(st.row) * u64(a.id_stride) + u64(k - st.n_swa)]);
+            if (j < st.klen) {
+                u64 comp_rb = (u64((a.ragged != 0u) ? a.cd : a.dim) >> 4u) * 9ull;
+                rp = reinterpret_cast<u64>(a.comp + da64_comp_cr(a, st, j) * comp_rb);
+                ok = true;
+            }
+        }
+    }
+    sm.valid_b[vbuf][idx] = ok ? 1u : 0u;
+    sm.rp_next[idx] = rp;
+}
+
+template <u32 BK = 64u, typename Smem>
+TESSERA_FN void da64_issue_w16_bk64(
+    Smem& sm, const DaArgs& a, const Da64State& st,
+    u32 k_pref_ids, u32 warp, u32 lane) {
     u32 base_r = warp << 2u;
     if ((((u32(reinterpret_cast<u64>(a.swa)) | u32(reinterpret_cast<u64>(a.comp))) & 15u)
          | (a.cd & 255u)) == 0u) {
-        if (lane < 18u) {
-#pragma unroll
-            for (u32 j = 0u; j < 4u; j++) {
-                const u8* rj = reinterpret_cast<const u8*>(sm.rp_next[base_r + j]);
-                attn_cp_async16(&sm.raw[base_r + j][lane << 2u],
-                                rj ? (rj + (lane << 4u)) : a.swa,
-                                rj ? 16u : 0u);
-            }
+        u32 j0 = (lane >= 18u) ? 1u : 0u, c0 = (lane >= 18u) ? (lane - 18u) : lane;
+        u32 j1 = (lane < 4u) ? 1u : ((lane < 22u) ? 2u : 3u);
+        u32 c1 = (lane < 4u) ? (lane + 14u) : ((lane < 22u) ? (lane - 4u) : (lane - 22u));
+        const u8* r0 = reinterpret_cast<const u8*>(sm.rp_next[base_r + j0]);
+        const u8* r1 = reinterpret_cast<const u8*>(sm.rp_next[base_r + j1]);
+        const u8* r2 = (lane < 8u) ? reinterpret_cast<const u8*>(sm.rp_next[base_r + 3u]) : nullptr;
+        attn_cp_async16(&sm.raw[base_r + j0][c0 << 2u], r0 ? (r0 + (c0 << 4u)) : a.swa, r0 ? 16u : 0u);
+        attn_cp_async16(&sm.raw[base_r + j1][c1 << 2u], r1 ? (r1 + (c1 << 4u)) : a.swa, r1 ? 16u : 0u);
+        if (lane < 8u) {
+            u32 c2 = lane + 10u;
+            attn_cp_async16(&sm.raw[base_r + 3u][c2 << 2u], r2 ? (r2 + (c2 << 4u)) : a.swa, r2 ? 16u : 0u);
         }
     } else {
 #pragma unroll 1
@@ -386,68 +626,64 @@ TESSERA_FN void da64_issue_w16_bk64(DaMx8Smem64W16& sm, const DaArgs& a, u32 war
             }
         }
     }
+    da64_prefetch_ids_w16<BK>(sm, a, st, k_pref_ids, warp, lane);
     attn_cp_commit();
 }
 
+template <u32 BK = 64u, typename Smem>
 TESSERA_FN void da64_stage_w16_bk64(
-    DaMx8Smem64W16& sm, const DaArgs& a, const Da64State& st,
+    Smem& sm, const DaArgs& a, const Da64State& st,
     u32 k0, u32 warp, u32 lane, u32 vbuf) {
-    da64_resolve_w16_bk64(sm, a, st, k0, warp, lane, vbuf);
+    da64_resolve_w16_bk64<false, BK>(sm, a, st, k0, warp, lane, vbuf);
     __syncwarp();
-    da64_issue_w16_bk64(sm, a, warp, lane);
+    da64_issue_w16_bk64<BK>(sm, a, st, k0 + BK, warp, lane);
 }
 
-TESSERA_FN void da64_unpack_nv4_half(
-    DaMx8Smem64W16& sm, u32 warp, u32 lane, u32 mask, u32 half) {
-    u32 db = warp, r = (half << 5u) + lane, bo0 = db * 18u, wi = bo0 >> 2u;
+template <typename Smem>
+TESSERA_FN void da64_unpack_nv4_db(
+    Smem& sm, u32 db, u32 lane, u32 half) {
+    u32 r = (half << 5u) + lane, bo0 = db * 18u, wi = bo0 >> 2u;
     bool odd = (db & 1u) != 0u;
-    bool valid = ((mask >> lane) & 1u) != 0u;
-    u32 w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u, mx = 0u, sp = 0u;
     const u32* rw = sm.raw[r];
-    if (valid) {
-        if ((wi & 1u) == 0u) {
-            uint2 a0 = *reinterpret_cast<const uint2*>(rw + wi), a1 = *reinterpret_cast<const uint2*>(rw + wi + 2u);
-            w0 = a0.x; w1 = a0.y; w2 = a1.x; w3 = a1.y; w4 = rw[wi + 4u];
-        } else {
-            w0 = rw[wi];
-            uint2 a0 = *reinterpret_cast<const uint2*>(rw + wi + 1u), a1 = *reinterpret_cast<const uint2*>(rw + wi + 3u);
-            w1 = a0.x; w2 = a0.y; w3 = a1.x; w4 = a1.y;
-        }
-        u32 s0 = odd ? ((w0 >> 16u) & 0xFFu) : (w0 & 0xFFu);
-        u32 s1 = odd ? (w2 >> 24u) : ((w2 >> 8u) & 0xFFu);
-        sp = s0 | (s1 << 8u);
-        mx = max((s0 < 0x7Fu) ? s0 : 0u, (s1 < 0x7Fu) ? s1 : 0u);
-    }
+    u32 wi2 = wi & ~1u;
+    uint2 v0 = *reinterpret_cast<const uint2*>(rw + wi2);
+    uint2 v1 = *reinterpret_cast<const uint2*>(rw + wi2 + 2u);
+    uint2 v2 = *reinterpret_cast<const uint2*>(rw + wi2 + 4u);
+    bool wi_odd = (wi & 1u) != 0u;
+    u32 w0 = wi_odd ? v0.y : v0.x;
+    u32 w1 = wi_odd ? v1.x : v0.y;
+    u32 w2 = wi_odd ? v1.y : v1.x;
+    u32 w3 = wi_odd ? v2.x : v1.y;
+    u32 w4 = wi_odd ? v2.y : v2.x;
+    u32 s0 = (w0 >> (odd ? 16u : 0u)) & 0xFFu;
+    u32 s1 = (w2 >> (odd ? 24u : 8u)) & 0xFFu;
+    u32 sp = s0 | (s1 << 8u);
+    u32 mx = max((s0 < 0x7Fu) ? s0 : 0u, (s1 < 0x7Fu) ? s1 : 0u);
+    u32 sh0 = odd ? 24u : 8u, sel1 = odd ? 0x7654u : 0x5432u;
+    u32 lo0 = __funnelshift_r(w0, w1, sh0);
+    u32 hi0 = __funnelshift_r(w1, w2, sh0);
+    u32 lo1 = __byte_perm(w2, w3, sel1);
+    u32 hi1 = __byte_perm(w3, w4, sel1);
     asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(mx) : "r"(mx));
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    u32 sc_b = (mx >= 8u) ? (((mx + 6u) >> 3u) + 114u) : (112u + ((0x3332210Fu >> (mx << 2u)) & 0xFu));
+    u32 inv_h2 = (142u - sc_b) * 0x04000400u;
+    if (lane == 0u) sm.kv_sc[half][db] = u8(sc_b);
+    u32 sc_h2 = mma::e4m3x2_to_f16x2(u16(sp)), se_h2;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(se_h2) : "r"(sc_h2), "r"(inv_h2));
+    u32 se0 = __byte_perm(se_h2, 0u, 0x1010u);
+    u32 se1 = __byte_perm(se_h2, 0u, 0x3232u);
+    float s0f = 0.0f, s1f = 0.0f;
+#else
     float inv;
     u32 sc_b = mma::mx_scale(6.0f * mma::e4m3_to_f32(mx), inv);
     if (lane == 0u) sm.kv_sc[half][db] = u8(sc_b);
-    u32 ch0 = db << 1u, r7 = lane & 7u;
-    u32 off0 = (ch0 ^ r7) << 4u, off1 = ((ch0 | 1u) ^ r7) << 4u;
-    if (!valid) {
-        *reinterpret_cast<uint4*>(&sm.nope[half][lane][off0]) = make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4*>(&sm.nope[half][lane][off1]) = make_uint4(0u, 0u, 0u, 0u);
-        return;
-    }
-    u32 lo0, hi0, lo1, hi1;
-    if (!odd) {
-        lo0 = __funnelshift_r(w0, w1, 8u);
-        hi0 = __funnelshift_r(w1, w2, 8u);
-        lo1 = __funnelshift_r(w2, w3, 16u);
-        hi1 = __funnelshift_r(w3, w4, 16u);
-    } else {
-        lo0 = __funnelshift_r(w0, w1, 24u);
-        hi0 = __funnelshift_r(w1, w2, 24u);
-        lo1 = w3;
-        hi1 = w4;
-    }
     float2 sc2 = mma::e4m3x2_to_f32x2(sp);
     float s0f = sc2.x * inv, s1f = sc2.y * inv;
     u32 se0 = 0u, se1 = 0u;
-#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
-    asm("cvt.rn.f16x2.f32 %0, %1, %1;" : "=r"(se0) : "f"(s0f));
-    asm("cvt.rn.f16x2.f32 %0, %1, %1;" : "=r"(se1) : "f"(s1f));
 #endif
+    u32 ch0 = db << 1u, r7 = lane & 7u;
+    u32 off0 = (ch0 ^ r7) << 4u, off1 = ((ch0 | 1u) ^ r7) << 4u;
     uint2 p00 = da_pack8_e2m1(lo0, se0, s0f);
     uint2 p01 = da_pack8_e2m1(hi0, se0, s0f);
     uint2 p10 = da_pack8_e2m1(lo1, se1, s1f);
@@ -457,6 +693,11 @@ TESSERA_FN void da64_unpack_nv4_half(
 }
 
 template <typename Smem>
+TESSERA_FN void da64_unpack_nv4_half(Smem& sm, u32 warp, u32 lane, u32 half) {
+    da64_unpack_nv4_db(sm, warp, lane, half);
+}
+
+template <u32 K_BEG = 0u, u32 K_END = 16u, typename Smem>
 TESSERA_FN void da64_qk_k16(
     const u32 q_sa[4], const Smem& sm, u32 k_half, u32 q_base_s, u32 k_base_s,
     u32 gh0, u32 k_row, u32 lane, float s0[4], float s1[4]) {
@@ -464,12 +705,13 @@ TESSERA_FN void da64_qk_k16(
     u32 k_ch = (lane >> 3u) & 1u, kr7 = k_row & 7u;
     u32 qa_p0 = q_base_s + ((q_ch ^ qr7) << 4u), ka_p0 = k_base_s + ((k_ch ^ kr7) << 4u);
     u32 qa[4], qan[4], kw[4], kwn[4], kv_sc = 0u;
-    da64_ldm4(qa, qa_p0, 0u);
-    da64_ldm4(kw, ka_p0, 0u);
+    constexpr u32 OFF0 = (K_BEG >> 2u) << 7u, X0 = (K_BEG & 3u) << 5u;
+    da64_ldm4(qa, qa_p0 ^ X0, OFF0);
+    da64_ldm4(kw, ka_p0 ^ X0, OFF0);
 #pragma unroll
-    for (u32 kst = 0u; kst < 16u; kst++) {
+    for (u32 kst = K_BEG; kst < K_END; kst++) {
         if ((kst & 3u) == 0u) kv_sc = da64_kv_sc4(sm, k_half, kst);
-        if (kst + 1u < 16u) {
+        if (kst + 1u < K_END) {
             u32 nst = kst + 1u, off = (nst >> 2u) << 7u, x = (nst & 3u) << 5u;
             da64_ldm4(qan, qa_p0 ^ x, off);
             da64_ldm4(kwn, ka_p0 ^ x, off);
@@ -477,7 +719,7 @@ TESSERA_FN void da64_qk_k16(
         u32 b0[2] = {kw[0], kw[1]}, b1[2] = {kw[2], kw[3]};
         mma::mma_mx8(s0, qa, b0, q_sa[kst >> 2u], kv_sc, u16(kst & 3u), u16(kst & 3u));
         mma::mma_mx8(s1, qa, b1, q_sa[kst >> 2u], kv_sc, u16(kst & 3u), u16(kst & 3u));
-        if (kst + 1u < 16u) {
+        if (kst + 1u < K_END) {
             qa[0] = qan[0]; qa[1] = qan[1]; qa[2] = qan[2]; qa[3] = qan[3];
             kw[0] = kwn[0]; kw[1] = kwn[1]; kw[2] = kwn[2]; kw[3] = kwn[3];
         }
@@ -510,10 +752,11 @@ TESSERA_FN void da64_pack_p8(
     Smem& sm, const float x0[4], const float x1[4],
     float m0, float m1, float pinv0, float pinv1,
     u32 hg, u32 g, u32 sw, u32 t, float& ps0, float& ps1) {
-    float p00 = (x0[0] > attn_neg_inf()) ? attn_exp2(x0[0] - m0) : 0.0f, p01 = (x0[1] > attn_neg_inf()) ? attn_exp2(x0[1] - m0) : 0.0f;
-    float p02 = (x0[2] > attn_neg_inf()) ? attn_exp2(x0[2] - m0) : 0.0f, p03 = (x0[3] > attn_neg_inf()) ? attn_exp2(x0[3] - m0) : 0.0f;
-    float p10 = (x1[0] > attn_neg_inf()) ? attn_exp2(x1[0] - m1) : 0.0f, p11 = (x1[1] > attn_neg_inf()) ? attn_exp2(x1[1] - m1) : 0.0f;
-    float p12 = (x1[2] > attn_neg_inf()) ? attn_exp2(x1[2] - m1) : 0.0f, p13 = (x1[3] > attn_neg_inf()) ? attn_exp2(x1[3] - m1) : 0.0f;
+    float m0_s = da_ninf(m0) ? 0.0f : m0, m1_s = da_ninf(m1) ? 0.0f : m1;
+    float p00 = attn_exp2(x0[0] - m0_s), p01 = attn_exp2(x0[1] - m0_s);
+    float p02 = attn_exp2(x0[2] - m0_s), p03 = attn_exp2(x0[3] - m0_s);
+    float p10 = attn_exp2(x1[0] - m1_s), p11 = attn_exp2(x1[1] - m1_s);
+    float p12 = attn_exp2(x1[2] - m1_s), p13 = attn_exp2(x1[3] - m1_s);
     u32 pb = sw << 3u;
     sm.p8[hg][g][pb + t] = mma::f2_e4m3x2(p00 * pinv0, p01 * pinv0);
     sm.p8[hg][g][pb + 4u + t] = mma::f2_e4m3x2(p02 * pinv0, p03 * pinv0);
@@ -524,13 +767,13 @@ TESSERA_FN void da64_pack_p8(
     ps1 += __shfl_xor_sync(0xFFFFFFFFu, ps1, 1u, 4); ps1 += __shfl_xor_sync(0xFFFFFFFFu, ps1, 2u, 4);
 }
 
-template <u32 NTH, bool OUT_MX8>
+template <u32 NTH, bool OUT_MX8, u32 HB_SHIFT = 6u>
 TESSERA_FN bool da64_start(const DaArgs& a, Da64State& st, u32 tid) {
     bool in_bounds = false;
-    if (da64_init_row(a, st, in_bounds)) return true;
+    if (da64_init_row<HB_SHIFT>(a, st, in_bounds)) return true;
     if (in_bounds) {
-        if constexpr (OUT_MX8) da64_zero_mx8<NTH>(a, st.row, st.h0, tid);
-        else if (tid < DA_THREADS) da_mx8_zero<64u>(a, st.row, st.h0, st.sp, tid);
+        if constexpr (OUT_MX8) da64_zero_mx8<NTH, 1u << HB_SHIFT>(a, st.row, st.h0, tid);
+        else if (tid < DA_THREADS) da_mx8_zero<1u << HB_SHIFT>(a, st.row, st.h0, st.sp, tid);
     }
     return false;
 }
@@ -614,6 +857,47 @@ TESSERA_FN void da_tc512_mx8_64(const DaArgs& a, const DaRopeArgs& rp, DaMx8Smem
     else da64_store_o<32u>(a, rp, o, st.row, st.h0, gh0, g, t, sw, st.sp, d_base, st.old_m0, st.old_m1, tot_l0, tot_l1);
 }
 
+template <typename Smem>
+TESSERA_FN void da64_softmax_bk64(
+    Smem& sm, Da64State& st, const float x0[4], const float x1[4],
+    u32 hg, u32 g, u32 sw4, u32 k_half, u32 t, float& c_t, u32& psc_pair) {
+    float4 r0 = *reinterpret_cast<const float4*>(&sm.red[hg][g][0]);
+    float4 r1 = *reinterpret_cast<const float4*>(&sm.red[hg][g + 8u][0]);
+    float mx0_lo = fmaxf(r0.x, r0.y), mx0_hi = fmaxf(r0.z, r0.w);
+    float mx1_lo = fmaxf(r1.x, r1.y), mx1_hi = fmaxf(r1.z, r1.w);
+    // Split 32-key softmax updates 1-per-lane across each 4-lane quad.
+    float nm0_lo = fmaxf(st.old_m0, mx0_lo), nm1_lo = fmaxf(st.old_m1, mx1_lo);
+    float nm0_hi = fmaxf(nm0_lo, mx0_hi), nm1_hi = fmaxf(nm1_lo, mx1_hi);
+    u32 has_mid = st.has_o | ((mx0_lo > attn_neg_inf()) ? 1u : 0u) | ((mx1_lo > attn_neg_inf()) ? 2u : 0u);
+    bool h1 = (t & 1u) != 0u, hi = (t & 2u) != 0u;
+    float om_t = hi ? (h1 ? nm1_lo : nm0_lo) : (h1 ? st.old_m1 : st.old_m0);
+    float nm_t = hi ? (h1 ? nm1_hi : nm0_hi) : (h1 ? nm1_lo : nm0_lo);
+    float mx_t = hi ? (h1 ? mx1_hi : mx0_hi) : (h1 ? mx1_lo : mx0_lo);
+    bool has_t = (((hi ? has_mid : st.has_o) >> (t & 1u)) & 1u) != 0u;
+    float m_use0 = (k_half == 0u) ? nm0_lo : nm0_hi;
+    float m_use1 = (k_half == 0u) ? nm1_lo : nm1_hi;
+    st.has_o = has_mid | ((mx0_hi > attn_neg_inf()) ? 1u : 0u) | ((mx1_hi > attn_neg_inf()) ? 2u : 0u);
+    st.old_m0 = nm0_hi; st.old_m1 = nm1_hi;
+    c_t = has_t ? ((nm_t > om_t) ? attn_exp2(om_t - nm_t) : 1.0f) : 0.0f;
+    float pinv_t;
+    u32 psc_t = mma::mx_scale((mx_t >= nm_t) ? 1.0f : attn_exp2(mx_t - nm_t), pinv_t);
+    u32 psc_p2 = __shfl_xor_sync(0xFFFFFFFFu, psc_t, 2u, 4);
+    psc_pair = (hi ? psc_p2 : psc_t) | ((hi ? psc_t : psc_p2) << 8u);
+    float pinv0 = __shfl_sync(0xFFFFFFFFu, pinv_t, int(k_half << 1u), 4);
+    float pinv1 = __shfl_sync(0xFFFFFFFFu, pinv_t, int((k_half << 1u) | 1u), 4);
+    float ps0, ps1;
+    da64_pack_p8(sm, x0, x1, m_use0, m_use1, pinv0, pinv1, hg, g, sw4, t, ps0, ps1);
+    float c0_lo = __shfl_sync(0xFFFFFFFFu, c_t, 0, 4), c1_lo = __shfl_sync(0xFFFFFFFFu, c_t, 1, 4);
+    float c0_hi = __shfl_sync(0xFFFFFFFFu, c_t, 2, 4), c1_hi = __shfl_sync(0xFFFFFFFFu, c_t, 3, 4);
+    if (k_half == 0u) {
+        st.old_l0 = (st.old_l0 * c0_lo + ps0) * c0_hi;
+        st.old_l1 = (st.old_l1 * c1_lo + ps1) * c1_hi;
+    } else {
+        st.old_l0 = st.old_l0 * (c0_lo * c0_hi) + ps0;
+        st.old_l1 = st.old_l1 * (c1_lo * c1_hi) + ps1;
+    }
+}
+
 template <bool OUT_MX8 = false>
 TESSERA_FN void da_tc512_mx8_64_w16(const DaArgs& a, const DaRopeArgs& rp, DaMx8Smem64W16& sm) {
     Da64State st;
@@ -632,19 +916,21 @@ TESSERA_FN void da_tc512_mx8_64_w16(const DaArgs& a, const DaRopeArgs& rp, DaMx8
     for (u32 k0 = st.ks; k0 < st.ke; k0 += 64u, bi++) {
         u32 vcur = bi & 1u;
         bool has_next = (k0 + 64u) < st.ke;
-        if (has_next) da64_resolve_w16_bk64(sm, a, st, k0 + 64u, warp, lane, vcur ^ 1u);
-        attn_cp_wait0();
-        prim::block_sync();
+        if (bi != 0u) {
+            attn_cp_wait0();
+            prim::block_sync();
+        }
+        if (has_next) da64_resolve_w16_bk64<true>(sm, a, st, k0 + 64u, warp, lane, vcur ^ 1u);
         u32 mask_lo = __ballot_sync(0xFFFFFFFFu, sm.valid_b[vcur][lane] != 0u);
         u32 mask_hi = __ballot_sync(0xFFFFFFFFu, sm.valid_b[vcur][32u + lane] != 0u);
         bool any_v = (mask_lo | mask_hi) != 0u;
         if (any_v) {
-            if (mask_lo != 0u) da64_unpack_nv4_half(sm, warp, lane, mask_lo, 0u);
-            if (mask_hi != 0u) da64_unpack_nv4_half(sm, warp, lane, mask_hi, 1u);
-            prim::block_sync();
+            if (mask_lo != 0u) da64_unpack_nv4_half(sm, warp, lane, 0u);
+            if (mask_hi != 0u) da64_unpack_nv4_half(sm, warp, lane, 1u);
         }
-        if (has_next) da64_issue_w16_bk64(sm, a, warp, lane);
-        if (!any_v) { prim::block_sync(); continue; }
+        prim::block_sync();
+        if (has_next) da64_issue_w16_bk64(sm, a, st, k0 + 128u, warp, lane);
+        if (!any_v) continue;
 
         float s0[4] = {}, s1[4] = {};
         u32 m16 = (((k_half == 0u) ? mask_lo : mask_hi) >> ((sw & 1u) << 4u)) & 0xFFFFu;
@@ -658,40 +944,16 @@ TESSERA_FN void da_tc512_mx8_64_w16(const DaArgs& a, const DaRopeArgs& rp, DaMx8
             sm.red[hg][g + 8u][sw] = mx1;
         }
         da_bar128(hg);
-        float4 r0 = *reinterpret_cast<const float4*>(&sm.red[hg][g][0]);
-        float4 r1 = *reinterpret_cast<const float4*>(&sm.red[hg][g + 8u][0]);
-        float mx0_lo = fmaxf(r0.x, r0.y), mx0_hi = fmaxf(r0.z, r0.w);
-        float mx1_lo = fmaxf(r1.x, r1.y), mx1_hi = fmaxf(r1.z, r1.w);
-
-        // Sequential 32-key updates match BK=32 E4M3 quantization bit-for-bit.
-        float c0_lo, c1_lo, pinv0_lo, pinv1_lo;
-        u32 psc0_lo, psc1_lo;
-        da64_softmax_rescale(mx0_lo, mx1_lo, st, c0_lo, c1_lo, pinv0_lo, pinv1_lo, psc0_lo, psc1_lo);
-        float nm0_lo = st.old_m0, nm1_lo = st.old_m1;
-        float c0_hi, c1_hi, pinv0_hi, pinv1_hi;
-        u32 psc0_hi, psc1_hi;
-        da64_softmax_rescale(mx0_hi, mx1_hi, st, c0_hi, c1_hi, pinv0_hi, pinv1_hi, psc0_hi, psc1_hi);
-
-        u32 psc_pair = ((lane & 1u) ? psc1_lo : psc0_lo)
-            | (((lane & 1u) ? psc1_hi : psc0_hi) << 8u);
-        float m_use0 = (k_half == 0u) ? nm0_lo : st.old_m0;
-        float m_use1 = (k_half == 0u) ? nm1_lo : st.old_m1;
-        float pinv0 = (k_half == 0u) ? pinv0_lo : pinv0_hi;
-        float pinv1 = (k_half == 0u) ? pinv1_lo : pinv1_hi;
-        float ps0, ps1;
-        da64_pack_p8(sm, x0, x1, m_use0, m_use1, pinv0, pinv1, hg, g, sw, t, ps0, ps1);
-        if (k_half == 0u) {
-            st.old_l0 = (st.old_l0 * c0_lo + ps0) * c0_hi;
-            st.old_l1 = (st.old_l1 * c1_lo + ps1) * c1_hi;
-        } else {
-            st.old_l0 = st.old_l0 * (c0_lo * c0_hi) + ps0;
-            st.old_l1 = st.old_l1 * (c1_lo * c1_hi) + ps1;
-        }
+        float c_t;
+        u32 psc_pair;
+        da64_softmax_bk64(sm, st, x0, x1, hg, g, sw, k_half, t, c_t, psc_pair);
 
         da_bar128(hg);
-        da64_rescale_o<16u>(o, c0_lo, c1_lo);
+        da64_rescale_o_half<16u, 0u>(o, __shfl_sync(0xFFFFFFFFu, c_t, 0, 4));
+        da64_rescale_o_half<16u, 2u>(o, __shfl_sync(0xFFFFFFFFu, c_t, 1, 4));
         if (mask_lo != 0u) da64_pv_mma_k32<16u, 0u, 0u>(sm, o, hg, g, t, sb0, vr7 << 4u, v_base_d0, psc_pair);
-        da64_rescale_o<16u>(o, c0_hi, c1_hi);
+        da64_rescale_o_half<16u, 0u>(o, __shfl_sync(0xFFFFFFFFu, c_t, 2, 4));
+        da64_rescale_o_half<16u, 2u>(o, __shfl_sync(0xFFFFFFFFu, c_t, 3, 4));
         if (mask_hi != 0u) da64_pv_mma_k32<16u, 16u, 1u>(sm, o, hg, g, t, sb0, vr7 << 4u, v_base_d0 + 16384u, psc_pair);
     }
 

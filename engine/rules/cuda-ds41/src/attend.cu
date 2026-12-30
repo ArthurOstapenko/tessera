@@ -4,6 +4,8 @@
 #include "mla_common.cuh"
 #include "attend_mx8.cuh"
 #include "attend_mx8_64.cuh"
+#include "attend_mx8_32.cuh"
+#include "attend_mx8_16.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -637,6 +639,14 @@ DA_ENTRY_64(tessera_ds41_da_mx8n64, da_tc512_mx8_64<false>, DaMx8Smem64, DA64_TH
 DA_ENTRY_64(tessera_ds41_da_mx8n64_mx8, da_tc512_mx8_64<true>, DaMx8Smem64, DA64_THREADS, DA64_MIN_BLOCKS)
 DA_ENTRY_64(tessera_ds41_da_mx8n64_w16, da_tc512_mx8_64_w16<false>, DaMx8Smem64W16, DA64_W16_THREADS, DA64_MIN_BLOCKS)
 DA_ENTRY_64(tessera_ds41_da_mx8n64_w16_mx8, da_tc512_mx8_64_w16<true>, DaMx8Smem64W16, DA64_W16_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n32, da_tc512_mx8_32<false>, DaMx8Smem32, DA64_THREADS, DA32_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n32_mx8, da_tc512_mx8_32<true>, DaMx8Smem32, DA64_THREADS, DA32_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n32_w16, da_tc512_mx8_32_w16<false>, DaMx8Smem32W16, DA64_W16_THREADS, DA32_W16_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n32_w16_mx8, da_tc512_mx8_32_w16<true>, DaMx8Smem32W16, DA64_W16_THREADS, DA32_W16_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n16, da_tc512_mx8_16<false>, DaMx8Smem16, DA64_THREADS, DA16_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n16_mx8, da_tc512_mx8_16<true>, DaMx8Smem16, DA64_THREADS, DA16_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n16_w16, da_tc512_mx8_16_w16<false>, DaMx8Smem16W16, DA64_THREADS, DA16_W16_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n16_w16_mx8, da_tc512_mx8_16_w16<true>, DaMx8Smem16W16, DA64_THREADS, DA16_W16_MIN_BLOCKS)
 DA_ENTRY(tessera_ds41_da_gen, da_gen, 1)
 
 constexpr u32 DA_MERGE_THREADS = 128u;

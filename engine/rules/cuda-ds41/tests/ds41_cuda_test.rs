@@ -321,13 +321,17 @@ fn stacked_wo_graph(b: u64, n: u64, k: u64, dt: DType, wo_b: Option<(u64, bool)>
 }
 
 #[rustfmt::skip]
-fn da_stacked_wo_graph(with_rope: bool, wo_b: Option<u64>, leak_o: bool, n: u64) -> Graph {
-    let mut g = ds41_pipe_graph_opt(PipeCfg(1, 256, 64, 512, 32, 128, 32, 2, 64, 0), with_rope);
+fn da_stacked_wo_h(heads: u64, with_rope: bool, wo_b: Option<u64>, leak_o: bool, n: u64) -> Graph {
+    let mut g = ds41_pipe_graph_opt(PipeCfg(1, 256, heads, 512, 32, 128, 32, 2, 64, 0), with_rope);
     let o = g.entries[0].outputs[0].node;
-    let (y, _) = attach_stacked_wo(&mut g, o, [8, n, 4096], DType::F32, wo_b.map(|nb| (nb, false)));
+    let (y, _) = attach_stacked_wo(&mut g, o, [heads / 8, n, 4096], DType::F32, wo_b.map(|nb| (nb, false)));
     g.entries[0].outputs[0].node = y;
     if leak_o { g.entries[0].outputs.push(Output { role: Role::Logits, node: o }); }
     g
+}
+
+fn da_stacked_wo_graph(with_rope: bool, wo_b: Option<u64>, leak_o: bool, n: u64) -> Graph {
+    da_stacked_wo_h(64, with_rope, wo_b, leak_o, n)
 }
 
 #[test]
@@ -446,8 +450,9 @@ fn ds41_stacked_mx8_parity() {
 fn da_hg64_parity() {
     let mk = |heads| PipeCfg(1, 256, heads, 512, 32, 128, 32, 2, 64, 8);
     let (g16, g64) = (ds41_pipeline_graph(mk(16)), ds41_pipeline_graph(mk(64)));
-    let (g16r, g64r) = (
+    let (g16r, g32r, g64r) = (
         ds41_pipe_graph_opt(mk(16), true),
+        ds41_pipe_graph_opt(mk(32), true),
         ds41_pipe_graph_opt(mk(64), true),
     );
     let sz = |r: u64| [(Rows, r), (Seqs, 1), (Context, 256)];
@@ -493,6 +498,21 @@ fn da_hg64_parity() {
         (&g64r, &["hg64=0", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
         (&g16r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
         (&g16r, &["hg64=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
+        (&g32r, &["hg32=1", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n32", [2, 48 * 1024, 256]),
+        (&g32r, &["hg32=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n32", [0, 48 * 1024, 256]),
+        (&g32r, &["hg32=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n32", [2, 48 * 1024, 256]),
+        (&g32r, &["hg32=2", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n32_w16", [2, 80 * 1024, 512]),
+        (&g32r, &["hg32=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n32_w16", [0, 80 * 1024, 512]),
+        (&g32r, &["hg32=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n32_w16", [2, 80 * 1024, 512]),
+        (&g32r, &["hg64=2", "hg32=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n32_w16", [0, 80 * 1024, 512]),
+        (&g16r, &["hg32=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
+        (&g16r, &["hg16=1", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n16", [2, 43 * 1024, 256]),
+        (&g16r, &["hg16=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n16", [0, 43 * 1024, 256]),
+        (&g16r, &["hg16=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n16", [2, 43 * 1024, 256]),
+        (&g16r, &["hg16=2", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n16_w16", [2, 68 * 1024, 256]),
+        (&g16r, &["hg16=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n16_w16", [0, 68 * 1024, 256]),
+        (&g16r, &["hg16=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n16_w16", [2, 68 * 1024, 256]),
+        (&g16r, &["hg64=2", "hg32=2", "hg16=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n16_w16", [0, 68 * 1024, 256]),
     ];
     for &(g, cfgs, entry, [want_rope, smem, thr]) in cases {
         let mut dr = gb10_dev(NVFP4_FORM);
@@ -520,69 +540,78 @@ fn da_hg64_parity() {
         }
         let pins = Pins::default().kept(NVFP4_FORM).activations(BF16_FORM);
         let mut rng = Noise(0xF006_4242);
-        let (norm, sinks) = (
-            fill_bf16(vec![512], &mut rng, 0.5),
-            fill_bf16(vec![64], &mut rng, 0.25),
-        );
-        let ins: Vec<_> = [0u32, 96]
-            .into_iter()
-            .map(|b| {
-                pipe_step_rope(
-                    [64, 512, 32, 128],
-                    (&norm, &sinks),
-                    (vec![0; 96], (b..b + 96).collect()),
-                    &mut rng,
-                )
-            })
-            .collect();
-        let eval = |sp: u32, hg64: u32, fr: u32| {
-            let mut dev = base_dev.clone().pinned(pins.clone());
-            for k in [
-                format!("splits={sp}"),
-                format!("hg64={hg64}"),
-                format!("fuse_rope={fr}"),
-            ] {
-                dev.knobs
-                    .parse(&format!("fast_ds41_dual_attend:{k}"))
-                    .unwrap();
-            }
-            let plan = lower(&g64r, 0, &sz(96), &dev).unwrap();
-            if sp > 1 {
-                find_step(&plan, "fast_ds41_dual_merge");
-            }
-            let mut exe = launch(plan);
-            ins.iter()
-                .map(|x| {
-                    exe.run(&x.iter().map(Tensor::view).collect::<Vec<_>>())
-                        .unwrap()
-                        .remove(0)
+        let norm = fill_bf16(vec![512], &mut rng, 0.5);
+        for (h_cnt, h_key, gr) in [
+            (64usize, "hg64", &g64r),
+            (32, "hg32", &g32r),
+            (16, "hg16", &g16r),
+        ] {
+            let sinks = fill_bf16(vec![h_cnt], &mut rng, 0.25);
+            let ins: Vec<_> = [0u32, 96]
+                .into_iter()
+                .map(|b| {
+                    pipe_step_rope(
+                        [h_cnt, 512, 32, 128],
+                        (&norm, &sinks),
+                        (vec![0; 96], (b..b + 96).collect()),
+                        &mut rng,
+                    )
                 })
-                .collect::<Vec<_>>()
-        };
-        for sp in [1u32, 2] {
-            let want = eval(sp, 0, 0);
-            for hg in [1u32, 2] {
-                let unfused = eval(sp, hg, 0);
-                for (i, (w, got)) in want.iter().zip(&unfused).enumerate() {
-                    let (wf, gf) = (w.floats().unwrap(), got.floats().unwrap());
-                    let bad = wf.iter().zip(gf).fold(0.0f32, |m, (&a, &b)| {
-                        let d = (a - b).abs();
-                        if d <= 0.008 * a.abs().max(b.abs()) + 1e-4 {
-                            m
-                        } else {
-                            m.max(d)
-                        }
-                    });
-                    let cos = cosine_f32(gf, wf);
-                    assert!(
-                        bad == 0.0 && cos >= 0.999999,
-                        "sp={sp} hg={hg} step={i} bad={bad} cos={cos}"
-                    );
+                .collect();
+            let eval = |sp: u32, hv: u32, fr: u32| {
+                let mut dev = base_dev.clone().pinned(pins.clone());
+                for k in [
+                    format!("splits={sp}"),
+                    format!("{h_key}={hv}"),
+                    format!("fuse_rope={fr}"),
+                ] {
+                    dev.knobs
+                        .parse(&format!("fast_ds41_dual_attend:{k}"))
+                        .unwrap();
                 }
-                if sp == 1 {
-                    for (i, (w, got)) in unfused.iter().zip(eval(1, hg, 1)).enumerate() {
-                        let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
-                        assert!(cos >= 0.9999, "rope hg={hg} step={i} cos={cos}");
+                let plan = lower(gr, 0, &sz(96), &dev).unwrap();
+                if sp > 1 {
+                    find_step(&plan, "fast_ds41_dual_merge");
+                }
+                let nst = plan.steps.len();
+                let mut exe = launch(plan);
+                if hv > 0 {
+                    (0..nst).for_each(|i| assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0));
+                }
+                ins.iter()
+                    .map(|x| {
+                        exe.run(&x.iter().map(Tensor::view).collect::<Vec<_>>())
+                            .unwrap()
+                            .remove(0)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for sp in [1u32, 2] {
+                let want = eval(sp, 0, 0);
+                for hg in [1u32, 2] {
+                    let unfused = eval(sp, hg, 0);
+                    for (i, (w, got)) in want.iter().zip(&unfused).enumerate() {
+                        let (wf, gf) = (w.floats().unwrap(), got.floats().unwrap());
+                        assert!(gf.iter().all(|v| v.is_finite()), "{h_key}={hg} NaN");
+                        let bad = wf.iter().zip(gf).fold(0.0f32, |m, (&a, &b)| {
+                            let d = (a - b).abs();
+                            if d <= 0.008 * a.abs().max(b.abs()) + 1e-4 {
+                                m
+                            } else {
+                                m.max(d)
+                            }
+                        });
+                        let cos = cosine_f32(gf, wf);
+                        assert!(
+                            bad == 0.0 && cos >= 0.999999,
+                            "{h_key}={hg} sp={sp} step={i} bad={bad} cos={cos}"
+                        );
+                    }
+                    if sp == 1 {
+                        for (i, (w, got)) in unfused.iter().zip(eval(1, hg, 1)).enumerate() {
+                            let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
+                            assert!(cos >= 0.9999, "rope {h_key}={hg} step={i} cos={cos}");
+                        }
                     }
                 }
             }
@@ -616,7 +645,7 @@ fn da_stacked_xmx8_parity() {
                 let e256 = if fname == "mxfp8p" { "ds41_stacked_mx8p_tc256_xmx8_prep" } else { "ds41_stacked_mx8_tc128_xmx8_prep" };
                 let mut d130 = d.clone(); set_k(&mut d130, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]);
                 assert!(has(&lo(&g256, 195, &d), e256) && has(&lo(&g256, 130, &d130), e256));
-                if fname == "mxfp8p" { assert!(has(&lo(&g2, 256, &d), "cuda_mxfp8p_ws128_stk") && has(&lo(&g256, 256, &d), "cuda_mxfp8p_ws128_stk_prep")); }
+                if fname == "mxfp8p" { assert!(has(&lo(&g2, 256, &d), "cuda_mxfp8p_ws128_stk") && has(&lo(&g256, 256, &d130), "cuda_mxfp8p_ws128_stk_prep")); }
                 if arch == "sm_121" {
                     let (mut no_x, mut no_p, mut no_r) = (d.clone(), d.clone(), d.clone());
                     set_k(&mut no_x, sm, &["x_mx8=0"]); set_k(&mut no_p, sm, &["prep=0"]); set_k(&mut no_r, da, &["fuse_rope=0"]);
@@ -665,6 +694,56 @@ fn da_stacked_xmx8_parity() {
                     let (want, got) = (eval(hg, 0, 0), eval(hg, 1, u32::from(has_wb)));
                     let cos = cosine_f32(got.floats().unwrap(), want.floats().unwrap());
                     assert!(cos > 0.997, "da_stacked_xmx8 {fname} hg={hg} wb={has_wb} n256={n256} cos={cos}");
+                }
+            }
+        }
+        // Verify hg32 and hg16 out_mx8 fusion and ws128_stk_prep.
+        let (wf, pins) = (named("mxfp8p").unwrap(), mk_p("mxfp8p"));
+        for (h_cnt, h_key, e1, e2) in [
+            (32usize, "hg32", "tessera_ds41_da_mx8n32_mx8", "tessera_ds41_da_mx8n32_w16_mx8"),
+            (16usize, "hg16", "tessera_ds41_da_mx8n16_mx8", "tessera_ds41_da_mx8n16_w16_mx8"),
+        ] {
+            let (gh_3, gh_256) = (da_stacked_wo_h(h_cnt as u64, true, Some(128), false, 128), da_stacked_wo_h(h_cnt as u64, true, Some(128), false, 256));
+            let sh = fill_bf16(vec![h_cnt], &mut rng, 0.25);
+            let insh = pipe_step_rope([h_cnt, 512, 32, 128], (&norm, &sh), (vec![0; 195], (0..195).collect()), &mut rng);
+            let mut insh_256 = pipe_step_rope([h_cnt, 512, 32, 128], (&norm, &sh), (vec![0; 256], (0..256).collect()), &mut rng);
+            for (idx, shp) in [(0usize, vec![256, h_cnt, 512]), (1, vec![256, 512])] {
+                let mut v = insh_256[idx].floats().unwrap().to_vec();
+                let row0 = if idx == 0 { h_cnt * 512 } else { 512 };
+                for i in (0..row0).step_by(64) { v[i] *= 16.0; v[i + 63] *= 16.0; }
+                insh_256[idx] = x_pair_of(shp, v, true).0;
+            }
+            let (vsh, vsh_256): (Vec<_>, Vec<_>) = (insh.iter().map(Tensor::view).collect(), insh_256.iter().map(Tensor::view).collect());
+            let (n_a, n_a2) = ((h_cnt / 8) * 128, (h_cnt / 8) * 256);
+            let ((_, wah), (_, wbh)) = (pack_wt(wf, vec![n_a, 4096], &mut rng), pack_wt(wf, vec![128, n_a], &mut rng));
+            let ((_, wah2), (_, wbh2)) = (pack_wt(wf, vec![n_a2, 4096], &mut rng), pack_wt(wf, vec![128, n_a2], &mut rng));
+            for (gr, r, vs, wa, wb, n256, stk_e) in [
+                (&gh_3, 195u64, &vsh, &wah, &wbh, false, "ds41_stacked_mx8p_tc128_xmx8_prep"),
+                (&gh_256, 256, &vsh_256, &wah2, &wbh2, true, "cuda_mxfp8p_ws128_stk_prep"),
+            ] {
+                let run_h = |mx: u32, hg: u32, fr: u32, xm: u32, pr: u32, da_e: Option<&str>| {
+                    let mut dev = base_dev.clone().pinned(pins.clone()).with_compute(Compute::Bf16);
+                    set_k(&mut dev, da, &["splits=1", &format!("mx8={mx}"), &format!("{h_key}={hg}"), &format!("fuse_rope={fr}")]);
+                    set_k(&mut dev, sm, &[&format!("x_mx8={xm}"), &format!("prep={pr}")]);
+                    if n256 { set_k(&mut dev, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]); }
+                    let plan = lo(gr, r, &dev);
+                    if let Some(e) = da_e { assert!(has(&plan, e) && has(&plan, stk_e)); }
+                    let (nst, mut exe) = (plan.steps.len(), launch(plan));
+                    (0..nst).for_each(|i| assert_eq!(exe.step_attrs(i).unwrap().local_bytes, 0, "{h_key} spill {i}"));
+                    exe.load_weight(0, wa).unwrap();
+                    exe.load_weight(1, wb).unwrap();
+                    exe.run(vs).unwrap().remove(0)
+                };
+                let base = run_h(1, 0, 0, 0, 0, None);
+                let exact = n256.then(|| run_h(0, 0, 0, 0, 0, None));
+                for (hg, da_e) in [(1u32, e1), (2, e2)] {
+                    let (w, g) = (run_h(1, hg, 1, 0, 0, None), run_h(1, hg, 1, 1, 1, Some(da_e)));
+                    let (cw, cb) = (cosine_f32(g.floats().unwrap(), w.floats().unwrap()), cosine_f32(g.floats().unwrap(), base.floats().unwrap()));
+                    assert!(cw > 0.997 && cb > 0.997, "da_stacked_xmx8 {h_key}={hg} r={r} cw={cw} cb={cb}");
+                    if let Some(ref ex) = exact {
+                        let ce = cosine_f32(g.floats().unwrap(), ex.floats().unwrap());
+                        assert!(ce > 0.995, "da_stacked_xmx8 {h_key}={hg} r={r} vs_bf16={ce}");
+                    }
                 }
             }
         }
