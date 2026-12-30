@@ -202,6 +202,7 @@ check_tests! {
     glm53f_tree_verify => run_glm53f_tree;
     mistral5_tree_verify => run_mistral5_tree;
     bailing_tree_verify => run_bailing_tree;
+    bailing_tree_reuse => tree_reuse::bailing_tree_reuse;
     mla_tree_shards => mla_tree_shards;
     mla_tree_parity => mla_tree_parity;
     stateful_tree_verify => stateful_tree_verify;

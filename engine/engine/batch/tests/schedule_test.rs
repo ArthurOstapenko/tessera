@@ -359,6 +359,32 @@ fn guided(flags: &[&str]) -> usize {
     steps
 }
 
+#[test]
+fn forced_prompt_logprobs() {
+    let run = |prompt_logprobs| {
+        let mut engine = toy_knobs(1, &[]);
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        // Two-row steps feed [1, 2], [3, 7], then [8].
+        batch.budget(2);
+        let ask = Request {
+            guide: Some(Box::new(Pairs)),
+            prompt_logprobs,
+            ..req(&[1, 2, 3], 4)
+        };
+        answer(&mut batch, ask)
+    };
+    let (plain, scored) = (run(None), run(Some(1)));
+    let mut targets = Vec::new();
+    for e in &scored {
+        if let Event::PromptLogprobs(lps) = e {
+            targets.extend(lps.iter().map(|lp| lp.token));
+        }
+    }
+    // Targets end before the forced 7 and 8.
+    let want = (vec![2, 3], collect_ids(&plain));
+    assert_eq!((targets, collect_ids(&scored)), want);
+}
+
 /// Steps to a prompt's first token once its decoder ends.
 fn drained(held: bool) -> usize {
     let flags = ["batch:prefill_rows=4", "batch:decode_steps=2"];

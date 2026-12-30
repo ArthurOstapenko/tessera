@@ -607,7 +607,7 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
                 self.core
                     .target
                     .bounded_chunk_cap(s.seq.slot)
-                    .unwrap_or(usize::MAX),
+                    .map_or(usize::MAX, |c| c.saturating_sub(1)),
             );
             long_queue_rows(&s.seq, cap).map(|(r, n)| (i, r, n))
         }) else {

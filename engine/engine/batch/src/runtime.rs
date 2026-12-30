@@ -665,7 +665,10 @@ impl<H: Host> Batch<'_, H> {
         let n = rows.len();
         let s = &self.active[at];
         let (fed0, sent0) = (s.fed, s.prompt_lp_sent);
-        let plan = PromptLpPlan::of(fed0, n, s.prompt_len, s.request.max_tokens, sent0);
+        let mut plan = PromptLpPlan::of(fed0, n, s.prompt_len, s.request.max_tokens, sent0);
+        // Targets stop at the last prompt token, before forced ones.
+        let end = s.request.tokens.len().saturating_sub(fed0 + 1);
+        plan.score_n = plan.score_n.min(end);
         if plan.pick_n == 0 || (plan.is_last && !plan.need_gen && plan.scored() == 0) {
             let mut seq = self.active.swap_remove(at);
             (seq.sink)(Event::Done(Reason::Length));

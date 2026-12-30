@@ -19,6 +19,7 @@ pub mod tp_kv_proto;
 pub mod tp_rank_abort;
 pub mod tp_solo_edge;
 mod tree;
+pub mod tree_reuse;
 mod ttt;
 pub mod vision;
 

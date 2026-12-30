@@ -516,10 +516,13 @@ pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> Guided
     let mut plans = Vec::with_capacity(slots.len());
     let mut cursors = Vec::with_capacity(slots.len());
     for s in slots {
+        let room = target
+            .bounded_chunk_cap(s.slot)
+            .map_or(s.room, |c| s.room.min(c.saturating_sub(1)));
         let gv = match s.guided {
             Some(g) => {
                 let fixed = g.queue().len();
-                let max_block = s.room.min(MAX_FF_BLOCK);
+                let max_block = room.min(MAX_FF_BLOCK);
                 let drafts = (!s.drafts.is_empty()).then_some(s.drafts);
                 let plan = g.plan(
                     target,
@@ -533,7 +536,7 @@ pub fn pack_guided_batch(target: &dyn Hooks, slots: &[GuidedSlot<'_>]) -> Guided
                 GuidedVerify { plan, fixed }
             }
             None => {
-                let k = s.drafts.len().min(s.room);
+                let k = s.drafts.len().min(room);
                 GuidedVerify {
                     plan: WalkPlan::unguided(s.drafts[..k].to_vec()),
                     fixed: 0,

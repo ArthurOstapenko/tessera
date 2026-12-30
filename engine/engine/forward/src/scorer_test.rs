@@ -20,4 +20,7 @@ fn dense_scorer_matmul() {
     let (got, n) = sc.score(&[vec![0.0, 0.0, 1.0, 0.0]]).unwrap();
     assert_eq!(n, 4);
     assert!((got[3] - 1.0).abs() < 1e-5 && got[0].abs() < 1e-5);
+    (4..=1 << 20).for_each(|i| sc.set(i, &[0.0, 0.0, 1.0, 0.0]));
+    let past = sc.score(&[vec![0.0, 0.0, 1.0, 0.0]]);
+    assert!(past.map_or(true, |(s, _)| s[1 << 20] == 1.0));
 }

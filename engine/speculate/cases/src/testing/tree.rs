@@ -17,8 +17,9 @@ use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
 type Pair<'a> = (&'a Graph, &'a [Tensor], &'a Graph, &'a [Tensor]);
+type Parts = (Graph, Vec<Tensor>);
 
-fn knob(b: usize, g: bool, cap: usize) -> impl Fn(&str, &str) -> Option<usize> {
+pub(super) fn knob(b: usize, g: bool, cap: usize) -> impl Fn(&str, &str) -> Option<usize> {
     move |k, n| match (k, n) {
         ("spec", "tree_budget") => Some(b),
         ("spec", "tree_width") => Some(4),
@@ -560,9 +561,8 @@ pub fn run_mistral5_tree() {
     );
 }
 
-/// Verifies Bailing KDA+MLA tree-verify parity, compaction, and TP=2 DFlash2.
-pub fn run_bailing_tree() {
-    let ctx = 48usize;
+/// Toy Bailing tree-verify target, tap width and DFlash2 maker.
+pub(super) fn bailing_parts(ctx: usize) -> (Parts, usize, impl Fn(u64, bool) -> Parts) {
     let mut cfg = bailing::Config::small();
     (cfg.base.stack.max_seqs, cfg.base.stack.max_context) = (1, ctx as u64);
     (cfg.base.stack.taps, cfg.base.tree_verify) = (vec![1, 2], true);
@@ -570,7 +570,7 @@ pub fn run_bailing_tree() {
     let tw = weights(&tg, &mut Noise(59));
     let tap_w = cfg.base.stack.hidden as usize * cfg.base.stack.taps.len();
     let spec = target_spec(cfg.base.stack.vocab, cfg.base.stack.hidden, 2, false);
-    let mk_d = |block, causal| {
+    let mk_d = move |block, causal| {
         let mut dc = dflash::Config::toy(&spec, block, 0, 1, ctx as u64);
         dc.causal = causal;
         dc.conv = Some(dflash::ConvConfig {
@@ -586,6 +586,13 @@ pub fn run_bailing_tree() {
         let dw = weights(&dg, &mut Noise(67));
         (dg, dw)
     };
+    ((tg, tw), tap_w, mk_d)
+}
+
+/// Verifies Bailing KDA+MLA tree-verify parity, compaction, and TP=2 DFlash2.
+pub fn run_bailing_tree() {
+    let ctx = 48usize;
+    let ((tg, tw), tap_w, mk_d) = bailing_parts(ctx);
     let pr = [3u32, 9, 4, 11, 2, 7];
     let (dg, dw) = mk_d(4, true);
     check_stateful_dflash((&tg, &tw, &dg, &dw), (ctx, tap_w, true), &[&pr], (10, 8));
