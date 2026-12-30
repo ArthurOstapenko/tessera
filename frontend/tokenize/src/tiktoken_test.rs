@@ -31,4 +31,5 @@ fn ranks_decide_merges() {
     assert_eq!(tok.encode("hellow").unwrap(), [259, 119]);
     assert_eq!(tok.encode("hello<|end|>").unwrap(), [259, 265]);
     assert_eq!(tok.decode(&[259, 264]), "hello world");
+    assert_eq!(tok.token_text(0x94), ("\u{fffd}".into(), vec![0x94]));
 }

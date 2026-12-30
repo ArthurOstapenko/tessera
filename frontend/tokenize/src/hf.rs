@@ -237,6 +237,26 @@ impl Hf {
         self.0.decode(ids, false).unwrap_or_default()
     }
 
+    /// Text and bytes of token `id`. Bytes keep partial characters.
+    pub fn token_text(&self, id: u32) -> (String, Vec<u8>) {
+        let text = self.decode_raw(&[id]);
+        let Some(piece) = text.contains('\u{fffd}').then(|| self.piece(id)).flatten() else {
+            return (text.clone(), text.into_bytes());
+        };
+        // A byte fallback piece reads `<0xNN>`.
+        if let Some(hex) = piece.strip_prefix("<0x").and_then(|p| p.strip_suffix('>'))
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            return (text, vec![byte]);
+        }
+        // A byte-level piece spells each byte as one letter.
+        let letters = tiktoken::letters();
+        let byte = |c: char| letters.iter().position(|&l| l == c).map(|b| b as u8);
+        let bytes: Option<Vec<u8>> = piece.chars().map(byte).collect();
+        let bytes = bytes.unwrap_or_else(|| text.as_bytes().to_vec());
+        (text, bytes)
+    }
+
     /// Each id whose text passes `keep`. Special tokens are empty.
     pub fn matching(&self, keep: impl Fn(&str) -> bool) -> Vec<u32> {
         let mut out = Vec::new();

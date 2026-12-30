@@ -743,10 +743,10 @@ impl Answer {
 
     fn decode_lp(&self, lp: tessera_engine::TokenLogprob) -> StepLogprob {
         let dec = |id, logprob| {
-            let token = self.generate.tokenizer.decode_raw(&[id]);
+            let (token, bytes) = self.generate.tokenizer.token_text(id);
             TopLogprob {
                 id,
-                bytes: token.as_bytes().to_vec(),
+                bytes,
                 token,
                 logprob,
             }
