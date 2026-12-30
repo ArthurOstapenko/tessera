@@ -1,5 +1,5 @@
 use super::*;
-use tessera_guest::site::Input;
+use tessera_guest::site::{Count, Input};
 
 const PLAN_WORDS: usize = 1 + MAX_SLOTS * 50 + MOST_ROWS * PICKS * 2;
 const SCORES_OFF: usize = PLAN_WORDS.next_multiple_of(4);
@@ -85,6 +85,17 @@ fn plan_bytes(src: &str) -> usize {
     off.div_ceil(max_align) * max_align
 }
 
+fn has_def(o: &Offer, key: &str, val: &str) -> bool {
+    o.defines.iter().any(|(k, v)| k == key && v == val)
+}
+
+fn fc1_down(o: &Offer) -> usize {
+    let Shape::Grid { down, .. } = o.shape else {
+        panic!("fc1 must be grid");
+    };
+    down
+}
+
 #[test]
 fn offer_row_bounds() {
     for rows in [1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
@@ -122,29 +133,25 @@ fn offer_row_bounds() {
                 }
             );
             let fc1_idx = 1 + usize::from(split_pick);
-            let Shape::Grid { down, .. } = got[fc1_idx].shape else {
-                panic!("fc1 must be grid");
-            };
             let cap = if rows > 64 { 64 } else { 8 };
-            assert!(down <= rows.div_ceil(cap) + MAX_SLOTS);
+            assert!(fc1_down(&got[fc1_idx]) <= rows.div_ceil(cap) + MAX_SLOTS);
         }
     }
     assert!(offer(&site(0, 256, 512, 256)).is_none());
     assert!(offer(&site(2049, 256, 512, 256)).is_none());
     assert!(offer(&site(2049, 32, 512, 256)).is_none());
-    let Shape::Grid { down: d512, .. } = offer(&site(512, 256, 512, 256)).unwrap()[1].shape else {
-        panic!("fc1 must be grid");
-    };
-    assert_eq!(d512, 8 + 316);
-    let Shape::Grid { down: d2048, .. } = offer(&site(2048, 256, 512, 256)).unwrap()[1].shape
-    else {
-        panic!("fc1 must be grid");
-    };
-    assert_eq!(d2048, 32 + 508);
-    let Shape::Grid { down: d32, .. } = offer(&site(512, 32, 512, 256)).unwrap()[1].shape else {
-        panic!("fc1 must be grid");
-    };
-    assert_eq!(d32, 8 + 47);
+    assert_eq!(
+        fc1_down(&offer(&site(512, 256, 512, 256)).unwrap()[1]),
+        8 + 316
+    );
+    assert_eq!(
+        fc1_down(&offer(&site(2048, 256, 512, 256)).unwrap()[1]),
+        32 + 508
+    );
+    assert_eq!(
+        fc1_down(&offer(&site(512, 32, 512, 256)).unwrap()[1]),
+        8 + 47
+    );
 }
 
 #[test]
@@ -167,14 +174,8 @@ fn mixed_fc_widths() {
     inputs[8].form = "trellis_k2_mul1".into();
     inputs[11].form = "trellis_k3_mul1".into();
     let got = offer(&s).expect("must accept mixed fc1/fc2");
-    assert!(matches!(
-        got[1].counts[4],
-        tessera_guest::site::Count::Fixed(2)
-    ));
-    assert!(matches!(
-        got[3].counts[4],
-        tessera_guest::site::Count::Fixed(3)
-    ));
+    assert!(matches!(got[1].counts[4], Count::Fixed(2)));
+    assert!(matches!(got[3].counts[4], Count::Fixed(3)));
 }
 
 #[test]
@@ -188,22 +189,9 @@ fn moe_split_knobs() {
     knobs.push(("glm53_moe:route_min_blocks".into(), 4));
     knobs.push(("glm53_moe:fc1_min_blocks".into(), 6));
     let got = offer(&s).unwrap();
-    assert!(matches!(
-        got[1].counts[10],
-        tessera_guest::site::Count::Fixed(2)
-    ));
-    assert!(
-        got[0]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "ROUTE_MIN_BLOCKS" && v == "4")
-    );
-    assert!(
-        got[1]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "FC1_MIN_BLOCKS" && v == "6")
-    );
+    assert!(matches!(got[1].counts[10], Count::Fixed(2)));
+    assert!(has_def(&got[0], "ROUTE_MIN_BLOCKS", "4"));
+    assert!(has_def(&got[1], "FC1_MIN_BLOCKS", "6"));
 }
 
 #[test]
@@ -260,18 +248,9 @@ fn grid_shard_offer() {
     let got = offer(&s).expect("must accept 2D TPxEP");
     assert_eq!(got.len(), 6);
     assert_eq!(got[1].kernel, ROUTE_PICK);
-    assert!(matches!(
-        got[0].counts[5],
-        tessera_guest::site::Count::Fixed(128)
-    ));
-    assert!(matches!(
-        got[0].counts[6],
-        tessera_guest::site::Count::Fixed(128)
-    ));
-    assert!(matches!(
-        got[3].counts[2],
-        tessera_guest::site::Count::Fixed(1024)
-    ));
+    assert!(matches!(got[0].counts[5], Count::Fixed(128)));
+    assert!(matches!(got[0].counts[6], Count::Fixed(128)));
+    assert!(matches!(got[3].counts[2], Count::Fixed(1024)));
     let Shape::Grid { across, .. } = got[3].shape else {
         panic!("fc1_pf must be grid");
     };
@@ -293,40 +272,15 @@ fn moe_extended_knobs() {
     }
     let got = offer(&dec).expect("must accept extended knobs");
     assert_eq!(got[0].kernel, ROUTE_TC_BF16);
-    assert!(
-        got[0]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "ROUTE_TC_BF16_RM" && v == "64u")
-    );
+    assert!(has_def(&got[0], "ROUTE_TC_BF16_RM", "64u"));
     assert_eq!(got[1].kernel, ROUTE_PICK);
-    assert!(
-        got[1]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "ROUTE_PICK_MIN_BLOCKS" && v == "6")
-    );
+    assert!(has_def(&got[1], "ROUTE_PICK_MIN_BLOCKS", "6"));
     assert_eq!(got[2].kernel, FC1);
-    assert!(
-        got[2]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "FC1_CHUNK" && v == "2u")
-    );
+    assert!(has_def(&got[2], "FC1_CHUNK", "2u"));
     assert_eq!(got[3].kernel, SWIGLU_PACK);
-    assert!(
-        got[3]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "PACK_MIN_BLOCKS" && v == "8")
-    );
+    assert!(has_def(&got[3], "PACK_MIN_BLOCKS", "8"));
     assert_eq!(got[4].kernel, FC2_PF);
-    assert!(
-        got[4]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "PF2_WTILE_BUFS_DEF" && v == "1u")
-    );
+    assert!(has_def(&got[4], "PF2_WTILE_BUFS_DEF", "1u"));
     let mut bad = site(4, 256, 512, 256);
     if let Site::Region { knobs, .. } = &mut bad {
         knobs.push(("glm53_moe:fc1_chunk".into(), 3));
@@ -339,14 +293,11 @@ fn moe_extended_knobs() {
     }
     let fc2_got = offer(&force_fc2).unwrap();
     assert_eq!(fc2_got[2].kernel, FC2);
-    assert!(
-        fc2_got
-            .last()
-            .unwrap()
-            .defines
-            .iter()
-            .any(|(k, v)| k == "FINISH_MAX_THREADS" && v == "288")
-    );
+    assert!(has_def(
+        fc2_got.last().unwrap(),
+        "FINISH_MAX_THREADS",
+        "288"
+    ));
     let mut pf_fin = site(64, 256, 512, 256);
     if let Site::Region { knobs, .. } = &mut pf_fin {
         knobs.push(("glm53_moe:finish_min_blocks".into(), 4));
@@ -357,20 +308,8 @@ fn moe_extended_knobs() {
     let pf_got = offer(&pf_fin).unwrap();
     assert_eq!(pf_got[0].kernel, ROUTE);
     assert_eq!(pf_got[1].kernel, FC1_TURN);
-    assert!(
-        pf_got[3]
-            .defines
-            .iter()
-            .any(|(k, v)| k == "PF2_K4_BBUFS_DEF" && v == "1u")
-    );
-    assert!(
-        pf_got
-            .last()
-            .unwrap()
-            .defines
-            .iter()
-            .any(|(k, v)| k == "FINISH_MAX_THREADS" && v == "256")
-    );
+    assert!(has_def(&pf_got[3], "PF2_K4_BBUFS_DEF", "1u"));
+    assert!(has_def(pf_got.last().unwrap(), "FINISH_MAX_THREADS", "256"));
     let mut bad_bbufs = site(64, 256, 512, 256);
     if let Site::Region { knobs, .. } = &mut bad_bbufs {
         knobs.push(("glm53_moe:pf2_k4_bbufs".into(), 3));
