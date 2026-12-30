@@ -13,5 +13,6 @@ tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+ax_sim = { package = "open-ax8860-sim", version = "0.2.2" }
 tessera-gpukit = { workspace = true, features = ["ax8860"] }
 tessera-testkit = { workspace = true }

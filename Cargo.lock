@@ -1629,6 +1629,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "open-ax8860-sim"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8256acae0b5525f22cbccb02a2562db40dabfcb17cfa983855c9428937d66dc"
+dependencies = [
+ "open-ax8860-tinyc",
+]
+
+[[package]]
 name = "open-ax8860-tinyc"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2618,6 +2627,7 @@ dependencies = [
 name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
+ "open-ax8860-sim",
  "open-ax8860-tinyc",
  "tessera-ax8860",
  "tessera-gpukit",

@@ -1,55 +1,62 @@
-use ax_tinyc::asm::{parse, write_axmodel};
-use ax_tinyc::compile::{Format, MatMul};
-use tessera_ax8860_linear::pack::{
-    NF4_CENTROIDS, pack_code2, pack_w4_s4, quant_lut4, quant_s8, sqnr_db, unpack_w4_s4,
+use ax_sim::{sim_conv_s4_lut_matmul, timing::Costs, timing::simulate};
+use ax_tinyc::{
+    DEFAULT_S4_LUT_FP8_E4M3,
+    asm::{parse, write_axmodel},
+    compile::{Format, MatMul},
 };
-use tessera_gpukit::backend::Backend;
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_ax8860_linear::{pack::*, tiling::*};
+use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_lower::{Device, Limits, Pins, Source, form, lower};
 use tessera_testkit::graphs::linear;
 
 #[test]
-fn lowers_and_packs_w4a8() {
-    let mut lim = Limits::assumed();
-    (lim.lanes, lim.group_threads) = (16, 1);
-    let plat = Platform::new(Asked {
+fn simulates_w4a8_pipeline() {
+    let mut limits = Limits::assumed();
+    (limits.lanes, limits.group_threads) = (16, 1);
+    let asked = Asked {
         backend: "ax8860",
         arch: "neutron-v7".into(),
         name: "AX8860P".into(),
         driver: String::new(),
-        limits: lim,
+        limits,
         units: 4,
         bandwidth: 215e9,
         integrated: true,
         memory: 88 << 30,
-    });
+    };
     let dev = Device::default()
-        .on(plat)
+        .on(Platform::new(asked))
         .pinned(Pins::all(form::named("int4_g32").unwrap()));
     let g = linear(&[Dim::bounded(Rows, 64)], 2048, 4096);
-    let plan = lower(&g, 0, &[(Rows, 64)], &dev).unwrap();
-    let step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.entry().as_ref() == "ax8860_matmul_w4a8")
-        .expect("ax8860_matmul_w4a8 selected");
-    let Source::Fixed { text, .. } = step.kernel.source() else {
-        panic!("expected fixed source");
-    };
-    let asm = text[Backend::Ax8860];
-    assert!(asm.starts_with(".axasm 1\n"));
-    let axmodel = write_axmodel(&parse(asm).unwrap()).unwrap();
-    assert!(axmodel.len() > 1024);
-
-    let vals: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.1).collect();
-    let packed = pack_w4_s4(&vals, 2, 32).unwrap();
-    assert!(sqnr_db(&vals, &unpack_w4_s4(&packed)) > 18.0);
-    assert_eq!(quant_s8(&vals).unwrap().0.len(), 64);
-    assert_eq!(quant_lut4(&vals, &NF4_CENTROIDS, 32).unwrap().1.len(), 2);
-    let (c2, tbl, _) = pack_code2(&vals, 2, 32, [-3, -1, 1, 3]).unwrap();
-    assert_eq!(c2.len(), 16);
-    let m2 = MatMul {
+    for m in [1u64, 64] {
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.entry().as_ref() == "ax8860_matmul_w4a8")
+            .unwrap();
+        let Source::Fixed { text, .. } = step.kernel.source() else {
+            panic!()
+        };
+        let asm = text[Backend::Ax8860];
+        let blob = write_axmodel(&parse(asm).unwrap()).unwrap();
+        let cycles = simulate(&blob, &Costs::AX8860P).unwrap().core_cycles;
+        assert!(asm.starts_with(".axasm 1\n") && cycles.len() == 4);
+    }
+    let x: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.05).collect();
+    let w: Vec<f32> = (0..128).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+    let p = pack_w4_s4(&w, 4, 32).unwrap();
+    let ex: Vec<f32> = (0..4)
+        .map(|r| (0..32).map(|c| x[c] * w[r * 32 + c]).sum())
+        .collect();
+    let sc = [p.scale; 4];
+    let sim = sim_conv_s4_lut_matmul(&x, &p.bytes, &sc, 4, 32, 32, &DEFAULT_S4_LUT_FP8_E4M3);
+    assert!(sqnr_db(&w, &unpack_w4_s4(&p)) > 18.0 && sqnr_db(&ex, &sim) > 18.0);
+    assert_eq!(quant_s8(&x).unwrap().0.len(), 32);
+    assert_eq!(quant_lut4(&w, &NF4_CENTROIDS, 32).unwrap().1.len(), 4);
+    let (c2, tbl, _) = pack_code2(&w, 4, 32, [-3, -1, 1, 3]).unwrap();
+    let job = MatMul {
         cores: 4,
         batch: 64,
         inputs: 2048,
@@ -57,5 +64,12 @@ fn lowers_and_packs_w4a8() {
         format: Format::S8 { scale: 1.0 },
         codes: Some(tbl),
     };
-    assert!(write_axmodel(&m2.module().unwrap()).unwrap().len() > 1024);
+    let blob = write_axmodel(&job.module().unwrap()).unwrap();
+    assert_eq!(c2.len(), 32);
+    assert_eq!(
+        simulate(&blob, &Costs::AX8860P).unwrap().core_cycles.len(),
+        4
+    );
+    assert_eq!(split_batches(130, 2048, 4096, 1).unwrap().len(), 4);
+    assert_eq!(w4a8_cmm_bytes(64, 2048, 4096, 4).unwrap() % CMM_ALIGN, 0);
 }
