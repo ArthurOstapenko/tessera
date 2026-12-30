@@ -4,9 +4,7 @@ use tessera_graph::Dim;
 use tessera_graph::DimName::Rows;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{
-    Backend, Compute, Device, Kernel, Knobs, Limits, Pins, Platform, Source, Step, T, lower,
-};
+use tessera_lower::{Compute, Device, Kernel, Knobs, Limits, Pins, Plan, Platform, Step, T, lower};
 use tessera_testkit::graphs::{linear, turned};
 
 use crate::decode::{DenseTune, dense_flags, stripe_count, tile_read};
@@ -19,6 +17,7 @@ use crate::prefill::{
     pre_bytes, pre_source,
 };
 use crate::standalone::{SinglePrep, single_prep_accepts};
+use crate::testutil::intel_src;
 use crate::testutil::multi_host::{dense_form, stripes_in};
 use crate::tune::{MixTune, PickedPrefillTune, PrefillTune};
 use crate::{
@@ -231,10 +230,7 @@ fn entries_match_names() {
     ];
     for (k, w) in ks {
         assert_eq!((k.name(), k.source().entry()), (w, w));
-        let Source::Fixed { text, .. } = k.source() else {
-            panic!()
-        };
-        assert!(text[Backend::Intel].contains(w));
+        assert!(intel_src(&k.source()).contains(w));
     }
 }
 
@@ -252,14 +248,8 @@ fn mma_emits_stored() {
 #[test]
 fn mma_written_width() {
     let n = (64 * 128) as f64;
-    assert_eq!(
-        mma(true, PTR_TILE_OUT, true).load(0).unwrap().written,
-        2.0 * n
-    );
-    assert_eq!(
-        mma(false, PTR_TILE_OUT, true).load(0).unwrap().written,
-        4.0 * n
-    );
+    let written = |bf16| mma(bf16, PTR_TILE_OUT, true).load(0).unwrap().written;
+    assert_eq!((written(true), written(false)), (2.0 * n, 4.0 * n));
 }
 
 #[test]
@@ -272,30 +262,17 @@ fn picked_prep_scales() {
 }
 
 #[test]
-fn dense_bf16_stored() {
-    let (all, st) = prefill_steps(true);
-    assert_eq!(st.len(), 2);
-    assert_eq!(
-        (st[0].kernel.name(), &*st[0].kernel.entry()),
-        (DTR_PREP, DTR_PREP)
-    );
-    assert_eq!(
-        (st[1].kernel.name(), &*st[1].kernel.entry()),
-        (PTR_PRE, PTR_PRE)
-    );
-    assert_eq!(st[1].write.form.name(), "bf16");
-    assert!(all.iter().all(|s| !s.kernel.name().contains("narrow")));
-    assert!(all.iter().all(|s| !s.kernel.name().contains("widen")));
-}
-
-#[test]
-fn dense_f32_kept() {
-    let st = prefill_steps(false).1;
-    assert_eq!(
-        (st[0].kernel.name(), st[1].kernel.name()),
-        (DTR_PREP, PTR_PRE)
-    );
-    assert_eq!(st[1].write.form.name(), "f32");
+fn dense_out_forms() {
+    for (bf16, form) in [(true, "bf16"), (false, "f32")] {
+        let (all, st) = prefill_steps(bf16);
+        assert_eq!(st.len(), 2, "{form}");
+        for (s, w) in st.iter().zip([DTR_PREP, PTR_PRE]) {
+            assert_eq!((s.kernel.name(), &*s.kernel.entry()), (w, w), "{form}");
+        }
+        assert_eq!(st[1].write.form.name(), form);
+        assert!(all.iter().all(|s| !s.kernel.name().contains("narrow")));
+        assert!(all.iter().all(|s| !s.kernel.name().contains("widen")));
+    }
 }
 
 #[test]
@@ -412,31 +389,17 @@ fn dense_stripes_clamp() {
     assert_eq!(stripe_count(&t, 2560, 512, 1), 8);
     k.set("intel_trellis_mma:k_stripes", 16).unwrap();
     let t = DenseTune::of(&k);
-    assert_eq!(
-        (
-            stripe_count(&t, 1024, 4096, 1),
-            stripe_count(&t, 512, 4096, 1)
-        ),
-        (8, 4)
-    );
+    assert_eq!(stripe_count(&t, 1024, 4096, 1), 8);
+    assert_eq!(stripe_count(&t, 512, 4096, 1), 4);
     let (txt, entry) = dense_meta(8, 0, 1, 4, 0, 0, false);
     assert_eq!(entry, "intel_trellis_k8_b0_r1_s4");
     assert!(txt.contains("#define TRELLIS_KSTRIPES 4u"));
     assert!(txt.contains("#define TRELLIS_SPLIT 1u"));
     assert!(txt.contains("#define INTEL_TRELLIS_ENTRY_RED intel_trellis_k8_b0_r1_s4_red"));
-    assert!(
-        !dense_meta(8, 0, 1, 1, 0, 0, false)
-            .0
-            .contains("TRELLIS_SPLIT 1u")
-    );
-    assert_eq!(
-        dense_meta_red(8, 0, 1, 4, 0, 0, false).1,
-        "intel_trellis_k8_b0_r1_s4_red"
-    );
-    assert_eq!(
-        dense_meta(8, 0, 1, 1, 0, 0, false).1,
-        "intel_trellis_k8_b0_r1"
-    );
+    let plain = dense_meta(8, 0, 1, 1, 0, 0, false);
+    assert!(!plain.0.contains("TRELLIS_SPLIT 1u") && plain.1 == "intel_trellis_k8_b0_r1");
+    let red = dense_meta_red(8, 0, 1, 4, 0, 0, false).1;
+    assert_eq!(red, "intel_trellis_k8_b0_r1_s4_red");
     let (dt, de) = dense_meta(8, 0, 1, 4, 1, 0, false);
     assert!(de == "intel_trellis_k8_b0_r1_s4_d2" && dt.contains("#define TRELLIS_TILE_READ 1u"));
 }
@@ -464,10 +427,8 @@ fn dense_tile_read_gates() {
     assert_eq!(tile_read(&DenseTune::of(&k), 8), 0);
     k.set("intel_trellis_mma:tile_read", 1).unwrap();
     let t = DenseTune::of(&k);
-    assert_eq!(
-        (tile_read(&t, 8), tile_read(&t, 4), tile_read(&t, 6)),
-        (1, 1, 0)
-    );
+    let reads = [tile_read(&t, 8), tile_read(&t, 4), tile_read(&t, 6)];
+    assert_eq!(reads, [1, 1, 0]);
 }
 
 #[test]
@@ -555,7 +516,6 @@ fn prep_scale_forms() {
     assert!(dtr_accepts(&dense, 1, F32_FORM) && !dtr_accepts(&dense, 1, BF16_FORM));
     let plain = DensePrep { turned: 0, ..dense };
     assert!(dtr_accepts(&plain, 1, BF16_FORM));
-
     let single = SinglePrep {
         total_rows: 512,
         hidden: 4096,
@@ -572,24 +532,11 @@ fn prep_scale_forms() {
     assert!(!single_prep_accepts(&single, 2, BF16_FORM));
 }
 
-fn dense_plan_fav(
-    m: usize,
-    k: u64,
-    n: u64,
-    knob: Option<&str>,
-    favor: bool,
-) -> tessera_lower::Plan {
+fn dense_plan_fav(m: usize, k: u64, n: u64, knob: Option<&str>, favor: bool) -> Plan {
     dense_plan_form(m, k, n, "trellis_k4_pmcgx", knob, favor)
 }
 
-fn dense_plan_form(
-    m: usize,
-    k: u64,
-    n: u64,
-    form: &str,
-    knob: Option<&str>,
-    favor: bool,
-) -> tessera_lower::Plan {
+fn dense_plan_form(m: usize, k: u64, n: u64, form: &str, knob: Option<&str>, favor: bool) -> Plan {
     let form = named(form).expect("a trellis form");
     let pins = Pins::all(form).activations(F32_FORM).outputs(F32_FORM);
     let mut dev = Device::default()
@@ -605,26 +552,20 @@ fn dense_plan_form(
     lower(&g, 0, &[(Rows, m as u64)], &dev).expect("a plan")
 }
 
-fn dense_plan(m: usize, k: u64, n: u64, knob: Option<&str>) -> tessera_lower::Plan {
+fn dense_plan(m: usize, k: u64, n: u64, knob: Option<&str>) -> Plan {
     dense_plan_fav(m, k, n, knob, false)
 }
 
-fn plan_entries(p: &tessera_lower::Plan) -> Vec<String> {
+fn plan_entries(p: &Plan) -> Vec<String> {
     p.steps
         .iter()
         .map(|s| s.kernel.entry().to_string())
         .collect()
 }
 
-fn plan_text(p: &tessera_lower::Plan) -> String {
-    p.steps
-        .iter()
-        .map(|s| match s.kernel.source() {
-            Source::Fixed { text, .. } => text[Backend::Intel].to_string(),
-            Source::Made(_) => panic!("expected fixed source"),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn plan_text(p: &Plan) -> String {
+    let texts = p.steps.iter().map(|s| intel_src(&s.kernel.source()));
+    texts.collect::<Vec<_>>().join("\n")
 }
 
 const SERVED: [(u64, u64, usize); 3] = [(2560, 128, 20), (128, 2560, 1), (2560, 2560, 8)];
@@ -663,12 +604,8 @@ fn multi_stripes_knob_zero() {
         for (m, rows) in [(4usize, 4usize), (16, 16)] {
             let p = dense_plan(m, k, n, zero);
             let entries = plan_entries(&p);
-            assert!(
-                entries
-                    .iter()
-                    .all(|e| !e.contains("_m") && !e.contains("_s")),
-                "{entries:?}"
-            );
+            let plain = |e: &String| !e.contains("_m") && !e.contains("_s");
+            assert!(entries.iter().all(plain), "{entries:?}");
             if entries[0] == format!("intel_trellis_k8_b2_r{rows}") {
                 assert_eq!(entries, vec![format!("intel_trellis_k8_b2_r{rows}")]);
                 assert_eq!(plan_text(&p), dense_meta(8, 2, rows, 1, 0, 1, false).0);
@@ -695,26 +632,19 @@ fn multi_stripes_equal() {
     for (k2, book) in [(4u32, 2u32), (6, 2), (8, 2), (8, 0), (8, 1)] {
         let form = dense_form(k2, book);
         for (k, n, _) in SERVED {
+            let at = format!("k2={k2} b{book} k={k} n={n}");
             let p1 = dense_plan_form(1, k, n, &form, None, true);
             let one = plan_entries(&p1);
             let s = stripes_in(&one[0]);
-            assert_eq!(
-                one,
-                want_entry(k2, book, 1, s, false),
-                "k2={k2} b{book} k={k} n={n}"
-            );
+            assert_eq!(one, want_entry(k2, book, 1, s, false), "{at}");
             let text = plan_text(&p1);
             assert!(text.contains(&format!("#define TRELLIS_KSTRIPES {s}u")));
             for m in 2..=16usize {
                 let rows = m.next_power_of_two();
                 let p = dense_plan_form(m, k, n, &form, None, true);
                 let multi = plan_entries(&p);
-                assert_eq!(
-                    stripes_in(&multi[0]),
-                    s,
-                    "k2={k2} b{book} k={k} n={n} m={m}"
-                );
-                assert_eq!(multi.len() == 2, s > 1, "k={k} n={n} m={m}");
+                assert_eq!(stripes_in(&multi[0]), s, "{at} m={m}");
+                assert_eq!(multi.len() == 2, s > 1, "{at} m={m}");
                 let e = format!("intel_trellis_k{k2}_b{book}_r{rows}");
                 assert!(
                     multi[0].starts_with(&e) && multi[0].ends_with(&format!("_m{rows}")),

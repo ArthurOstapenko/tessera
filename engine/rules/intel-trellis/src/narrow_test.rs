@@ -1,6 +1,6 @@
-use crate::testutil::{b70_preset, other_intel, picked_plan};
+use crate::testutil::{b70_preset, intel_src, other_intel, picked_plan};
 use crate::{COMMON, PICKED_ENTRY};
-use tessera_lower::{Backend, Plan, Source};
+use tessera_lower::Plan;
 use tessera_testkit::graphs::picked_ffn;
 
 /// Host names for the kernel's half arithmetic.
@@ -108,12 +108,7 @@ fn switches(plan: &Plan) -> Vec<bool> {
         .iter()
         .filter(|s| s.kernel.name().starts_with(PICKED_ENTRY));
     picked
-        .map(|s| {
-            let Source::Fixed { text, .. } = s.kernel.source() else {
-                panic!("a picked step is a fixed source");
-            };
-            text[Backend::Intel].contains("#define TRELLIS_NARROW_SHORT 1u")
-        })
+        .map(|s| intel_src(&s.kernel.source()).contains("#define TRELLIS_NARROW_SHORT 1u"))
         .collect()
 }
 

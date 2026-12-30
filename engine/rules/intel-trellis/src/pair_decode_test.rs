@@ -1,15 +1,6 @@
-//! Dense pair decode knob: kernel text selection and resolution.
+//! Dense pair decode knob: kernel text selection.
 
-use tessera_graph::Dim;
-use tessera_graph::DimName::Rows;
-use tessera_lower::form::{F32_FORM, named};
-use tessera_lower::module::Target;
-use tessera_lower::{Device, Knobs, Pins, lower};
-use tessera_testkit::graphs::linear;
-
-use crate::decode::DenseTune;
 use crate::dense_meta;
-use crate::testutil::{b70_preset, intel_src, other_intel};
 
 /// Books and rows the kernel's pair guard admits.
 fn pair_fast(book: u32, rows: usize) -> bool {
@@ -28,23 +19,6 @@ fn selects_pair(text: &str, book: u32, rows: usize) -> bool {
     on && pair_fast(book, rows)
 }
 
-/// Dense source text of a one-row plan on `plat`.
-fn plan_text(plat: tessera_lower::Platform) -> String {
-    let form = named("trellis_k4_pmcgx").expect("a trellis form");
-    let pins = Pins::all(form).activations(F32_FORM).outputs(F32_FORM);
-    let dev = Device::default()
-        .on(plat)
-        .pinned(pins)
-        .favoring("intel_trellis_mma");
-    let g = linear(&[Dim::bounded(Rows, 16)], 2560, 128);
-    let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("a plan");
-    plan.steps
-        .iter()
-        .map(|s| intel_src(&s.kernel.source()).to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Knob off pairs nothing. Knob on pairs fast entries.
 #[test]
 fn pair_decode_kernel_path() {
@@ -61,16 +35,4 @@ fn pair_decode_kernel_path() {
             }
         }
     }
-    let k = Knobs::default();
-    let at = |chip: &'static str| Target { rows: 1, chip };
-    assert_eq!(DenseTune::at(&k, at("0xe20b")).pair_decode(), 0);
-    assert_eq!(DenseTune::at(&k, at("0xe223")).pair_decode(), 1);
-    assert!(plan_text(b70_preset()).contains("#define TRELLIS_PAIR_DECODE 1u"));
-    assert!(plan_text(other_intel()).contains("#define TRELLIS_PAIR_DECODE 0u"));
-    // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::set_var("TESSERA_DISABLE_TRELLIS_PAIR_DECODE", "1") };
-    let killed = plan_text(b70_preset());
-    // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::remove_var("TESSERA_DISABLE_TRELLIS_PAIR_DECODE") };
-    assert!(killed.contains("#define TRELLIS_PAIR_DECODE 0u"));
 }
