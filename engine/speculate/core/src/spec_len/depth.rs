@@ -781,7 +781,8 @@ fn best_prefix_rate(
     for i in 0..n {
         let mut s_prod = 1.0f64;
         for j in 1..=depths[i] {
-            s_prod *= specs[i].cond(j, lps[i].get(j - 1).copied());
+            let prev = (j >= 2).then(|| lps[i].get(j - 2).copied()).flatten();
+            s_prod *= specs[i].cond_at(j, lps[i].get(j - 1).copied(), prev, None);
             cands.push((s_prod, i, j));
         }
     }

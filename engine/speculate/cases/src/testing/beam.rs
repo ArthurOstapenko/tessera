@@ -408,4 +408,200 @@ fn run_batch_chain(settings: &Settings) {
         crate::testing::peak_drafted(ev_g.iter().flatten()) > dk_g,
         "Gumbel-coupled selector_k DFlash2 should chain"
     );
+    run_dspark_refill_chain(settings);
+}
+
+fn run_dspark_refill_chain(settings: &Settings) {
+    use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+    use tessera_graph::{DType, Parts, PathSeg, verify};
+    use tessera_interp::{Tensor, run, run_ranks};
+    use tessera_lower::form::{BF16_FORM, named as form_named};
+    use tessera_lower::{Cache, Cluster, Compute, Device, Pins, Platform, Wants, Weight, ZoneKind};
+    use tessera_models::ds41::{self, Moe, dspark};
+    use tessera_models::shared::dflash_shard::shard as shard_dflash;
+    use tessera_speculate::Drafter;
+    use tessera_speculate_core::dflash_beam::cached_sizes;
+    use tessera_speculate_core::dflash_ttt::refill_chain_entry;
+    use tessera_testkit::max_abs_diff;
+
+    let mut tcfg = ds41::Config::ds41_small();
+    (tcfg.stack.max_seqs, tcfg.stack.max_context) = (2, 32);
+    let mut dcfg = dspark::Config::small(&tcfg);
+    (
+        dcfg.wide_block_size,
+        dcfg.markov_shortlist,
+        dcfg.markov_rank,
+    ) = (None, 0, 32);
+    let g = dspark::stepper::<Moe>(&dcfg);
+    verify(&g).unwrap();
+    let blk = dcfg.block_size as usize;
+    assert_eq!(
+        (g.entries.len(), refill_chain_entry(&g, blk, blk)),
+        (4, Some((3, blk)))
+    );
+    let sh = shard_dflash(&g, &Parts::even(2), &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    verify(&sh).unwrap();
+    let [pc, ps] = dcfg.plain_rope();
+    let mut ws = weights(&g, &mut Noise(53));
+    for (w, t) in g.weights.iter().zip(&mut ws) {
+        let n = PathSeg::dotted(&w.path);
+        if n == "plain_cos" || n == "plain_sin" {
+            let src = if n == "plain_cos" { &pc } else { &ps };
+            *t = Tensor::f32(t.shape.clone(), src.clone());
+        } else if n.ends_with(".scale") {
+            *t = Tensor::f32(t.shape.clone(), vec![0.1; t.len()]);
+        }
+    }
+    let u = |v: Vec<u32>| Tensor::u32(vec![v.len()], v);
+    let (picks, span) = (2usize, blk * 2);
+    let mut toks = vec![dcfg.noise_token; picks * span];
+    (
+        toks[0],
+        toks[1],
+        toks[2],
+        toks[blk],
+        toks[span],
+        toks[span + blk],
+    ) = (5, 7, 9, 11, 4, 8);
+    let [mut pos, mut slots, mut att]: [Vec<u32>; 3] = Default::default();
+    for s in 0..picks as u32 {
+        pos.extend(0..span as u32);
+        slots.extend(std::iter::repeat_n(s, span));
+        att.extend((0..span).map(|i| if i < blk { blk - 1 } else { span - 1 } as u32));
+    }
+    let ins = vec![
+        u(toks),
+        u(pos.clone()),
+        u(slots.clone()),
+        u(att),
+        u(pos),
+        u(slots),
+    ];
+    let (w3, g3) = (
+        run(&g, &ws, 3, &ins).unwrap(),
+        run_ranks(&sh, &ws, 3, &ins, 2).unwrap(),
+    );
+    assert_eq!(g3[0].indices().unwrap(), w3[0].indices().unwrap());
+    assert!(max_abs_diff(g3[1].floats().unwrap(), w3[1].floats().unwrap()) < 1e-4);
+    let dw: Vec<_> = ws.into_iter().map(Weight::Floats).collect();
+    let open = || {
+        let mut d = Drafter::open(
+            g.clone(),
+            32,
+            blk,
+            dcfg.noise_token,
+            &Recipe::default(),
+            settings,
+        )
+        .unwrap();
+        d.set_causal(false);
+        d.load(&dw).unwrap();
+        d
+    };
+    let (mut da, mut db) = (open(), open());
+    assert_eq!(db.refill_chain(), Some((3, blk)));
+    db.warm_chain(2, true).unwrap();
+    let (init, rbuf, seed) = ([3, 4], [5, 7, 9], [11]);
+    let _ = da
+        .run_cached_blocks(&[(0, 0, &init)], Wants::NONE, &[])
+        .unwrap();
+    let _ = db
+        .run_cached_blocks(&[(0, 0, &init)], Wants::NONE, &[])
+        .unwrap();
+    let _ = da
+        .run_cached_blocks(&[(0, 2, &rbuf)], Wants::NONE, &[])
+        .unwrap();
+    let w1 = da.cached_wants_for(false, true);
+    let two = da
+        .run_cached_blocks(&[(0, 2 + blk, &seed)], w1, &[None])
+        .unwrap();
+    let w3f = db.draft_wants_for_entry(3, false, true);
+    let fused = db
+        .run_refill_chain(&[(0, 2, &rbuf, &seed)], w3f, &[None])
+        .unwrap();
+    assert_eq!(fused[0].0, two[0].0);
+    assert!(max_abs_diff(fused[0].1.as_ref().unwrap(), two[0].1.as_ref().unwrap()) < 1e-4);
+    dcfg.stack.vocab = 2048;
+    let shl = shard_dflash(
+        &dspark::stepper::<Moe>(&dcfg),
+        &Parts::even(2),
+        &|_, _, _, _| true,
+    )
+    .unwrap()
+    .graph
+    .wired(DType::F32);
+    let int4 = form_named("int4_g32").unwrap();
+    let pins = Pins::default()
+        .activations(BF16_FORM)
+        .kept(BF16_FORM)
+        .pin("head", int4)
+        .pin("markov_head.markov_w2", int4);
+    let dev = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(pins)
+        .with_compute(Compute::Bf16)
+        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
+        .ranked(vec![0, 1])
+        .as_rank(0);
+    let (mut cache, s0, s3) = (
+        Cache::default(),
+        [
+            (Seqs, 2),
+            (Rows, 2),
+            (Context, 16),
+            (Segments, 1),
+            (Picks, 1),
+        ],
+        cached_sizes(2, 16, 1),
+    );
+    for (ei, sz) in [(0usize, &s0[..]), (3usize, &s3[..])] {
+        let w = db.draft_wants_for_entry(ei, false, true);
+        let (plan, _) = cache
+            .wanting(&shl, ei, w, sz, &[Context, Segments], &dev)
+            .unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|st| st.kernel.name()).collect();
+        assert!(
+            names.contains(&"cuda_dspark_step_peaks") && names.contains(&"cuda_dspark_conf"),
+            "entry {ei}: {names:?}"
+        );
+    }
+    // Check BF16 shifted shortlist lowering on entries 0, 1, 3.
+    (dcfg.markov_shortlist, dcfg.markov_shift) = (64, true);
+    let shs = shard_dflash(
+        &dspark::stepper::<Moe>(&dcfg),
+        &Parts::even(2),
+        &|_, _, _, _| true,
+    )
+    .unwrap()
+    .graph
+    .wired(DType::F32);
+    let sl_pins = Pins::default()
+        .activations(BF16_FORM)
+        .kept(BF16_FORM)
+        .pin("head", int4)
+        .pin("markov_head.markov_w2", int4);
+    let sl_dev = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(sl_pins)
+        .with_compute(Compute::Bf16)
+        .zoned(Cluster::mesh(2, ZoneKind::Gpu))
+        .ranked(vec![0, 1])
+        .as_rank(0);
+    let mut sl_cache = Cache::default();
+    for (ei, sz) in [(0usize, &s0[..]), (1usize, &s3[..]), (3usize, &s3[..])] {
+        let w = db.draft_wants_for_entry(ei, false, true);
+        let (plan, _) = sl_cache
+            .wanting(&shs, ei, w, sz, &[Context, Segments], &sl_dev)
+            .unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|st| st.kernel.name()).collect();
+        assert!(
+            names.contains(&"cuda_dspark_shortlist_walk")
+                && names.contains(&"cuda_dspark_shortlist_conf")
+                && !names.iter().any(|n| n.contains("widen_int4")),
+            "shortlist entry {ei}: {names:?}"
+        );
+    }
 }

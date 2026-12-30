@@ -34,7 +34,8 @@ impl<'a> Speculate<'a> {
         )?;
         let spec = SpecLen::fixed(drafter.max_draft_k(false))
             .with_cost(CostModel::dflash())
-            .with_block_draft();
+            .with_block_draft()
+            .with_block_size(drafter.block());
         Ok(Self {
             target,
             drafter,

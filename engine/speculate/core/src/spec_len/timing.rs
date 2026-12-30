@@ -13,7 +13,7 @@ const STALE_HALF_LIFE: f64 = 32.0;
 const FRESH_WINDOW: u32 = 64;
 const EXPIRE_TICKS: u32 = 512;
 const DEFAULT_GAMMA: f64 = 0.75;
-const GAMMAS: [f64; 6] = [0.55, 0.65, 0.75, 0.85, 0.92, 1.0];
+const GAMMAS: [f64; 7] = [0.45, 0.55, 0.65, 0.75, 0.85, 0.92, 1.0];
 const HIGH_BUCKETS: [usize; 12] = [24, 32, 40, 48, 56, 64, 96, 128, 160, 192, 224, 256];
 pub(super) const VERIFY_SLOTS: usize = MAX_K + 2 + HIGH_BUCKETS.len();
 
@@ -380,12 +380,15 @@ impl StepTiming {
             );
         }
         let has_high = pts[n - 1].0 > MAX_K + 1;
+        let wide_span = pts[n - 1].0 >= pts[0].0 + 4;
         let grid = if n == 2 {
-            &GAMMAS[2..3]
+            &GAMMAS[3..4]
         } else if pts[0].0 == 1 || has_high {
             &GAMMAS[..]
-        } else {
+        } else if wide_span {
             &GAMMAS[2..]
+        } else {
+            &GAMMAS[3..]
         };
         let mut best = (f64::INFINITY, seed.base_ms, seed.per_row_ms, 1.0);
         for &g in grid {

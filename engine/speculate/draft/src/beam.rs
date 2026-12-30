@@ -67,12 +67,19 @@ impl Drafter {
         }
     }
 
-    /// Warms Entry-1 cached-KV plans for batched multi-block chaining.
+    /// Optional `(entry, refill_len)` for fused cached refill+chain.
+    pub fn refill_chain(&self) -> Option<(usize, usize)> {
+        self.chain_refill
+    }
+
+    /// Warms cached-KV plans for batched multi-block chaining.
     pub fn warm_chain(&mut self, max_picks: usize, with_refill: bool) -> Result<(), Error> {
         if !self.has_cached_chain {
             return Ok(());
         }
         let wants = self.cached_wants_for(false, true);
+        let fused = with_refill.then_some(self.chain_refill).flatten();
+        let fused_w = fused.map(|(e, _)| self.draft_wants_for_entry(e, false, true));
         let cap = max_picks.min(self.core.slots).max(1);
         let ctx = context_bucket(self.block * 4, self.core.context);
         let mut picks_list = Vec::new();
@@ -87,7 +94,10 @@ impl Drafter {
             let c = &mut self.core;
             let (plan, _) = c.plans.wanting(&c.graph, 1, wants, &s, &VARY, &c.device)?;
             c.runner.replan(plan)?;
-            if with_refill {
+            if let (Some((e, _)), Some(fw)) = (fused, fused_w) {
+                let (fp, _) = c.plans.wanting(&c.graph, e, fw, &s, &VARY, &c.device)?;
+                c.runner.replan(fp)?;
+            } else if with_refill {
                 let (rp, _) = c
                     .plans
                     .wanting(&c.graph, 1, Wants::NONE, &s, &VARY, &c.device)?;
@@ -109,6 +119,45 @@ impl Drafter {
             return Err(Error::Rows);
         }
         Ok(got.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cached_entry(
+        &mut self,
+        entry: usize,
+        (toks, pos, slots, attend): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>),
+        anchors: Option<Tensor>,
+        (picks, max_end): (usize, usize),
+        wants: Wants,
+        gumbels: &[Option<GumbelKey>],
+    ) -> Result<Vec<DraftOut>, Error> {
+        let total = toks.len();
+        let ple = self.ple.fill(self.comm.as_mut(), &toks, total)?;
+        let t = |v| Some(Tensor::u32(vec![total], v));
+        let mut feeds = Vec::with_capacity(9);
+        feeds.extend([
+            t(toks),
+            t(pos.clone()),
+            t(slots.clone()),
+            Some(self.attend_bound_tensor(attend)),
+            t(pos),
+            t(slots),
+        ]);
+        let zeros = (gumbels.len() != picks).then(|| vec![None; picks]);
+        let keys = zeros.as_deref().unwrap_or(gumbels);
+        self.push_tail_feeds(&mut feeds, ple, anchors, (entry, wants), keys);
+        let ctx = context_bucket(max_end, self.core.context);
+        let sizes = cached_sizes(self.core.slots, ctx, picks);
+        let out = self
+            .core
+            .exec_entry_with(None, entry, &feeds, &[], &sizes, wants, true)?;
+        self.last_entry = entry;
+        self.last_wants = wants;
+        self.last_k = self.draft_k;
+        if wants == Wants::NONE {
+            return Ok(Vec::new());
+        }
+        self.read_draft_coupled(&out, gumbels)
     }
 
     /// Runs Entry 1 (cached-KV) over `(slot, start, seed)` blocks.
@@ -146,33 +195,73 @@ impl Drafter {
                 attend.push(if self.causal { pu } else { end_p });
             }
         }
-        let ple = self.ple.fill(self.comm.as_mut(), &toks, total)?;
         let anchors = self.d2t.anchors(toks.chunks_exact(block).map(|c| c[0]))?;
-        let t = |v| Some(Tensor::u32(vec![total], v));
-        let mut feeds = Vec::with_capacity(8);
-        feeds.extend([
-            t(toks),
-            t(pos.clone()),
-            t(slots.clone()),
-            Some(self.attend_bound_tensor(attend)),
-            t(pos),
-            t(slots),
-        ]);
-        let zeros = (gumbels.len() != picks).then(|| vec![None; picks]);
-        let keys = zeros.as_deref().unwrap_or(gumbels);
-        self.push_tail_feeds(&mut feeds, ple, anchors, (1, wants), keys);
-        let ctx = context_bucket(max_end, self.core.context);
-        let sizes = cached_sizes(self.core.slots, ctx, picks);
-        let out = self
-            .core
-            .exec_entry_with(None, 1, &feeds, &[], &sizes, wants, true)?;
-        self.last_entry = 1;
-        self.last_wants = wants;
-        self.last_k = self.draft_k;
-        if wants == Wants::NONE {
-            return Ok(Vec::new());
+        self.exec_cached_entry(
+            1,
+            (toks, pos, slots, attend),
+            anchors,
+            (picks, max_end),
+            wants,
+            gumbels,
+        )
+    }
+
+    /// Runs fused refill+chain cached-KV entry in one pass.
+    pub fn run_refill_chain(
+        &mut self,
+        blocks: &[(u32, usize, &[u32], &[u32])],
+        wants: Wants,
+        gumbels: &[Option<GumbelKey>],
+    ) -> Result<Vec<DraftOut>, Error> {
+        let Some((entry, refill)) = self.chain_refill else {
+            return Err(Error::Rows);
+        };
+        if blocks.is_empty() || blocks.len() > self.core.slots {
+            return Err(Error::Rows);
         }
-        self.read_draft_coupled(&out, gumbels)
+        self.drain_overlap()?;
+        let (picks, block, span) = (blocks.len(), self.block, refill + self.block);
+        let total = picks * span;
+        let (mut toks, mut pos, mut slots, mut attend) = (
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+        );
+        let mut max_end = 0usize;
+        for &(slot, start, r_toks, seed) in blocks {
+            if slot as usize >= self.core.slots
+                || r_toks.len() != refill
+                || start + span > self.core.context
+            {
+                return Err(Error::RowPlace);
+            }
+            max_end = max_end.max(start + span);
+            toks.extend_from_slice(r_toks);
+            let keep = seed.len().min(block);
+            toks.extend_from_slice(&seed[..keep]);
+            toks.extend(std::iter::repeat_n(self.mask_token, block - keep));
+            let ref_end = (start + refill - 1) as u32;
+            let blk_end = (start + span - 1) as u32;
+            for i in 0..span {
+                let pu = (start + i) as u32;
+                pos.push(pu);
+                slots.push(slot);
+                let bound = if i < refill { ref_end } else { blk_end };
+                attend.push(if self.causal { pu } else { bound });
+            }
+        }
+        let anchors = self
+            .d2t
+            .anchors(toks.chunks_exact(span).map(|c| c[refill]))?;
+        self.exec_cached_entry(
+            entry,
+            (toks, pos, slots, attend),
+            anchors,
+            (picks, max_end),
+            wants,
+            gumbels,
+        )
     }
 
     /// `(pass2_launches, batched_multi_fork_launches, chain_extensions)`.

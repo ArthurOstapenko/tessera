@@ -788,7 +788,8 @@ fn batch_conds(
                 (1..=avail)
                     .map(|j| {
                         let mr = adaptive.mode_rate(rates, j);
-                        spec.cond_seeded(j, lps.get(j - 1).copied(), mr)
+                        let prev = (j >= 2).then(|| lps.get(j - 2).copied()).flatten();
+                        spec.cond_at(j, lps.get(j - 1).copied(), prev, mr)
                     })
                     .collect(),
             )

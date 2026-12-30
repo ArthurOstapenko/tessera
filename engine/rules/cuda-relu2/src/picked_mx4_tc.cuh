@@ -323,7 +323,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_DGRP_TC_BLK) void ds4
     if (pmx4_cs_on(csv)) {
         u8* s8_dst = reinterpret_cast<u8*>(&sm.w_raw[n_qv4 << 2u]);
         if (tid < 64u && col_cta + tid < n) {
-            u32 d = pmx4_cs_desc(csv, e, offset + col_cta + tid, stride);
+            u32 d = pmx4_cs_desc_in(csv, e, offset + col_cta + tid, stride);
             pmx4_cs_row(csv, d, ws0 + u64(tid) * u64(k_blks), s8_dst + tid * k_blks, k_blks);
         }
     } else {

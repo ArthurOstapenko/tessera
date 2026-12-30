@@ -158,34 +158,42 @@ TESSERA_FN uint2 mv_fma_ld_sm2(const u32* s, u32 w, u32 sh) {
     asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(o1) : "r"(b), "r"(c), "r"(sh));
     return make_uint2(o0, o1);
 }
-template <u32 M>
+template <u32 M, bool SCALED = true>
 TESSERA_FN void mv_fma_accum8(float acc[M], const mma::x_t* __restrict__ x, u64 col, u32 k,
                               u32 w0, u32 w1, float sc) {
-    float2 wa0 = mv_fma_sc2(mma::e4m3x2_to_f32x2(w0), sc);
-    float2 wa1 = mv_fma_sc2(mma::e4m3x2_to_f32x2(w0 >> 16u), sc);
+    auto dec = [&](u32 w) {
+        float2 v = mma::e4m3x2_to_f32x2(w);
+        return SCALED ? mv_fma_sc2(v, sc) : v;
+    };
+    float2 wa0 = dec(w0), wa1 = dec(w0 >> 16u);
 #if defined(X_BF16)
-    float2 wb0 = mv_fma_sc2(mma::e4m3x2_to_f32x2(w1), sc);
-    float2 wb1 = mv_fma_sc2(mma::e4m3x2_to_f32x2(w1 >> 16u), sc);
-    uint4 xh0[4];
-#pragma unroll
-    for (u32 r = 0u; r < 4u; r++) xh0[r] = __ldg(reinterpret_cast<const uint4*>(x + u64(r) * u64(k) + col));
-#pragma unroll
-    for (u32 r = 0u; r < 4u; r++) {
-        acc[r] = mv_fma4(wa0, wa1, xh0[r].x, xh0[r].y, acc[r]);
-        acc[r] = mv_fma4(wb0, wb1, xh0[r].z, xh0[r].w, acc[r]);
+    float2 wb0 = dec(w1), wb1 = dec(w1 >> 16u);
+    const u16* xp = x + col;
+    auto ld = [&](u32 r) { return __ldg(reinterpret_cast<const uint4*>(xp + u64(r) * u64(k))); };
+    auto mac = [&](u32 r, uint4 v) {
+        acc[r] = mv_fma4(wa0, wa1, v.x, v.y, acc[r]);
+        acc[r] = mv_fma4(wb0, wb1, v.z, v.w, acc[r]);
+    };
+    uint4 c0 = ld(0u), c1 = ld(1u), n0 = ld(2u), n1 = ld(3u);
+    mac(0u, c0);
+    mac(1u, c1);
+    if constexpr (M > 4u) {
+        c0 = ld(4u);
+        if constexpr (M > 5u) c1 = ld(5u);
+    }
+    mac(2u, n0);
+    mac(3u, n1);
+    if constexpr (M > 6u) {
+        n0 = ld(6u);
+        if constexpr (M > 7u) n1 = ld(7u);
     }
     if constexpr (M > 4u) {
-        constexpr u32 REM = M - 4u;
-        uint4 xh1[REM];
-#pragma unroll
-        for (u32 r = 0u; r < REM; r++) {
-            xh1[r] = __ldg(reinterpret_cast<const uint4*>(x + u64(4u + r) * u64(k) + col));
-        }
-#pragma unroll
-        for (u32 r = 0u; r < REM; r++) {
-            acc[4u + r] = mv_fma4(wa0, wa1, xh1[r].x, xh1[r].y, acc[4u + r]);
-            acc[4u + r] = mv_fma4(wb0, wb1, xh1[r].z, xh1[r].w, acc[4u + r]);
-        }
+        mac(4u, c0);
+        if constexpr (M > 5u) mac(5u, c1);
+    }
+    if constexpr (M > 6u) {
+        mac(6u, n0);
+        if constexpr (M > 7u) mac(7u, n1);
     }
 #else
 #pragma unroll
@@ -193,12 +201,25 @@ TESSERA_FN void mv_fma_accum8(float acc[M], const mma::x_t* __restrict__ x, u64 
         float4 xa = __ldg(reinterpret_cast<const float4*>(x + u64(r) * u64(k) + col));
         acc[r] = fmaf(wa0.x, xa.x, fmaf(wa0.y, xa.y, fmaf(wa1.x, xa.z, fmaf(wa1.y, xa.w, acc[r]))));
     }
-    float2 wb0 = mv_fma_sc2(mma::e4m3x2_to_f32x2(w1), sc);
-    float2 wb1 = mv_fma_sc2(mma::e4m3x2_to_f32x2(w1 >> 16u), sc);
+    float2 wb0 = dec(w1), wb1 = dec(w1 >> 16u);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
         float4 xb = __ldg(reinterpret_cast<const float4*>(x + u64(r) * u64(k) + col + 4u));
         acc[r] = fmaf(wb0.x, xb.x, fmaf(wb0.y, xb.y, fmaf(wb1.x, xb.z, fmaf(wb1.y, xb.w, acc[r]))));
+    }
+#endif
+}
+template <u32 M, bool SCALED = true>
+TESSERA_FN void mv_fma_accum16(float acc[M], const mma::x_t* __restrict__ x, u64 col, u32 k,
+                               uint4 q, float sc) {
+#if defined(X_BF16)
+    mv_fma_accum8<M, SCALED>(acc, x, col, k, q.x, q.y, sc);
+    mv_fma_accum8<M, SCALED>(acc, x, col + 8u, k, q.z, q.w, sc);
+#else
+#pragma unroll 1
+    for (u32 h = 0u; h < 2u; h++) {
+        u32 w0 = (h == 0u) ? q.x : q.z, w1 = (h == 0u) ? q.y : q.w;
+        mv_fma_accum8<M, SCALED>(acc, x, col + u64(h << 3u), k, w0, w1, sc);
     }
 #endif
 }
@@ -305,23 +326,20 @@ TESSERA_FN void mv_fma_run(const mma::x_t* __restrict__ x, const u8* __restrict_
     if (MV_EARLY && warp < chunks) load(warp);
     TESSERA_PDL();
     if (!MV_EARLY && warp < chunks) load(warp);
-    for (u32 ch = warp; ch < chunks; ch += W) {
-        uint4 c0 = q0;
-        u32 s0 = e0;
-        if (ch + W < chunks) load(ch + W);
-        u64 col = (u64(ch) << 9u) + u64(lane << 4u);
-        float sc = mv_e8m0_f32(s0);
-#if defined(X_BF16)
-        mv_fma_accum8<M>(acc, x, col, k, c0.x, c0.y, sc);
-        mv_fma_accum8<M>(acc, x, col + 8u, k, c0.z, c0.w, sc);
-#else
-#pragma unroll 1
-        for (u32 h = 0u; h < 2u; h++) {
-            u32 w0 = (h == 0u) ? c0.x : c0.z;
-            u32 w1 = (h == 0u) ? c0.y : c0.w;
-            mv_fma_accum8<M>(acc, x, col + u64(h << 3u), k, w0, w1, sc);
+    if (chunks <= W) {
+        if (warp < chunks) {
+            mv_fma_accum16<M, false>(acc, x, (u64(warp) << 9u) + u64(lane << 4u), k, q0, 1.0f);
+            float sc = mv_e8m0_f32(e0);
+#pragma unroll
+            for (u32 r = 0u; r < M; r++) acc[r] *= sc;
         }
-#endif
+    } else {
+        for (u32 ch = warp; ch < chunks; ch += W) {
+            uint4 c0 = q0;
+            u32 s0 = e0;
+            if (ch + W < chunks) load(ch + W);
+            mv_fma_accum16<M>(acc, x, (u64(ch) << 9u) + u64(lane << 4u), k, c0, mv_e8m0_f32(s0));
+        }
     }
 #else
     __shared__ __align__(16) u32 sm_buf[W][136];

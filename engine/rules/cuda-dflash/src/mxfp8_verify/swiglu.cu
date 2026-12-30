@@ -89,16 +89,19 @@ TESSERA_FN void mv_fma_swiglu_run(const mma::x_t* __restrict__ x, const u8* __re
         u64 col = (u64(ch) << 9u) + u64(lane << 4u);
         float fg = mv_e8m0_f32(ceg), fu = mv_e8m0_f32(ceu);
 #if defined(X_BF16)
-        mv_fma_accum8_gu<M>(ag, au, x, col, k, cqg.x, cqg.y, fg, cqu.x, cqu.y, fu);
-        mv_fma_accum8_gu<M>(ag, au, x, col + 8u, k, cqg.z, cqg.w, fg, cqu.z, cqu.w, fu);
-#else
-#pragma unroll 1
-        for (u32 h = 0u; h < 2u; h++) {
-            u32 g0 = (h == 0u) ? cqg.x : cqg.z, g1 = (h == 0u) ? cqg.y : cqg.w;
-            u32 u0 = (h == 0u) ? cqu.x : cqu.z, u1 = (h == 0u) ? cqu.y : cqu.w;
-            mv_fma_accum8_gu<M>(ag, au, x, col + u64(h << 3u), k, g0, g1, fg, u0, u1, fu);
-        }
+        if constexpr (M < 8u) {
+            mv_fma_accum8_gu<M>(ag, au, x, col, k, cqg.x, cqg.y, fg, cqu.x, cqu.y, fu);
+            mv_fma_accum8_gu<M>(ag, au, x, col + 8u, k, cqg.z, cqg.w, fg, cqu.z, cqu.w, fu);
+        } else
 #endif
+        {
+#pragma unroll 1
+            for (u32 h = 0u; h < 2u; h++) {
+                u32 g0 = (h == 0u) ? cqg.x : cqg.z, g1 = (h == 0u) ? cqg.y : cqg.w;
+                u32 u0 = (h == 0u) ? cqu.x : cqu.z, u1 = (h == 0u) ? cqu.y : cqu.w;
+                mv_fma_accum8_gu<M>(ag, au, x, col + u64(h << 3u), k, g0, g1, fg, u0, u1, fu);
+            }
+        }
     }
 #else
     __shared__ __align__(16) u32 sm_buf[W][2][136];

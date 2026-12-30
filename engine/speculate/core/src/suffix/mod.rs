@@ -416,7 +416,10 @@ impl SuffixState {
     ) -> usize {
         let (mut e, mut s) = (1.0f64, 1.0f64);
         for j in 1..=base_k {
-            s *= spec.cond(j, lp.and_then(|a| a.get(j - 1).copied()));
+            let prev = (j >= 2)
+                .then(|| lp.and_then(|a| a.get(j - 2).copied()))
+                .flatten();
+            s *= spec.cond_at(j, lp.and_then(|a| a.get(j - 1).copied()), prev, None);
             e += s;
         }
         Self::budget_extra(spec, base_k, (e, s, spec.draft_ms(base_k)), cap, p)

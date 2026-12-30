@@ -7,7 +7,7 @@ use tessera_cuda_dflash::{SHORTLIST_ENTRIES as ALL, SHORTLIST_RULE as RULE};
 use tessera_gpukit::{backend::Backend, platform::Platform};
 use tessera_graph::{Act, DType, Dim, DimName::*, Graph};
 use tessera_interp::{Tensor as IT, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{Compute, Device, Pins, Plan, Shape, Source, knob_faults};
 use tessera_rule_cases::testing::{has_step as has, trellis::fill_f32};
@@ -154,9 +154,8 @@ fn dflash_shortlist_suite() {
     let (mut off, mut blk) = (dev(BF16_FORM), dev(BF16_FORM));
     off.knobs.parse("dspark_shortlist:enabled=0").unwrap();
     let ks = "walk_min_blocks=1 conf_min_blocks=2 branch_min_blocks=2 walk_warps=32 branch_warps=8 branch_k_tile=32";
-    for s in ks.split(' ') {
-        blk.knobs.parse(&format!("dspark_shortlist:{s}")).unwrap();
-    }
+    ks.split(' ')
+        .for_each(|s| blk.knobs.parse(&format!("dspark_shortlist:{s}")).unwrap());
     let [g0, g1, g2, g3, gg] = [0, 1, 2, 3, 4].map(case_graph);
     assert!(no_r(&lo(&g0, &off), RULE) && has(&lo(&g0, &blk), ALL[0]));
     assert!(has(&lo(&g1, &blk), ALL[1]) && has(&lo(&g2, &blk), ALL[2]));
@@ -166,9 +165,8 @@ fn dflash_shortlist_suite() {
         let def = format!("#define TESSERA_LANES {l}");
         for act in [F32_FORM, BF16_FORM] {
             let d = rdev(arch, act);
-            for &(g, i) in &rg {
-                assert!(rinfo(&lo(g, &d), RALL[i]).0.contains(&def));
-            }
+            rg.iter()
+                .for_each(|&(g, i)| assert!(rinfo(&lo(g, &d), RALL[i]).0.contains(&def)));
             assert_eq!(rinfo(&lo(&g2, &d), RALL[2]).1, Shape::grid((4, 2), 8 * l));
         }
     }
@@ -177,9 +175,9 @@ fn dflash_shortlist_suite() {
     assert!(no_r(&lo(&g0, &roff), RRULE) && no_r(&lo(&gg, &roff), RRULE));
     assert!(no_r(&lo(&g0, &dev(BF16_FORM)), RRULE));
     assert!(no_r(&lo(&g0, &plat("metal", "applegpu_g15s")), RRULE));
-    for s in "walk_waves=32 conf_waves=4 branch_waves=4 branch_k_tile=0 waves_per_eu=4".split(' ') {
-        rd9.knobs.parse(&format!("{RRULE}:{s}")).unwrap();
-    }
+    let rs_k = "walk_waves=32 conf_waves=4 branch_waves=4 branch_k_tile=0 waves_per_eu=4";
+    rs_k.split(' ')
+        .for_each(|s| rd9.knobs.parse(&format!("{RRULE}:{s}")).unwrap());
     let rw = rinfo(&lo(&gg, &rd9), RALL[0]).0;
     let rc = rinfo(&lo(&g1, &rd9), RALL[1]).0;
     let (rb, rbs) = rinfo(&lo(&g2, &rd9), RALL[2]);
@@ -191,6 +189,12 @@ fn dflash_shortlist_suite() {
         d.knobs.set("dspark_shortlist:walk_warps", w).unwrap();
         let pg = lo(&gg, &d);
         assert!(pg.steps.len() == 1 && pg.steps[0].kernel.name() == ALL[0]);
+    }
+    let i4 = named("int4_g32").unwrap();
+    let i4p = |a| Pins::default().activations(a).pin("w1", a).pin("w2", i4);
+    for a in [BF16_FORM, F32_FORM] {
+        let p = lo(&gg, &cdev("sm_121", i4p(a)));
+        assert!(p.steps.len() == 1 && p.steps[0].kernel.name() == ALL[0]);
     }
     let (w1, w2, bt) = (f(&[512, 32]), f(&[512, 32]), iv(&[8], 512));
     let mut bv: Vec<f32> = f(&[8, 64]).floats().unwrap().to_vec();
@@ -222,6 +226,18 @@ fn dflash_shortlist_suite() {
             assert_eq!(run_plan(pg.clone(), &ws, &xg, cfg).indices().unwrap(), w0);
             xg[3] = IT::u32(vec![2, 8], gp.clone());
             assert_eq!(run_plan(pg, &ws, &xg, cfg).indices().unwrap(), wm);
+        }
+        for a in [BF16_FORM, F32_FORM].into_iter().filter(|_| is_r == 0) {
+            let mut d = gd(Device::guess(cfg), a).pinned(i4p(a));
+            let pg = lo(&gg, &d);
+            d.knobs.parse("dspark_shortlist:enabled=0").unwrap();
+            let (pr, ri) = (lo(&gg, &d), |p, x: &[IT]| {
+                run_plan(p, &ws, x, cfg).indices().unwrap()
+            });
+            xg[3] = IT::u32(vec![2, 8], vec![0; 16]);
+            assert_eq!(ri(pg.clone(), &xg), ri(pr, &xg));
+            xg[3] = IT::u32(vec![2, 8], gp.clone());
+            assert!(ri(pg, &xg).iter().all(|&id| id < 512));
         }
     }
 }

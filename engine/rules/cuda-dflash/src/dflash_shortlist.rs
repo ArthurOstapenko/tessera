@@ -19,6 +19,7 @@ const DS_WARPS: usize = DS_THREADS / 32;
 const DS_SMEM_RANK: usize = 1024;
 const MAX_DIM: usize = (u32::MAX as usize) - DS_THREADS * 8;
 const MAX_GUMBEL_K: usize = 512;
+const FLAG_W2_INT4: u16 = 1u16 << 11;
 
 pub const SHORTLIST_ENTRIES: [&str; 3] = [
     "cuda_dspark_shortlist_walk",
@@ -186,6 +187,7 @@ fn ds_accepts(k: &DSparkShortlist, i: usize, f: &dyn Stored) -> bool {
         Kind::Walk => match i {
             0 | 4 => f.name() == "u32",
             1 => form_bf16(f) == Some(flag_u16(k.flags, 0)),
+            2 if flag_u16(k.flags, 11) => f.name() == "int4_g32",
             2 => form_bf16(f) == Some(flag_u16(k.flags, 1)),
             3 => form_bf16(f) == Some(flag_u16(k.flags, 2)),
             5 if flag_u16(k.flags, 10) => f.name() == "u32",
@@ -290,10 +292,15 @@ fn ds_load(k: &DSparkShortlist, _: usize) -> Option<Load> {
     let (reads, written, trips) = match k.kind {
         Kind::Walk => {
             let warps = (k.threads() / 32).max(1);
+            let w2_bytes = if flag_u16(k.flags, 11) {
+                (d0 * d2 * d3 * (d4 / 32) * 18) as f64
+            } else {
+                b(1, d0 * d2 * d3 * d4)
+            };
             let mut r = vec![
                 (d0 * 4) as f64,
                 b(0, d0 * d2 * d4),
-                b(1, d0 * d2 * d3 * d4),
+                w2_bytes,
                 b(2, d0 * d2 * d3),
                 (d0 * d2 * d3 * 4) as f64,
             ];
@@ -369,11 +376,18 @@ fn check_shortlist(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let m = match_shortlist(tree, at, MAX_DIM)?;
     let fast_math = st.fast_math() != 0;
+    let mut flags = m.flags;
     let (cfg, ok) = match m.kind {
         Kind::Walk => {
             let [picks, block_size, steps, k, rank, vocab] = m.dims;
             if flag_u16(m.flags, 10) && k > MAX_GUMBEL_K {
                 return None;
+            }
+            if flag_u16(m.flags, 9)
+                && rank.is_multiple_of(32)
+                && tree.node(m.reads[2]).form.name() == "int4_g32"
+            {
+                flags |= FLAG_W2_INT4;
             }
             let cfg = ShortlistCfg {
                 min_blocks: opt_u32(st.walk_min_blocks()),
@@ -439,7 +453,7 @@ fn check_shortlist(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kind: m.kind,
         dims: m.dims,
         strides: m.strides,
-        flags: m.flags,
+        flags,
         mult_bits: m.mult_bits,
         cap_bits: m.cap_bits,
         cfg,

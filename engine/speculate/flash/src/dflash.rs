@@ -117,7 +117,7 @@ pub(crate) trait DFlashRound {
         raw_taps: &TapsBuf,
         cached_host: Option<Vec<f32>>,
         finished: Option<&[bool]>,
-    ) -> Result<f64, Error>;
+    ) -> Result<(f64, usize), Error>;
     fn assign_drafts(
         &mut self,
         jobs: &[DFlashJob],
@@ -320,16 +320,16 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
         raw_taps: &TapsBuf,
         mut cached_host: Option<Vec<f32>>,
         finished: Option<&[bool]>,
-    ) -> Result<f64, Error> {
+    ) -> Result<(f64, usize), Error> {
         self.draft.overlapped = false;
         if jobs.is_empty() {
             self.draft.drafter.drain_overlap()?;
             self.warm_ple(finished);
-            return Ok(0.0);
+            return Ok((0.0, 0));
         }
         self.warm_ple(finished);
         if let Some(ms) = self.try_draft_tree(&jobs, raw_taps, &mut cached_host, finished)? {
-            return Ok(ms);
+            return Ok((ms, 1));
         }
         let t0 = Instant::now();
         let use_wide = self.choose_wide(&jobs, finished);
@@ -394,10 +394,9 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
                 .skip
                 .finish_flush(drafter.runner_mut(), job.d_new);
         }
-        let pass1_ms = t0.elapsed().as_secs_f64() * 1e3;
         let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
         let live = self.active.len().saturating_sub(dead);
-        let chained = self.chain_draft_blocks(&jobs, &mut raw, live)?;
+        let passes = self.chain_draft_blocks(&jobs, &mut raw, finished, live)?;
         self.assign_drafts(&jobs, raw, finished);
         let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {
@@ -416,7 +415,7 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
             );
         }
         self.warm_ple(finished);
-        Ok(if chained { pass1_ms } else { draft_ms })
+        Ok((draft_ms, passes))
     }
     fn assign_drafts(
         &mut self,
@@ -483,7 +482,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         p.request.fast_greedy() && p.d.guided.is_none()
     }
     fn spec_len(&mut self, spec_len: SpecLen) -> SpecLen {
-        let spec_len = spec_len.with_block_draft();
+        let spec_len = spec_len.with_block_size(self.block);
         self.timing = *spec_len.timing();
         spec_len
     }
@@ -596,7 +595,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             CostModel::dflash(),
         )?;
         tessera_speculate_draft::solo::drop_all_stages(drafter);
-        let sl = cfg.spec_len.clone().with_block_draft();
+        let sl = cfg.spec_len.clone().with_block_size(block);
         cfg.set_spec_len(sl);
         let draft = Self {
             drafter,
@@ -970,16 +969,18 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             r.draft.drafter.cold_events(),
             r.core.target.runner().cold_events(),
         );
-        let draft_ms = r.run_draft_jobs(jobs, taps, host, Some(finished))?;
+        let (draft_ms, passes) = r.run_draft_jobs(jobs, taps, host, Some(finished))?;
+        let pass_ms = draft_ms / passes.max(1) as f64;
         let draft_cold = (
             r.draft.drafter.cold_events(),
             r.core.target.runner().cold_events(),
         ) != d_cold0;
         if (adaptive || r.core.suffix.on()) && !any_fin && crate::is_lead(&*r.core.target) {
+            let step_d_ms = if s_count == 1 { pass_ms } else { draft_ms };
             r.cfg.pending_timing = pack_round_timing(
                 (s_count, rows, max_f, max_block),
                 (adaptive, any_draft, steady_all, verify_cold, draft_cold),
-                (verify_ms, draft_ms),
+                (verify_ms, step_d_ms),
             );
         }
         Ok(())

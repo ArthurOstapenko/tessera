@@ -366,21 +366,6 @@ pub fn has_cached_chain_entry(graph: &Graph) -> bool {
             .any(|o| matches!(o.role, Role::Tokens | Role::Candidates))
 }
 
-/// Returns `1` when a slot qualifies for another chained block.
-pub fn chain_pick_ok(len: usize, room: usize, end_ok: bool, lp: Option<&[f32]>, thresh: f32) -> u8 {
-    if len == 0 || len >= room || !end_ok {
-        return 0;
-    }
-    if thresh <= 0.0 {
-        return 1;
-    }
-    let ok = lp.is_some_and(|lps| {
-        let sum: f32 = lps.iter().copied().sum();
-        sum.is_finite() && sum.exp() >= thresh
-    });
-    u8::from(ok)
-}
-
 /// Computes `(start, seed)` for zero-MASK causal KV refill before chaining.
 pub fn chain_refill_seed(
     anchor: u32,

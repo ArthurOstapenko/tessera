@@ -15,7 +15,7 @@ use tessera_speculate::round::{
 };
 use tessera_speculate_core::adaptive::predict_batch_drafts;
 use tessera_speculate_core::adaptive::taps_slice;
-use tessera_speculate_core::dflash_beam::{chain_pick_ok, chain_refill_seed};
+use tessera_speculate_core::dflash_beam::chain_refill_seed;
 use tessera_speculate_core::follow::{
     agree_slot_drafts, agree_sums_u32s, agree_taps, fnv_u32, span, sync_adopt,
 };
@@ -135,8 +135,9 @@ pub(crate) trait GuidedRound {
         &mut self,
         jobs: &[DFlashJob],
         raw: &mut [(Vec<u32>, Option<Vec<f32>>)],
+        finished: Option<&[bool]>,
         live: usize,
-    ) -> Result<bool, Error>;
+    ) -> Result<usize, Error>;
     fn verify_and_draft_guided(&mut self) -> Result<(), Error>;
 }
 
@@ -637,37 +638,81 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
         Ok(true)
     }
 
-    /// Extends Pass-1 drafts via batched Entry-1 cached-KV chaining.
+    /// Extends Pass-1 drafts via batched cached-KV chaining.
     fn chain_draft_blocks(
         &mut self,
         jobs: &[DFlashJob],
         raw: &mut [(Vec<u32>, Option<Vec<f32>>)],
+        finished: Option<&[bool]>,
         live: usize,
-    ) -> Result<bool, Error> {
+    ) -> Result<usize, Error> {
         let [chain, conf_pct, refill_flag] = self.draft.chain_cfg;
         let max_batch = self.draft.chain_max_batch;
-        let drafter = &mut *self.draft.drafter;
         if chain <= 1
             || (max_batch > 0 && live > max_batch)
-            || !drafter.has_cached()
-            || drafter.ttt_enabled()
+            || !self.draft.drafter.has_cached()
+            || self.draft.drafter.ttt_enabled()
             || jobs.is_empty()
         {
-            return Ok(false);
+            return Ok(1);
         }
-        let (block, draft_ctx, refill) = (self.draft.block, self.draft.draft_ctx, refill_flag != 0);
-        let max_k = self.cfg.spec_len.max_k().min(drafter.draft_k() * chain);
-        let (thresh, mut chained) = ((conf_pct as f32 / 100.0).clamp(0.0, 1.0), false);
+        let (block, draft_ctx) = (self.draft.block, self.draft.draft_ctx);
+        let max_k = self
+            .cfg
+            .spec_len
+            .max_k()
+            .min(self.draft.drafter.draft_k() * chain);
+        let thresh = (conf_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let refill = refill_flag != 0;
+        let adaptive = self.cfg.spec_len.is_adaptive();
+        let batch_ks = if adaptive {
+            let fixed = self.fixed_slot_stats(jobs, finished);
+            (jobs.len() > 1 || fixed.1 > 0).then(|| {
+                let items: Vec<_> = jobs
+                    .iter()
+                    .zip(raw.iter())
+                    .map(|(j, (_, lp))| {
+                        let it = &self.active[j.active_idx];
+                        (&it.rates, &it.spec, j.avail.min(max_k), lp.as_deref())
+                    })
+                    .collect();
+                predict_batch_drafts(&self.cfg.adaptive, fixed, &items)
+            })
+        } else {
+            None
+        };
+        let mut passes = 1usize;
         for _pass in 1..chain {
-            let flags: Vec<u8> = jobs
-                .iter()
-                .zip(raw.iter())
-                .map(|(j, (t, lp))| {
-                    let ok = j.d_new + t.len() + block <= draft_ctx;
-                    chain_pick_ok(t.len(), j.avail.min(max_k), ok, lp.as_deref(), thresh)
-                })
-                .collect();
-            let agreed = drafter.agree_chain_flags(&flags)?;
+            let mut flags = vec![0u8; jobs.len()];
+            for (idx, (job, (toks, lp))) in jobs.iter().zip(raw.iter()).enumerate() {
+                let len = toks.len();
+                let room = job.avail.min(max_k);
+                let fits = len > 0
+                    && len < room
+                    && job.d_new + len + block <= draft_ctx
+                    && batch_ks.as_ref().is_none_or(|ks| ks[idx] > len);
+                if !fits {
+                    continue;
+                }
+                let ok = if thresh <= 0.0 {
+                    true
+                } else if let Some(lps) = lp {
+                    if adaptive {
+                        let sp = &self.active[job.active_idx].spec;
+                        sp.tail_survival(lps) >= f64::from(thresh)
+                            && sp.should_chain(lps, block, passes)
+                    } else {
+                        let sum: f32 = lps.iter().copied().sum();
+                        sum.is_finite() && sum.exp() >= thresh
+                    }
+                } else {
+                    false
+                };
+                if ok {
+                    flags[idx] = 1;
+                }
+            }
+            let agreed = self.draft.drafter.agree_chain_flags(&flags)?;
             let picks: Vec<usize> = agreed
                 .iter()
                 .enumerate()
@@ -676,7 +721,6 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
             if picks.is_empty() {
                 break;
             }
-            chained = true;
             if self.core.target.has_ple() {
                 let mut rows = Vec::new();
                 for (job, (toks, _)) in jobs.iter().zip(raw.iter()) {
@@ -693,30 +737,81 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
                     self.core.target.warm_ple(rows);
                 }
             }
-            if refill {
-                let ref_seeds: Vec<_> = picks
-                    .iter()
-                    .map(|&i| chain_refill_seed(jobs[i].anchor, jobs[i].d_new, &raw[i].0, block))
-                    .collect();
-                let ref_blocks: Vec<_> = picks
-                    .iter()
-                    .zip(&ref_seeds)
-                    .map(|(&i, (st, seed))| (jobs[i].slot, *st, seed.as_slice()))
-                    .collect();
-                let _ = drafter.run_cached_blocks(&ref_blocks, Wants::NONE, &[])?;
-            }
-            let seeds: Vec<[u32; 1]> = picks.iter().map(|&i| [*raw[i].0.last().unwrap()]).collect();
-            let blocks: Vec<_> = picks
-                .iter()
-                .zip(&seeds)
-                .map(|(&i, s)| (jobs[i].slot, jobs[i].d_new + raw[i].0.len(), s.as_slice()))
-                .collect();
+            let drafter = &mut *self.draft.drafter;
             let gumbels: Vec<_> = picks
                 .iter()
                 .map(|&i| jobs[i].gumbel.map(|g| g.advance(&raw[i].0)))
                 .collect();
-            let wants = drafter.draft_wants_keys_at(1, &gumbels);
-            let ext = drafter.run_cached_blocks(&blocks, wants, &gumbels)?;
+            let fused = (refill && gumbels.iter().all(Option::is_none))
+                .then_some(drafter.refill_chain())
+                .flatten()
+                .filter(|&(_, r)| {
+                    r == block
+                        && picks.iter().all(|&i| {
+                            raw[i].0.len() >= block && raw[i].0.len().is_multiple_of(block)
+                        })
+                });
+            let ext = if let Some((entry, _)) = fused {
+                let ref_bufs: Vec<Vec<u32>> = picks
+                    .iter()
+                    .map(|&i| {
+                        let toks = &raw[i].0;
+                        let len = toks.len();
+                        if len == block {
+                            let mut v = Vec::with_capacity(block);
+                            v.push(jobs[i].anchor);
+                            v.extend_from_slice(&toks[..block - 1]);
+                            v
+                        } else {
+                            toks[len - block - 1..len - 1].to_vec()
+                        }
+                    })
+                    .collect();
+                let seeds: Vec<[u32; 1]> = picks
+                    .iter()
+                    .map(|&i| [*raw[i].0.last().expect("non-empty")])
+                    .collect();
+                let blocks: Vec<(u32, usize, &[u32], &[u32])> = picks
+                    .iter()
+                    .zip(&ref_bufs)
+                    .zip(&seeds)
+                    .map(|((&i, rbuf), seed)| {
+                        let prev = jobs[i].d_new + raw[i].0.len() - block;
+                        (jobs[i].slot, prev, rbuf.as_slice(), seed.as_slice())
+                    })
+                    .collect();
+                let wants = drafter.draft_wants_for_entry(entry, false, true);
+                passes += 1;
+                drafter.run_refill_chain(&blocks, wants, &gumbels)?
+            } else {
+                if refill {
+                    let ref_seeds: Vec<_> = picks
+                        .iter()
+                        .map(|&i| {
+                            chain_refill_seed(jobs[i].anchor, jobs[i].d_new, &raw[i].0, block)
+                        })
+                        .collect();
+                    let ref_blocks: Vec<_> = picks
+                        .iter()
+                        .zip(&ref_seeds)
+                        .map(|(&i, (st, seed))| (jobs[i].slot, *st, seed.as_slice()))
+                        .collect();
+                    let _ = drafter.run_cached_blocks(&ref_blocks, Wants::NONE, &[])?;
+                    passes += 1;
+                }
+                let seeds: Vec<[u32; 1]> = picks
+                    .iter()
+                    .map(|&i| [*raw[i].0.last().expect("non-empty")])
+                    .collect();
+                let blocks: Vec<_> = picks
+                    .iter()
+                    .zip(&seeds)
+                    .map(|(&i, s)| (jobs[i].slot, jobs[i].d_new + raw[i].0.len(), s.as_slice()))
+                    .collect();
+                let wants = drafter.draft_wants_keys_at(1, &gumbels);
+                passes += 1;
+                drafter.run_cached_blocks(&blocks, wants, &gumbels)?
+            };
             for (&i, (more_toks, more_lp)) in picks.iter().zip(ext) {
                 let room = jobs[i].avail.min(max_k);
                 let take = more_toks.len().min(room.saturating_sub(raw[i].0.len()));
@@ -728,7 +823,7 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
                 }
             }
         }
-        Ok(chained)
+        Ok(passes)
     }
 
     /// Runs verify and draft for batches with guided slots.

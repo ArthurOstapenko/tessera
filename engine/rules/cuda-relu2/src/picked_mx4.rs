@@ -89,6 +89,7 @@ fn auto_nar_warps(k: usize) -> u8 {
 
 fn gu_smem(grouped: bool, tc: bool, bf16_tc: bool, nar: u8) -> usize {
     match (nar > 0, tc, bf16_tc, grouped) {
+        (true, _, _, false) if nar == 1 => GU_SMEM,
         (true, _, _, g) => usize::from(nar) * if g { 800 } else { 552 } + if g { 384 } else { 0 },
         (_, true, _, _) => GU_TC_SMEM,
         (_, _, true, _) => GU_BF16_TC_SMEM,
@@ -109,7 +110,7 @@ fn dgrp_smem(x_bf16: bool, tc: bool, bn128: bool, bf16_tc: bool, k: usize) -> us
 
 fn dmix_smem(kpar: u8) -> usize {
     if kpar > 0 {
-        usize::from(kpar) * 672
+        usize::from(kpar) * 1168
     } else {
         DMIX_SMEM
     }
@@ -315,6 +316,7 @@ struct Pmx4Gu {
 
 fn gu_shape(k: &Pmx4Gu) -> (usize, usize) {
     match (k.nar > 0, k.grouped, k.tc) {
+        (true, false, _) if k.nar == 1 => (WARPS, THREADS),
         (true, _, _) => (1, usize::from(k.nar) * 32),
         (_, true, true) => (16, GU_TC_THREADS),
         (_, true, false) => (16, THREADS),
@@ -344,7 +346,7 @@ fn gu_source(k: &Pmx4Gu) -> Source {
     } else {
         k.tc && k.n.is_multiple_of(16) && k.k.is_multiple_of(512) && pmx4_align16(k.count, k.n, k.k)
     };
-    let k_step = if k.nar > 0 {
+    let k_step = if k.nar > 1 {
         usize::from(k.nar) * 32
     } else {
         32
@@ -394,12 +396,12 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     };
     let half_w = (tiles * k.n * (k.k / 32) * 17) as f64;
     let (cols, threads) = gu_shape(k);
-    let k_div = if k.nar > 0 {
+    let k_div = if k.nar > 1 {
         1024.0 * f64::from(k.nar)
     } else {
         512.0
     };
-    let (ops, g_mul) = match (k.tc || k.bf16_tc, k.nar > 0, k.grouped) {
+    let (ops, g_mul) = match (k.tc || k.bf16_tc, k.nar > 1, k.grouped) {
         (true, _, _) => (8.0, 1.0),
         (_, true, _) => (24.0, 1.0),
         (_, _, true) => (32.0, 4.0),
@@ -702,8 +704,20 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         ]);
     }
     u16::try_from(gs.rows).ok()?;
+    let exact_nar = (k / 32) == usize::from(nar_w) * 32 && nar_w <= 5;
+    let direct_nar = if planar
+        && nar_w > 0
+        && tune.gu_nar_warps().is_none()
+        && n >= 256
+        && gs.rows >= 4
+        && !exact_nar
+    {
+        1
+    } else {
+        nar_w
+    };
     Some(vec![Draft::new(
-        mk_gu(false, false, false, nar_w, 0),
+        mk_gu(false, false, false, direct_nar, 0),
         [gs.x, gs.w, w_up, gs.ids],
         gs.rows * n,
     )])

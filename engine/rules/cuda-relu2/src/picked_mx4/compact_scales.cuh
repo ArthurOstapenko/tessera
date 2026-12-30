@@ -37,40 +37,30 @@ static __device__ __forceinline__ u64 pmx4_ev_pol() { u64 pol; asm("createpolicy
 
 static __device__ __forceinline__ uint4 pmx4_ld4(const void* p) {
 #if defined(PMX4_LD_POL)
-    u32 d0, d1, d2, d3;
-    PMX4_LD_POL("v4.u32", "{%0,%1,%2,%3}, [%4], %5;") : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "l"(p), "l"(pmx4_ev_pol()));
-    return make_uint4(d0, d1, d2, d3);
+    u32 a, b, c, d; PMX4_LD_POL("v4.u32", "{%0,%1,%2,%3}, [%4], %5;") : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(p), "l"(pmx4_ev_pol())); return make_uint4(a, b, c, d);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
-    u32 d0, d1, d2, d3;
-    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "l"(p));
-    return make_uint4(d0, d1, d2, d3);
+    u32 a, b, c, d; asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(p)); return make_uint4(a, b, c, d);
 #else
     return __ldg(reinterpret_cast<const uint4*>(p));
 #endif
 }
-
 static __device__ __forceinline__ u32 pmx4_ld1(const void* p) {
-    u32 d0;
 #if defined(PMX4_LD_POL)
-    PMX4_LD_POL("u32", "%0, [%1], %2;") : "=r"(d0) : "l"(p), "l"(pmx4_ev_pol()));
+    u32 d; PMX4_LD_POL("u32", "%0, [%1], %2;") : "=r"(d) : "l"(p), "l"(pmx4_ev_pol())); return d;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
-    asm("ld.global.cs.u32 %0, [%1];" : "=r"(d0) : "l"(p));
+    u32 d; asm("ld.global.cs.u32 %0, [%1];" : "=r"(d) : "l"(p)); return d;
 #else
-    d0 = __ldg(reinterpret_cast<const u32*>(p));
+    return __ldg(reinterpret_cast<const u32*>(p));
 #endif
-    return d0;
 }
-
 static __device__ __forceinline__ uint2 pmx4_ld2(const void* p) {
-    uint2 d;
 #if defined(PMX4_LD_POL)
-    PMX4_LD_POL("v2.u32", "{%0,%1}, [%2], %3;") : "=r"(d.x), "=r"(d.y) : "l"(p), "l"(pmx4_ev_pol()));
+    uint2 d; PMX4_LD_POL("v2.u32", "{%0,%1}, [%2], %3;") : "=r"(d.x), "=r"(d.y) : "l"(p), "l"(pmx4_ev_pol())); return d;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
-    asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(d.x), "=r"(d.y) : "l"(p));
+    uint2 d; asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(d.x), "=r"(d.y) : "l"(p)); return d;
 #else
-    d = __ldg(reinterpret_cast<const uint2*>(p));
+    return __ldg(reinterpret_cast<const uint2*>(p));
 #endif
-    return d;
 }
 #undef PMX4_LD_POL
 
@@ -127,45 +117,58 @@ static __device__ __forceinline__ u32 pmx4_cs_ld4_tail(const u8* s_raw, u32 off,
 struct Pmx4CsView { const u32* desc; u32 count, stride; };
 static __device__ __forceinline__ bool pmx4_cs_on(const Pmx4CsView& cs) { return cs.desc != nullptr; }
 static __device__ __forceinline__ Pmx4CsView pmx4_cs_view(const u32* cs, u32 count, u32 stride, u32) { return Pmx4CsView{cs, count, stride}; }
-static __device__ __forceinline__ u32 pmx4_cs_desc(const Pmx4CsView& cs, u32 e, u32 row, u32 stride) { return cs.desc ? __ldg(cs.desc + u64(e) * u64(stride) + u64(row)) : 3u; }
-static __device__ __forceinline__ const u32* pmx4_cs_bit0(const u32* cs_p, u32 count, u32 stride) { return cs_p + ((u64(count) * u64(stride) + 3ull) & ~3ull); }
-static __device__ __forceinline__ const u32* pmx4_cs_ovf_p(const u32* cs_p, u32 count, u32 stride, u32 nw) { u64 rows = u64(count) * u64(stride); return cs_p + ((rows + 3ull) & ~3ull) + ((rows * u64(nw) + 3ull) & ~3ull); }
-static __device__ __forceinline__ uint2 pmx4_cs_ovf2(const u32* cs_p, u32 count, u32 stride, u32 d) { return __ldg(reinterpret_cast<const uint2*>(pmx4_cs_bit0(cs_p, count, stride)) + u64(d >> 10u)); }
-static __device__ __forceinline__ u32 pmx4_cs_shfl(u32 d_all, u32 src) { return __shfl_sync(0xFFFFFFFFu, d_all, src); }
-static __device__ __forceinline__ void pmx4_cs_chunk_bits(
-    const Pmx4CsView& cs, u32 d, u32 e, u32 row, u32 stride, u32 cw, u32 k_blks, u32& w0, u32& w1) {
-    w0 = 0u; w1 = 0u;
-    u32 mode = d & 3u;
-    if (mode == 0u || mode == 3u) return;
+static __device__ __forceinline__ u32 pmx4_cs_nw(u32 k_blks) { return (k_blks + 31u) >> 5u; }
+template <bool GT22 = false>
+static __device__ __forceinline__ u32 pmx4_cs_rw(u32 k_blks) {
+#if defined(PMX4_K32) && PMX4_K32 == 1
+    return 1u + pmx4_cs_nw(k_blks);
+#else
+    return (GT22 || k_blks > 22u) ? (1u + pmx4_cs_nw(k_blks)) : 1u;
+#endif
+}
+template <bool GT22 = false>
+static __device__ __forceinline__ const u32* pmx4_cs_rp(const Pmx4CsView& cs, u32 e, u32 row, u32 stride, u32 k_blks) { return cs.desc + (u64(e) * u64(stride) + u64(row)) * u64(pmx4_cs_rw<GT22>(k_blks)); }
+static __device__ __forceinline__ u32 pmx4_cs_desc_in(const Pmx4CsView& cs, u32 e, u32 row, u32 stride) { return cs.desc ? __ldg(cs.desc + u64(e) * u64(stride) + u64(row)) : 3u; }
+static __device__ __forceinline__ uint4 pmx4_cs_desc4(const Pmx4CsView& cs, u32 e, u32 row, u32 stride) {
+    if (!cs.desc) return make_uint4(3u, 3u, 3u, 3u);
+    u64 off = u64(e) * u64(stride) + u64(row); const u32* p = cs.desc + off;
+    return ((off & 3ull) == 0ull) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(__ldg(p), __ldg(p + 1u), __ldg(p + 2u), __ldg(p + 3u));
+}
+static __device__ __forceinline__ const u32* pmx4_cs_ovf_p(const u32* cs_p, u32 count, u32 stride, u32 rw) { return cs_p + ((u64(count) * u64(stride) * u64(rw) + 3ull) & ~3ull); }
+static __device__ __forceinline__ uint2 pmx4_cs_ovf2(const u32* cs_p, u32 count, u32 stride, u32 d) { return __ldg(reinterpret_cast<const uint2*>(pmx4_cs_ovf_p(cs_p, count, stride, 1u)) + u64(d >> 10u)); }
+static __device__ __forceinline__ u32 pmx4_cs_ovf_w(const Pmx4CsView& cs, u32 d, u32 stride, u32 cw, u32 k_blks) {
+    u32 nw = pmx4_cs_nw(k_blks); return __ldg(pmx4_cs_ovf_p(cs.desc, cs.count, stride, 1u + nw) + u64(d >> 10u) * u64(nw) + u64(cw));
+}
+static __device__ __forceinline__ void pmx4_cs_ld_hdr(const Pmx4CsView& cs, u32 e, u32 row, u32 stride, u32 cw, u32 k_blks, u32& d, u32& w0) {
+    const u32* rp = pmx4_cs_rp(cs, e, row, stride, k_blks); d = __ldg(rp);
+#if defined(PMX4_K32) && PMX4_K32 == 1
+    w0 = __ldg(rp + 1u + u64(cw));
+#else
+    if (k_blks > 22u) w0 = __ldg(rp + 1u + u64(cw));
+#endif
+}
+template <bool GT22 = false>
+static __device__ __forceinline__ void pmx4_cs_chunk_bits(const Pmx4CsView& cs, u32 d, u32 e, u32 row, u32 stride, u32 cw, u32 k_blks, u32& w0, u32& w1) {
+    w0 = 0u; w1 = 0u; u32 mode = d & 3u; if (mode == 0u || mode == 3u) return;
 #if !defined(PMX4_K32) || PMX4_K32 == 0
-    if (k_blks <= 22u) {
-        if (mode == 1u) { w0 = d >> 10u; return; }
-        uint2 ov = pmx4_cs_ovf2(cs.desc, cs.count, stride, d); w0 = ov.x; w1 = ov.y; return;
+    if constexpr (!GT22) {
+        if (k_blks <= 22u) { if (mode == 1u) w0 = d >> 10u; else { uint2 ov = pmx4_cs_ovf2(cs.desc, cs.count, stride, d); w0 = ov.x; w1 = ov.y; } return; }
     }
 #endif
-    u32 nw = (k_blks + 31u) >> 5u;
-    u64 rows = u64(cs.count) * u64(stride);
-    const u32* bit0 = cs.desc + ((rows + 3ull) & ~3ull);
-    w0 = __ldg(bit0 + (u64(e) * u64(nw) + u64(cw)) * u64(stride) + u64(row));
-    if (mode == 2u) w1 = __ldg(bit0 + ((rows * u64(nw) + 3ull) & ~3ull) + u64(d >> 10u) * u64(nw) + u64(cw));
+    w0 = __ldg(pmx4_cs_rp<GT22>(cs, e, row, stride, k_blks) + 1u + u64(cw));
+    if (mode == 2u) w1 = pmx4_cs_ovf_w(cs, d, stride, cw, k_blks);
 }
-// Decodes one scale byte from an inline row.
 static __device__ __forceinline__ u32 pmx4_cs_byte(const Pmx4CsView& cs, u32 d, const u8* s_raw, u32 bi) {
-    u32 mode = d & 3u;
-    if (mode == 3u) return u32(__ldg(s_raw + bi));
-    u32 base = (d >> 2u) & 0xFFu;
-    if (mode == 0u) return base;
+    u32 mode = d & 3u; if (mode == 3u) return u32(__ldg(s_raw + bi));
+    u32 base = (d >> 2u) & 0xFFu; if (mode == 0u) return base;
     if (mode == 1u) return base + ((d >> (10u + bi)) & 1u);
     uint2 ov = pmx4_cs_ovf2(cs.desc, cs.count, cs.stride, d);
     return base + ((ov.x >> bi) & 1u) + (((ov.y >> bi) & 1u) << 1u);
 }
-// Unpacks one inline row into shared scale bytes.
-static __device__ __forceinline__ void pmx4_cs_row(
-    const Pmx4CsView& cs, u32 d, const u8* s_raw, u8* dst, u32 k_blks) {
-    u32 mode = d & 3u;
-    if (mode == 3u) { for (u32 b = 0u; b < k_blks; b++) dst[b] = __ldg(s_raw + b); return; }
+static __device__ __forceinline__ void pmx4_cs_row(const Pmx4CsView& cs, u32 d, const u8* s_raw, u8* dst, u32 k_blks) {
+    u32 mode = d & 3u; if (mode == 3u) { for (u32 b = 0u; b < k_blks; b++) dst[b] = __ldg(s_raw + b); return; }
     u32 base = (d >> 2u) & 0xFFu, base4 = base * 0x01010101u, w0 = 0u, w1 = 0u;
-    if (mode == 1u) { w0 = d >> 10u; }
+    if (mode == 1u) w0 = d >> 10u;
     else if (mode == 2u) { uint2 ov = pmx4_cs_ovf2(cs.desc, cs.count, cs.stride, d); w0 = ov.x; w1 = ov.y; }
     u32 b = 0u;
     for (; b + 4u <= k_blks; b += 4u) {
@@ -183,50 +186,63 @@ static __device__ __forceinline__ void pmx4_cs_row(
 struct Pmx4CsView {};
 static __device__ __forceinline__ bool pmx4_cs_on(const Pmx4CsView&) { return false; }
 static __device__ __forceinline__ Pmx4CsView pmx4_cs_view(const u32*, u32, u32, u32) { return Pmx4CsView{}; }
-static __device__ __forceinline__ u32 pmx4_cs_desc(const Pmx4CsView&, u32, u32, u32) { return 3u; }
-static __device__ __forceinline__ u32 pmx4_cs_shfl(u32, u32) { return 3u; }
+static __device__ __forceinline__ u32 pmx4_cs_desc_in(const Pmx4CsView&, u32, u32, u32) { return 3u; }
+static __device__ __forceinline__ uint4 pmx4_cs_desc4(const Pmx4CsView&, u32, u32, u32) { return make_uint4(3u, 3u, 3u, 3u); }
+static __device__ __forceinline__ u32 pmx4_cs_ovf_w(const Pmx4CsView&, u32, u32, u32, u32) { return 0u; }
+static __device__ __forceinline__ void pmx4_cs_ld_hdr(const Pmx4CsView&, u32, u32, u32, u32, u32, u32&, u32&) {}
+template <bool GT22 = false>
 static __device__ __forceinline__ void pmx4_cs_chunk_bits(const Pmx4CsView&, u32, u32, u32, u32, u32, u32, u32& w0, u32& w1) { w0 = 0u; w1 = 0u; }
 static __device__ __forceinline__ u32 pmx4_cs_byte(const Pmx4CsView&, u32, const u8* s_raw, u32 bi) { return u32(__ldg(s_raw + bi)); }
 static __device__ __forceinline__ void pmx4_cs_row(const Pmx4CsView&, u32, const u8*, u8*, u32) {}
 #endif
 
-// Prefetches raw/compact scale words for lanes 0..7.
-static __device__ __forceinline__ void pmx4_cs_pf32(
-    const Pmx4CsView& cs, u32 d, const u8* s_raw, u32 e, u32 row, u32 stride, u32 b0, u32 k_blks,
-    u32 lane, u32& w0, u32& w1) {
-    w0 = 0u; w1 = 0u;
-    if (lane >= 8u) return;
-    u32 mode = d & 3u;
-    if (mode == 3u) {
-        u32 off = b0 + (lane << 2u);
+static __device__ __forceinline__ u32 pmx4_cs_raw4(const u8* s_raw, u32 off, u32 k_blks) {
 #if defined(PMX4_K32) && PMX4_K32 == 1
-        (void)k_blks; w0 = pmx4_ld1(s_raw + u64(off));
+    (void)k_blks; return pmx4_ld1(s_raw + u64(off));
 #else
-        w0 = pmx4_cs_ld4_tail(s_raw, off, k_blks, 0x7Fu);
+    return pmx4_cs_ld4_tail(s_raw, off, k_blks, 0x7Fu);
 #endif
-        return;
-    }
-    if (mode != 0u) pmx4_cs_chunk_bits(cs, d, e, row, stride, b0 >> 5u, k_blks, w0, w1);
 }
-
-static __device__ __forceinline__ u32 pmx4_cs_fin32(u32 d, u32 w0, u32 w1, u32 lane) {
-    u32 mode = d & 3u;
-    if (mode == 3u) return w0;
-    u32 base4 = ((d >> 2u) & 0xFFu) * 0x01010101u;
-    return (mode == 0u) ? base4 : pmx4_cs_unpack4(base4, w0 >> (lane << 2u), w1 >> (lane << 2u));
+static __device__ __forceinline__ void pmx4_cs_pf32(const Pmx4CsView& cs, const u8* s_raw, u32 e, u32 row, u32 stride, u32 b0, u32 k_blks, u32 lane, u32& pd, u32& pw0) {
+    pd = 3u; pw0 = 0u; if (lane >= 8u) return;
+    if (pmx4_cs_on(cs)) { pmx4_cs_ld_hdr(cs, e, row, stride, b0 >> 5u, k_blks, pd, pw0); return; }
+    pw0 = pmx4_cs_raw4(s_raw, b0 + (lane << 2u), k_blks);
 }
-
-static __device__ __forceinline__ u32 pmx4_cs_ld32(
-    const Pmx4CsView& cs, u32 d, const u8* s_raw, u32 e, u32 row, u32 stride, u32 b0, u32 k_blks, u32 lane) {
-    u32 w0, w1; pmx4_cs_pf32(cs, d, s_raw, e, row, stride, b0, k_blks, lane, w0, w1);
-    return (lane < 8u) ? pmx4_cs_fin32(d, w0, w1, lane) : 0u;
+static __device__ __forceinline__ u32 pmx4_cs_fin32(const Pmx4CsView& cs, u32 pd, u32 pw0, const u8* s_raw, u32 stride, u32 b0, u32 k_blks, u32 lane) {
+#if defined(PMX4_CS) && PMX4_CS == 1
+    u32 mode = pd & 3u;
+    if (mode == 3u) return pmx4_cs_on(cs) ? pmx4_cs_raw4(s_raw, b0 + (lane << 2u), k_blks) : pw0;
+    u32 base4 = ((pd >> 2u) & 0xFFu) * 0x01010101u; if (mode == 0u) return base4;
+    u32 w0 = pw0, w1 = 0u;
+#if !defined(PMX4_K32) || PMX4_K32 == 0
+    if (k_blks <= 22u) { if (mode == 1u) w0 = pd >> 10u; else { uint2 ov = pmx4_cs_ovf2(cs.desc, cs.count, stride, pd); w0 = ov.x; w1 = ov.y; } } else
+#endif
+    if (mode == 2u) w1 = pmx4_cs_ovf_w(cs, pd, stride, b0 >> 5u, k_blks);
+    return pmx4_cs_unpack4(base4, w0 >> (lane << 2u), w1 >> (lane << 2u));
+#else
+    (void)cs; (void)pd; (void)s_raw; (void)stride; (void)b0; (void)k_blks; (void)lane; return pw0;
+#endif
+}
+static __device__ __forceinline__ u32 pmx4_cs_ld32(const Pmx4CsView& cs, const u8* s_raw, u32 e, u32 row, u32 stride, u32 b0, u32 k_blks, u32 lane) {
+    u32 pd, pw0; pmx4_cs_pf32(cs, s_raw, e, row, stride, b0, k_blks, lane, pd, pw0);
+    return (lane < 8u) ? pmx4_cs_fin32(cs, pd, pw0, s_raw, stride, b0, k_blks, lane) : 0u;
+}
+static __device__ __forceinline__ void pmx4_cs_ld_dw0(const Pmx4CsView& cs, u32 e, u32 row, u32 stride, u32 k_blks, u32 s_half, u32& d, u32& w0) {
+    d = 3u; w0 = 0u;
+    if (pmx4_cs_on(cs) && s_half == 0u) pmx4_cs_ld_hdr(cs, e, row, stride, 0u, k_blks, d, w0);
+    if (pmx4_cs_on(cs)) d = __shfl_sync(0xFFFFFFFFu, d, threadIdx.x & 30u);
 }
 
 // Loads 16 UE8M0 scale bytes using hoisted descriptor.
+template <bool GT22 = false>
 static __device__ __forceinline__ uint4 pmx4_cs_ld16_d(
-    const Pmx4CsView& cs, u32 d, const u8* s_raw, u32 e, u32 row, u32 stride, u32 b0, u32 s_half, u32 k_blks) {
-    u32 mode = d & 3u, w0 = 0u, w1 = 0u;
-    if (s_half == 0u && (mode == 1u || mode == 2u)) pmx4_cs_chunk_bits(cs, d, e, row, stride, b0 >> 5u, k_blks, w0, w1);
+    const Pmx4CsView& cs, u32 d, const u8* s_raw, u32 e, u32 row, u32 stride, u32 b0, u32 s_half,
+    u32 k_blks, u32 w0_pre = 0u, bool has_w0 = false) {
+    u32 mode = d & 3u, w0 = has_w0 ? w0_pre : 0u, w1 = 0u;
+    if (s_half == 0u && (mode == 1u || mode == 2u)) {
+        if (!has_w0) pmx4_cs_chunk_bits<GT22>(cs, d, e, row, stride, b0 >> 5u, k_blks, w0, w1);
+        else if (mode == 2u) w1 = pmx4_cs_ovf_w(cs, d, stride, b0 >> 5u, k_blks);
+    }
     w0 = __shfl_sync(0xFFFFFFFFu, w0, threadIdx.x & 30u); w1 = __shfl_sync(0xFFFFFFFFu, w1, threadIdx.x & 30u);
     if (mode == 3u) {
         u32 off = b0 + (s_half << 4u);
@@ -245,9 +261,6 @@ static __device__ __forceinline__ uint4 pmx4_cs_ld16_d(
     u32 m0 = w0 >> (s_half << 4u), m1 = w1 >> (s_half << 4u);
     return make_uint4(pmx4_cs_unpack4(base4, m0, m1), pmx4_cs_unpack4(base4, m0 >> 4u, m1 >> 4u),
                       pmx4_cs_unpack4(base4, m0 >> 8u, m1 >> 8u), pmx4_cs_unpack4(base4, m0 >> 12u, m1 >> 12u));
-}
-static __device__ __forceinline__ uint4 pmx4_cs_ld16(const Pmx4CsView& cs, const u8* s_raw, u32 e, u32 row, u32 stride, u32 b0, u32 s_half, u32 k_blks) {
-    return pmx4_cs_ld16_d(cs, pmx4_cs_desc(cs, e, row, stride), s_raw, e, row, stride, b0, s_half, k_blks);
 }
 
 #endif

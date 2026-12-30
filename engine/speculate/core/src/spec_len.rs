@@ -347,6 +347,8 @@ pub struct SpecLen {
     pub(super) allow_zero: bool,
     /// True for single-pass block drafters, false for chained drafters.
     block_draft: bool,
+    /// Per-pass draft block size (`0` = single block up to `MAX_K`).
+    block_size: usize,
     /// Draft log-prob sharpening divisor in milli (`1000` = `1.0`).
     pub(super) lp_scale_milli: u32,
     /// Cooldown thresholds for `k = 0` skip-drafting.
@@ -383,6 +385,7 @@ impl SpecLen {
             conf_prior: false,
             allow_zero: false,
             block_draft: false,
+            block_size: 0,
             lp_scale_milli: 1000,
             skip: SkipCfg::default(),
         }
@@ -425,6 +428,20 @@ impl SpecLen {
     pub fn with_block_draft(mut self) -> Self {
         self.block_draft = true;
         self
+    }
+
+    /// Marks a block drafter with fixed per-pass `block` width.
+    pub fn with_block_size(mut self, block: usize) -> Self {
+        (self.block_draft, self.block_size) = (true, block.clamp(1, MAX_K));
+        self
+    }
+
+    fn block_span(&self) -> usize {
+        if self.block_size > 0 {
+            self.block_size
+        } else {
+            MAX_K
+        }
     }
 
     /// Whether this policy targets a single-pass block drafter.
@@ -529,7 +546,7 @@ impl SpecLen {
         if self.block_draft
             && let Some(d) = self.timing.draft_ms()
         {
-            return d;
+            return d * drafted.div_ceil(self.block_span()) as f64;
         }
         self.cost.draft_ms(drafted)
     }
@@ -727,11 +744,22 @@ impl SpecLen {
 
     /// Conditional acceptance probability for position `j` and optional `lp`.
     pub fn cond(&self, j: usize, lp: Option<f32>) -> f64 {
-        self.cond_seeded(j, lp, None)
+        self.cond_at(j, lp, None, None)
     }
 
     /// Conditional acceptance probability with optional cold-start mode rate.
     pub fn cond_seeded(&self, j: usize, lp: Option<f32>, mode_rate: Option<f64>) -> f64 {
+        self.cond_at(j, lp, None, mode_rate)
+    }
+
+    /// Conditional acceptance probability at `j` given optional `prev_lp`.
+    pub fn cond_at(
+        &self,
+        j: usize,
+        lp: Option<f32>,
+        prev_lp: Option<f32>,
+        mode_rate: Option<f64>,
+    ) -> f64 {
         let j = j.clamp(1, MAX_K);
         let mut r = self.rate(j);
         if let Some(mr) = mode_rate
@@ -740,14 +768,30 @@ impl SpecLen {
             let w = (4 - self.obs_steps) as f64 / 4.0;
             r = (1.0 - w) * r + w * mr.clamp(0.0, 1.0);
         }
-        let Some(lp) = lp else {
+        let Some(lp) = lp.filter(|v| !v.is_nan()) else {
             return r;
         };
-        if lp.is_nan() {
-            return r;
-        }
         let lp = self.eff(lp);
         let b = Self::bucket(lp);
+        if self.block_size > 0 && self.conf_prior {
+            let cal_prior =
+                (self.prior * self.pos_decay.powi(self.obs_steps.min(64) as i32)).max(1.0);
+            let p_lo = (lp as f64).exp().clamp(0.05, 0.995);
+            let pos = ((j - 1) % self.block_span()) + 1;
+            let prior = if pos >= 2 {
+                let p_hi = prev_lp.filter(|v| v.is_finite()).map_or(1.0, |v| {
+                    (f64::from(lp) - f64::from(self.eff(v)))
+                        .exp()
+                        .clamp(p_lo, 1.0)
+                });
+                let p_geo = (f64::from(lp) / pos as f64).exp().clamp(p_lo, p_hi);
+                let w = (self.pn[j] / (self.pn[j] + cal_prior)).clamp(0.0, 1.0);
+                (1.0 - w) * p_geo + w * r.clamp(p_lo, p_hi)
+            } else {
+                p_lo
+            };
+            return (self.bk[j][b] + cal_prior * prior) / (self.bn[j][b] + cal_prior);
+        }
         let (mut n, mut k) = (0.0, 0.0);
         for i in 1..=MAX_K {
             n += self.bn[i][b];
@@ -769,11 +813,44 @@ impl SpecLen {
         let mut s = 1.0;
         for j in 1..=k.min(MAX_K) {
             let l = lp.and_then(|arr| arr.get(j - 1).copied());
-            s *= self.cond(j, l);
+            let prev = (j >= 2)
+                .then(|| lp.and_then(|arr| arr.get(j - 2).copied()))
+                .flatten();
+            s *= self.cond_at(j, l, prev, None);
             e += s;
         }
         let ms = self.verify_ms(k + 1) + self.draft_ms(drafted.max(k));
         (e, e / ms)
+    }
+
+    /// Calibrated survival probability across `lp` draft positions.
+    pub fn tail_survival(&self, lp: &[f32]) -> f64 {
+        let mut s = 1.0;
+        for (i, &l) in lp.iter().take(MAX_K).enumerate() {
+            let prev = (i > 0).then(|| lp[i - 1]);
+            s *= self.cond_at(i + 1, Some(l), prev, None);
+        }
+        s
+    }
+
+    /// Whether chaining another `block` after `passes` improves rate.
+    pub fn should_chain(&self, lp: &[f32], block: usize, passes: usize) -> bool {
+        let len = lp.len();
+        let next = len.saturating_add(block).min(self.max_k);
+        if len == 0 || next <= len {
+            return false;
+        }
+        let (e, _) = self.ratio(len, Some(lp), len);
+        let (s, r_now) = (self.tail_survival(lp), self.best_rate(Some(lp), len, len));
+        let q_geo = s.powf(1.0 / len as f64).clamp(0.05, 0.995);
+        let (mut en, mut sn) = (e, s);
+        for j in (len + 1)..=next.min(MAX_K) {
+            let w = (self.pn[j] / (self.pn[j] + self.prior)).clamp(0.0, 1.0);
+            sn *= (1.0 - w) * q_geo + w * self.rate(j);
+            en += sn;
+        }
+        let d1 = self.draft_ms(block.max(1));
+        en / (self.verify_ms(next + 1) + d1 * (passes.max(1) + 1) as f64) > r_now
     }
 
     /// Best expected tokens per ms across allowed levels.
@@ -843,7 +920,8 @@ impl SpecLen {
         let levels: Vec<u32> = self.levels.iter().map(|&k| k as u32).collect();
         let flags = u32::from(self.conf_prior)
             | (u32::from(self.allow_zero) << 1)
-            | (u32::from(self.block_draft) << 2);
+            | (u32::from(self.block_draft) << 2)
+            | ((self.block_size.min(MAX_K) as u32) << 8);
         w.u32(self.length as u32)
             .u32(self.max_k as u32)
             .u32s(&levels)
@@ -874,28 +952,20 @@ impl SpecLen {
         LENGTHS.get(length)?;
         let max_k = r.u32()? as usize;
         let levels: Vec<usize> = r.u32s()?.into_iter().map(|k| k as usize).collect();
-        let cost = CostModel {
-            base_ms: r.f64()?,
-            per_row_ms: r.f64()?,
-            draft_round_ms: r.f64()?,
-            draft_each_ms: r.f64()?,
+        let read_cost = |r: &mut Reader| {
+            Some(CostModel {
+                base_ms: r.f64()?,
+                per_row_ms: r.f64()?,
+                draft_round_ms: r.f64()?,
+                draft_each_ms: r.f64()?,
+            })
         };
-        let seed_cost = CostModel {
-            base_ms: r.f64()?,
-            per_row_ms: r.f64()?,
-            draft_round_ms: r.f64()?,
-            draft_each_ms: r.f64()?,
-        };
+        let (cost, seed_cost) = (read_cost(r)?, read_cost(r)?);
         let seed: [f64; MAX_K + 1] = r.f64s()?.try_into().ok()?;
-        let pos_decay = r.f64()?;
-        let bucket_decay = r.f64()?;
-        let prior = r.f64()?;
-        let flags = r.u32()?;
+        let (pos_decay, bucket_decay, prior, flags) = (r.f64()?, r.f64()?, r.f64()?, r.u32()?);
         let timing = StepTiming::decode(r)?;
-        let lp_scale_milli = r.u32()?;
-        let smin = r.u32()? as usize;
-        let smax = r.u32()? as usize;
-        let streak = r.u32()?;
+        let (lp_scale_milli, smin, smax, streak) =
+            (r.u32()?, r.u32()? as usize, r.u32()? as usize, r.u32()?);
         if !(250..=4000).contains(&lp_scale_milli)
             || !(1..=64).contains(&smin)
             || !(smin..=256).contains(&smax)
@@ -905,18 +975,12 @@ impl SpecLen {
         }
         let zero_streak = streak as u8;
         let mut s = Self::fixed(max_k);
-        s.length = length;
-        s.levels = levels;
-        s.cost = cost;
-        s.seed_cost = seed_cost;
-        s.timing = timing;
-        s.seed = seed;
-        s.pos_decay = pos_decay;
-        s.bucket_decay = bucket_decay;
-        s.prior = prior;
-        s.conf_prior = (flags & 1) != 0;
-        s.allow_zero = (flags & 2) != 0;
-        s.block_draft = (flags & 4) != 0;
+        (s.length, s.levels, s.cost, s.seed_cost) = (length, levels, cost, seed_cost);
+        (s.timing, s.seed, s.pos_decay, s.bucket_decay, s.prior) =
+            (timing, seed, pos_decay, bucket_decay, prior);
+        (s.conf_prior, s.allow_zero, s.block_draft) =
+            ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
+        s.block_size = ((flags >> 8) as usize & 0xff).min(MAX_K);
         s.lp_scale_milli = lp_scale_milli;
         s.skip = SkipCfg {
             min: smin,

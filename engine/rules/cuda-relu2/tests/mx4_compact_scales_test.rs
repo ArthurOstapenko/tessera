@@ -12,7 +12,7 @@ use tessera_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
-use tessera_lower::{Arg, Compute, Device, Plan, Weight, lower};
+use tessera_lower::{Arg, Compute, Device, Plan, Shape, Weight, lower};
 use tessera_rule_cases::testing::cuda::mx_dev;
 use tessera_rule_cases::testing::mx4::{cuda_env, has_entry, moe_down_graph};
 use tessera_run::open;
@@ -97,6 +97,26 @@ fn pmx4_cs_lowering() {
                 0
             );
         }
+    }
+}
+
+#[test]
+fn pmx4_nar_shape() {
+    let dev =
+        mx_dev("sm_121", named("mxfp4").unwrap(), Compute::Bf16).pinned(planar_pins(BF16_FORM));
+    for (hid, want) in [
+        (5120, Shape::grid((576, 6), 160)),
+        (4096, Shape::grid((576, 6), 128)),
+        (2048, Shape::grid((144, 6), 128)),
+        (6144, Shape::grid((144, 6), 128)),
+    ] {
+        let p = lower(&case_graph(1, 4, 6, hid, 576), 0, &[(Rows, 1)], &dev).unwrap();
+        let st = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "ds41_pmx4_gu_nar")
+            .unwrap();
+        assert_eq!(st.launches()[0].shape, want, "hid={hid}");
     }
 }
 

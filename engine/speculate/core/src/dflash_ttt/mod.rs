@@ -145,6 +145,39 @@ pub fn wide_outputs(graph: &Graph, block: usize, draft_k: usize) -> Option<(usiz
     Some((wb, wk, wide_cached))
 }
 
+/// Resolves `(entry, refill_len)` for a fused cached refill+chain entry.
+pub fn refill_chain_entry(graph: &Graph, block: usize, draft_k: usize) -> Option<(usize, usize)> {
+    let val = |d: &DimExpr| {
+        d.value(&graph.dims, &|n| (n == DimName::Picks).then_some(1))
+            .map(|v| v as usize)
+    };
+    for (ei, e) in graph.entries.iter().enumerate().skip(2) {
+        if e.inputs.len() < 6
+            || e.inputs.iter().any(|p| p.role == Role::Taps)
+            || e.outputs.iter().any(|o| o.role == Role::Candidates)
+        {
+            continue;
+        }
+        let in_blk = e
+            .inputs
+            .first()
+            .filter(|p| p.role == Role::Tokens)
+            .and_then(|p| val(p.ty.shape.0.first()?));
+        let out_k = e
+            .outputs
+            .iter()
+            .find(|o| o.role == Role::Tokens)
+            .and_then(|o| val(graph.nodes[o.node.0 as usize].ty.shape.0.first()?));
+        if let (Some(ib), Some(ok)) = (in_blk, out_k)
+            && ib > block
+            && ok == draft_k
+        {
+            return Some((ei, ib - block));
+        }
+    }
+    None
+}
+
 /// Attached graph output indices for top-K TTT candidate extraction.
 #[derive(Clone, Copy, Debug)]
 pub struct TttOutputs {

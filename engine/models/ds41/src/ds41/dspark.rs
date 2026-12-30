@@ -533,7 +533,7 @@ fn group_out_rows(o: &Tensor, w: &Linear, n_rows: DimExpr) -> Tensor {
 #[allow(clippy::too_many_arguments)]
 fn dspark_attn(
     m: &Model,
-    (c, block): (&Config, u64),
+    (c, total, win): (&Config, u64, u64),
     w: &DsparkAttn,
     [cos_q, sin_q, cos_kv, sin_kv]: [&Tensor; 4],
     main_x: Option<&Tensor>,
@@ -541,10 +541,10 @@ fn dspark_attn(
     p: &Ports,
     kept: &Kept,
 ) -> Tensor {
-    let blk: DimExpr = Picks * block;
+    let blk: DimExpr = Picks * total;
     let lead = [blk.clone()];
     let (kv_rows, kv_in) = match main_x {
-        Some(ctx) => (Rows + Picks * block, join_rows(ctx, h)),
+        Some(ctx) => (Rows + Picks * total, join_rows(ctx, h)),
         None => (blk.clone(), h.clone()),
     };
     let q_raw = h
@@ -560,7 +560,7 @@ fn dspark_attn(
         .reshape(vec![kv_rows, 1u64.into(), HeadDim.into()]);
     let swa = win_kv.append(kept, [&p.kv_slots, &p.kv_pos]);
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
-    let mask = Mask::Back(c.sliding_window + block - 1);
+    let mask = Mask::Back(c.sliding_window + win - 1);
     let out = m.attend_rows_sinks(
         mask,
         scale,
@@ -592,8 +592,9 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let kept: Vec<Kept> = w.layers.iter().map(|_| m.kept(swa_ty.clone())).collect();
     let moe_c = c.moe_cfg();
 
-    let run_pass = |p: &Ports, block: u64, main_x: Option<&Tensor>| -> Graph {
-        let blk: DimExpr = Picks * block;
+    let run_pass = |p: &Ports, block: u64, refill: u64, main_x: Option<&Tensor>| -> Graph {
+        let total = refill + block;
+        let blk: DimExpr = Picks * total;
         let lead = [blk.clone()];
         let emb = match &p.ple {
             Some(ple) => ple.clone(),
@@ -623,7 +624,7 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let [y_a] = m.composite(Composite::Attention, || {
                 [dspark_attn(
                     &m,
-                    (c, block),
+                    (c, total, block),
                     &layer.attn,
                     cs,
                     main_x,
@@ -643,8 +644,27 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         }
         // Un-normed `x_pre` feeds confidence head, normed feeds logits.
         let x_pre = hc_collapse_at(&state, pre_prev.as_ref(), &lead);
-        let base_logits = x_pre.clone().rms_norm(&w.norm, c.eps).matmul(&w.head);
-        w.markov.finish(&m, block, &x_pre, &base_logits, p)
+        let (x_head, tok_head) = if refill > 0 {
+            let xh = x_pre
+                .reshape(vec![Picks.into(), total.into(), Hidden.into()])
+                .slice(1, refill, block)
+                .reshape(vec![Picks * block, Hidden.into()]);
+            let th = p
+                .block_tokens
+                .reshape(vec![Picks.into(), total.into()])
+                .slice(1, refill, block)
+                .reshape(vec![Picks * block]);
+            (xh, th)
+        } else {
+            (x_pre, p.block_tokens.clone())
+        };
+        let base_logits = x_head.clone().rms_norm(&w.norm, c.eps).matmul(&w.head);
+        let [ids, conf, corrected] = w.markov.walk(block, &x_head, &base_logits, &tok_head);
+        m.finish([
+            (Role::Tokens, &ids),
+            (Role::Taps, &conf),
+            (Role::Logits, &corrected),
+        ])
     };
 
     let project = |t: &Tensor| t.matmul(&w.fc).rms_norm(&w.hidden_norm, c.eps);
@@ -661,15 +681,21 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let _ = win_kv.append(&kept[i], by);
         }
     };
-    entries(
+    let out = entries(
         &m,
         c.block_size,
         c.active_wide_block(),
         host_embed,
         project,
-        run_pass,
+        |p, block, ctx| run_pass(p, block, 0, ctx),
         prime,
-    )
+    );
+    if c.active_wide_block().is_none() && c.block_size >= 2 {
+        let p3 = entry_ports(&m, c.block_size * 2, host_embed, false);
+        run_pass(&p3, c.block_size, c.block_size, None)
+    } else {
+        out
+    }
 }
 
 /// Runtime order: joint, cached, context-only, then wide entries.

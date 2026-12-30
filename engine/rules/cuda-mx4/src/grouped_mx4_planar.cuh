@@ -527,6 +527,11 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     const u8* x_q, const u8* x_s, const u8* wg, const u8* wu, u32 k, u32 stride,
     const Mx4GuTile& tile, mx4_smem_pl128& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 wm = (warp >= 6u) ? 1u : 0u, wn = warp - wm * 6u;
+    u32 rem_tok = (tile.n_tok > tile.m0) ? min(128u, tile.n_tok - tile.m0) : 0u;
+    u32 tot_mi = (rem_tok + 15u) >> 4u;
+    if (tot_mi == 0u) return;
+    u32 active_r = tot_mi << 4u;
     u32 k_blks = k >> 5u, k_steps = k_blks >> 2u;
     u64 q_rb = u64(k) >> 1u, s_rb = u64(k_blks), q_exp = u64(stride) * q_rb;
     u64 exp_off = u64(tile.e) * u64(stride) * (q_rb + s_rb);
@@ -536,19 +541,22 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     if (tid < 96u) sp = wg_s + u64(tile.n0 + tid) * s_rb;
     else if (tid < 192u) sp = wu_s + u64(tile.n0 + tid - 96u) * s_rb;
     else if (tid < 320u) {
-        u32 xr = tid - 192u, sr = sm.rows[xr];
-        if (sr != 0xFFFFFFFFu) {
-            sp = x_s + u64(sr) * mx4_xs_stride(k_blks);
-        } else {
+        u32 xr = tid - 192u;
+        if (xr < active_r) {
+            u32 sr = sm.rows[xr];
+            if (sr != 0xFFFFFFFFu) {
+                sp = x_s + u64(sr) * mx4_xs_stride(k_blks);
+            } else {
 #pragma unroll
-            for (u32 s = 0u; s < 3u; s++) sm.w_q[1][xr][s ^ (xr & 7u)][2] = 0x7F7F7F7Fu;
+                for (u32 s = 0u; s < 3u; s++) sm.w_q[1][xr][s ^ (xr & 7u)][2] = 0x7F7F7F7Fu;
+            }
         }
     }
     uint4 s_cur = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
-    if (k_steps > 0u && sp) s_cur = __ldg(reinterpret_cast<const uint4*>(sp));
-    u32 wm = (warp >= 6u) ? 1u : 0u, wn = warp - wm * 6u;
-    u32 rem_tok = (tile.n_tok > tile.m0) ? min(128u, tile.n_tok - tile.m0) : 0u;
-    u32 tot_mi = (rem_tok + 15u) >> 4u;
+    if (k_steps > 0u && sp) {
+        s_cur = (tid < 192u) ? mx4_ld_ev256_4(sp, mx4_norm_pol())
+                             : __ldg(reinterpret_cast<const uint4*>(sp));
+    }
     u32 half_mi = (tot_mi + 1u) >> 1u;
     u32 my_mi0 = wm * half_mi;
     u32 my_nmi = (wm == 0u) ? half_mi : (tot_mi - half_mi);
@@ -569,7 +577,7 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
 #pragma unroll
     for (u32 j = 0u; j < 3u; j++) {
         u32 r = ar0 + j * 48u;
-        if (r < 128u) {
+        if (r < active_r) {
             u32 sr = sm.rows[r];
             if (sr != 0xFFFFFFFFu) {
                 a_ptr[j] = x_q + u64(sr) * mx4_xq_stride(k) + (ac16 << 4u);
@@ -610,7 +618,9 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
                 : ((sub == 1u) ? s_cur.y : ((sub == 2u) ? s_cur.z : s_cur.w));
             (&sm.w_q[0][0][0][0])[(sc_pack & 0x3FFFu) ^ (st << 2u)] = sv;
             if (sub == 3u && ks + 1u < k_steps) {
-                s_cur = __ldg(reinterpret_cast<const uint4*>(sp + ((ks + 1u) << 2u)));
+                const void* np = sp + ((ks + 1u) << 2u);
+                s_cur = ((sc_pack & 0x3FFFu) < 6144u) ? mx4_ld_ev256_4(np, mx4_norm_pol())
+                                                      : __ldg(reinterpret_cast<const uint4*>(np));
             }
         }
     };

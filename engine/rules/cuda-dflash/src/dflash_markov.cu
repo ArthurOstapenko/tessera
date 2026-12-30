@@ -129,17 +129,40 @@ TESSERA_FN float dm_warp_sum0(float v) {
 #endif
 }
 
-TESSERA_FN float dm_dot_bf16x8_x(
-    float w0, float w1, float w2, float w3, float w4, float w5, float w6, float w7,
-    uint4 xv, float acc) {
-    acc = fmaf(w0, prim::from_bf16(u16(xv.x)), acc);
-    acc = fmaf(w1, prim::from_bf16(u16(xv.x >> 16u)), acc);
-    acc = fmaf(w2, prim::from_bf16(u16(xv.y)), acc);
-    acc = fmaf(w3, prim::from_bf16(u16(xv.y >> 16u)), acc);
-    acc = fmaf(w4, prim::from_bf16(u16(xv.z)), acc);
-    acc = fmaf(w5, prim::from_bf16(u16(xv.z >> 16u)), acc);
-    acc = fmaf(w6, prim::from_bf16(u16(xv.w)), acc);
-    return fmaf(w7, prim::from_bf16(u16(xv.w >> 16u)), acc);
+TESSERA_FN void dm_load_x8(const u16* p, float x[8]) {
+    const uint4 xv = *reinterpret_cast<const uint4*>(p);
+    x[0] = prim::from_bf16(u16(xv.x));
+    x[1] = prim::from_bf16(u16(xv.x >> 16u));
+    x[2] = prim::from_bf16(u16(xv.y));
+    x[3] = prim::from_bf16(u16(xv.y >> 16u));
+    x[4] = prim::from_bf16(u16(xv.z));
+    x[5] = prim::from_bf16(u16(xv.z >> 16u));
+    x[6] = prim::from_bf16(u16(xv.w));
+    x[7] = prim::from_bf16(u16(xv.w >> 16u));
+}
+
+TESSERA_FN float dm_dot_w8(bool w2_int4, uint4 raw, const float x[8], float acc) {
+    if (w2_int4) {
+        const float sc = prim::from_fp16(u16(raw.z));
+        const u32 q = raw.x | (raw.y << 16u);
+        float s = 0.0f;
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            const u32 b = q >> (i << 3u);
+            s = fmaf(static_cast<float>(static_cast<int>(b & 15u) - 8), x[i << 1u], s);
+            s = fmaf(static_cast<float>(static_cast<int>((b >> 4u) & 15u) - 8),
+                     x[(i << 1u) + 1u], s);
+        }
+        return fmaf(s, sc, acc);
+    }
+    acc = fmaf(prim::from_bf16(u16(raw.x)), x[0], acc);
+    acc = fmaf(prim::from_bf16(u16(raw.x >> 16u)), x[1], acc);
+    acc = fmaf(prim::from_bf16(u16(raw.y)), x[2], acc);
+    acc = fmaf(prim::from_bf16(u16(raw.y >> 16u)), x[3], acc);
+    acc = fmaf(prim::from_bf16(u16(raw.z)), x[4], acc);
+    acc = fmaf(prim::from_bf16(u16(raw.z >> 16u)), x[5], acc);
+    acc = fmaf(prim::from_bf16(u16(raw.w)), x[6], acc);
+    return fmaf(prim::from_bf16(u16(raw.w >> 16u)), x[7], acc);
 }
 
 TESSERA_FN void dm_better(float& bv, u32& bi, float v, u32 i) {
@@ -300,21 +323,6 @@ TESSERA_FN uint4 dm_ld_w8(const DmStepArgs& a, u32 v, u32 c, Ld16 ld16) {
     return make_uint4(blk[at], blk[at + 1u], blk[0], 0u);
 }
 
-// Unpacks `dm_ld_w8` to 8 BF16 values.
-TESSERA_FN uint4 dm_unpack_w8(const DmStepArgs& a, uint4 raw) {
-    if ((a.flags & 16u) == 0u) return raw;
-    const float sc = prim::from_fp16(u16(raw.z));
-    const u32 q = raw.x | (raw.y << 16u);
-    u32 out[4];
-#pragma unroll
-    for (u32 i = 0u; i < 4u; i++) {
-        const u32 b = q >> (i << 3u);
-        out[i] = prim::to_bf16x2(static_cast<float>(static_cast<int>(b & 15u) - 8) * sc,
-                                 static_cast<float>(static_cast<int>((b >> 4u) & 15u) - 8) * sc);
-    }
-    return make_uint4(out[0], out[1], out[2], out[3]);
-}
-
 template <u32 PT>
 TESSERA_FN void dm_step_peaks_body(
     const DmStepArgs& a, const u16* smem_x, float* smem_v, u32* smem_i) {
@@ -322,6 +330,7 @@ TESSERA_FN void dm_step_peaks_body(
     const u32 warp = tid / DM_LANES;
     const u32 lane = tid & (DM_LANES - 1u);
     const bool base_bf16 = (a.flags & 2u) != 0u, out_bf16 = (a.flags & 8u) != 0u;
+    const bool w2_int4 = (a.flags & 16u) != 0u;
     constexpr u32 MAX_SH = (DM_LANES == 64u) ? 6u : 5u;
     u32 g_shift = 0u;
     while (g_shift < MAX_SH && (8u << g_shift) < a.rank) g_shift++;
@@ -335,31 +344,49 @@ TESSERA_FN void dm_step_peaks_body(
 #pragma unroll
     for (u32 ip = 0u; ip < PT; ip++) { best[ip] = DM_NEG_INF; arg[ip] = a.width; }
 
+    const bool hoist_x = (PT == 1u) && (a.rank <= c_stride);
+    float hx[8] = {};
+    if (hoist_x && c_init < a.rank) {
+        dm_load_x8(smem_x + c_init, hx);
+    }
+
     constexpr u32 AHEAD = 4u;
     for (u32 v_base = a.from + warp * rows_per_warp; v_base < a.to; v_base += stride_v * AHEAD) {
         const u32 v0 = v_base + row_in_warp;
         float acc[AHEAD][PT] = {};
-        for (u32 c = c_init; c < a.rank; c += c_stride) {
-            uint4 raw[AHEAD];
+        if (hoist_x) {
+            if (c_init < a.rank) {
+                uint4 raw[AHEAD];
 #pragma unroll
-            for (u32 j = 0u; j < AHEAD; j++) {
-                const u32 v = v0 + j * stride_v;
-                raw[j] = (v < a.to) ? dm_ld_w8(a, v, c, [](const u8* p) {
-                    return *reinterpret_cast<const uint4*>(p);
-                }) : make_uint4(0u, 0u, 0u, 0u);
+                for (u32 j = 0u; j < AHEAD; j++) {
+                    const u32 v = v0 + j * stride_v;
+                    raw[j] = (v < a.to) ? dm_ld_w8(a, v, c_init, [](const u8* p) {
+                        return *reinterpret_cast<const uint4*>(p);
+                    }) : make_uint4(0u, 0u, 0u, 0u);
+                }
+#pragma unroll
+                for (u32 j = 0u; j < AHEAD; j++) {
+                    acc[j][0] = dm_dot_w8(w2_int4, raw[j], hx, acc[j][0]);
+                }
             }
+        } else {
+            for (u32 c = c_init; c < a.rank; c += c_stride) {
+                uint4 raw[AHEAD];
 #pragma unroll
-            for (u32 j = 0u; j < AHEAD; j++) {
-                const uint4 w = dm_unpack_w8(a, raw[j]);
-                const float w0 = prim::from_bf16(u16(w.x)), w1 = prim::from_bf16(u16(w.x >> 16u));
-                const float w2 = prim::from_bf16(u16(w.y)), w3 = prim::from_bf16(u16(w.y >> 16u));
-                const float w4 = prim::from_bf16(u16(w.z)), w5 = prim::from_bf16(u16(w.z >> 16u));
-                const float w6 = prim::from_bf16(u16(w.w)), w7 = prim::from_bf16(u16(w.w >> 16u));
+                for (u32 j = 0u; j < AHEAD; j++) {
+                    const u32 v = v0 + j * stride_v;
+                    raw[j] = (v < a.to) ? dm_ld_w8(a, v, c, [](const u8* p) {
+                        return *reinterpret_cast<const uint4*>(p);
+                    }) : make_uint4(0u, 0u, 0u, 0u);
+                }
 #pragma unroll
                 for (u32 ip = 0u; ip < PT; ip++) if (ip < a.p_cnt) {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(
-                        smem_x + static_cast<u64>(ip) * static_cast<u64>(a.rank) + c);
-                    acc[j][ip] = dm_dot_bf16x8_x(w0, w1, w2, w3, w4, w5, w6, w7, xv, acc[j][ip]);
+                    float xv[8];
+                    dm_load_x8(smem_x + static_cast<u64>(ip) * static_cast<u64>(a.rank) + c, xv);
+#pragma unroll
+                    for (u32 j = 0u; j < AHEAD; j++) {
+                        acc[j][ip] = dm_dot_w8(w2_int4, raw[j], xv, acc[j][ip]);
+                    }
                 }
             }
         }
@@ -398,6 +425,21 @@ TESSERA_FN void dm_step_peaks_body(
 }
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+// Unpacks `dm_ld_w8` to 8 BF16 values.
+TESSERA_FN uint4 dm_unpack_w8(const DmStepArgs& a, uint4 raw) {
+    if ((a.flags & 16u) == 0u) return raw;
+    const float sc = prim::from_fp16(u16(raw.z));
+    const u32 q = raw.x | (raw.y << 16u);
+    u32 out[4];
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        const u32 b = q >> (i << 3u);
+        out[i] = prim::to_bf16x2(static_cast<float>(static_cast<int>(b & 15u) - 8) * sc,
+                                 static_cast<float>(static_cast<int>((b >> 4u) & 15u) - 8) * sc);
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
 
 TESSERA_FN u32 dm_smem_ptr(const void* p) {
     return static_cast<u32>(__cvta_generic_to_shared(p));

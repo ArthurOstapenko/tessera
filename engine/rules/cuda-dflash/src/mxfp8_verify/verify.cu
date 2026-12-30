@@ -765,7 +765,7 @@ extern "C" __global__ __launch_bounds__(MV_FMA_THREADS, MV_FMA_BLK) void MV_NAME
             ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode));
 }
 #else
-#if MV_BN32 && !MV_PLANAR
+#if MV_BN32
 #define MV_RUN mv_bn32_run
 #else
 #define MV_RUN mv_run

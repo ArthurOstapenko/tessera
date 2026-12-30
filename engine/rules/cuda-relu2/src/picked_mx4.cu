@@ -391,20 +391,12 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
     TESSERA_PDL();
 #if PMX4_GRP_TC_BF16
     __shared__ union {
-        struct {
-            alignas(16) u16 x_bf16[16][512];
-            alignas(16) uint4 q[PMX4_WARPS][16][8];
-        } tc;
-        struct {
-            alignas(16) u16 x_bf16[32][256];
-            alignas(16) uint4 q[2][16][8];
-        } msp;
-        struct {
-            alignas(16) u16 x_bf16[2][5120];
-            alignas(16) u32 g[PMX4_WARPS][128];
-            alignas(16) u32 u[PMX4_WARPS][128];
-        } s12;
+        struct { alignas(16) u16 x_bf16[16][512]; alignas(16) uint4 q[PMX4_WARPS][16][8]; } tc;
+        struct { alignas(16) u16 x_bf16[8][1024]; alignas(16) uint4 q[PMX4_WARPS][16][8]; } sk4;
+        struct { alignas(16) u16 x_bf16[32][256]; alignas(16) uint4 q[2][16][8]; } msp;
+        struct { alignas(16) u16 x_bf16[2][5120]; alignas(16) u32 g[PMX4_WARPS][128], u[PMX4_WARPS][128]; } s12;
         alignas(16) float out_f[2][2][8][16];
+        alignas(16) float out_f4[2][4][8][16];
     } sm;
 #else
     __shared__ __align__(16) u32 sm_g[PMX4_WARPS][136];
@@ -432,7 +424,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 #if PMX4_GRP_TC_BF16
     u32 my_rid = (lane < nr) ? __ldg(order + start + lane) : 0u;
     Pmx4GrpCtx gc{x, wg, wu, out, PMX4_CS_G, PMX4_CS_U, my_rid / repeat, my_rid, n, k, e, count, stride, offset, col_cta, nr, tid, warp, lane, lim};
-    pmx4_grp_bf16_tc_dispatch(sm.tc.x_bf16, sm.tc.q[warp], sm.msp.x_bf16, sm.msp.q, sm.s12.x_bf16, sm.s12.g[warp], sm.s12.u[warp], sm.out_f, gc);
+    pmx4_grp_bf16_tc_dispatch(sm.tc.x_bf16, sm.tc.q[warp], sm.sk4.x_bf16, sm.msp.x_bf16, sm.msp.q, sm.s12.x_bf16, sm.s12.g[warp], sm.s12.u[warp], sm.out_f, sm.out_f4, gc);
 #else
     if (tid < nr) {
         u32 row = order[start + tid];
@@ -622,15 +614,9 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
     }
 #if PMX4_DGRP_TC_BF16
 #if defined(PMX4_K18) && PMX4_K18 == 1
-    __shared__ union {
-        alignas(16) u16 x8[8][584];
-        alignas(16) u16 x16[16][256];
-        alignas(16) u16 x32[32][128];
-    } sm_x;
-    __shared__ __align__(16) uint4 sm_q[8][16 * 18];
-    __shared__ __align__(16) u8 sm_s[8][16 * 18];
+    __shared__ struct { alignas(16) u16 x8[8][584]; alignas(16) uint4 q[8][16 * 18]; alignas(16) u8 s[8][16 * 18]; } sm_k18;
 #else
-    __shared__ __align__(16) u16 sm_x[32][256];
+    __shared__ __align__(16) u16 sm_x[16][256];
     __shared__ __align__(16) uint4 sm_q[8][16][8];
 #endif
     __shared__ u32 sm_tok[32];
@@ -669,22 +655,30 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
     const u32* order = meta + 1u + 3u * max_tiles;
 #if PMX4_DGRP_TC_BF16
     u32 col_w = col_cta + (warp << 4u), k_blks = k >> 5u, row0 = offset + col_w;
+    Pmx4DgrpCtx ctx{sm_tok, order, PMX4_CS_W, sm_gw, x, w, out, start, n, k, k_blks, e, row0, count, stride, col_w, nr, tid, lane};
+#if defined(PMX4_K18) && PMX4_K18 == 1
+    if (nr == 1u) { pmx4_dgrp_k18_nr1(sm_k18.q[warp], sm_k18.s[warp], ctx, gates, top_k, g_bf16); return; }
+#endif
     if (tid < nr) {
         u32 p_idx = __ldg(order + start + tid);
         sm_tok[tid] = p_idx / top_k;
         sm_gw[tid] = pmx4_ld_gate(gates, p_idx, g_bf16);
     }
-    Pmx4DgrpCtx ctx{sm_tok, order, PMX4_CS_W, sm_gw, x, w, out, start, n, k, k_blks, e, row0, count, stride, col_w, nr, tid, lane};
 #if defined(PMX4_K18) && PMX4_K18 == 1
-    if (nr <= 8u) pmx4_dgrp_k18_le8(sm_x.x8, sm_q[warp], sm_s[warp], ctx);
-    else if (nr <= 16u) pmx4_dgrp_k18_tc<2u, 256u, 8u>(sm_x.x16, sm_q[warp], sm_s[warp], ctx);
-    else pmx4_dgrp_k18_tc<4u, 128u, 4u>(sm_x.x32, sm_q[warp], sm_s[warp], ctx);
+    pmx4_dgrp_k18_all(sm_k18.x8, sm_k18.q[warp], sm_k18.s[warp], ctx);
 #else
     if (nr == 1u) pmx4_dgrp_k8_simt<1u>(sm_x, sm_q[warp], ctx);
     else if (nr == 2u) pmx4_dgrp_k8_simt<2u>(sm_x, sm_q[warp], ctx);
     else if (nr <= 8u) pmx4_dgrp_k8_tc<1u>(sm_x, sm_q[warp], ctx);
-    else if (nr <= 16u) pmx4_dgrp_k8_tc<2u>(sm_x, sm_q[warp], ctx);
-    else pmx4_dgrp_k8_tc<4u>(sm_x, sm_q[warp], ctx);
+    else {
+#pragma unroll 1
+        for (u32 r0 = 0u; r0 < nr; r0 += 16u) {
+            Pmx4DgrpCtx sub = ctx;
+            sub.sm_tok += r0; sub.sm_gw += r0; sub.start += r0; sub.nr = min(16u, nr - r0);
+            pmx4_dgrp_k8_tc<2u>(sm_x, sm_q[warp], sub);
+            if (r0 + 16u < nr) prim::block_sync();
+        }
+    }
 #endif
 #else
     if (tid < nr) {

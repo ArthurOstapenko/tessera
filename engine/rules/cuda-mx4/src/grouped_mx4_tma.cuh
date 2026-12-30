@@ -15,6 +15,7 @@ constexpr u32 MX4_TMA_SXS = 88064u;
 constexpr u32 MX4_TMA_TID = 92672u;
 constexpr u32 MX4_TMA_FULL = 92680u;
 constexpr u32 MX4_TMA_EMPTY = 92696u;
+constexpr u32 MX4_TMA_TINFO = 92768u;
 
 struct Mx4TmaCfg {
     const u32* offsets;
@@ -35,8 +36,11 @@ struct alignas(1024) Mx4TmaSmem {
     u64 full[2];
     u64 empty[2];
     Mx4TmaCfg cfg;
+    u32 tile_info[2][4];
 };
 static_assert(sizeof(Mx4TmaSmem) <= 93184u, "guq_tma smem");
+static_assert(sizeof(Mx4TmaCfg) == 56u && MX4_TMA_EMPTY + 16u + sizeof(Mx4TmaCfg) == MX4_TMA_TINFO,
+              "guq_tma tinfo");
 
 static __device__ __forceinline__ u32 tma_smem(const void* p) {
     return static_cast<u32>(__cvta_generic_to_shared(p));
@@ -60,6 +64,12 @@ static __device__ __forceinline__ void tma_mbar_init(u64* bar, u32 n) {
 static __device__ __forceinline__ void tma_mbar_tx(u64* bar, u32 bytes) {
     asm volatile("mbarrier.expect_tx.shared::cta.b64 [%0], %1;\n"
                  :: "r"(tma_smem(bar)), "r"(bytes) : "memory");
+}
+static __device__ __forceinline__ bool tma_elect() {
+    u32 pred;
+    asm volatile("{\n .reg .pred p;\n elect.sync _|p, 0xFFFFFFFF;\n selp.u32 %0, 1, 0, p;\n}\n"
+                 : "=r"(pred));
+    return pred != 0u;
 }
 static __device__ __forceinline__ void tma_mbar_arr(u64* bar) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(tma_smem(bar)) : "memory");
@@ -158,6 +168,19 @@ static __device__ __forceinline__ void tma_decode(
     n_tok = offsets[e + 1u] - start;
 }
 
+// Shifts unpacked FP4 weights and issues paired block-scaled MMAs.
+template <u32 NMI, u32 CI>
+static __device__ __forceinline__ void tma_mma2(
+    float acc[2][8][4], const u32 af[NMI][4], u32 b[4], const u32 sa[NMI], u32 sb0, u32 sb1, u16 bid) {
+    b[0] <<= 2u; b[1] <<= 2u; b[2] <<= 2u; b[3] <<= 2u;
+    u32 wa[2] = {b[0], b[1]}, wb[2] = {b[2], b[3]};
+#pragma unroll
+    for (u32 mi = 0u; mi < NMI; mi++) {
+        mx4_mma_bid(acc[mi][CI], af[mi], wa, sa[mi], sb0, bid);
+        mx4_mma_bid(acc[mi][CI + 1u], af[mi], wb, sa[mi], sb1, bid);
+    }
+}
+
 // Fused Gate+Up compute step reusing loaded A fragments.
 template <u32 NMI, u32 ST>
 static __device__ __forceinline__ void tma_comp_f(
@@ -173,6 +196,9 @@ static __device__ __forceinline__ void tma_comp_f(
     u32 swg_a = sm_root + MX4_TMA_SWS + sc_slot * 3072u + (wn_g << 4u) + (sp4 << 2u);
     u32 sa_base = sm_root + MX4_TMA_SA + (ST << 14u) + (a_r0 << 7u);
     u32 sw_base = sm_root + ST * 24576u + off_bg;
+    u32 s0 = tma_ld_s32(swg_a), s1 = tma_ld_s32(swg_a + 128u);
+    u32 s2 = tma_ld_s32(swg_a + 256u), s3 = tma_ld_s32(swg_a + 384u);
+    u32 s4 = tma_ld_s32(swg_a + 1536u), s5 = tma_ld_s32(swg_a + 1664u);
     u32 a_sw0 = a_r0 & 7u;
     u32 b0[4], b1[4];
     tma_ldm_b4(b0, sw_base + ((w_half ^ w_sw0) << 4u));
@@ -184,51 +210,16 @@ static __device__ __forceinline__ void tma_comp_f(
 #pragma unroll
         for (u32 mi = 0u; mi < NMI; mi++) tma_ldm_x4(af[mi], a_addr + (mi << 11u));
         tma_ldm_b4(b1, wg_addr + 2048u);
-        b0[0] <<= 2u; b0[1] <<= 2u; b0[2] <<= 2u; b0[3] <<= 2u;
-        {
-            u32 s0 = tma_ld_s32(swg_a), s1 = tma_ld_s32(swg_a + 128u);
-            u32 w0[2] = {b0[0], b0[1]}, w1[2] = {b0[2], b0[3]};
-#pragma unroll
-            for (u32 mi = 0u; mi < NMI; mi++) {
-                mx4_mma_bid(acc[mi][0], af[mi], w0, sa[mi], s0, u16(sb));
-                mx4_mma_bid(acc[mi][1], af[mi], w1, sa[mi], s1, u16(sb));
-            }
-        }
+        tma_mma2<NMI, 0u>(acc, af, b0, sa, s0, s1, u16(sb));
         tma_ldm_b4(b0, wg_addr + 12288u);
-        b1[0] <<= 2u; b1[1] <<= 2u; b1[2] <<= 2u; b1[3] <<= 2u;
-        {
-            u32 s2 = tma_ld_s32(swg_a + 256u), s3 = tma_ld_s32(swg_a + 384u);
-            u32 w2[2] = {b1[0], b1[1]}, w3[2] = {b1[2], b1[3]};
-#pragma unroll
-            for (u32 mi = 0u; mi < NMI; mi++) {
-                mx4_mma_bid(acc[mi][2], af[mi], w2, sa[mi], s2, u16(sb));
-                mx4_mma_bid(acc[mi][3], af[mi], w3, sa[mi], s3, u16(sb));
-            }
-        }
+        tma_mma2<NMI, 2u>(acc, af, b1, sa, s2, s3, u16(sb));
         tma_ldm_b4(b1, wg_addr + 14336u);
-        b0[0] <<= 2u; b0[1] <<= 2u; b0[2] <<= 2u; b0[3] <<= 2u;
-        {
-            u32 s4 = tma_ld_s32(swg_a + 1536u), s5 = tma_ld_s32(swg_a + 1664u);
-            u32 w4[2] = {b0[0], b0[1]}, w5[2] = {b0[2], b0[3]};
-#pragma unroll
-            for (u32 mi = 0u; mi < NMI; mi++) {
-                mx4_mma_bid(acc[mi][4], af[mi], w4, sa[mi], s4, u16(sb));
-                mx4_mma_bid(acc[mi][5], af[mi], w5, sa[mi], s5, u16(sb));
-            }
-        }
+        tma_mma2<NMI, 4u>(acc, af, b0, sa, s4, s5, u16(sb));
         if (sb + 1u < 4u) {
             tma_ldm_b4(b0, sw_base + (((((sb + 1u) << 1u) | w_half) ^ w_sw0) << 4u));
         }
-        b1[0] <<= 2u; b1[1] <<= 2u; b1[2] <<= 2u; b1[3] <<= 2u;
-        {
-            u32 s6 = tma_ld_s32(swg_a + 1792u), s7 = tma_ld_s32(swg_a + 1920u);
-            u32 w6[2] = {b1[0], b1[1]}, w7[2] = {b1[2], b1[3]};
-#pragma unroll
-            for (u32 mi = 0u; mi < NMI; mi++) {
-                mx4_mma_bid(acc[mi][6], af[mi], w6, sa[mi], s6, u16(sb));
-                mx4_mma_bid(acc[mi][7], af[mi], w7, sa[mi], s7, u16(sb));
-            }
-        }
+        u32 s6 = tma_ld_s32(swg_a + 1792u), s7 = tma_ld_s32(swg_a + 1920u);
+        tma_mma2<NMI, 6u>(acc, af, b1, sa, s6, s7, u16(sb));
         __syncwarp();
     }
 }
@@ -267,9 +258,13 @@ static __device__ __forceinline__ void tma_produce(
         if (rem_tok == 0u) continue;
         u32 g4_cnt = (rem_tok + 3u) >> 2u;
         bool single_m = (n_tok <= 128u);
-        if (m0 == 0u && lane == 0u) {
+        if (m0 == 0u && tma_elect()) {
             tma_pf_3d(wg_map, 0u, n0, e);
             tma_pf_3d(wu_map, 0u, n0, e);
+            if (k_steps > 1u) {
+                tma_pf_3d(wg_map, 128u, n0, e);
+                tma_pf_3d(wu_map, 128u, n0, e);
+            }
         }
         int my_r[4];
         uint4 sv_cur[4];
@@ -295,8 +290,22 @@ static __device__ __forceinline__ void tma_produce(
             u64 wpol = (single_m && ((ks & 3u) == 3u)) ? pol_ev : pol_norm;
             u32 k_elem = ks << 7u;
             tma_mbar_wait(&sm.empty[st], eph);
-            if (lane == 0u) {
-                if (ks == 0u) sm.tile_id[p_t & 1u] = tile_id;
+            if (load_sc) {
+#pragma unroll
+                for (u32 j = 0u; j < 4u; j++) {
+                    *reinterpret_cast<uint4*>(&sm.sxs[p_sc][(j << 5u) + lane][0]) = sv_cur[j];
+                }
+                __syncwarp();
+            }
+            if (tma_elect()) {
+                if (ks == 0u) {
+                    u32 ts = p_t & 1u;
+                    sm.tile_id[ts] = tile_id;
+                    sm.tile_info[ts][0] = m0;
+                    sm.tile_info[ts][1] = n0;
+                    sm.tile_info[ts][2] = start;
+                    sm.tile_info[ts][3] = n_tok;
+                }
                 u32 tx = 2u * 96u * 64u + g4_cnt * 512u + (load_sc ? (2u * 96u * 16u) : 0u);
                 tma_mbar_tx(&sm.full[st], tx);
                 tma_cp_3dh(&sm.sw[st][0][0][0], wg_map, k_elem, n0, e, &sm.full[st], wpol);
@@ -306,26 +315,46 @@ static __device__ __forceinline__ void tma_produce(
                     tma_cp_3d(&sm.sws[p_sc][0][0][0], wgs_map, ks_col, n0, e, &sm.full[st]);
                     tma_cp_3d(&sm.sws[p_sc][1][0][0], wus_map, ks_col, n0, e, &sm.full[st]);
                 }
-                for (u32 g = 0u; g < g4_cnt; g++) {
-                    u32 r = g << 2u;
-                    int4 rv = *reinterpret_cast<const int4*>(&sm.rows[r]);
-                    tma_cp_g4h(&sm.sa[st][r][0], xq_map, k_elem, rv.x, rv.y, rv.z, rv.w,
-                               &sm.full[st], a_pol);
+                if (g4_cnt == 32u) {
+#pragma unroll 1
+                    for (u32 g0 = 0u; g0 < 32u; g0 += 8u) {
+                        int4 rv[8];
+#pragma unroll
+                        for (u32 i = 0u; i < 8u; i++) {
+                            rv[i] = *reinterpret_cast<const int4*>(&sm.rows[(g0 + i) << 2u]);
+                        }
+#pragma unroll
+                        for (u32 i = 0u; i < 8u; i++) {
+                            u32 r = (g0 + i) << 2u;
+                            tma_cp_g4h(&sm.sa[st][r][0], xq_map, k_elem,
+                                       rv[i].x, rv[i].y, rv[i].z, rv[i].w, &sm.full[st], a_pol);
+                        }
+                    }
+                } else {
+#pragma unroll 1
+                    for (u32 g0 = 0u; g0 < g4_cnt; g0 += 4u) {
+                        int4 rv[4];
+#pragma unroll
+                        for (u32 i = 0u; i < 4u; i++) {
+                            rv[i] = *reinterpret_cast<const int4*>(&sm.rows[(g0 + i) << 2u]);
+                        }
+#pragma unroll
+                        for (u32 i = 0u; i < 4u; i++) {
+                            if (g0 + i < g4_cnt) {
+                                u32 r = (g0 + i) << 2u;
+                                tma_cp_g4h(&sm.sa[st][r][0], xq_map, k_elem,
+                                           rv[i].x, rv[i].y, rv[i].z, rv[i].w, &sm.full[st], a_pol);
+                            }
+                        }
+                    }
                 }
-                if (m0 == 0u && load_sc && ks + 4u < k_steps) {
-                    u32 pk = (ks + 4u) << 7u;
+                tma_mbar_arr(&sm.full[st]);
+                if (m0 == 0u && ks + 2u < k_steps) {
+                    u32 pk = (ks + 2u) << 7u;
                     tma_pf_3d(wg_map, pk, n0, e);
                     tma_pf_3d(wu_map, pk, n0, e);
                 }
             }
-            if (load_sc) {
-#pragma unroll
-                for (u32 j = 0u; j < 4u; j++) {
-                    *reinterpret_cast<uint4*>(&sm.sxs[p_sc][(j << 5u) + lane][0]) = sv_cur[j];
-                }
-            }
-            __syncwarp();
-            if (lane == 0u) tma_mbar_arr(&sm.full[st]);
             if ((ks & 3u) == 1u && ks + 3u < k_steps) {
                 u32 ks_off = (ks + 3u) << 2u;
 #pragma unroll
@@ -370,11 +399,11 @@ static __device__ __forceinline__ void tma_run(
         tma_mbar_wait32(sm_root + MX4_TMA_FULL, 0u);
         u32 tile_id = tma_ld_s32(sm_root + MX4_TMA_TID + ((c_st & 1u) << 2u));
         if (tile_id == 0xFFFFFFFFu) break;
-        u32 c_geo, off_bg;
+        u32 c_geo, off_bg, e_row0, e_pack;
         {
-            u32 e, m0, n0, start, n_tok;
-            tma_decode(tile_id, vcfg->total_m, vcfg->n_tiles, vcfg->offsets, vcfg->tile_meta,
-                       e, m0, n0, start, n_tok);
+            u32 ti = sm_root + MX4_TMA_TINFO + ((c_st & 1u) << 4u);
+            u32 m0 = tma_ld_s32(ti), n0 = tma_ld_s32(ti + 4u);
+            u32 start = tma_ld_s32(ti + 8u), n_tok = tma_ld_s32(ti + 12u);
             u32 rem_tok = (n_tok > m0) ? min(128u, n_tok - m0) : 0u;
             u32 tot_mi = (rem_tok + 15u) >> 4u;
             u32 ct = mx4_fresh_tid(), cw = ct >> 5u, cl = ct & 31u;
@@ -387,6 +416,10 @@ static __device__ __forceinline__ void tma_run(
             c_geo = a_r0 | (sa_r0 << 7u) | (wn_g << 14u) | ((cl >> 4u) << 21u)
                 | (((cl >> 3u) & 1u) << 22u) | (my_nmi << 23u) | (w_sw0 << 25u);
             off_bg = (wn_base + ((cl >> 4u) << 3u) + w_sw0) << 7u;
+            u32 lr_base = (my_mi0 << 4u) + (cl >> 2u);
+            u32 e_rem = (rem_tok > lr_base) ? (rem_tok - lr_base) : 0u;
+            e_row0 = start + m0 + lr_base;
+            e_pack = e_rem | (((n0 >> 5u) + wn) << 8u);
         }
         float acc[2][8][4] = {};
         u32 my_nmi = (c_geo >> 23u) & 3u, k_steps = vcfg->k_steps;
@@ -399,11 +432,11 @@ static __device__ __forceinline__ void tma_run(
                 if (ks != 0u) tma_mbar_wait32(sm_root + MX4_TMA_FULL, ph);
                 tma_comp_f<2u, 0u>(sm_root, sc, sp4, c_geo, off_bg, acc);
                 __syncwarp();
-                if ((mx4_fresh_tid() & 31u) == 0u) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY);
+                if (tma_elect()) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY);
                 tma_mbar_wait32(sm_root + MX4_TMA_FULL + 8u, ph);
                 tma_comp_f<2u, 1u>(sm_root, sc, sp4 + 1u, c_geo, off_bg, acc);
                 __syncwarp();
-                if ((mx4_fresh_tid() & 31u) == 0u) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY + 8u);
+                if (tma_elect()) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY + 8u);
             }
         } else {
 #pragma unroll 1
@@ -414,47 +447,37 @@ static __device__ __forceinline__ void tma_run(
                 if (ks != 0u) tma_mbar_wait32(sm_root + MX4_TMA_FULL, ph);
                 if (my_nmi == 1u) tma_comp_f<1u, 0u>(sm_root, sc, sp4, c_geo, off_bg, acc);
                 __syncwarp();
-                if ((mx4_fresh_tid() & 31u) == 0u) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY);
+                if (tma_elect()) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY);
                 tma_mbar_wait32(sm_root + MX4_TMA_FULL + 8u, ph);
                 if (my_nmi == 1u) tma_comp_f<1u, 1u>(sm_root, sc, sp4 + 1u, c_geo, off_bg, acc);
                 __syncwarp();
-                if ((mx4_fresh_tid() & 31u) == 0u) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY + 8u);
+                if (tma_elect()) tma_mbar_arr32(sm_root + MX4_TMA_EMPTY + 8u);
             }
         }
-        u32 etid = mx4_fresh_tid(), ewarp = etid >> 5u, elane = etid & 31u;
-        u32 eg = elane >> 2u, et4 = elane & 3u;
-        u32 e_tid = tma_ld_s32(sm_root + MX4_TMA_TID + ((c_st & 1u) << 2u));
-        u32 e, m0, n0, start, n_tok, en = vcfg->n;
+        u32 et4 = mx4_fresh_tid() & 3u, en = vcfg->n;
         u8 *eoq = vcfg->oq, *eos = vcfg->os;
         float elim = vcfg->lim;
-        tma_decode(e_tid, vcfg->total_m, vcfg->n_tiles, vcfg->offsets, vcfg->tile_meta,
-                   e, m0, n0, start, n_tok);
-        u32 rem_tok = (n_tok > m0) ? min(128u, n_tok - m0) : 0u;
-        u32 tot_mi = (rem_tok + 15u) >> 4u;
-        u32 wm = ewarp / 3u, wn = ewarp - wm * 3u;
-        u32 b = tot_mi >> 2u, ex = tot_mi & 3u;
-        u32 e_nmi = b + u32(wm < ex), my_mi0 = wm * b + min(wm, ex);
-        u32 col_blk = (n0 >> 5u) + wn;
+        u32 e_rem = e_pack & 0xFFu, col_blk = e_pack >> 8u;
         bool col_ok = (col_blk << 5u) < en;
         u64 ef = mx4_evict_pol();
 #pragma unroll
         for (u32 mi = 0u; mi < 2u; mi++) {
-            if (mi < e_nmi) {
-                u32 lr0 = ((my_mi0 + mi) << 4u) + eg;
+            if (mi < my_nmi) {
+                u32 mr = mi << 4u;
                 tma_epi_row(
                     acc[mi][0][0], acc[mi][0][1], acc[mi][1][0], acc[mi][1][1],
                     acc[mi][2][0], acc[mi][2][1], acc[mi][3][0], acc[mi][3][1],
                     acc[mi][4][0], acc[mi][4][1], acc[mi][5][0], acc[mi][5][1],
                     acc[mi][6][0], acc[mi][6][1], acc[mi][7][0], acc[mi][7][1],
-                    elim, eoq, eos, u64(start + m0 + lr0), col_blk, en, et4,
-                    col_ok && (lr0 < rem_tok), ef);
+                    elim, eoq, eos, u64(e_row0 + mr), col_blk, en, et4,
+                    col_ok && (mr < e_rem), ef);
                 tma_epi_row(
                     acc[mi][0][2], acc[mi][0][3], acc[mi][1][2], acc[mi][1][3],
                     acc[mi][2][2], acc[mi][2][3], acc[mi][3][2], acc[mi][3][3],
                     acc[mi][4][2], acc[mi][4][3], acc[mi][5][2], acc[mi][5][3],
                     acc[mi][6][2], acc[mi][6][3], acc[mi][7][2], acc[mi][7][3],
-                    elim, eoq, eos, u64(start + m0 + lr0 + 8u), col_blk, en, et4,
-                    col_ok && (lr0 + 8u < rem_tok), ef);
+                    elim, eoq, eos, u64(e_row0 + mr + 8u), col_blk, en, et4,
+                    col_ok && (mr + 8u < e_rem), ef);
             }
         }
         c_st ^= 1u;

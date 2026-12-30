@@ -845,7 +845,18 @@ fn match_routed_ffn(
     };
     let dmw = use_dmw(dmix_res == 0, tune.w4a8_wide(), m.x_rows, &ds, tile_m);
     let gu_gm = u(tune.group_m()).or_else(|| {
-        (gu_bn96 == 4 || ((planar || bn128_ok) && sm121 && tile_m == TILE)).then_some(6)
+        if gu_bn96 == 4 {
+            let n_tiles = (gs.n() / BN_GU96).max(1);
+            Some(if sm121 && gs.n() < 576 {
+                (40 / n_tiles).clamp(6, 16) as u32
+            } else if sm121 && gs.rows >= 65_536 {
+                (72 / n_tiles).clamp(6, 12) as u32
+            } else {
+                6
+            })
+        } else {
+            ((planar || bn128_ok) && sm121 && tile_m == TILE).then_some(6)
+        }
     });
     let gu = GroupedMx4 {
         out_form,

@@ -130,7 +130,9 @@ impl crate::Drafter {
             | (u64::from(self.wide_cached) << 5)
             | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8)
             | ((self.wide_block.unwrap_or(0) as u64) << 16)
-            | ((self.wide_k.unwrap_or(0) as u64) << 24);
+            | ((self.wide_k.unwrap_or(0) as u64) << 24)
+            | (self.chain_refill.map_or(0, |(e, _)| (e + 1) as u64) << 32)
+            | (self.chain_refill.map_or(0, |(_, r)| r as u64) << 40);
         (
             &self.core,
             [

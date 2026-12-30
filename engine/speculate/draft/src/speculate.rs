@@ -21,7 +21,7 @@ use tessera_speculate_core::dflash_beam::{
     BeamCfg, BeamState, attach_beam_outputs, has_cached_chain_entry, has_cached_entry,
 };
 use tessera_speculate_core::dflash_ttt::{
-    TttCfg, TttState, attach_outputs, draft_outputs, wide_outputs,
+    TttCfg, TttState, attach_outputs, draft_outputs, refill_chain_entry, wide_outputs,
 };
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
@@ -271,6 +271,7 @@ pub struct Drafter {
     pub(crate) wide_k: Option<usize>,
     pub(crate) wide_cached: bool,
     pub(crate) wide_launches: u64,
+    pub(crate) chain_refill: Option<(usize, usize)>,
     pub(crate) last_k: usize,
     tap_width: usize,
     pub(crate) mask_token: u32,
@@ -433,6 +434,8 @@ impl Drafter {
             Some((wb, wk, wc)) if wb <= context => (Some(wb), Some(wk), wc),
             _ => (None, None, false),
         };
+        let chain_refill =
+            refill_chain_entry(&graph, block, draft_k).filter(|&(_, r)| r + block <= context);
         let has_cached = has_cached_entry(&graph);
         let has_cached_chain = has_cached_chain_entry(&graph);
         let ttt_cfg = TttCfg::from_knob(|k, n| recipe.shape.get(k, n));
@@ -539,6 +542,7 @@ impl Drafter {
             wide_k,
             wide_cached,
             wide_launches: 0,
+            chain_refill,
             last_k: draft_k,
             tap_width,
             mask_token,

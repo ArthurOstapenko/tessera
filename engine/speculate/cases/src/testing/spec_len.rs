@@ -67,6 +67,48 @@ fn spec_len_policy() {
     assert!(metal.is_adaptive() && metal.levels() == [1, 2, 3, 4, 5]);
     assert_eq!(metal.choose(Some(&[-3.0f32; 5]), 5, 1), 0);
     assert!(metal.choose(Some(&[-0.01f32; 5]), 5, 5) >= 3);
+    // Concave fit and marginal-survival-safe block confidence calibration.
+    let mut cal = SpecLen::adaptive(15, CostModel::dual_dflash())
+        .with_block_size(5)
+        .with_fine_levels()
+        .with_conf_prior();
+    for &(r, ms) in &[
+        (1, 20.3),
+        (2, 25.3),
+        (3, 29.2),
+        (4, 32.5),
+        (6, 37.4),
+        (11, 44.0),
+    ] {
+        cal.observe_verify(r, ms);
+        cal.observe_verify(r, ms);
+    }
+    cal.observe_draft(1.1);
+    cal.observe_draft(1.1);
+    let v16 = cal.verify_ms(16);
+    assert!(v16 > 46.0 && v16 < 51.5, "v16={v16}");
+    let ln = |p: f32| p.ln();
+    let mut prose = cal.fresh();
+    let prose_lp = [0.735, 0.465, 0.360, 0.259, 0.194].map(ln);
+    // Low-conf j=1 misses must not drag down j>=2 marginal confidence.
+    for acc in [0, 0, 0, 1, 1, 2, 3, 4, 5, 5] {
+        prose.observe(1, 0, Some(&[ln(0.25)]));
+        prose.observe(5, acc, Some(&prose_lp));
+    }
+    assert!(prose.cond(1, Some(ln(0.95))) > 0.85);
+    assert!(prose.choose(Some(&prose_lp), 5, 5) >= 4);
+    let cliff_lp = [0.85, 0.68, 0.082, 0.008, 0.001].map(ln);
+    assert_eq!(prose.choose(Some(&cliff_lp), 5, 5), 2);
+    let struct_lp = [0.84, 0.706, 0.593, 0.498, 0.418].map(ln);
+    let st = cal.fresh();
+    assert_eq!(st.choose(Some(&struct_lp), 5, 5), 5);
+    assert!(st.tail_survival(&struct_lp) > 0.35);
+    // Block-boundary cond_at resets at j=6, and should_chain guards prose.
+    assert!(st.cond_at(6, Some(ln(0.70)), Some(ln(0.50)), None) < 0.78);
+    assert!(!prose.should_chain(&prose_lp, 5, 1));
+    let hi_lp = [0.95, 0.90, 0.85, 0.80, 0.76].map(ln);
+    assert!(st.should_chain(&hi_lp, 5, 1));
+    assert!((st.draft_ms(10) - 2.0 * st.draft_ms(5)).abs() < 1e-6);
 }
 
 fn dual_selector_switching() {

@@ -52,6 +52,8 @@ tessera_lower::knob_table! {
     k512_carry = 1, chip "sm_121";
     bn32 = 0, knob 0..=1;
     bn32 = 1, chip "sm_120";
+    planar_bn32 = 0, knob 0..=1;
+    planar_bn32 = 1, chip "sm_121";
     bn32_cpa = 0, knob 0..=1;
     bn32_cpa = 1, chip "sm_120";
     bn32_min_blocks, knob 1..=6, unset;
@@ -70,6 +72,7 @@ tessera_lower::knob_table! {
     sg_fused_min_nb = 96, chip "sm_121";
     sg_fused_sk = 0, knob 0..=1;
     sg_fused_sk = 1, chip "sm_120";
+    sg_fused_sk = 1, chip "sm_121";
     one_half_max_rows = 0, knob 0..=16;
     one_half_max_rows = 8, chip "sm_120";
     one_half_max_rows = 8, chip "sm_121";
@@ -182,7 +185,21 @@ fn bn32_mode(
     fma_warps: usize,
     tune: &VerifyTune<'_>,
 ) -> (bool, bool) {
-    if planar || fma_warps > 0 || !k.is_multiple_of(256) || tune.bn32() == 0 {
+    if fma_warps > 0 || !k.is_multiple_of(256) {
+        return (false, false);
+    }
+    if planar {
+        let k_ok = if k >= 2048 {
+            m > 8 && (3072..=8192).contains(&n)
+        } else if k >= 1280 && !k.is_multiple_of(512) {
+            (m <= 8 && (3072..=8192).contains(&n)) || (m > 8 && (3072..=4096).contains(&n))
+        } else {
+            false
+        };
+        let ok = tune.planar_bn32() != 0 && k_ok;
+        return (ok, ok && tune.bn32_cpa() != 0);
+    }
+    if tune.bn32() == 0 {
         return (false, false);
     }
     if k >= 4096 && (n >= 3072 || (m > 8 && n >= 2048)) {
@@ -194,7 +211,7 @@ fn bn32_mode(
     (false, false)
 }
 
-fn pick_bn32_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
+fn pick_bn32_ks(n: usize, k: usize, planar: bool, tune: &VerifyTune<'_>) -> usize {
     let nchunks = k / 256;
     if nchunks <= 1 {
         return 1;
@@ -203,6 +220,16 @@ fn pick_bn32_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
         return s.min(nchunks).max(1);
     }
     let nb = n.div_ceil(BN32);
+    if planar {
+        if !k.is_multiple_of(512) || nb == 0 || nb >= 256 || nchunks < 8 {
+            return 1;
+        }
+        let min_ch = tune.min_chunks(|| if k >= 4096 { 4 } else { 2 });
+        let cap = (nchunks / min_ch).clamp(1, 16);
+        let want = tune.target_groups(|| 480).div_ceil(nb).clamp(1, cap);
+        let max_chunks = nchunks.div_ceil(want);
+        return nchunks.div_ceil(max_chunks);
+    }
     let long_k = k >= 4096;
     let min_groups = tune.min_groups(|| if long_k { 384 } else { 192 });
     let min_nch = if long_k { 8 } else { 4 };
@@ -445,7 +472,10 @@ fn ver_smem(k: &CudaMxfp8Verify) -> usize {
     if k.fma_warps > 0 {
         fma_smem_bytes(k.dims[0], k.fma_warps, planar)
     } else if k.bn32 {
-        2 * 32 * 68 * 4 + if k.ks > 1 { 16 } else { 0 }
+        let row = if planar { 64 } else { 68 };
+        let bufs = if k.bn32_cpa { 2 } else { 1 };
+        let red = 4 * if k.dims[0] <= 8 { 8 } else { 16 } * 33 * 4;
+        (bufs * 32 * row * 4).max(red) + if k.ks > 1 { 16 } else { 0 }
     } else if k.short_k {
         16 * 156 * 4 + 16
     } else {
@@ -690,7 +720,13 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
     )?;
     load.group_bytes = ver_smem(k) as f64;
     if k.bn32 {
-        load.trip.held = if k.bn32_cpa { 88.0 } else { 116.0 };
+        load.trip.held = if planar {
+            78.0
+        } else if k.bn32_cpa {
+            88.0
+        } else {
+            116.0
+        };
     } else if k.short_k {
         load.trip.held = if m <= 8 { 53.0 } else { 69.0 };
     }
@@ -829,7 +865,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let ks = if fma_warps > 0 {
         1
     } else if bn32 {
-        pick_bn32_ks(site.n, site.k, &tune)
+        pick_bn32_ks(site.n, site.k, planar, &tune)
     } else {
         pick_ks_for(site.m, site.n, site.k, planar, &tune)
     };
@@ -848,9 +884,13 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let min_blocks = if fma_warps > 0 {
         None
     } else if bn32 {
-        tune.bn32_min_blocks()
-            .map(|v| v as u32)
-            .or(Some(if bn32_cpa { 5 } else { 4 }))
+        tune.bn32_min_blocks().map(|v| v as u32).or(Some(if planar {
+            6
+        } else if bn32_cpa {
+            5
+        } else {
+            4
+        }))
     } else if ks == 1 && !short_k && is_k256(site.k, planar) {
         tune.k256_min_blocks()
             .map(|v| v as u32)
