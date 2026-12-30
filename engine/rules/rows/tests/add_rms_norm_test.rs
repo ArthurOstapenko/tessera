@@ -24,13 +24,17 @@ fn gpu_device() -> Device {
     Device::default().on(cuda_gpu(""))
 }
 
-/// Residual add and RMS norm graph with optional live residual.
-fn res_norm_graph(width: u64, weighted: bool, add3: bool, save_sum: bool) -> Graph {
+/// RMS norm of a sum of `adds + 1` inputs.
+fn res_norm_graph(width: u64, weighted: bool, adds: usize, save_sum: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Hidden, width)]);
     let nw: NormWeight = declare(&m);
-    let p = || floats([Rows, Hidden]);
-    let [x, a, b] = m.entry(EntryKind::Forward, [p(), p(), p()]);
-    let h = if add3 { x.add(&a.add(&b)) } else { x.add(&a) };
+    let xs = m.entry_many(EntryKind::Forward, &vec![floats([Rows, Hidden]); adds + 1]);
+    let h = match &xs[..] {
+        [x] => x.clone(),
+        [x, a] => x.add(a),
+        [x, a, b] => x.add(&a.add(b)),
+        _ => panic!("{adds} residual adds"),
+    };
     let normed = if weighted {
         h.rms_norm(&nw.w, 1e-5)
     } else {
@@ -71,26 +75,26 @@ fn one_step(g: &Graph, rows: u64, kernel: &str, also: usize) {
 
 #[test]
 fn res_norm_parity() {
-    // Width, rows, weighted, three addends, sum saved, kernel.
-    for (width, rows, weighted, add3, save, want) in [
-        (6144, 1, true, false, true, "block_add_norm_save"),
-        (1024, 4, true, false, true, "block_add_norm_save"),
-        (512, 20, true, false, true, "lane_add_norm_save"),
-        (64, 1, false, false, true, "lane_add_rms_save"),
-        (9216, 1, true, false, true, "block_add_norm_save"),
+    // Width, rows, weighted, residual adds, sum saved, kernel.
+    for (width, rows, weighted, adds, save, want) in [
+        (6144, 1, true, 1, true, "block_add_norm_save"),
+        (1024, 4, true, 1, true, "block_add_norm_save"),
+        (512, 20, true, 1, true, "lane_add_norm_save"),
+        (64, 1, false, 1, true, "lane_add_rms_save"),
+        (9216, 1, true, 1, true, "block_add_norm_save"),
         // MoE residual, then the final norm.
-        (1024, 2, true, true, true, "block_add3_norm_save"),
-        (1024, 1, true, true, false, "block_add3_norm"),
-        (64, 3, true, false, false, "lane_add_norm"),
+        (1024, 2, true, 2, true, "block_add3_norm_save"),
+        (1024, 1, true, 2, false, "block_add3_norm"),
+        (64, 3, true, 1, false, "lane_add_norm"),
     ] {
-        let g = res_norm_graph(width, weighted, add3, save);
+        let g = res_norm_graph(width, weighted, adds, save);
         one_step(&g, rows, want, save as usize);
     }
 }
 
 #[test]
 fn narrow_form_parity() {
-    let g = res_norm_graph(512, true, false, true);
+    let g = res_norm_graph(512, true, 1, true);
     // Bf16 or fp8 activations with an f32 residual stream.
     for (act, tol) in [(BF16_FORM, 2e-2), (FP8_FORM, 2e-1)] {
         let pins = Pins::all(BF16_FORM)
@@ -127,19 +131,6 @@ fn early_reader_parity() {
     });
 }
 
-/// Standalone RMS norm graph for cached lane and block paths.
-fn solo_norm_graph(width: u64, weighted: bool) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
-    let nw: NormWeight = declare(&m);
-    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
-    let normed = if weighted {
-        x.rms_norm(&nw.w, 1e-5)
-    } else {
-        x.rms(1e-5)
-    };
-    m.finish([(Role::Logits, &normed)])
-}
-
 #[test]
 fn cached_lane_norm_parity() {
     for (width, rows, weighted, want) in [
@@ -149,11 +140,11 @@ fn cached_lane_norm_parity() {
         (6144, 2, true, "block_norm"),
         (12288, 2, true, "block_norm"),
     ] {
-        let g = solo_norm_graph(width, weighted);
+        let g = res_norm_graph(width, weighted, 0, false);
         one_step(&g, rows, want, 0);
     }
     // Fused add_rms_norm still beats map + cached block_norm at 2048 rows.
-    let g = res_norm_graph(6144, true, false, true);
+    let g = res_norm_graph(6144, true, 1, true);
     let plan = lower(&g, 0, &[(Rows, 2048)], &gpu_device()).unwrap();
     assert_eq!(plan.steps.len(), 1);
     assert_eq!(plan.steps[0].kernel.name(), "block_add_norm_save");

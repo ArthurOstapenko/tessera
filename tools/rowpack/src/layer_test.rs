@@ -4,17 +4,12 @@ use std::path::{Path, PathBuf};
 use tessera_checkpoint::File;
 use tessera_checkpoint::testing::{Tensor, write_meta};
 use tessera_mem::trellis::MUL1;
+use tessera_testkit::Scratch;
 
 const HIDDEN: usize = 256;
 const INNER: usize = 256;
 /// Bytes of one up unit.
 const STRIDE: usize = HIDDEN * 64;
-
-fn scratch(tag: &str) -> PathBuf {
-    let dir = tessera_testkit::scratch(&format!("{}-rowpack-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
 
 /// Bytes with no pattern a layout could hide.
 pub(crate) fn noise(len: usize, salt: usize) -> Vec<u8> {
@@ -39,34 +34,20 @@ fn cook(root: &Path, id: usize, sv: u16) -> [Vec<u8>; 4] {
         noise(16 * 16 * 128, id + 4),
         noise(2 * HIDDEN, id + 6),
     ];
-    let group = |r: usize| (2 * (r / 128) + r % 128 / 64) as u8;
+    let one = halves(INNER, |_| 0x3C00);
+    let scales = halves(HIDDEN, |c| if c % 3 == 0 { sv } else { 0x3C00 });
+    let suh = halves(HIDDEN, |c| if c < 128 { 0x4000 } else { 0xBC00 });
+    let group: Vec<u8> = (0..INNER)
+        .map(|r| (2 * (r / 128) + r % 128 / 64) as u8)
+        .collect();
+    let pos_k: Vec<u8> = (0..128).map(|p| if p < 64 { 3 } else { 5 }).collect();
     let tensors: Vec<Tensor> = vec![
-        (
-            "down_row.row_scale",
-            "F16",
-            vec![INNER],
-            halves(INNER, |_| 0x3C00),
-        ),
-        (
-            "down_row.sv",
-            "F16",
-            vec![HIDDEN],
-            halves(HIDDEN, |c| if c % 3 == 0 { sv } else { 0x3C00 }),
-        ),
+        ("down_row.row_scale", "F16", vec![INNER], one.clone()),
+        ("down_row.sv", "F16", vec![HIDDEN], scales),
         ("down_row.order", "U8", vec![1], vec![2]),
         ("down_row.group_k", "U8", vec![4], vec![3, 5, 3, 5]),
-        (
-            "down_row.row_group",
-            "U8",
-            vec![INNER],
-            (0..INNER).map(group).collect(),
-        ),
-        (
-            "down_row.pos_k",
-            "U8",
-            vec![128],
-            (0..128).map(|p| if p < 64 { 3 } else { 5 }).collect(),
-        ),
+        ("down_row.row_group", "U8", vec![INNER], group),
+        ("down_row.pos_k", "U8", vec![128], pos_k),
         ("down_row.trellis_k3", "I16", vec![128, 1, 48], k3.clone()),
         ("down_row.trellis_k5", "I16", vec![128, 1, 80], k5.clone()),
         ("down_row.tile_map", "I32", vec![HIDDEN], words(0..HIDDEN)),
@@ -77,13 +58,8 @@ fn cook(root: &Path, id: usize, sv: u16) -> [Vec<u8>; 4] {
             vec![1, HIDDEN],
             residual.clone(),
         ),
-        (
-            "up.suh",
-            "F16",
-            vec![HIDDEN],
-            halves(HIDDEN, |c| if c < 128 { 0x4000 } else { 0xBC00 }),
-        ),
-        ("up.svh", "F16", vec![INNER], halves(INNER, |_| 0x3C00)),
+        ("up.suh", "F16", vec![HIDDEN], suh),
+        ("up.svh", "F16", vec![INNER], one),
         ("up.trellis", "I16", vec![16, 16, 64], up.clone()),
         ("up.mul1", "I32", vec![], MUL1.to_le_bytes().to_vec()),
         ("perm", "I32", vec![INNER], words((0..INNER).rev())),
@@ -154,7 +130,7 @@ pub(crate) fn donor(dir: &Path, up: Vec<u8>, down: Vec<u8>) {
 /// A staged layer holds the cook's rows, tiles and scales.
 #[test]
 fn layer_staged() {
-    let dir = scratch("staged");
+    let dir = Scratch::new("rowpack-staged");
     let cooks = [0, 1].map(|id| cook(&dir.join("in"), id, 0xC000));
     let line = staged(&dir, false).unwrap();
     assert!(line.starts_with("ROWPACK-LAYER-OK L3 2 experts"), "{line}");
@@ -195,24 +171,22 @@ fn layer_staged() {
     assert_eq!(idx.bytes("signs.out").unwrap()[..4], [255, 1, 1, 255]);
     assert_eq!(idx.floats("k4.down.sv").unwrap()[..2], [2.0, 1.0]);
     assert_eq!(idx.floats("k4.up.su_block").unwrap(), [2.0, 1.0, 2.0, 1.0]);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Experts whose output signs differ are refused.
 #[test]
 fn signs_refused() {
-    let dir = scratch("refused");
+    let dir = Scratch::new("rowpack-refused");
     cook(&dir.join("in"), 0, 0xC000);
     cook(&dir.join("in"), 1, 0x4000);
     let why = staged(&dir, false).unwrap_err();
     assert!(why.contains("signs.out"), "{why}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A donor's codes are copied and its hash recorded.
 #[test]
 fn donor_copied() {
-    let dir = scratch("donor");
+    let dir = Scratch::new("rowpack-donor");
     cook(&dir.join("in"), 0, 0xC000);
     cook(&dir.join("in"), 1, 0xC000);
     let (up, down) = (noise(4096, 11), noise(4096, 12));
@@ -228,7 +202,6 @@ fn donor_copied() {
     assert_eq!(report["shared_donor"], hash);
     assert!(report.get("shared_from").is_none(), "{text}");
     assert!(!text.contains(&dir.display().to_string()), "{text}");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A donor with all-zero codes fails, naming the tensor.
@@ -236,15 +209,14 @@ fn donor_copied() {
 fn zero_donor_refused() {
     let (live, zero) = (|| noise(4096, 11), || vec![0; 4096]);
     for (tag, up, name) in [
-        ("zero-donor", zero(), "shared.trellis.up.mul1"),
-        ("zero-down", live(), "shared.trellis.down.mul1"),
+        ("rowpack-zero-up", zero(), "shared.trellis.up.mul1"),
+        ("rowpack-zero-down", live(), "shared.trellis.down.mul1"),
     ] {
-        let dir = scratch(tag);
+        let dir = Scratch::new(tag);
         cook(&dir.join("in"), 0, 0xC000);
         cook(&dir.join("in"), 1, 0xC000);
         donor(&dir, up, zero());
         let why = staged(&dir, true).unwrap_err();
         assert!(why.contains("all zeros") && why.contains(name), "{why}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

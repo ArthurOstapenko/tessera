@@ -57,17 +57,12 @@ fn semantic_hold_level() {
         turns.semantic(on);
         let levels = [floor, 0.3, middle[0], middle[1], middle[2], 0.3, floor];
         let lengths = [10, 6, 3, 3, 6, 6, 20];
-        let pcm: Vec<_> = levels
-            .into_iter()
-            .zip(lengths)
-            .flat_map(|(v, n)| std::iter::repeat_n(v, n * 320))
-            .collect();
-        turns
-            .push(&pcm)
-            .unwrap()
-            .into_iter()
-            .filter(stopped)
-            .count()
+        let mut pcm = Vec::new();
+        for (v, n) in levels.into_iter().zip(lengths) {
+            pcm.resize(pcm.len() + n * 320, v);
+        }
+        let events = turns.push(&pcm).unwrap();
+        events.iter().filter(|a| stopped(a)).count()
     };
     for middle in [[0.006; 3], [0.02, 0.008, 0.005]] {
         assert_eq!(count(false, 0.0005, middle), 2);

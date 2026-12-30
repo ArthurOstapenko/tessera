@@ -48,15 +48,11 @@ fn decode_agrees() {
             scales: [&columns, &rows],
         };
         let engine = form.decode(&set, 0, [&columns, &rows]).unwrap();
-        let (own, peak) = (
-            own.decoded(),
-            engine.iter().fold(0f32, |m, v| m.max(v.abs())),
-        );
-        let off = own.iter().zip(&engine).map(|(a, b)| (a - b).abs());
-        assert!(
-            off.fold(0f32, f32::max) <= 1e-5 * peak && peak > 1.0,
-            "{flag}"
-        );
+        let peak = engine.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let own = own.decoded();
+        let pairs = own.iter().zip(&engine);
+        let off = pairs.fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(off <= 1e-5 * peak && peak > 1.0, "{flag}");
     }
 }
 

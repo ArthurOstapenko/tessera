@@ -37,12 +37,8 @@ fn tool_lark_spec() {
     assert!(no(&mg, &ts, &req) && no(&q, &ts, &C::Function("echo".into())) && nf("muse_glimmer"));
     let bf = b(&q, &[mk("ping", None, true)], &fp, true, |_| None).unwrap();
     assert!(bf.grammar.contains(r#"{"type":"object"}"#));
-    let (em, ce, sp, ar) = (
-        "<|end_message|>",
-        "<｜tool▁call▁end｜>",
-        "<｜tool▁sep｜>",
-        "[ARGS]",
-    );
+    let (em, ar) = ("<|end_message|>", "[ARGS]");
+    let (ce, sp) = ("<｜tool▁call▁end｜>", "<｜tool▁sep｜>");
     let (tc, j) = ("</tool_call>", r#"{"n": 7}"#);
     let w = r#"{"name": "ping", "arguments": {"n":7}}"#;
     let ik = r#"{"name":"ping","args":{"n":7}}"#;

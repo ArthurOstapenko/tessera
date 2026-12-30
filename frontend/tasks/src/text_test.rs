@@ -62,13 +62,9 @@ fn whole_characters() {
         pieces,
         ["ab", "", "\u{e9}", "ab", "", "", "", "\u{1f600}", "ab"]
     );
-    assert_eq!(
-        check_spool(&[10, 20, 30, 20], decode).0,
-        ["hello", " world", " ", " world"]
-    );
-    let mut seq: Vec<u32> = (0..2_000)
-        .map(|i| if i % 2 == 0 { 10 } else { 20 })
-        .collect();
+    let (spaced, _) = check_spool(&[10, 20, 30, 20], decode);
+    assert_eq!(spaced, ["hello", " world", " ", " world"]);
+    let mut seq = [10, 20].repeat(1_000);
     seq.extend(std::iter::repeat_n(9, 100));
     seq.extend(std::iter::repeat_n(30, 100));
     seq.push(20);

@@ -16,13 +16,9 @@ fn eg2_cases() {
     let mut settings = Settings::default();
     // The host takes minutes on the long case.
     settings.backend = tessera_engine::gpu().map_or(settings.backend, Pick::Gpu);
-    let mut embedder = Embedder::open(
-        &dir.join("exlr8"),
-        &settings,
-        &Overrides::default(),
-        &Default::default(),
-    )
-    .unwrap();
+    let (overrides, progress) = (Overrides::default(), Default::default());
+    let mut embedder =
+        Embedder::open(&dir.join("exlr8"), &settings, &overrides, &progress).unwrap();
     for entry in std::fs::read_dir(dir.join("cases")).unwrap() {
         let case = entry.unwrap().path();
         let ids = std::fs::read_to_string(case.join("tokens.txt")).unwrap();
@@ -40,39 +36,39 @@ fn eg2_cases() {
     }
 }
 
+fn limits(seqs: usize, rows: usize, merged: usize) -> Limits {
+    Limits { seqs, rows, merged }
+}
+
+/// The vector the stub run makes for job `id`.
+fn stub_vec(id: u32, o: EmbedOptions) -> Result<Vec<f32>, crate::Error> {
+    finish_vec(
+        vec![id as f32 + 1.0, 2.0, 3.0, 4.0],
+        o.dimensions,
+        o.normalize,
+    )
+}
+
 #[test]
 fn coalesces_concurrent_requests() {
-    let limits = Limits {
-        seqs: 4,
-        rows: 10,
-        merged: 2,
-    };
+    let lim = limits(4, 10, 2);
     let (entered_tx, entered_rx) = mpsc::channel();
     let gate = Arc::new(Barrier::new(2));
     let (batches, max_batch) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (gate_w, batches_w, max_w) = (gate.clone(), batches.clone(), max_batch.clone());
     let (worker, ()) = BatchWorker::<(u32, usize, usize, EmbedOptions), Vec<f32>>::spawn(
-        move || Ok((false, (), limits)),
+        move || Ok((false, (), lim)),
         move |blocked, batch| {
             let rows: usize = batch.iter().map(|x| x.1).sum();
             let merged: usize = batch.iter().map(|x| x.2).sum();
-            assert!(batch.len() <= limits.seqs && rows <= limits.rows && merged <= limits.merged);
+            assert!(batch.len() <= lim.seqs && rows <= lim.rows && merged <= lim.merged);
             batches_w.fetch_add(1, Ordering::SeqCst);
             max_w.fetch_max(batch.len(), Ordering::SeqCst);
             if !std::mem::replace(blocked, true) {
                 let _ = entered_tx.send(());
                 gate_w.wait();
             }
-            batch
-                .iter()
-                .map(|&(id, _, _, o)| {
-                    finish_vec(
-                        vec![id as f32 + 1.0, 2.0, 3.0, 4.0],
-                        o.dimensions,
-                        o.normalize,
-                    )
-                })
-                .collect()
+            batch.iter().map(|&(id, _, _, o)| stub_vec(id, o)).collect()
         },
     )
     .unwrap();
@@ -104,38 +100,18 @@ fn coalesces_concurrent_requests() {
         std::thread::yield_now();
     }
     gate.wait();
-    assert_eq!(
-        first.join().unwrap(),
-        finish_vec(vec![1.0, 2.0, 3.0, 4.0], None, true).unwrap()
-    );
+    let first = first.join().unwrap();
+    assert_eq!(first, stub_vec(0, EmbedOptions::default()).unwrap());
     for h in handles {
         let (i, o, got) = h.join().unwrap();
-        assert_eq!(
-            got,
-            finish_vec(
-                vec![i as f32 + 1.0, 2.0, 3.0, 4.0],
-                o.dimensions,
-                o.normalize
-            )
-            .unwrap()
-        );
+        assert_eq!(got, stub_vec(i, o).unwrap());
     }
     assert!(batches.load(Ordering::SeqCst) <= 4 && max_batch.load(Ordering::SeqCst) == 3);
 }
 
 #[test]
 fn run_panic_fails_jobs() {
-    let open = move || {
-        Ok((
-            (),
-            (),
-            Limits {
-                seqs: 1,
-                rows: 1,
-                merged: 0,
-            },
-        ))
-    };
+    let open = || Ok(((), (), limits(1, 1, 0)));
     let (worker, ()) = BatchWorker::<u8, u8>::spawn(open, |_, _| panic!("run failed")).unwrap();
     assert!(worker.submit(1, 1, 0, 0).is_err());
 }
@@ -167,19 +143,12 @@ fn embed_recipe_defaults() {
     assert!(sc(&gpu, 4096, "sm_121").is_none() && sc(&gpu, 128, "sm_120").is_none());
     assert!(sc(&cpu, 128, "sm_121").is_none());
     lo.recipe.pins.act_dtypes.dense = Fp16;
-    assert!(
-        embed_recipe(&lo, Pins::default(), true)
-            .pins
-            .act_dtypes
-            .dense
-            == Fp16
-    );
+    let pinned = embed_recipe(&lo, Pins::default(), true).pins;
+    assert!(pinned.act_dtypes.dense == Fp16);
     let mut exact = Lower::default();
     exact.recipe.dtype = vec![Dtype::parse(":operand=f32").unwrap()];
-    assert_eq!(
-        embed_recipe(&exact, Pins::default(), true).compute,
-        Compute::Exact
-    );
+    let exact = embed_recipe(&exact, Pins::default(), true).compute;
+    assert_eq!(exact, Compute::Exact);
     let mut act = Lower::default();
     act.recipe.dtype = vec![Dtype::parse("@activation=f32").unwrap()];
     assert!(!embed_recipe(&act, Pins::default(), true).pins.is_native());
@@ -187,23 +156,15 @@ fn embed_recipe_defaults() {
 
 #[test]
 fn use_padded_backends() {
-    assert!(use_padded(None));
-    assert!(use_padded(Some(Backend::Metal)));
-    assert!(use_padded(Some(Backend::Cuda)));
-    assert!(use_padded(Some(Backend::Rocm)));
-    assert!(!use_padded(Some(Backend::Intel)));
+    let padded = [Backend::Metal, Backend::Cuda, Backend::Rocm].map(|b| use_padded(Some(b)));
+    assert!(use_padded(None) && padded == [true; 3] && !use_padded(Some(Backend::Intel)));
 }
 
 #[test]
 fn worker_keeps_oom() {
     use crate::api::{OverBudget, Refused};
-    let lim = Limits {
-        seqs: 2,
-        rows: 8,
-        merged: 0,
-    };
     let (w, ()) = BatchWorker::<u8, u8>::spawn(
-        move || Ok(((), (), lim)),
+        || Ok(((), (), limits(2, 8, 0))),
         |_, b| match b[0] {
             1 => Err(OverBudget("over budget".into()).into()),
             2 => Err(Refused("bad".into(), "input").into()),
@@ -211,18 +172,12 @@ fn worker_keeps_oom() {
         },
     )
     .unwrap();
-    assert!(
-        w.submit(1, 1, 0, 1)
-            .unwrap_err()
-            .downcast_ref::<OverBudget>()
-            .is_some()
+    let kinds = |job| {
+        let e = w.submit(1, 1, 0, job).unwrap_err();
+        (e.is::<OverBudget>(), e.is::<Refused>())
+    };
+    assert_eq!(
+        [kinds(1), kinds(2), kinds(3)],
+        [(true, false), (false, true), (false, false)]
     );
-    assert!(
-        w.submit(1, 1, 0, 2)
-            .unwrap_err()
-            .downcast_ref::<Refused>()
-            .is_some()
-    );
-    let e = w.submit(1, 1, 0, 3).unwrap_err();
-    assert!(e.downcast_ref::<OverBudget>().is_none() && e.downcast_ref::<Refused>().is_none());
 }

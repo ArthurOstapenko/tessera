@@ -5,8 +5,9 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn args(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| s.to_string()).collect()
+/// The words of `line`, split on spaces.
+fn args(line: &str) -> Vec<String> {
+    line.split(' ').map(String::from).collect()
 }
 
 /// The `--clip <dir>` pipeline flag.
@@ -16,44 +17,27 @@ fn clip(flag: &str) -> Option<bool> {
 
 #[test]
 fn flags_and_words() {
-    let given = [
-        "--n", "2", "--seed", "7", "--clip", "c", "-o", "a.png", "big", "pizza",
-    ];
-    let got = Image::parse(&args(&given), &clip).ok().unwrap();
+    let got = Image::parse(&args("--n 2 --seed 7 --clip c -o a.png big pizza"), &clip);
+    let got = got.ok().unwrap();
     assert_eq!(
         (got.n, got.seed, got.prompt.as_str()),
         (Some(2), Some(7), "big pizza")
     );
     assert_eq!(got.load_flags(), ["--clip", "c"]);
-    assert!(Image::parse(&args(&["--n", "x", "a"]), &clip).is_err());
-    assert!(Image::parse(&args(&["--bad", "1", "a"]), &clip).is_err());
+    assert!(Image::parse(&args("--n x a"), &clip).is_err());
+    assert!(Image::parse(&args("--bad 1 a"), &clip).is_err());
     let usage =
         "image [--n <k>] [--seed <s>] [--image-size <px>] [--clip <dir>] [-o <path>] [prompt...]";
     assert_eq!(Image::usage("[--clip <dir>]"), usage);
-    assert!(
-        Image::parse(&args(&["--help"]), &clip)
-            .err()
-            .is_some_and(|e| e.is_help())
-    );
-    assert!(
-        Image::parse(&args(&["-h"]), &clip)
-            .err()
-            .is_some_and(|e| e.is_help())
-    );
-    assert!(
-        Image::parse(&args(&["--help"]), &|_| Some(true))
-            .err()
-            .is_some_and(|e| e.is_help())
-    );
-    assert_eq!(
-        Image::parse(&args(&["--", "--help"]), &clip)
-            .ok()
-            .unwrap()
-            .prompt,
-        "--help"
-    );
-    let help = Image::help("[--clip <dir>]");
-    assert!(help.contains(usage) && help.contains("--n <k>"));
+    let help = |flag, extra: &dyn Fn(&str) -> Option<bool>| {
+        let err = Image::parse(&args(flag), extra).err();
+        err.is_some_and(|e| e.is_help())
+    };
+    assert!(help("--help", &clip) && help("-h", &clip) && help("--help", &|_| Some(true)));
+    let escaped = Image::parse(&args("-- --help"), &clip).ok().unwrap();
+    assert_eq!(escaped.prompt, "--help");
+    let text = Image::help("[--clip <dir>]");
+    assert!(text.contains(usage) && text.contains("--n <k>"));
 }
 
 #[test]
@@ -62,8 +46,8 @@ fn tool_calls() {
     assert_eq!(schema["required"], json!(["prompt"]));
     assert_eq!(schema["properties"]["n"]["minimum"], json!(1));
     assert_eq!(Image::function()["function"]["name"], json!("image"));
-    let words = Image::tool_args(&Image::example()).ok();
-    assert_eq!(words, Some(args(&["--n", "2", "a red bicycle"])));
+    let words = Image::tool_args(&Image::example()).ok().unwrap();
+    assert_eq!(words, ["--n", "2", "a red bicycle"]);
     assert!(Image::from_json(&json!({"prompt": "a", "n": 0})).is_err());
     assert!(Image::from_json(&json!({"prompt": "a", "seed": 1})).is_err());
 }
@@ -82,7 +66,8 @@ fn tokens_end_drop() {
         id,
         text: "a".into(),
     };
-    let run = Arc::new(Run::new("chatcmpl-1", "/v1/chat/completions", "m", 3));
+    let new_run = |id| Arc::new(Run::new(id, "/v1/chat/completions", "m", 3));
+    let run = new_run("chatcmpl-1");
     let running = Running(run.clone());
     assert!(running.step(&token(1)) && running.step(&token(2)));
     assert!(run.tokens() == 2 && run.first().is_some());
@@ -93,21 +78,17 @@ fn tokens_end_drop() {
         cached: 1,
     };
     assert!(running.step(&done));
-    assert_eq!(
-        (run.end().map(|(_, e)| e), run.cached()),
-        (Some(End::Length), 1)
-    );
+    let end = |r: &Run| r.end().map(|(_, e)| e);
+    assert_eq!((end(&run), run.cached()), (Some(End::Length), 1));
     drop(running);
-    assert_eq!(run.end().map(|(_, e)| e), Some(End::Length));
-
-    let early = Arc::new(Run::new("chatcmpl-2", "/v1/chat/completions", "m", 3));
+    assert_eq!(end(&run), Some(End::Length));
+    let early = new_run("chatcmpl-2");
     let r = Running(early.clone());
     r.step(&token(1));
     drop(r);
-    assert_eq!(early.end().map(|(_, e)| e), Some(End::Early));
-
+    assert_eq!(end(&early), Some(End::Early));
     // Buffered text counts by the token it came from.
-    let stopped = Arc::new(Run::new("chatcmpl-3", "/v1/chat/completions", "m", 3));
+    let stopped = new_run("chatcmpl-3");
     let (r, text) = (Running(stopped.clone()), |token| Step::Text {
         token,
         text: "a".into(),

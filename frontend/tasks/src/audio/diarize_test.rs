@@ -25,7 +25,6 @@ fn diarize_forms() {
     );
     assert_eq!((form.min_speakers, form.max_speakers), (Some(1), Some(4)));
     assert_eq!((form.temperature, form.timestamps), (0.25, true));
-
     for (k, v, want) in [
         ("min_speakers", &b"0"[..], "min_speakers"),
         ("max_speakers", b"0", "max_speakers"),
@@ -49,7 +48,6 @@ fn diarize_forms() {
         let err = parse_form(&ct, &body).err().unwrap();
         assert_eq!((err.status, err.field), (400, Some(want)));
     }
-
     let out: Diarization = serde_json::from_value(json!({
         "text": "hello", "language": "en", "duration": 2.5,
         "speakers": ["SPEAKER_00", "SPEAKER_01"],
@@ -96,10 +94,8 @@ fn diarize_forms() {
     let want = "SPEAKER call_1 1 0.000 1.250 <NA> <NA> SPEAKER_00 <NA> <NA>\n\
                 SPEAKER call_1 1 1.250 1.250 <NA> <NA> Speaker_1 <NA> <NA>";
     assert_eq!(rttm, want);
-    assert_eq!(
-        format_diarize(&out, "srt", "m", None).unwrap_err().field,
-        Some("response_format")
-    );
+    let srt = format_diarize(&out, "srt", "m", None).unwrap_err();
+    assert_eq!(srt.field, Some("response_format"));
 }
 
 #[test]

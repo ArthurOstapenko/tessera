@@ -30,15 +30,23 @@ fn top_k_graph(rows: u64, width: u64, k: u64, split: bool) -> Graph {
     m.finish([(Role::Tokens, &x.top_k(TopK))])
 }
 
-fn check_parity(rows: usize, width: usize, k: usize, data: Vec<f32>, want_kernel: &str) {
+/// Step 0 runs `want_kernel`. `lone` plans have no other step.
+fn check_parity([rows, width, k]: [usize; 3], data: Vec<f32>, want_kernel: &str, lone: bool) {
     let g = top_k_graph(rows as u64, width as u64, k as u64, false);
     let sizes = [(Rows, rows as u64), (Context, width as u64)];
     let input = Tensor::f32(vec![rows, width], data);
     let label = format!("rows={rows} width={width} k={k}");
     parity(&g, &[], from_ref(&input), 0.0, &label, |settings| {
         let plan = guessed(&g, &sizes, settings);
-        assert_eq!(plan.steps.len(), 1);
+        assert!(!lone || plan.steps.len() == 1);
         assert_eq!(plan.steps[0].kernel.name(), want_kernel);
+        // All backends including WGSL render.
+        let Source::Made(body) = plan.steps[0].kernel.source() else {
+            panic!("{want_kernel} has no made source");
+        };
+        let _ = body.text().render(Dialect::Cuda);
+        let _ = body.text().render(Dialect::Metal);
+        body.wgsl().expect("wgsl renders");
         plan
     });
 }
@@ -58,14 +66,10 @@ fn edge_rows(width: usize, k: usize) -> Vec<f32> {
         _ => f32::NEG_INFINITY,
     }));
     // Heavy ties across the threshold.
-    out.extend((0..width).map(|i| {
-        if i < k / 2 {
-            5.0
-        } else if i < k * 2 {
-            1.0
-        } else {
-            -1.0
-        }
+    out.extend((0..width).map(|i| match i {
+        i if i < k / 2 => 5.0,
+        i if i < k * 2 => 1.0,
+        _ => -1.0,
     }));
     // Signed zeros, infinities, and NaNs.
     out.extend((0..width).map(|i| match i % 8 {
@@ -95,7 +99,7 @@ fn edge_rows(width: usize, k: usize) -> Vec<f32> {
 #[test]
 fn radix_parity() {
     // Edge cases on odd width with k = 64.
-    check_parity(10, 1025, 64, edge_rows(1025, 64), "radix_top_k");
+    check_parity([10, 1025, 64], edge_rows(1025, 64), "radix_top_k", true);
     // Width <= k, multi-row batch, and GLM-5.3 scale cases.
     let mut noise = Noise(9);
     for (r, w, k) in [
@@ -105,29 +109,26 @@ fn radix_parity() {
         (4, 5000, 2048),
     ] {
         let vals: Vec<f32> = (0..r * w).map(|_| noise.draw()).collect();
-        check_parity(r, w, k, vals, "radix_top_k");
+        check_parity([r, w, k], vals, "radix_top_k", true);
     }
     let mut big = Vec::with_capacity(2 * 131_072);
     big.extend((0..131_072).map(|_| noise.draw()));
-    for i in 0..131_072 {
-        big.push(if i % 40 == 0 {
-            ((i % 17) as f32) - 4.0
-        } else {
-            f32::NEG_INFINITY
-        });
-    }
-    check_parity(2, 131_072, 2048, big, "radix_top_k");
+    big.extend((0..131_072).map(|i| match i % 40 {
+        0 => ((i % 17) as f32) - 4.0,
+        _ => f32::NEG_INFINITY,
+    }));
+    check_parity([2, 131_072, 2048], big, "radix_top_k", true);
     // Low-mantissa values test the third 10-bit pass.
     let base = 1.0f32.to_bits();
     let fine: Vec<f32> = (0..4096u32)
         .map(|i| f32::from_bits(base + ((i.wrapping_mul(2654435761)) & 0x3ff)))
         .collect();
-    check_parity(1, 4096, 128, fine, "radix_top_k");
+    check_parity([1, 4096, 128], fine, "radix_top_k", true);
     // Uncached key path: k = 4096.
     let wide_k: Vec<f32> = (0..2 * 6000)
         .map(|i| if i % 11 == 0 { f32::NAN } else { noise.draw() })
         .collect();
-    check_parity(2, 6000, 4096, wide_k, "radix_top_k_4096");
+    check_parity([2, 6000, 4096], wide_k, "radix_top_k_4096", true);
 }
 
 #[test]
@@ -198,32 +199,15 @@ fn radix_indexed_attention() {
 #[test]
 fn peaks_chunk_parity() {
     for (width, k) in [(8192usize, 1usize), (8195, 1), (8192, 8), (8195, 8)] {
-        let rows = 10usize;
-        let g = top_k_graph(rows as u64, width as u64, k as u64, false);
-        let sizes = [(Rows, rows as u64), (Context, width as u64)];
-        let input = Tensor::f32(vec![rows, width], edge_rows(width, k));
-        let label = format!("width={width} k={k}");
-        parity(&g, &[], from_ref(&input), 0.0, &label, |settings| {
-            let plan = guessed(&g, &sizes, settings);
-            assert_eq!(plan.steps[0].kernel.name(), "peaks_chunk");
-            let Source::Made(body) = plan.steps[0].kernel.source() else {
-                panic!("peaks_chunk has no made source");
-            };
-            let _ = body.text().render(Dialect::Cuda);
-            let _ = body.text().render(Dialect::Metal);
-            body.wgsl().expect("peaks_chunk wgsl renders");
-            plan
-        });
+        check_parity([10, width, k], edge_rows(width, k), "peaks_chunk", false);
     }
 }
 
 #[test]
 fn wide_grid_peaks() {
     let width = 65_520u64;
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 32_769),
-        Dim::bounded(Context, width),
-    ]);
+    let dims = vec![Dim::bounded(Rows, 32_769), Dim::bounded(Context, width)];
+    let m = Model::new(dims);
     let [x] = m.entry(EntryKind::Forward, [floats([Rows, Context])]);
     let g = m.finish([(Role::Tokens, &x.top_k(1u64))]);
     let mut dev = Device::guess(&host());

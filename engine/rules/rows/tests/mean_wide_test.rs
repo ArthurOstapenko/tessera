@@ -181,11 +181,8 @@ fn l2_clip_fused() {
             Dim::fixed(Heads, heads as u64),
             Dim::fixed(Hidden, width as u64),
         ]);
-        let (x_p, w_p, p_p) = (
-            floats([Rows, Heads, Hidden]),
-            floats([Heads, Hidden]),
-            ids([Rows]),
-        );
+        let x_p = floats([Rows, Heads, Hidden]);
+        let w_p = floats([Heads, Hidden]);
         let mut inputs = vec![noise.tensor(vec![rows, heads, width])];
         let g = match (with_scale, with_log) {
             (false, false) => {
@@ -198,7 +195,7 @@ fn l2_clip_fused() {
                 m.finish([(Role::Logits, &x.mul(&w).l2_clip(1.0, 1e-3))])
             }
             (true, true) => {
-                let [x, w, pos] = m.entry(EntryKind::Forward, [x_p, w_p, p_p]);
+                let [x, w, pos] = m.entry(EntryKind::Forward, [x_p, w_p, ids([Rows])]);
                 let out = x.mul(&w).l2_clip(1.0, 1e-3).log_scale(&pos, 4.0, 0.5);
                 let pos_data: Vec<u32> = (0..rows as u32).map(|i| i * 3 + 1).collect();
                 inputs.push(noise.tensor(vec![heads, width]));
@@ -230,30 +227,24 @@ fn clip_rows(width: u64) -> Graph {
     unary(dims, [Rows, HeadDim], |x| x.l2_clip(1.0, 1e-3))
 }
 
-/// The host, on an apple9 chip called `name`.
-fn apple9(name: &str) -> Device {
-    let metal = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: name.into(),
-        ..Platform::assumed(Limits::assumed())
-    };
-    Device::guess(&host()).on(metal)
-}
-
 #[test]
 fn lane_clip_is_picked() {
     // The chip table prices both kernels.
-    let device = apple9("Apple M3 Pro");
-    let shapes = [
+    let metal = Platform {
+        backend: "metal".into(),
+        arch: "apple9".into(),
+        name: "Apple M3 Pro".into(),
+        ..Platform::assumed(Limits::assumed())
+    };
+    let device = Device::guess(&host()).on(metal);
+    for (rows, width) in [
         (8, 128),
         (24, 128),
         (24, 16),
         (4, 256),
         (256, 128),
         (768, 128),
-    ];
-    for (rows, width) in shapes {
+    ] {
         let plan = lower(&clip_rows(width), 0, &[(Rows, rows)], &device).unwrap();
         assert_eq!(plan.steps[0].rule, "lane_l2_clip", "{rows}x{width}");
     }

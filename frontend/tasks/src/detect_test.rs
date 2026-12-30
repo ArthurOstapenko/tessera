@@ -3,7 +3,6 @@ use crate::detect::codec::{
     letterbox_rgb, letterbox_rgb_into, resolve_classes, scale_box,
 };
 use crate::detect::{PixelPool, evict_pixels, return_pixels, take_pixels};
-use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +19,6 @@ fn letterbox_pads() {
             && (out[48] - 1.0).abs() < 1e-6
             && (out[144] - pad).abs() < 1e-6
     );
-
     // Reuse one buffer across aspect ratios.
     let (mut reused, mut scratch) = (out, LetterboxScratch::default());
     let tall = vec![51u8; 6 * 12 * 3];
@@ -28,7 +26,6 @@ fn letterbox_pads() {
     assert_eq!((m2.new_w, m2.new_h, m2.pad_x, m2.pad_y), (4, 8, 2, 0));
     let ok = (reused[0] - pad).abs() < 1e-6 && (reused[6] - 0.2).abs() < 1e-6;
     assert!(ok && (reused[18] - pad).abs() < 1e-6);
-
     // Non-uniform gradient hits both 4-row and tail paths.
     let (ow, oh, tw, th) = (11, 9, 7, 7);
     let mut grad = vec![0u8; ow * oh * 3];
@@ -62,7 +59,6 @@ fn letterbox_pads() {
         }
     }
     assert!((gout[6 * tw * 3] - pad).abs() < 1e-6);
-
     // PixelPool bounds buffers per size and clears evicted sizes.
     let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
     (0..6).for_each(|_| {
@@ -92,30 +88,15 @@ fn end2end_topk() {
         (meta.new_w, meta.new_h, meta.pad_x, meta.pad_y),
         (480, 640, 80, 0)
     );
-
     let anchors = 80 * 80 + 40 * 40 + 20 * 20;
     let (mut boxes, mut scores) = (vec![0.0f32; anchors * 4], vec![0.0f32; anchors * 80]);
     let a = 10 * 80 + 20;
     boxes[a * 4..a * 4 + 4].copy_from_slice(&[2.0, 1.0, 2.0, 1.0]);
     (scores[a * 80 + 5], scores[a * 80]) = (0.92, 0.70);
-
-    let dec = |f, ag, ek| decode_full(&boxes, &scores, 80, &meta, 0.25, 10, &labels, f, ag, ek);
-    assert!(
-        decode_full(
-            &boxes,
-            &scores[1..],
-            80,
-            &meta,
-            0.25,
-            10,
-            &labels,
-            None,
-            false,
-            None
-        )
-        .is_err()
-    );
-    let dec = |f, ag, ek| dec(f, ag, ek).unwrap();
+    let dec =
+        |s: &[f32], f, ag, ek| decode_full(&boxes, s, 80, &meta, 0.25, 10, &labels, f, ag, ek);
+    assert!(dec(&scores[1..], None, false, None).is_err());
+    let dec = |f, ag, ek| dec(&scores, f, ag, ek).unwrap();
     let dets = dec(None, false, None);
     assert_eq!(
         (dets.len(), &*dets[0].label, dets[0].class_id),
@@ -123,7 +104,6 @@ fn end2end_topk() {
     );
     assert!((dets[0].confidence - 0.92).abs() < 1e-6);
     assert_eq!(dets[0].bbox, scale_box([148.0, 76.0, 180.0, 92.0], &meta));
-
     let mk = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let rc = |xs: &[&str]| resolve_classes(Some(&mk(xs)), &labels);
     assert_eq!(rc(&["person", "5"]), Ok(Some(vec![0, 5])));
@@ -133,7 +113,6 @@ fn end2end_topk() {
     assert!(rc(&["not_a_class"]).is_err() && rc(&["99, 100"]).is_err());
     let cleaned = crate::detect::codec::clean_labels(&mk(&["b, a", " a ", "c,,b", ""]));
     assert_eq!(cleaned, ["b", "a", "c"]);
-
     let (mut cache, mut encoded) = (EmbedCache::new(|| 0), Vec::<String>::new());
     let mut enc = |refs: &[&str]| {
         encoded.extend(refs.iter().map(|s| (*s).to_string()));
@@ -147,10 +126,8 @@ fn end2end_topk() {
     cache.get_or_encode(&mk(&["a", "b"]), &mut enc).unwrap();
     assert_eq!(encoded, mk(&["a", "b", "c", "d", "b"]));
     assert!(cache.get_or_encode(&mk(&["e"]), |_| Ok(vec![])).is_err());
-
     let p = dec(Some(&[0]), false, None);
     assert_eq!((p.len(), &*p[0].label), (1, "person"));
-
     let kp = decode_keypoints(a, &[0.5, -0.5, 0.0], 1, 3, &meta);
     assert!((kp[0][0] - (168.0 - 80.0) / (480.0 / 810.0)).abs() < 1e-3);
     assert!((kp[0][1] - 80.0 / (640.0 / 1080.0)).abs() < 1e-3 && (kp[0][2] - 0.5).abs() < 1e-6);
@@ -174,33 +151,18 @@ fn detect_into_f32() {
     let back = t.into_f32().unwrap();
     assert_eq!(back.as_ptr(), ptr, "expected zero-copy move");
     assert_eq!(back, vec![1.25, -2.5, 3.75, 4.0]);
-
     let z = tessera_engine::Tensor::zeros(vec![4], tessera_engine::DType::F32);
     assert_eq!(z.into_f32().unwrap(), vec![0.0; 4]);
 }
 
 #[test]
-#[allow(clippy::disallowed_methods)]
 fn detect_sizer_counts() {
     use crate::api::{Detect, DetectRequest};
-    use tessera_engine::{PathSeg, Pick, Settings, sizer, yolo26};
+    use tessera_engine::{Pick, Settings, sizer, yolo26};
     let g = yolo26::program(&yolo26::Config::preset(yolo26::Scale::N, 32));
-    let (mut hdr, mut off) = (serde_json::Map::new(), 0usize);
-    for w in &g.weights {
-        let dim = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        let sh: Vec<usize> = w.ty.shape.0.iter().map(dim).collect();
-        let n = sh.iter().product::<usize>() * 4;
-        let meta = json!({"dtype": "F32", "shape": sh, "data_offsets": [off, off + n]});
-        hdr.insert(PathSeg::dotted(&w.path), meta);
-        off += n;
-    }
-    let h = serde_json::to_vec(&Value::Object(hdr)).unwrap();
-    let mut buf = (h.len() as u64).to_le_bytes().to_vec();
-    buf.extend_from_slice(&h);
-    buf.resize(buf.len() + off, 0);
-    let tag = format!("tessera_detect_sizer_{}.safetensors", std::process::id());
-    let path = std::env::temp_dir().join(tag);
-    std::fs::write(&path, buf).unwrap();
+    let dir = tessera_testkit::Scratch::new("detect-sizer");
+    let path = dir.join("model.safetensors");
+    tessera_testkit::zero_weights(&path, &g, &[], str::to_owned);
     let s = Settings {
         backend: Pick::Cpu,
         ..Default::default()
@@ -216,7 +178,6 @@ fn detect_sizer_counts() {
     req.imgsz = Some(65_504);
     let err = d.unwrap().detect(&req).unwrap_err().to_string();
     assert!(err.contains("must be at most"), "{err}");
-    let _ = std::fs::remove_file(&path);
     let ok = sized.weights > 0 && sized.scratch > 0 && sized.largest > 0;
     assert!(ok, "{sized:?}");
 }

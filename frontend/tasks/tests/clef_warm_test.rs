@@ -1,42 +1,21 @@
 //! Eager plan warming for Clef-2 sizing and load-time budget enforcement.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 use std::path::Path;
 use tessera_bundle::family::clef_head::{ClefLimits, open as open_head, warm_backbone_shapes};
 use tessera_bundle::{Overrides, names::repo};
 use tessera_engine::clef_head::{Config as HeadCfg, program as head_program};
 use tessera_engine::keys::{Keys, Offered};
 use tessera_engine::qwen4_exp::{Config as BbCfg, DenseMlp, hidden_stepper};
-use tessera_engine::{
-    Graph, Memory, Model, PathSeg, Pick, Pins, Recipe, Settings, progress::Progress, sizer,
-};
+use tessera_engine::{Memory, Model, Pick, Pins, Recipe, Settings, progress::Progress, sizer};
 use tessera_tasks::clef::{ClefLoad, ClefWorker};
+use tessera_testkit::zero_weights;
 
 const BB_CFG: &str = r#"{"architectures":["Qwen4ForCausalLM"],"model_type":"qwen4_exp","vocab_size":32,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"hc_count":2,"hc_lowrank":8,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":4,"layer_types":["full_attention"],"partial_rotary_factor":0.5,"rope_parameters":{"rope_theta":10000,"partial_rotary_factor":0.5},"rms_norm_eps":1e-6,"eos_token_id":15,"tie_word_embeddings":false}"#;
 const HEAD_CFG: &str =
     r#"{"hidden_size":32,"width":16,"heads":2,"feedforward":32,"layers":1,"routing_layers":1}"#;
 const TOK: &str = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}"#;
 const BB_MAP: &str = "final_hc.=hyper_connection_mixer. embed=embed_tokens attn_hc.=attn_hyper_connection. mlp_hc.=mlp_hyper_connection. .attn.=.self_attn. .norm=.hc_norm .inject=.block_inject_weight .mlp.down=.mlp.MD .mlp.up=.mlp.MU .down=.input_mix_weight_down .up=.input_mix_weight_up .q_norm=.QN .k_norm=.KN .q=.q_proj .k=.k_proj .v=.v_proj .o=.o_proj .gate=.gate_proj .QN=.q_norm .KN=.k_norm .MD=.down_proj .MU=.up_proj";
-
-fn write_st(path: &Path, g: &Graph, extra: &[(&str, Vec<usize>)], map: impl Fn(&str) -> String) {
-    let (mut hdr, mut off) = (Map::new(), 0usize);
-    let mut add = |name: String, shape: Vec<usize>| {
-        let len = shape.iter().product::<usize>() * 4;
-        let v = json!({"dtype": "F32", "shape": shape, "data_offsets": [off, off + len]});
-        hdr.insert(name, v);
-        off += len;
-    };
-    extra.iter().for_each(|(n, s)| add((*n).into(), s.clone()));
-    for w in &g.weights {
-        let d = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        let s = w.ty.shape.0.iter().map(d).collect();
-        add(map(&PathSeg::dotted(&w.path)), s);
-    }
-    let meta = serde_json::to_vec(&Value::Object(hdr)).unwrap();
-    let mut out = [meta.len().to_le_bytes().as_slice(), &meta].concat();
-    out.resize(out.len() + off, 0);
-    std::fs::write(path, out).unwrap();
-}
 
 fn write_clef(dir: &Path, bounds: [u64; 3]) {
     let bo = [Offered::parse("config.json", BB_CFG).unwrap()];
@@ -49,7 +28,7 @@ fn write_clef(dir: &Path, bounds: [u64; 3]) {
         format!("model.{s}.weight")
     };
     let lm = [("lm_head.weight", vec![32, 32])];
-    write_st(&dir.join("model.safetensors"), &bg, &lm, bb_map);
+    zero_weights(&dir.join("model.safetensors"), &bg, &lm, bb_map);
     std::fs::write(dir.join("config.json"), BB_CFG).unwrap();
     std::fs::write(dir.join("tokenizer.json"), TOK).unwrap();
     std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
@@ -62,7 +41,7 @@ fn write_clef(dir: &Path, bounds: [u64; 3]) {
         let (_, raw) = hr.iter().find(|(k, _)| *k == pat).unwrap();
         raw.replace(".*.", ".0.")
     };
-    write_st(&dir.join("joint_head.safetensors"), &hg, &[], h_map);
+    zero_weights(&dir.join("joint_head.safetensors"), &hg, &[], h_map);
 }
 
 #[test]

@@ -11,7 +11,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, Plan, lower};
 use tessera_rule_cases::testing::{names, parity};
 use tessera_run_device::testing::host;
-use tessera_testkit::graphs::unary;
+use tessera_testkit::graphs::{floats, unary};
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Port, Role};
 
@@ -82,7 +82,6 @@ fn lane_softmax_parity() {
 fn lane_softmax_neg_inf() {
     for width in [8usize, 64, 600, 9216] {
         let g = softmax_graph(width, false);
-        let sizes = [(Rows, 2u64)];
         let mut data = vec![f32::NEG_INFINITY; 2 * width];
         data[1] = 2.0;
         data[width - 1] = 3.0;
@@ -90,7 +89,7 @@ fn lane_softmax_neg_inf() {
         data[width + width / 2] = -2.0;
         let inp = Tensor::f32(vec![2, width], data);
         let dev = Device::guess(&host()).favoring("lane_softmax");
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
+        let plan = lower(&g, 0, &[(Rows, 2)], &dev).unwrap();
         let label = format!("neg_inf width={width}");
         parity(&g, &[], from_ref(&inp), 1e-6, &label, |_| plan.clone());
     }
@@ -99,7 +98,7 @@ fn lane_softmax_neg_inf() {
 #[test]
 fn load_keys_distinct() {
     use tessera_graph::DimName::{HeadDim, Heads};
-    use tessera_graph::Pairs;
+    use tessera_graph::{Pairs, Shape};
     use tessera_lower::Platform;
 
     let cuda = Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
@@ -113,18 +112,13 @@ fn load_keys_distinct() {
     let check_pair = |g: &Graph, dev: &Device, want: &str| {
         assert_ne!(key_of(g, 4, dev, want), key_of(g, 8, dev, want));
     };
-
-    // LaneSoftmax
-    check_pair(
-        &softmax_graph(128, true),
-        &cuda.clone().favoring("lane_softmax"),
-        "lane_softmax",
-    );
-
-    let p = |role, ty| Port { role, ty };
-    fn t_f32<const N: usize>(d: [tessera_graph::DimName; N]) -> TensorType {
-        TensorType::new(d, DType::F32)
-    }
+    let favoring = |rule: &str| cuda.clone().favoring(rule);
+    let positions = |shape: Shape| Port {
+        role: Role::Positions,
+        ty: TensorType::new(shape, DType::U32),
+    };
+    let lane_g = softmax_graph(128, true);
+    check_pair(&lane_g, &favoring("lane_softmax"), "lane_softmax");
 
     // BySum and LaneSum key on their forms.
     let center = rows64(128, |x| x.act(Act::Silu).center());
@@ -132,70 +126,41 @@ fn load_keys_distinct() {
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
     for (rule, want) in [("by_sum", "center"), ("lane_sum", "lane_center")] {
-        let dev = cuda.clone().favoring(rule);
-        let narrow = dev.clone().pinned(bf16.clone());
-        assert_ne!(
-            key_of(&center, 4, &dev, want),
-            key_of(&center, 4, &narrow, want)
-        );
+        let narrow = favoring(rule).pinned(bf16.clone());
+        let wide_key = key_of(&center, 4, &favoring(rule), want);
+        assert_ne!(wide_key, key_of(&center, 4, &narrow, want));
     }
-
-    // L2Clip
     let clip_g = rows64(8, |x| x.l2_clip(1.0, 1e-3));
-    check_pair(&clip_g, &cuda.clone().favoring("l2_clip"), "l2_clip");
-
-    // LayerNorm
+    check_pair(&clip_g, &favoring("l2_clip"), "l2_clip");
     let ln_g = rows64(128, |x| x.center().rms(1e-5));
-    check_pair(
-        &ln_g,
-        &cuda.clone().favoring("layer_norm"),
-        "lane_layer_norm",
-    );
+    check_pair(&ln_g, &favoring("layer_norm"), "lane_layer_norm");
 
-    // NormRope (width=64) and NormRope4 (width=128)
+    // NormRope at width 64 and NormRope4 at width 128.
     let rope_norm_g = |w: u64| {
-        use tessera_graph::Shape;
         let m = Model::new(vec![
             Dim::bounded(Rows, 64),
             Dim::fixed(Heads, 4),
             Dim::fixed(HeadDim, w),
         ]);
-        let pos_ty = TensorType::new(Shape(vec![Rows.into(), 3.into()]), DType::U32);
-        let [x, coords] = m.entry(
-            EntryKind::Forward,
-            [
-                p(Role::Tokens, t_f32([Rows, Heads, HeadDim])),
-                p(Role::Positions, pos_ty),
-            ],
-        );
+        let pos = positions(Shape(vec![Rows.into(), 3.into()]));
+        let [x, coords] = m.entry(EntryKind::Forward, [floats([Rows, Heads, HeadDim]), pos]);
         let s = (w / 2) as u32;
-        let y = x.act(Act::Silu).rms(1e-6).mrope(
-            &coords,
-            10_000.0,
-            [s / 2, s / 4, s - s / 2 - s / 4],
-            false,
-        );
+        let sections = [s / 2, s / 4, s - s / 2 - s / 4];
+        let y = x
+            .act(Act::Silu)
+            .rms(1e-6)
+            .mrope(&coords, 10_000.0, sections, false);
         m.finish([(Role::Logits, &y)])
     };
     check_pair(&rope_norm_g(64), &cuda, "rms_rope");
     check_pair(&rope_norm_g(128), &cuda, "rms_rope4");
 
-    // SliceRope
-    let sr_g = {
-        let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 256)]);
-        let pos_ty = TensorType::new([Rows], DType::U32);
-        let [x, pos] = m.entry(
-            EntryKind::Forward,
-            [
-                p(Role::Tokens, t_f32([Rows, Hidden])),
-                p(Role::Positions, pos_ty),
-            ],
-        );
-        let q = x
-            .slice(1, 0, 128)
-            .reshape(vec![Rows.into(), 2.into(), 64.into()]);
-        m.finish([(Role::Logits, &q.rope(&pos, 10_000.0, Pairs::Halves))])
-    };
-    let no_slice = cuda.clone().without("strided");
-    check_pair(&sr_g, &no_slice, "slice_rope_x4");
+    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, 256)]);
+    let pos = positions(Shape(vec![Rows.into()]));
+    let [x, pos] = m.entry(EntryKind::Forward, [floats([Rows, Hidden]), pos]);
+    let q = x
+        .slice(1, 0, 128)
+        .reshape(vec![Rows.into(), 2.into(), 64.into()]);
+    let sr_g = m.finish([(Role::Logits, &q.rope(&pos, 10_000.0, Pairs::Halves))]);
+    check_pair(&sr_g, &cuda.clone().without("strided"), "slice_rope_x4");
 }

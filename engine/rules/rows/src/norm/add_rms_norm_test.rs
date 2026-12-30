@@ -35,13 +35,8 @@ fn sum_form_key_order() {
     let dev = || Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
     let n = base.base.rows * base.base.width;
     let (x, y) = (dev().seconds(&base, n), dev().seconds(&b, n));
-    let (ab, ba) = (dev(), dev());
-    let got = (
-        ab.seconds(&base, n),
-        ab.seconds(&b, n),
-        ba.seconds(&b, n),
-        ba.seconds(&base, n),
-    );
     assert_ne!(x, y);
-    assert_eq!(got, (x, y, y, x));
+    let (ab, ba) = (dev(), dev());
+    assert_eq!((ab.seconds(&base, n), ab.seconds(&b, n)), (x, y));
+    assert_eq!((ba.seconds(&b, n), ba.seconds(&base, n)), (y, x));
 }

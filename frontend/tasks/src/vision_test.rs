@@ -27,7 +27,6 @@ fn decode_and_format() {
 #[test]
 fn mrope_and_expansion() {
     use tessera_engine::{VisualPrompt, VisualSpan};
-
     // Two images with newline stride W+1.
     let span = |pos, len, embed_off, grid_h, grid_w, row_stride| VisualSpan {
         pos,
@@ -54,7 +53,6 @@ fn mrope_and_expansion() {
         assert_eq!(vp.mrope_at(pos), want);
     }
     assert!(vp.embed_at(1).is_none() && vp.embed_at(2).is_some() && vp.embed_at(8).is_none());
-
     // Placeholder expansion of one span with row breaks.
     let (emb, spans) = (vec![0.0; 12], vec![(6, 0, 2, 2, 3)]);
     let (toks, vp) = expand_prompt(vec![10, 99, 11], 99, spans, emb, 2).unwrap();

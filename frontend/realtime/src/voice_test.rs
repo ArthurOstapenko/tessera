@@ -28,7 +28,6 @@ impl SpeechClauses for Clauses {
         });
         Ok(())
     }
-
     fn cancel(&mut self) {
         if !self.0 {
             self.0 = true;
@@ -55,7 +54,6 @@ impl Speech for Engine {
             model: "mock",
         }
     }
-
     fn synthesize(
         &self,
         _: Vec<i32>,
@@ -65,7 +63,6 @@ impl Speech for Engine {
     ) -> Result<(), Error> {
         Err("unused".into())
     }
-
     fn open_clauses(
         &self,
         voice: Option<&str>,
@@ -102,12 +99,9 @@ fn voice_clauses() {
     let mk = || crate::audio::Resampler::new(44_100, 16_000);
     let (mut r, mut r2) = (mk(), mk());
     let tone: Vec<f32> = (0..8820).map(|i| (i as f32 * 0.05).sin()).collect();
-    let split = [
-        r.process(&tone[..4410], false),
-        r.process(&tone[4410..], false),
-        r.drain(),
-    ]
-    .concat();
+    let mut split = r.process(&tone[..4410], false);
+    split.extend(r.process(&tone[4410..], false));
+    split.extend(r.drain());
     let whole = [r2.process(&tone, false), r2.drain()].concat();
     assert_eq!(split.len(), whole.len());
     assert!(split.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 1e-6));

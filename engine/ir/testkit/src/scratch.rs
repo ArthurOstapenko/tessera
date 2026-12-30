@@ -105,3 +105,32 @@ pub fn steer_fixture(
     file.append(&mut data);
     std::fs::write(path, file).expect("write steering fixture");
 }
+
+/// Writes `extra`, then `g` weights, as zero F32 safetensors.
+pub fn zero_weights(
+    path: &Path,
+    g: &tessera_graph::Graph,
+    extra: &[(&str, Vec<usize>)],
+    name: impl Fn(&str) -> String,
+) {
+    use serde_json::{Map, Value, json};
+    let (mut header, mut off) = (Map::new(), 0usize);
+    let mut add = |name: String, shape: Vec<usize>| {
+        let len = shape.iter().product::<usize>() * 4;
+        let meta = json!({"dtype": "F32", "shape": shape, "data_offsets": [off, off + len]});
+        header.insert(name, meta);
+        off += len;
+    };
+    for (n, shape) in extra {
+        add((*n).into(), shape.clone());
+    }
+    for w in &g.weights {
+        let dim = |e: &tessera_graph::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
+        let shape = w.ty.shape.0.iter().map(dim).collect();
+        add(name(&tessera_graph::PathSeg::dotted(&w.path)), shape);
+    }
+    let meta = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut out = [(meta.len() as u64).to_le_bytes().as_slice(), &meta].concat();
+    out.resize(out.len() + off, 0);
+    std::fs::write(path, out).expect("write zero weights");
+}

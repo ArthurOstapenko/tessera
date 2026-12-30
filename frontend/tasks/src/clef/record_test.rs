@@ -2,6 +2,7 @@
 
 use super::record::encode;
 use crate::Error;
+use crate::api::FieldKind::{Choice, Noul, Score};
 use crate::api::{Field, FieldKind, Record};
 use serde_json::{Value, json};
 
@@ -27,26 +28,23 @@ const PROMPT: &str = include_str!("../../tests/clef_prompt.txt");
 fn matches_the_reference_prompt() {
     let record = Record {
         state: json!({"zeta": [1, 2.5, null, true], "alpha": "héllo \"q\"", "n": {"b": 1, "a": 2}}),
-        fields: vec![
-            field(
+        fields: [
+            (
                 "risk",
-                FieldKind::Choice,
-                Some(json!("How risky?")),
-                Some(json!({"low": "Safe", "high": "Danger", "mid": null})),
+                Choice,
+                json!("How risky?"),
+                json!({"low": "Safe", "high": "Danger", "mid": null}),
             ),
-            field(
-                "ok",
-                FieldKind::Noul,
-                Some(json!("")),
-                Some(json!({"true": "Fine"})),
-            ),
-            field(
+            ("ok", Noul, json!(""), json!({"true": "Fine"})),
+            (
                 "grade",
-                FieldKind::Score,
-                Some(json!({"b": 1, "a": "x"})),
-                Some(json!(["bad", "so-so", "great"])),
+                Score,
+                json!({"b": 1, "a": "x"}),
+                json!(["bad", "so-so", "great"]),
             ),
-        ],
+        ]
+        .map(|(id, kind, i, c)| field(id, kind, Some(i), Some(c)))
+        .into(),
     };
     let got = encode(&bytes, &record, 16384).unwrap();
     assert_eq!(got.ids.len(), 1010);
@@ -75,7 +73,7 @@ fn matches_the_reference_prompt() {
 fn cuts_long_state() {
     let record = Record {
         state: json!("x".repeat(400)),
-        fields: vec![field("q", FieldKind::Noul, Some(json!("Is it?")), None)],
+        fields: vec![field("q", Noul, Some(json!("Is it?")), None)],
     };
     let got = encode(&bytes, &record, 700).unwrap();
     assert_eq!(got.ids.len(), 700);

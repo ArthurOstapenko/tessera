@@ -10,14 +10,14 @@ use tessera_graph::Stage;
 use tessera_graph::{DType, Dim, DimName, Graph, NodeId, TensorType, cut, verify};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{
-    Cache, Device, Error, Lanes, Limits, Pins, Plan, Platform, Settings, T, Term, Tree,
-    Unsupported, View, Wants, lower, rules,
+    Cache, Device, Error, Lanes, Limits, Pins, Platform, Settings, T, Term, Tree, Unsupported,
+    View, Wants, lower, rules,
 };
-use tessera_rule_cases::testing::{cuda_gpu, guessed, names, parity};
+use tessera_rule_cases::testing::{cuda_gpu, guessed, inputs, names, parity};
 use tessera_run::open;
 use tessera_run_device::testing::{host, lockstep, runs};
 use tessera_testkit::graphs::{self, floats, ids};
-use tessera_testkit::{Noise, fill, max_abs_diff};
+use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Model, Norm, Pairs, Role, Vector, Weights, declare};
 
 const SIZES: [(DimName, u64); 3] = [(Seqs, 2), (Rows, 3), (Context, 5)];
@@ -65,6 +65,11 @@ struct LnW {
 
 fn port(role: Role, ty: TensorType) -> tessera_trace::Port {
     tessera_trace::Port { role, ty }
+}
+
+/// A norm weight of `n` draws near 1.
+fn norm_weight(noise: &mut Noise, n: usize) -> Tensor {
+    Tensor::f32(vec![n], (0..n).map(|_| 0.5 + noise.draw()).collect())
 }
 
 /// The rules this crate registers.
@@ -129,12 +134,7 @@ fn rules_match(settings: &Settings) -> Vec<&'static str> {
             // The nodes one rule covered, as their own graph.
             let sub = cut(g, &step.covers);
             verify(&sub).unwrap();
-            let ports = &sub.entries[0].inputs;
-            let inputs: Vec<Tensor> = ports
-                .iter()
-                .map(|p| fill(&sub, &p.ty, &SIZES, &mut noise).unwrap())
-                .collect();
-            let off = gap(&sub, &inputs, &device, settings);
+            let off = gap(&sub, &inputs(&sub, &SIZES, &mut noise), &device, settings);
             assert!(off < 1e-4, "{:?} is off by {off:e}", step.kernel);
         }
     }
@@ -155,11 +155,7 @@ fn rules_match_cpu() {
 
 /// Rows clipped to length 1, then scaled by position.
 fn clipped() -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, 8),
-        Dim::fixed(HeadDim, 16),
-    ]);
+    let m = Model::new([&dims()[..2], &[Dim::fixed(HeadDim, 16)]].concat());
     let ports = [floats([Seqs, Rows, HeadDim]), ids([Seqs, Rows])];
     let [x, at] = m.entry(EntryKind::Forward, ports);
     let out = x.l2_clip(1.0, 1e-3).log_scale(&at, 4.0, 0.5);
@@ -201,16 +197,12 @@ fn rotations() -> Graph {
     m.finish([(Role::Logits, &turn(&x).add(&turn(&y)).act(Act::Silu))])
 }
 
-fn count(plan: &Plan, kernel: &str) -> usize {
-    let named = |s: &&tessera_lower::Step| s.kernel.name() == kernel;
-    plan.steps.iter().filter(named).count()
-}
-
 #[test]
 fn rotations_share_angles() {
     let g = rotations();
     let plain = lower(&g, 0, &SIZES, &Device::guess(&host())).unwrap();
-    assert_eq!((count(&plain, "angles"), count(&plain, "rope")), (1, 2));
+    let count = |k| names(&plain).iter().filter(|n| **n == k).count();
+    assert_eq!((count("angles"), count("rope")), (1, 2));
     // Rope has no competing rule, so favoring it changes nothing.
     let favored = Device::guess(&host()).favoring("rope");
     let skewed = plain != lower(&g, 0, &SIZES, &favored).unwrap();
@@ -253,10 +245,10 @@ fn gelu_and_mrope() {
     use tessera_graph::Shape;
     let mut noise = Noise(19);
     let cases = [
-        (72u64, 2u64, 10_000.0f32, [18u32, 18, 0], false),
-        (128u64, 3u64, 5_000_000.0f32, [24u32, 20, 20], true),
+        (72usize, 2usize, 10_000.0, [18, 18, 0], false, "norm_rope"),
+        (128, 3, 5_000_000.0, [24, 20, 20], true, "norm_rope4"),
     ];
-    for (width, axes, theta, sections, interleaved) in cases {
+    for (width, axes, theta, sections, interleaved, want_norm) in cases {
         #[derive(Weights)]
         struct QkW {
             #[shape(HeadDim)]
@@ -265,38 +257,22 @@ fn gelu_and_mrope() {
         let m = Model::new(vec![
             Dim::bounded(Rows, 8),
             Dim::fixed(Heads, 2),
-            Dim::fixed(HeadDim, width),
+            Dim::fixed(HeadDim, width as u64),
         ]);
         let qw: QkW = declare(&m);
-        let xport = port(
-            Role::Tokens,
-            TensorType::new([Rows, Heads, HeadDim], DType::F32),
-        );
-        let cport_ty = TensorType::new(Shape(vec![Rows.into(), axes.into()]), DType::U32);
+        let xty = TensorType::new([Rows, Heads, HeadDim], DType::F32);
+        let axes_dim = (axes as u64).into();
+        let cport_ty = TensorType::new(Shape(vec![Rows.into(), axes_dim]), DType::U32);
         let cport = port(Role::Positions, cport_ty);
-        let [x, coords] = m.entry(EntryKind::Forward, [xport, cport]);
-        let out =
-            x.act(Act::Gelu)
-                .rms_norm(&qw.w, 1e-6)
-                .mrope(&coords, theta, sections, interleaved);
+        let [x, coords] = m.entry(EntryKind::Forward, [port(Role::Tokens, xty), cport]);
+        let normed = x.act(Act::Gelu).rms_norm(&qw.w, 1e-6);
+        let out = normed.mrope(&coords, theta, sections, interleaved);
         let g = m.finish([(Role::Logits, &out)]);
         let rows = 5usize;
-        let x_val = noise.tensor(vec![rows, 2, width as usize]);
-        let c_val = Tensor::u32(
-            vec![rows, axes as usize],
-            (0..rows * axes as usize)
-                .map(|i| (i * 3 % 17) as u32)
-                .collect(),
-        );
-        let w_val = Tensor::f32(
-            vec![width as usize],
-            (0..width as usize).map(|_| 0.5 + noise.draw()).collect(),
-        );
-        let want_norm = if width == 128 {
-            "norm_rope4"
-        } else {
-            "norm_rope"
-        };
+        let x_val = noise.tensor(vec![rows, 2, width]);
+        let coords = (0..rows * axes).map(|i| (i * 3 % 17) as u32).collect();
+        let c_val = Tensor::u32(vec![rows, axes], coords);
+        let w_val = norm_weight(&mut noise, width);
         let label = format!("w={width} interleaved={interleaved}");
         parity(&g, &[w_val], &[x_val, c_val], 1e-4, &label, |settings| {
             let plan = guessed(&g, &[(Rows, rows as u64)], settings);
@@ -318,10 +294,8 @@ fn scaled_norm_rope() {
             Dim::fixed(Heads, 2),
             Dim::fixed(HeadDim, 128),
         ]);
-        let [x, at] = m.entry(
-            EntryKind::Forward,
-            [floats([Rows, Heads, HeadDim]), ids([Rows])],
-        );
+        let ports = [floats([Rows, Heads, HeadDim]), ids([Rows])];
+        let [x, at] = m.entry(EntryKind::Forward, ports);
         let out = x.rms(1e-6).scale(scale).rope(&at, 1e4, Pairs::Halves);
         m.finish([(Role::Logits, &out)])
     };
@@ -334,13 +308,10 @@ fn scaled_norm_rope() {
         .expect("a scale node");
     assert!(tessera_kernels::rope::fused_norm(&tree, scaled, 128).is_none());
     let mut noise = Noise(23);
+    let tiny = Tensor::f32(vec![rows, 2, 128], vec![1e-4; rows * 2 * 128]);
     let cases = [
         (g1, noise.tensor(vec![rows, 2, 128]), false),
-        (
-            build(1e36),
-            Tensor::f32(vec![rows, 2, 128], vec![1e-4; rows * 2 * 128]),
-            true,
-        ),
+        (build(1e36), tiny, true),
     ];
     for (g, x, rel) in cases {
         let inputs = [x, at_t.clone()];
@@ -367,16 +338,9 @@ fn fused_layer_norm() {
     let lead = [Dim::bounded(Rows, 4096)];
     let g = add_ln(&lead, 1152, floats([Rows, Hidden]), false);
     let mut noise = Noise(29);
-    let rows = 3usize;
-    let width = 1152usize;
-    let a_val = noise.tensor(vec![rows, width]);
-    let b_val = noise.tensor(vec![rows, width]);
-    let w_val = Tensor::f32(
-        vec![width],
-        (0..width).map(|_| 0.5 + noise.draw()).collect(),
-    );
-    let bias_val = noise.tensor(vec![width]);
-    let (ws, ins) = ([w_val, bias_val], [a_val, b_val]);
+    let (rows, width) = (3usize, 1152usize);
+    let ins = [(); 2].map(|()| noise.tensor(vec![rows, width]));
+    let ws = [norm_weight(&mut noise, width), noise.tensor(vec![width])];
     parity(&g, &ws, &ins, 1e-4, "ln", |settings| {
         let plan = guessed(&g, &[(Rows, rows as u64)], settings);
         assert_eq!(names(&plan), ["block_add_ln_bsave"]);
@@ -411,18 +375,14 @@ fn fused_slice_ln() {
         Dim::fixed(qkv_dim, 432),
     ]);
     let w: W = declare(&m);
-    let [qkv, rot, res, raw] = m.entry(
-        EntryKind::Forward,
-        [
-            port(Role::Tokens, TensorType::new([Rows, qkv_dim], DType::F32)),
-            port(
-                Role::Positions,
-                TensorType::new(Shape(vec![Rows.into(), 2u64.into()]), DType::U32),
-            ),
-            floats([Rows, Hidden]),
-            floats([Rows, Hidden]),
-        ],
-    );
+    let rot_ty = TensorType::new(Shape(vec![Rows.into(), 2u64.into()]), DType::U32);
+    let ports = [
+        port(Role::Tokens, TensorType::new([Rows, qkv_dim], DType::F32)),
+        port(Role::Positions, rot_ty),
+        floats([Rows, Hidden]),
+        floats([Rows, Hidden]),
+    ];
+    let [qkv, rot, res, raw] = m.entry(EntryKind::Forward, ports);
     let q = qkv
         .slice(1, 144u64, DimExpr::Dim(Hidden))
         .reshape(vec![Rows.into(), Heads.into(), HeadDim.into()])
@@ -445,17 +405,14 @@ fn fused_slice_ln() {
     let mut noise = Noise(41);
     let rows = 5usize;
     let qkv_v = noise.tensor(vec![rows, 432]);
-    let rot_v = Tensor::u32(
-        vec![rows, 2],
-        (0..rows * 2).map(|i| (i % 7) as u32).collect(),
-    );
+    let rot_v = Tensor::u32(vec![rows, 2], (0..rows as u32 * 2).map(|i| i % 7).collect());
     let res_v = noise.tensor(vec![rows, 144]);
     let raw_v = noise.tensor(vec![rows, 144]);
     let ws = [
         noise.tensor(vec![144]),
-        Tensor::f32(vec![144], (0..144).map(|_| 0.5 + noise.draw()).collect()),
+        norm_weight(&mut noise, 144),
         noise.tensor(vec![144]),
-        Tensor::f32(vec![72], (0..72).map(|_| 0.5 + noise.draw()).collect()),
+        norm_weight(&mut noise, 72),
     ];
     let inputs = [qkv_v, rot_v, res_v, raw_v];
     parity(&g, &ws, &inputs, 1e-4, "slice ln", |settings| {

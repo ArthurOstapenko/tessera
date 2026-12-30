@@ -121,11 +121,7 @@ fn crc(data: &[u8], poly: u16, bits: u32) -> u16 {
     for &b in data {
         c ^= u16::from(b) << (bits - 8);
         for _ in 0..8 {
-            c = if c & top != 0 {
-                (c << 1) ^ poly
-            } else {
-                c << 1
-            } & mask;
+            c = ((c << 1) ^ if c & top != 0 { poly } else { 0 }) & mask;
         }
     }
     c

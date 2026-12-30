@@ -16,7 +16,6 @@ fn open_small(settings: &Settings) -> Result<Engine, tessera_tasks::Error> {
 #[test]
 fn forwards_check_scope() {
     let session = check::start("sm_121").unwrap();
-
     // Unrelated threads stay outside the active check session.
     let outside = std::thread::spawn(|| {
         assert!(check::current_scope().is_none());
@@ -24,7 +23,6 @@ fn forwards_check_scope() {
         assert!(!engine.device().contains("offline check"));
     });
     outside.join().unwrap();
-
     // Nested forwarding (`spawn_all` -> `Worker::spawn`) captures kernels.
     let scope = check::current_scope().expect("active check scope");
     let device = std::thread::spawn(move || {
@@ -40,14 +38,12 @@ fn forwards_check_scope() {
     .join()
     .unwrap();
     assert!(device.contains("offline check"), "{device}");
-
     let cfg = CheckConfig {
         run_ptxas: false,
         ..CheckConfig::default()
     };
     let report = session.finish(&cfg).unwrap();
     assert!(!report.kernels.is_empty());
-
     // An unrelated thread alone must leave a fresh session empty.
     let quiet = check::start("sm_121").unwrap();
     std::thread::spawn(|| {
