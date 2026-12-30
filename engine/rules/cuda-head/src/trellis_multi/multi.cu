@@ -39,6 +39,10 @@ constexpr u32 TM_THREADS = 256u;
 #define TM_BLK_DEF 2
 #elif TM_NT <= 2 && TM_K2 > 8u && TM_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define TM_BLK_DEF 3
+#elif TM_NT == 2 && TM_K2 == 8u && !TM_DIRECT && !TM_USE_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define TM_BLK_DEF 5
+#elif TM_NT == 2 && TM_K2 <= 8u && !TM_USE_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define TM_BLK_DEF 4
 #elif TM_NT > 1 || TM_K2 > 8u
 #define TM_BLK_DEF 2
 #else
@@ -77,7 +81,13 @@ constexpr u32 TM_BTAB = TM_NT * TM_CHUNK * 512u;
 #else
 constexpr u32 TM_BTAB = ((TM_NT * TM_CHUNK) > 4u) ? (TM_NT * TM_CHUNK * 512u) : 2048u;
 #endif
-#if TM_TMA
+#if TM_K2 == 8u && !TM_USE_TMA
+union alignas(16) tm_smem {
+    struct { u32 btab[TM_BTAB]; } k;
+    float out[8u * TM_NT][128];
+    u32 is_last;
+};
+#elif TM_TMA
 union alignas(128) tm_smem {
     struct { u32 btab[TM_BTAB]; u32 wtiles[2][256u * TM_K2]; u64 mbar[2]; } k;
     float out[8u * TM_NT][128];
@@ -429,7 +439,7 @@ static __device__ __forceinline__ void tm_tma_wait(u64* bar, u32 phase) {
 }
 #endif
 
-#if TM_SWIGLU && !TM_SPLIT && TM_DIRECT && TM_K2 == 8u
+#if TM_K2 == 8u && !TM_USE_TMA
 static __device__ __forceinline__ u64 tm_evict_pol() {
     u64 pol = 0ull;
 #if TM_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -445,6 +455,40 @@ static __device__ __forceinline__ u32 tm_ld_k4(const u8* p, u64 pol) {
     (void)pol;
     return trellis::ld_nc_u32(p);
 #endif
+}
+
+template <u32 BOOK, u32 NT, u32 U>
+static __device__ __forceinline__ void tm_k4_dir_step(
+    const u8* wg, const u8* wg_nxt, bool has_nxt, u64 pol,
+    const u32* xb, u32 xts, u32 ba, u32 bstep,
+    u32 raw[4], const trellis::word_map& wm, u32 lane, trellis::AccTile* acc) {
+    u32 wv = raw[U & 3u];
+    if constexpr (U < 4u) {
+        raw[U] = tm_ld_k4(wg + ((U + 4u) << 10u), pol);
+    } else {
+        if (has_nxt) raw[U - 4u] = tm_ld_k4(wg_nxt + ((U - 4u) << 10u), pol);
+    }
+    u32 fa[4];
+    trellis::decode_word<4u, BOOK>(wv, wm, fa);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    (void)xb; (void)xts; (void)lane;
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) tm_mma_one<U * 256u>(ba + ti * bstep, fa, acc[ti]);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    (void)ba; (void)bstep;
+    trellis::sm70_btab_mma<NT>(fa, xb, xts, U * 64u, lane, acc);
+#else
+    (void)ba; (void)bstep; (void)lane;
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * xts + U * 64u);
+        u32 fb[2] = {b2.x, b2.y};
+        trellis::mma_m16n8k16(acc[ti], fa, fb);
+    }
+#endif
+    if constexpr (U < 7u) {
+        tm_k4_dir_step<BOOK, NT, U + 1u>(wg, wg_nxt, has_nxt, pol, xb, xts, ba, bstep, raw, wm, lane, acc);
+    }
 }
 #endif
 
@@ -662,6 +706,38 @@ static __device__ __forceinline__ void tm_mma_tile(
                     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
                     trellis::blk_mma_k2<K2, BOOK, NT>(sm.k.wtiles[0], xb + g * 512u, xts, j, wm, dst_acc);
                 }
+            }
+        }
+#elif TM_K2 == 8u
+        (void)aligned; (void)EVICT;
+        trellis::word_map wm = trellis::book_map<8u, BOOK>(lane);
+        u64 pol = tm_evict_pol();
+        const u8* wg = gb + (j << 7u) + (lane << 2u);
+        u32 raw[4];
+        if (blk_per > 0u) {
+#pragma unroll
+            for (u32 u = 0u; u < 4u; u++) raw[u] = tm_ld_k4(wg + (u << 10u), pol);
+        }
+        if constexpr (EARLY_WAIT) TESSERA_PDL_WAIT();
+        for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
+            u32 nb = min(CHUNK, blk_per - c0);
+            if (c0 > 0u) prim::block_sync();
+            tm_stage_chunk(x, su, ib0, c0, nb, k, r0, nr, j, lane, sm.k.btab);
+            prim::block_sync();
+            const u32* xb = sm.k.btab + (lane << 1u);
+            u32 xts = nb * 512u;
+            u32 bstep = xts << 2u;
+            for (u32 g = 0u; g < nb; g++) {
+                bool has_nxt = (c0 + g + 1u) < blk_per;
+                const u8* wg_nxt = wg + sG;
+                const u32* xg = xb + g * 512u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                u32 ba = smem_addr(xg);
+#else
+                u32 ba = 0u;
+#endif
+                tm_k4_dir_step<BOOK, NT, 0u>(wg, wg_nxt, has_nxt, pol, xg, xts, ba, bstep, raw, wm, lane, dst_acc);
+                wg = wg_nxt;
             }
         }
 #else

@@ -150,6 +150,8 @@ fn pick_tile(m: usize, swiglu: bool) -> usize {
 fn default_chunk(nt: usize, db: bool, tma: bool, k2: u32) -> u32 {
     if tma && k2 >= 12 && nt == 2 {
         1
+    } else if !tma && k2 == 8 && nt == 2 {
+        4
     } else if db && matches!(nt, 3 | 4) {
         2
     } else if nt >= 4 {
@@ -166,7 +168,11 @@ fn tm_needs(k: &TrellisMulti) -> Needs {
         let tma = k.use_tma();
         let slots = (k.tile / 8) * k.chunk as usize;
         let btab = if tma { slots } else { slots.max(4) } * 512;
-        let wt = if k.db || tma { 2 } else { 1 } * 256 * k.k2 as usize;
+        let wt = if k.k2 == 8 && !tma {
+            0
+        } else {
+            (if k.db || tma { 2 } else { 1 }) * 256 * k.k2 as usize
+        };
         let k_bytes = (btab + wt) * 4 + if tma { 16 } else { 0 };
         let out_bytes = k.tile * 128 * 4;
         let raw = k_bytes.max(out_bytes);

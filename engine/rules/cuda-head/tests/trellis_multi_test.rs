@@ -240,3 +240,62 @@ fn trellis_multi_cuda() {
         }
     }
 }
+
+#[test]
+fn tm_k4_multichunk_cuda() {
+    let s = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
+    let Some(s) = s.filter(|_| picked() == Some(Cuda)) else {
+        return;
+    };
+    let (mut rng, mut seed) = (Noise(0x7e55_0142), 0x2468_ace1_u64);
+    let mut draw = |n: usize, sc: f32| (0..n).map(|_| rng.draw() * sc).collect::<Vec<_>>();
+    let mut byte = || {
+        seed = seed.wrapping_mul(0x5851f42d4c957f2d) ^ 0x14057b7ef767814f;
+        (seed >> 56) as u8
+    };
+    let (n1, n2): (&[u64], &[u64]) = (&[256], &[256, 256]);
+    // k=1280 (10 blocks): ks=2->5 (4+1), ks=1->10 (4+4+2).
+    let cases = [
+        ("trellis_k4_pmul1x_f16", n1, 0.0f32, 16usize, true, 2usize),
+        ("trellis_k4_pmul1x_f16", n2, -1.0, 16, true, 2),
+        ("trellis_k4", n1, 7.0, 12, false, 1),
+    ];
+    let k = 1280u64;
+    let ku = k as usize;
+    for &(fname, ns, clamp, rows, bf16, ks) in &cases {
+        let swi = clamp >= 0.0;
+        let (g, pns) = graph(ns, k, swi, clamp.max(0.0));
+        let fm = named(fname).unwrap();
+        let p = Pins::default().pin("*.w", fm);
+        let pins = if bf16 { p.activations(BF16_FORM) } else { p };
+        let comp = [Exact, Bf16][usize::from(fname.ends_with("_f16"))];
+        let mut dev = Device::guess(&s).pinned(pins).with_compute(comp);
+        dev.knobs.set(&format!("{RULE}:splits"), ks as u64).unwrap();
+        let base_dev = dev.clone().without(RULE);
+        let low = |d| lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
+        assert!(low(&dev).steps.iter().any(|x| x.rule == RULE));
+        let mut rs = [&dev, &base_dev].map(|d| open(low(d), &s).unwrap());
+        let mut sgn = |l| {
+            let sg = draw(l, 1.0).into_iter().map(f32::signum).collect();
+            Weight::Floats(Tensor::f32(vec![l], sg))
+        };
+        for (pi, &nu) in pns.iter().enumerate() {
+            let (n, bi) = (nu as usize, (pi * 3) as u32);
+            let mut codes = vec![0u8; n * (ku / 16) * 8];
+            codes.fill_with(&mut byte);
+            let pk = Weight::Packed(fm, packed(ku, n, INPUT_SIDE, &codes));
+            for (sub, wt) in [(0u32, sgn(ku)), (1, sgn(n)), (2, pk)] {
+                rs[0].load_weight(bi + sub, &wt).unwrap();
+                rs[1].load_weight(bi + sub, &wt).unwrap();
+            }
+        }
+        let x = Tensor::f32(vec![rows, ku], draw(rows * ku, 0.5));
+        let [got, want] = rs.each_mut().map(|r| r.run(&[x.view()]).unwrap());
+        for (a, b) in got.iter().zip(&want) {
+            let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
+            let lim = if bf16 { 5e-2 } else { 1e-3 };
+            let ok = max_abs_diff(af, bf) < lim && cosine_f32(af, bf) > 0.9999;
+            assert!(ok, "{fname}:{rows}:ks={ks}");
+        }
+    }
+}
