@@ -5,19 +5,16 @@ mod screened;
 pub(super) use screened::Samplers;
 use screened::ScreenedHead;
 
-use tessera_gpukit::backend::Backend;
-use tessera_gpukit::device::Device;
-use tessera_gpukit::launch::Launch;
+use tessera_gpukit::{backend::Backend, device::Device, launch::Launch};
 use tessera_graph::DType;
-use tessera_lower::Slot;
-use tessera_run::run::Run;
-use tessera_run::{DeviceSampler, Drawn, Error, SampleRow, VerifyRow};
+use tessera_lower::{Slot, form::BF16_FORM};
+use tessera_run::{DeviceSampler, Drawn, Error, SampleRow, VerifyRow, run::Run};
 
 const SCREEN_AB_KERNEL: &str = "cuda_dh_screen_ab";
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub(super) fn can_sample_draws(&self) -> bool {
-        matches!(D::BACKEND, Backend::Cuda | Backend::Rocm)
+        matches!(D::BACKEND, Backend::Cuda | Backend::Rocm | Backend::Metal)
             && !matches!(self.sampler.plain, Some(None))
     }
 
@@ -29,12 +26,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Device geometry if `slot` holds `cuda_dh_screen_ab` bounds.
     fn screened_head(&self, slot: Slot, vocab: usize) -> Result<Option<ScreenedHead>, Error> {
         self.check_ready()?;
-        let (lo, hi) = (
-            slot.at(0),
-            slot.at(0).saturating_add(slot.form.bytes(slot.len)),
-        );
+        let span = |s: Slot| (s.at(0), s.at(0).saturating_add(s.form.bytes(s.len)));
+        let (lo, hi) = span(slot);
         let overlaps = |w: Slot| {
-            let (wl, wh) = (w.at(0), w.at(0).saturating_add(w.form.bytes(w.len)));
+            let (wl, wh) = span(w);
             w.buffer == slot.buffer && (lo == wl || (lo < wh && wl < hi))
         };
         let Some(step) = self
@@ -80,15 +75,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     fn sample_ptr(&self, slot: Slot, len: usize) -> Result<Option<(u64, bool)>, Error> {
         self.check_ready()?;
         if len > slot.len {
-            let short = tessera_gpukit::Error::Gpu("the logits slot is shorter than its rows");
-            return Err(short.into());
+            return Err(
+                tessera_gpukit::Error::Gpu("the logits slot is shorter than its rows").into(),
+            );
         }
         let bf16 = match slot.form.dtype() {
             DType::F32 => false,
-            DType::Bf16 if D::BACKEND == Backend::Cuda => true,
+            DType::Bf16 if matches!(D::BACKEND, Backend::Cuda | Backend::Metal) => true,
             _ => return Ok(None),
         };
-        if !self.can_sample_rows() || slot.form.narrow() {
+        // The Metal kernel reads plain BF16 rows as they are.
+        let plain = D::BACKEND == Backend::Metal && slot.form == BF16_FORM;
+        if !self.can_sample_rows() || (slot.form.narrow() && !plain) {
             return Ok(None);
         }
         Ok(Some((self.slot_ptr(slot), bf16)))
@@ -101,20 +99,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         vocab: usize,
         rows: &[SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
-        let head = self.screened_head(slot, vocab)?;
-        let out = match head {
-            Some(h) => self.sampler.draw_screened(self.ctx, h, rows)?,
-            None => match self.sample_ptr(slot, rows.len() * vocab)? {
-                Some((ptr, bf16)) => DeviceSampler::draw_in(
-                    &mut self.sampler.plain,
-                    self.ctx,
-                    (ptr, vocab, bf16),
-                    rows,
-                )?,
-                None => None,
-            },
+        if let Some(h) = self.screened_head(slot, vocab)? {
+            return Ok(self.sampler.draw_screened(self.ctx, h, rows)?);
+        }
+        let Some((ptr, bf16)) = self.sample_ptr(slot, rows.len() * vocab)? else {
+            return Ok(None);
         };
-        Ok(out)
+        Ok(DeviceSampler::draw_in(
+            &mut self.sampler.plain,
+            self.ctx,
+            (ptr, vocab, bf16),
+            rows,
+        )?)
     }
 
     /// Queues one draw per row into device pointer `dst`.
@@ -126,6 +122,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         dst: u64,
         param_slot: (usize, usize),
     ) -> Result<bool, Error> {
+        // A null `dst` has no stage to fill.
+        if dst == 0 {
+            return Ok(false);
+        }
         let Some((ptr, bf16)) = self.sample_ptr(slot, rows.len() * vocab)? else {
             return Ok(false);
         };
