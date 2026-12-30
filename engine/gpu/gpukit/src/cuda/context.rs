@@ -794,7 +794,7 @@ impl Api for Driver {
         name: &str,
         source: &str,
         flags: &[&str],
-        allow_pack: bool,
+        rebuild: bool,
     ) -> Result<(Vec<u8>, bool), Error> {
         let (major, minor) = ctx.compute_capability();
         let target = format!("sm_{major}{minor}");
@@ -804,12 +804,15 @@ impl Api for Driver {
             false => (compute_arch(&target)?, "ptx"),
         };
         let local = with_key(&arch, name, source, flags, |key, _| {
+            if rebuild {
+                cache::current().remove(key, ext);
+            }
             cache::current().load_local(key, ext)
         });
         if let Some(bytes) = local {
-            return Ok((bytes, false));
+            return Ok((bytes, true));
         }
-        if allow_pack
+        if !rebuild
             && flags.is_empty()
             && let Ok(Some(bytes)) = with_pack_args(&target, |a, base| {
                 cache::current().load_pack("cuda", a, base, source, "cubin")
