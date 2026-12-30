@@ -274,6 +274,9 @@ pub fn read_multi(
         if cold.len() == 1 {
             return read_span(&cold[0]);
         }
+        if crate::uring_pool::try_read_batch(cold)? {
+            return Ok(());
+        }
         return pool
             .get_or_insert_with(|| ReadPool::new(READ_WORKERS))
             .read_multi(cold);

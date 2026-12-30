@@ -121,3 +121,14 @@ fn direct_io_headroom() {
     cfg.tables.push(t1);
     assert_eq!(ple_disk_bytes(&cfg), 150 * (64 + 2) + 10 * 32);
 }
+#[test]
+fn direct_large_page() {
+    use super::format::{direct_for_page as d, os_page_size};
+    let (gb, gib) = (1_000_000_000u64, 1u64 << 30);
+    assert!(!d(gib - 1, Some(95 * gb), 65_536));
+    assert!(!d(40_960_000_000, Some(95 * gb), 4096));
+    assert!(d(40_960_000_000, Some(95 * gb), 65_536));
+    assert!(d(40_960_000_000, Some(40 * gb), 4096));
+    let page = os_page_size();
+    assert!(page >= 4096 && page.is_power_of_two());
+}

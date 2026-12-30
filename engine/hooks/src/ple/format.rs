@@ -57,6 +57,34 @@ pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
     avail < need
 }
 
+/// Returns the host OS page size in bytes.
+#[cfg(target_os = "linux")]
+pub(super) fn os_page_size() -> usize {
+    unsafe extern "C" {
+        fn getpagesize() -> std::ffi::c_int;
+    }
+    // SAFETY: `getpagesize` has no preconditions.
+    let n = unsafe { getpagesize() };
+    usize::try_from(n).ok().filter(|&p| p > 0).unwrap_or(4096)
+}
+
+/// Returns the host OS page size in bytes.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn os_page_size() -> usize {
+    4096
+}
+
+/// Selects `O_DIRECT` on large-page kernels or tight RAM.
+pub(super) fn direct_for_page(table_bytes: u64, mem_avail: Option<u64>, page_bytes: usize) -> bool {
+    if table_bytes < DIRECT_MIN_BYTES {
+        return false;
+    }
+    if page_bytes > super::COALESCE_BYTES as usize {
+        return true;
+    }
+    use_direct_io(table_bytes, mem_avail)
+}
+
 /// Minimum decoded floats before fanning out across worker threads.
 pub(super) const PAR_DECODE_ELEMS: usize = 524_288;
 

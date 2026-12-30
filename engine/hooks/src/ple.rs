@@ -19,8 +19,8 @@ mod shard;
 mod shard_test;
 pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
 use format::{
-    check_shards, hash_all_tables, open_shard_files, ple_disk_bytes, table_cache_bytes,
-    use_direct_io,
+    check_shards, direct_for_page, hash_all_tables, open_shard_files, os_page_size, ple_disk_bytes,
+    table_cache_bytes,
 };
 use pool::{BgWorker, HintMode, MultiSpan, ReadPool, StoreState, read_multi};
 pub use shard::{
@@ -815,7 +815,11 @@ impl PleStore {
             }
             _ => None,
         };
-        let use_direct = use_direct_io(ple_disk_bytes(&cfg), tessera_kv::mem_available());
+        let use_direct = direct_for_page(
+            ple_disk_bytes(&cfg),
+            tessera_kv::mem_available(),
+            os_page_size(),
+        );
         let n_tables = cfg.tables.len();
         let mut tables = Vec::with_capacity(n_tables);
         let (mut open_files, mut open_direct) = (HashMap::new(), HashMap::new());

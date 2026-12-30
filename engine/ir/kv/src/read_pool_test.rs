@@ -1,4 +1,4 @@
-use crate::read_pool::{ReadPool, ReadTask, drain_spans};
+use crate::read_pool::{ReadPool, ReadTask, drain_spans, read_multi};
 use crate::uring_pool::SpanIo as MultiSpan;
 use std::fs::File;
 use std::io;
@@ -81,5 +81,18 @@ fn ple_pool_worker_unwind() {
     assert!(SURVIVOR_DONE.load(Ordering::Acquire));
     assert!(pool.read_multi(&spans).is_err());
     drop(pool);
+    let _ = std::fs::remove_file(&path);
+}
+#[test]
+#[expect(clippy::disallowed_methods, reason = "scratch file in OS temp dir")]
+fn read_multi_cold() {
+    let path = std::env::temp_dir().join(format!("tessera-rp-multi-{}", std::process::id()));
+    let raw: Vec<u8> = (0..256u16).map(|i| (i * 7) as u8).collect();
+    std::fs::write(&path, &raw).unwrap();
+    let (file, mut pool, mut cold) = (File::open(&path).unwrap(), None, Vec::new());
+    for (n, mut b) in [0, 1, 16].into_iter().map(|n| (n, vec![0u8; n * 16])) {
+        read_multi(&mut pool, &multi_spans(&file, &mut b, n, 16), &mut cold).unwrap();
+        assert_eq!(b, raw[..n * 16]);
+    }
     let _ = std::fs::remove_file(&path);
 }
