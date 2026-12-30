@@ -354,12 +354,40 @@ kernel void mhcm_prp_skf(MHCM_PRP_ARGS) {
     }
 }
 
-#if __METAL_VERSION__ >= 400
-using MhcNax32A16 = tensor<threadgroup bfloat, extents<int32_t, 32, 16>, tensor_inline>;
-using MhcNax32A32 = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>;
-using MhcNax32B = tensor<threadgroup bfloat, extents<int32_t, 32, 24>, tensor_inline>;
+static inline void mhc_v4_load_gates(
+    device const uchar *post, device const uchar *comb, device const uchar *pre,
+    uint row0, uint tid, constant MhcFuseCfg &cfg,
+    threadgroup float sm_c[8][16], threadgroup float sm_p[8][4], threadgroup float sm_q[8][4]
+) {
+    uint pb = (cfg.bm >> 2u) & 1u, cb = (cfg.bm >> 3u) & 1u, qb = (cfg.bm >> 7u) & 1u;
+    if (tid < 128u) {
+        uint gid = tid >> 4u, local = tid & 15u, gr = row0 + gid;
+        if (cfg.sh_iters > 0u) {
+            float v = (gr < cfg.rows)
+                ? mhc_load1(comb, ulong(gr) * ulong(cfg.sh_stride) + ulong(cfg.sh_off) + local, cb)
+                : 0.0f;
+            v = mhc_sinkhorn_16(v, cfg.sh_iters, cfg.sh_eps);
+            sm_c[gid][(local & 3u) * 4u + (local >> 2u)] = v;
+        } else {
+            sm_c[gid][local] = (gr < cfg.rows) ? mhc_load1(comb, ulong(gr) * 16ul + local, cb) : 0.0f;
+        }
+    } else if (tid < 160u) {
+        uint rl = (tid - 128u) >> 2u, pi = tid & 3u, gr = row0 + rl;
+        float pv = (gr < cfg.rows)
+            ? mhc_load1(post, ulong(gr) * ulong(cfg.post_stride) + ulong(cfg.post_off) + pi, pb)
+            : 0.0f;
+        sm_p[rl][pi] = (cfg.post_sig != 0u) ? ((1.0f / (1.0f + exp(-pv))) * cfg.post_scale) : pv;
+    } else if (tid < 192u) {
+        uint rl = (tid - 160u) >> 2u, qi = tid & 3u, gr = row0 + rl;
+        float qv = (gr < cfg.rows)
+            ? mhc_load1(pre, ulong(gr) * ulong(cfg.pre_stride) + ulong(cfg.pre_off) + qi, qb)
+            : 0.0f;
+        sm_q[rl][qi] = 1.0f / (1.0f + exp(-qv)) + cfg.pre_eps;
+    }
+}
 
-static inline void mhc_naxf_finish(
+template <uint NSG>
+static inline void mhc_row_finish(
     device const uchar *scale, device const uchar *base,
     device const uchar *norm_w, device uchar *out_norm,
     device uchar *out_proj, device const float *scratch,
@@ -379,14 +407,16 @@ static inline void mhc_naxf_finish(
     if (tg.x == 0u) {
         float acc_c = 0.0f;
         if (lane < 25u) {
-            for (uint s = sg; s < cfg.ks; s += 4u) {
+            for (uint s = sg; s < cfg.ks; s += NSG) {
                 acc_c += scratch[row_base + ulong(s) * 32ul + lane];
             }
         }
         sm_red[sg * 32u + lane] = acc_c;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float v = sm_red[lane] + sm_red[32u + lane] + sm_red[64u + lane] + sm_red[96u + lane];
+            float v = 0.0f;
+            #pragma unroll
+            for (uint g = 0u; g < NSG; ++g) v += sm_red[g * 32u + lane];
             float sm_tot = simd_broadcast(v, ushort(24u));
             float inv_mid = rsqrt(sm_tot / float(4u * cfg.dim) + cfg.rms_eps);
             if (lane < 24u) mhc_store_proj_col(scale, base, out_proj, row, lane, v, inv_mid, cfg);
@@ -394,6 +424,175 @@ static inline void mhc_naxf_finish(
     }
     mhc_scale_norm(norm_w, out_norm, row, inv_pre, cfg, tg, tid, tpg, grid);
 }
+
+template <bool FULL>
+static inline void mhc_v4_accum(
+    threadgroup const float2 *sm_s, uint nr, uint lane,
+    float2 wa, float2 wb, float2 wc,
+    thread float (&d0a)[8], thread float (&d1a)[8], thread float (&d2a)[8]
+) {
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        if (FULL || r < nr) {
+            float2 xv = sm_s[r * 32u + lane];
+            d0a[r] += dot(xv, wa);
+            d1a[r] += dot(xv, wb);
+            d2a[r] += dot(xv, wc);
+        }
+    }
+}
+
+template <bool FULL>
+static inline void mhc_v4_body(
+    device const uchar *hyper, device const uchar *y, device const uchar *post,
+    device const uchar *comb, device const uchar *fn_w, device const uchar *pre,
+    device uchar *out_norm, device uchar *out_hyper, device float *scratch,
+    constant MhcFuseCfg &cfg, threadgroup float sm_c[8][16], threadgroup float sm_p[8][4],
+    threadgroup float sm_q[8][4], threadgroup float2 sm_o[4][8][32],
+    uint bx, uint row0, uint nr, uint tid
+) {
+    uint sg = tid >> 5u, lane = tid & 31u, lc = lane * 2u, c0 = sg * 3u;
+    uint gr_s = row0 + sg;
+    bool ok_s = FULL || (sg < nr);
+    uint hb = (cfg.bm >> 0u) & 1u, yb = (cfg.bm >> 1u) & 1u, wb = (cfg.bm >> 4u) & 1u;
+    uint on_bf = (cfg.bm >> 9u) & 1u, oh_bf = (cfg.bm >> 11u) & 1u;
+    ulong d_step = ulong(cfg.dim), k = d_step * 4ul;
+    ulong w_c0 = ulong(c0) * k, w_c1 = w_c0 + k, w_c2 = w_c1 + k;
+
+    uint d0 = bx * 64u, step_d = cfg.ks * 64u;
+    ulong off = ulong(d0 + lc);
+    float2 wa0 = mhc_load2(fn_w, w_c0 + off, wb);
+    float2 wb0 = mhc_load2(fn_w, w_c1 + off, wb);
+    float2 wc0 = mhc_load2(fn_w, w_c2 + off, wb);
+    float2 wa1 = mhc_load2(fn_w, w_c0 + d_step + off, wb);
+    float2 wb1 = mhc_load2(fn_w, w_c1 + d_step + off, wb);
+    float2 wc1 = mhc_load2(fn_w, w_c2 + d_step + off, wb);
+
+    float2 yv = float2(0.0f), h0 = float2(0.0f), h1 = float2(0.0f), h2 = float2(0.0f), h3 = float2(0.0f);
+    if (ok_s) {
+        ulong hbase = ulong(gr_s) * k + off;
+        yv = mhc_load2(y, ulong(gr_s) * d_step + off, yb);
+        h0 = mhc_load2(hyper, hbase, hb);
+        h1 = mhc_load2(hyper, hbase + d_step, hb);
+        h2 = mhc_load2(hyper, hbase + 2ul * d_step, hb);
+        h3 = mhc_load2(hyper, hbase + 3ul * d_step, hb);
+    }
+    mhc_v4_load_gates(post, comb, pre, row0, tid, cfg, sm_c, sm_p, sm_q);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float d0a[8], d1a[8], d2a[8];
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) { d0a[r] = 0.0f; d1a[r] = 0.0f; d2a[r] = 0.0f; }
+    float sq_mid = 0.0f, sq_pre = 0.0f;
+
+    for (; d0 < cfg.dim; d0 += step_d) {
+        if (ok_s) {
+            float2 vp = float2(0.0f);
+            #pragma unroll
+            for (uint s = 0u; s < 4u; ++s) {
+                float ps = sm_p[sg][s];
+                float c00 = sm_c[sg][s * 4u], c01 = sm_c[sg][s * 4u + 1u];
+                float c02 = sm_c[sg][s * 4u + 2u], c03 = sm_c[sg][s * 4u + 3u];
+                float2 ov = fma(ps, yv, fma(c00, h0, fma(c01, h1, fma(c02, h2, c03 * h3))));
+                mhc_store2_rt(out_hyper, (ulong(gr_s) * 4ul + s) * d_step + off, ov, oh_bf);
+                sq_mid += dot(ov, ov);
+                vp = fma(sm_q[sg][s], ov, vp);
+                sm_o[s][sg][lane] = ov;
+            }
+            sq_pre += dot(vp, vp);
+            mhc_store2(out_norm, ulong(gr_s) * d_step + off, vp, on_bf);
+        }
+        float2 wa2 = mhc_load2(fn_w, w_c0 + 2ul * d_step + off, wb);
+        float2 wb2 = mhc_load2(fn_w, w_c1 + 2ul * d_step + off, wb);
+        float2 wc2 = mhc_load2(fn_w, w_c2 + 2ul * d_step + off, wb);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float2 wa3 = mhc_load2(fn_w, w_c0 + 3ul * d_step + off, wb);
+        float2 wb3 = mhc_load2(fn_w, w_c1 + 3ul * d_step + off, wb);
+        float2 wc3 = mhc_load2(fn_w, w_c2 + 3ul * d_step + off, wb);
+        mhc_v4_accum<FULL>(&sm_o[0][0][0], nr, lane, wa0, wb0, wc0, d0a, d1a, d2a);
+
+        uint d_next = d0 + step_d;
+        bool more = (d_next < cfg.dim);
+        if (more) {
+            ulong noff = ulong(d_next + lc);
+            wa0 = mhc_load2(fn_w, w_c0 + noff, wb);
+            wb0 = mhc_load2(fn_w, w_c1 + noff, wb);
+            wc0 = mhc_load2(fn_w, w_c2 + noff, wb);
+        }
+        mhc_v4_accum<FULL>(&sm_o[1][0][0], nr, lane, wa1, wb1, wc1, d0a, d1a, d2a);
+
+        if (more) {
+            ulong noff = ulong(d_next + lc);
+            wa1 = mhc_load2(fn_w, w_c0 + d_step + noff, wb);
+            wb1 = mhc_load2(fn_w, w_c1 + d_step + noff, wb);
+            wc1 = mhc_load2(fn_w, w_c2 + d_step + noff, wb);
+            if (ok_s) {
+                ulong nhb = ulong(gr_s) * k + noff;
+                yv = mhc_load2(y, ulong(gr_s) * d_step + noff, yb);
+                h0 = mhc_load2(hyper, nhb, hb);
+                h1 = mhc_load2(hyper, nhb + d_step, hb);
+                h2 = mhc_load2(hyper, nhb + 2ul * d_step, hb);
+                h3 = mhc_load2(hyper, nhb + 3ul * d_step, hb);
+            }
+        }
+        mhc_v4_accum<FULL>(&sm_o[2][0][0], nr, lane, wa2, wb2, wc2, d0a, d1a, d2a);
+        mhc_v4_accum<FULL>(&sm_o[3][0][0], nr, lane, wa3, wb3, wc3, d0a, d1a, d2a);
+
+        if (more) {
+            off = ulong(d_next + lc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        if (FULL || r < nr) {
+            float s0 = simd_sum(d0a[r]), s1 = simd_sum(d1a[r]), s2 = simd_sum(d2a[r]);
+            if (lane == 0u) {
+                ulong dst = (ulong(row0 + r) * ulong(cfg.ks) + ulong(bx)) * 32ul + ulong(c0);
+                scratch[dst] = s0;
+                scratch[dst + 1ul] = s1;
+                scratch[dst + 2ul] = s2;
+            }
+        }
+    }
+    float sm_tot = simd_sum(sq_mid), sp_tot = simd_sum(sq_pre);
+    if (lane == 0u && ok_s) {
+        ulong sb = (ulong(gr_s) * ulong(cfg.ks) + ulong(bx)) * 32ul;
+        scratch[sb + 24ul] = sm_tot;
+        scratch[sb + 25ul] = sp_tot;
+    }
+}
+
+// Pipelined 4-stream shared-activation SIMT fused post-mix, RMS-proj, pre-norm.
+kernel void mhcm_prp_v4(MHCM_PRP_ARGS) {
+    threadgroup float sm_c[8][16], sm_p[8][4], sm_q[8][4];
+    threadgroup float2 sm_o[4][8][32];
+    if (cfg.phase != 0u) {
+        mhc_row_finish<8u>(
+            scale, base, norm_w, out_norm, out_proj, scratch, cfg,
+            (threadgroup float *)&sm_o[0][0][0], tg, tid, tpg, grid);
+        return;
+    }
+    uint row0 = tg.y * 8u;
+    if (tg.x >= cfg.ks || tg.x * 64u >= cfg.dim || row0 >= cfg.rows) return;
+    uint nr = min(8u, cfg.rows - row0);
+    if (nr == 8u) {
+        mhc_v4_body<true>(
+            hyper, y, post, comb, fn_w, pre, out_norm, out_hyper, scratch, cfg,
+            sm_c, sm_p, sm_q, sm_o, tg.x, row0, 8u, tid);
+    } else {
+        mhc_v4_body<false>(
+            hyper, y, post, comb, fn_w, pre, out_norm, out_hyper, scratch, cfg,
+            sm_c, sm_p, sm_q, sm_o, tg.x, row0, nr, tid);
+    }
+}
+
+#if __METAL_VERSION__ >= 400
+using MhcNax32A16 = tensor<threadgroup bfloat, extents<int32_t, 32, 16>, tensor_inline>;
+using MhcNax32A32 = tensor<threadgroup bfloat, extents<int32_t, 32, 32>, tensor_inline>;
+using MhcNax32B = tensor<threadgroup bfloat, extents<int32_t, 32, 24>, tensor_inline>;
 
 static inline void mhc_naxf_wload(
     device const uchar *fn_w, uint dim, uint d0, uint s, uint wr, uint wc, uint tid,
@@ -592,7 +791,7 @@ static inline void mhc_naxf_body(
         threadgroup float sm_c[(BM) * 16u], sm_p[(BM) * 4u], sm_q[(BM) * 4u]; \
         threadgroup bfloat xs[XS_LEN], ws_buf[WBUF_LEN]; \
         if (cfg.phase != 0u) { \
-            mhc_naxf_finish(scale, base, norm_w, out_norm, out_proj, scratch, cfg, sm_c, tg, tid, tpg, grid); \
+            mhc_row_finish<4u>(scale, base, norm_w, out_norm, out_proj, scratch, cfg, sm_c, tg, tid, tpg, grid); \
             return; \
         } \
         mhc_naxf_body<WBF, BM, TGA, MATB>(hyper, y, post, comb, fn_w, pre, out_norm, out_hyper, scratch, cfg, sm_c, sm_p, sm_q, xs, ws_buf, tg.x, tid); \

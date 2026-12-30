@@ -454,12 +454,64 @@ fn prp_fast_plan() {
     let p_nn = lower(&g, 0, &[(Rows, 24)], &dev_nn).unwrap();
     let _ = prp_step(&p_nn, "mhcm_prp_skf");
 
-    // Prefill rows above 64 remain on baseline across all modes.
+    // Prefill rows above 64 remain on baseline across modes 1..=3.
     for dev in [&dev_m1, &dev_m2, &dev_m3_f] {
         for (rows, want) in [(96u64, "mhcm_prp_f32sk"), (512, "mhcm_prp_f32")] {
             let plan = lower(&g, 0, &[(Rows, rows)], dev).unwrap();
             let _ = prp_step(&plan, want);
         }
+    }
+
+    // Mode 4: pipelined 4-stream SIMT across M=1..3072+ (no >64 fallback).
+    let dev_m4_f = with_prp_fast(&dev_f32w, 4, None);
+    let dev_m4_b = with_prp_fast(&dev_bfw, 4, None);
+    for (rows, want_ks, want_rt, want_bx) in [
+        (1u64, 80usize, 1usize, 3usize),
+        (5, 80, 1, 3),
+        (6, 80, 1, 3),
+        (16, 80, 2, 3),
+        (24, 80, 3, 3),
+        (32, 80, 4, 3),
+        (48, 40, 6, 2),
+        (64, 40, 8, 2),
+        (96, 27, 12, 1),
+        (128, 20, 16, 1),
+        (512, 5, 64, 1),
+        (3072, 1, 384, 1),
+    ] {
+        for dev in [&dev_m4_f, &dev_m4_b] {
+            let plan = lower(&g, 0, &[(Rows, rows)], dev).unwrap();
+            let step = prp_step(&plan, "mhcm_prp_v4");
+            let ls = step.kernel.launches(step);
+            assert_eq!(ls.len(), 2, "m4 rows={rows}");
+            assert_eq!(
+                ls[0].shape,
+                Shape::grid((want_ks, want_rt), 256),
+                "m4 p1 rows={rows}"
+            );
+            assert_eq!(
+                ls[1].shape,
+                Shape::grid((want_bx, rows as usize), 256),
+                "m4 p2 rows={rows}"
+            );
+        }
+    }
+    let p192_m4 = lower(&chain_mhc_graph(192, 20), 0, &[(Rows, 7)], &dev_m4_f).unwrap();
+    let s192_m4 = prp_step(&p192_m4, "mhcm_prp_v4");
+    assert_eq!(
+        s192_m4.kernel.launches(s192_m4)[0].shape,
+        Shape::grid((3, 1), 256)
+    );
+    let dev_nn_m4 = with_prp_fast(
+        &Device::guess(&host())
+            .on(Platform::preset("metal", "applegpu_g15s").unwrap())
+            .pinned(Pins::all(BF16_FORM)),
+        4,
+        None,
+    );
+    for rows in [5u64, 64, 128, 512] {
+        let p = lower(&g, 0, &[(Rows, rows)], &dev_nn_m4).unwrap();
+        let _ = prp_step(&p, "mhcm_prp_v4");
     }
 }
 
@@ -490,6 +542,9 @@ fn prp_fast_parity() {
             (1, &dev_f32, (false, false), "mhcm_prp_1l"),
             (2, &dev_mix, (true, false), "mhcm_prp_skf"),
             (2, &dev_bf, (true, true), "mhcm_prp_skf"),
+            (4, &dev_mix, (true, false), "mhcm_prp_v4"),
+            (4, &dev_bf, (true, true), "mhcm_prp_v4"),
+            (4, &dev_f32, (false, false), "mhcm_prp_v4"),
         ] {
             let d = with_prp_fast(dev, mode, None);
             check_chain_case(&settings, &d, (dim, rows), fmts, want, &mut rng);
@@ -503,29 +558,26 @@ fn prp_fast_parity() {
         }
     }
 
-    // Multi-trip split_k=1 and full-width production mix parity.
-    let d2_sk1 = with_prp_fast(&dev_mix, 2, Some(1));
-    check_chain_case(
-        &settings,
-        &d2_sk1,
-        (256, 7),
-        (true, false),
-        "mhcm_prp_skf",
-        &mut rng,
-    );
-    if has_nax {
-        let d3_sk1 = with_prp_fast(&dev_mix, 3, Some(1));
-        check_chain_case(
-            &settings,
-            &d3_sk1,
-            (256, 33),
-            (true, false),
-            "mhcm_prp_n64f",
-            &mut rng,
-        );
+    // Multi-trip split_k=1 path check on modes 2, 3, and 4.
+    for (mode, rows, want, need_nax) in [
+        (2u64, 7usize, "mhcm_prp_skf", false),
+        (4, 33, "mhcm_prp_v4", false),
+        (3, 33, "mhcm_prp_n64f", true),
+    ] {
+        if !need_nax || has_nax {
+            let d = with_prp_fast(&dev_mix, mode, Some(1));
+            check_chain_case(&settings, &d, (256, rows), (true, false), want, &mut rng);
+        }
     }
+
+    // Full-width production parity for M=1..64 (modes 1..=4) and M>64.
+    let d4_mix = with_prp_fast(&dev_mix, 4, None);
     for rows in [1usize, 7, 16, 32, 64] {
-        for (mode, want) in [(1, "mhcm_prp_1l"), (2, "mhcm_prp_skf")] {
+        for (mode, want) in [
+            (1u64, "mhcm_prp_1l"),
+            (2, "mhcm_prp_skf"),
+            (4, "mhcm_prp_v4"),
+        ] {
             let d = with_prp_fast(&dev_mix, mode, None);
             check_chain_case(&settings, &d, (5120, rows), (true, false), want, &mut rng);
         }
@@ -534,5 +586,15 @@ fn prp_fast_parity() {
             let d3 = with_prp_fast(&dev_mix, 3, None);
             check_chain_case(&settings, &d3, (5120, rows), (true, false), wf, &mut rng);
         }
+    }
+    for rows in [5usize, 24, 48, 96, 128, 512] {
+        check_chain_case(
+            &settings,
+            &d4_mix,
+            (5120, rows),
+            (true, false),
+            "mhcm_prp_v4",
+            &mut rng,
+        );
     }
 }

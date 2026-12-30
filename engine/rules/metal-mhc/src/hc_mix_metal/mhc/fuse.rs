@@ -8,8 +8,8 @@ use super::sites::{
 };
 use super::{DI_THREADS, THREADS, mix_2d_grid, pre_norm_threads};
 use fast::{
-    PRP_FAST_MAX_ROWS, prp_fast_load, prp_fast_name, prp_fast_needs, prp_fast_p1, prp_fast_plan,
-    prp_fast_smem, prp_fin_bx,
+    PRP_FAST_MAX_ROWS, prp_fast_load, prp_fast_name, prp_fast_needs, prp_fast_p1, prp_fast_p2,
+    prp_fast_plan, prp_fast_smem,
 };
 use std::collections::HashSet;
 use tessera_graph::Order;
@@ -32,7 +32,7 @@ tessera_lower::knob_table! {
     split_goal = 80, knob 16..=256;
     split_goal = 120, rows 17..=511, chip "applegpu_g17d";
     split_k, knob 1..=128, unset;
-    prp_fast = 0, knob 0..=3;
+    prp_fast = 0, knob 0..=4;
 }
 
 #[repr(C)]
@@ -274,7 +274,7 @@ impl MhcPostRmsPre {
     fn is_split(&self) -> bool {
         match self.prp_fast {
             1 => false,
-            2 | 3 => true,
+            2..=4 => true,
             _ => !self.use_nax || self.ks > 1,
         }
     }
@@ -383,7 +383,7 @@ impl MhcPostRmsPre {
             return vec![p1];
         }
         let p2_shape = if self.prp_fast > 0 {
-            Shape::grid((prp_fin_bx(self.rows, self.dim), self.rows.max(1)), THREADS)
+            prp_fast_p2(self.prp_fast, self.rows, self.dim)
         } else if self.use_nax {
             let bx = if self.rows < 80 {
                 (self.dim / 8).div_ceil(THREADS).clamp(1, 2)
@@ -558,8 +558,9 @@ pub(super) fn propose_fuse_all(tree: &Tree, at: T) -> Option<Draft> {
     }
     let nax_hw =
         tree.tensor_ops && tree.msl_bfloat && i32::try_from(depth.saturating_mul(24)).is_ok();
-    let req_fast = if post.rows <= PRP_FAST_MAX_ROWS {
-        tune.prp_fast() as u8
+    let raw_fast = tune.prp_fast() as u8;
+    let req_fast = if raw_fast == 4 || post.rows <= PRP_FAST_MAX_ROWS {
+        raw_fast
     } else {
         0
     };
@@ -569,7 +570,7 @@ pub(super) fn propose_fuse_all(tree: &Tree, at: T) -> Option<Draft> {
         req_fast
     };
     let (use_nax, ks, scratch_len) = if prp_fast > 0 {
-        prp_fast_plan(prp_fast, post.rows, post.dim, tune.split_k())
+        prp_fast_plan(prp_fast, post.rows, post.dim, tree.units, tune.split_k())
     } else {
         let nax_ok = nax_hw && post.rows >= tune.nax_min_rows();
         let chunks = (post.dim / 64).max(1);
