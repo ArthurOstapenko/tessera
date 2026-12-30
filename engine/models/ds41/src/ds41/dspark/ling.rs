@@ -1,11 +1,11 @@
 //! Ling DSpark: gated MLA over projected taps and draft tokens.
 
-use super::{MarkovHead, Ports, entries};
+use super::{MarkovHead, Ports, entries, entry_ports};
 use tessera_models_core::shared::{NOPE, ROPE, declare_parts, join_rows, part, rows};
 use tessera_models_moe::mla::{self, Attention, LATENT, Routed};
 use tessera_trace::DimName::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, Embed, Graph, Kept, Linear, Mask, Model, Norm, Pairs, Tensor,
+    Act, Composite, DType, Dim, Embed, Graph, Kept, Linear, Mask, Model, Norm, Pairs, Role, Tensor,
     TensorType, Weights,
 };
 
@@ -55,10 +55,10 @@ impl<R: Routed> Layer<R> {
         p: &Ports,
         (h, ctx): (&Tensor, Option<&Tensor>),
         cache: &Kept,
-        block: u64,
+        (total, win): (u64, u64),
     ) -> Tensor {
         let (c, w) = (&cfg.base, &self.attn);
-        let n = Picks * block;
+        let n = Picks * total;
         let input = match ctx {
             Some(x) => join_rows(x, h),
             None => h.clone(),
@@ -76,7 +76,7 @@ impl<R: Routed> Layer<R> {
         let scale = 1.0 / ((c.nope + c.rope) as f32).sqrt();
         // Queries rotate separately but see the whole block.
         let at = (
-            Mask::Back(cfg.window + block - 1),
+            Mask::Back(cfg.window + win - 1),
             scale,
             [&p.block_slots, &p.attend_pos],
         );
@@ -92,13 +92,18 @@ impl<R: Routed> Layer<R> {
     }
 }
 
-/// Joint, cached, context-only and optional wide steps.
+/// Joint, cached, context-only and optional wide or fused refill+chain steps.
 pub fn stepper<R: Routed>(cfg: &Config, host_embed: bool) -> Graph {
     let c = &cfg.base;
     let s = &c.stack;
-    let max_rows = s
-        .max_context
-        .max(s.max_seqs * cfg.wide.unwrap_or(cfg.block));
+    let max_block = cfg.wide.unwrap_or_else(|| {
+        if cfg.block >= 2 {
+            cfg.block * 2
+        } else {
+            cfg.block
+        }
+    });
+    let max_rows = s.max_context.max(s.max_seqs * max_block);
     let mut dims = c.dims();
     dims.extend([
         Dim::fixed(Embedding, s.hidden * cfg.taps.len() as u64),
@@ -118,7 +123,8 @@ pub fn stepper<R: Routed>(cfg: &Config, host_embed: bool) -> Graph {
     let kv = TensorType::new(rows([1u64.into(), LATENT + ROPE]), DType::F32);
     let caches: Vec<_> = layers.iter().map(|_| m.kept(kv.clone())).collect();
     let project = |t: &Tensor| t.matmul(&fc).rms_norm(&hidden_norm, c.eps);
-    let run = |p: &Ports, block, ctx: Option<&Tensor>| {
+    let run = |p: &Ports, block: u64, refill: u64, ctx: Option<&Tensor>| {
+        let total = refill + block;
         let mut x = match &p.ple {
             Some(t) => t.clone(),
             None => m.embed(&p.block_tokens, embed.as_ref().expect("device embedding")),
@@ -126,20 +132,53 @@ pub fn stepper<R: Routed>(cfg: &Config, host_embed: bool) -> Graph {
         for (layer, cache) in layers.iter().zip(&caches) {
             let h = x.rms_norm(&layer.attn.norm, c.eps);
             let [a] = m.composite(Composite::Attention, || {
-                [layer.attention(&m, cfg, p, (&h, ctx), cache, block)]
+                [layer.attention(&m, cfg, p, (&h, ctx), cache, (total, block))]
             });
             x = x.add(&a);
             let h = x.rms_norm(&layer.mlp_norm, c.eps);
             let [y] = m.composite(Composite::Moe, || [layer.moe.apply(&m, c, &h)]);
             x = x.add(&y);
         }
-        let logits = x.rms_norm(&norm, c.eps).matmul(&head);
-        markov.finish(&m, block, &x, &logits, p)
+        if refill == 0 {
+            let logits = x.rms_norm(&norm, c.eps).matmul(&head);
+            markov.finish(&m, block, &x, &logits, p)
+        } else {
+            let x_head = x
+                .reshape(vec![Picks.into(), total.into(), Hidden.into()])
+                .slice(1, refill, block)
+                .reshape(vec![Picks * block, Hidden.into()]);
+            let tok_head = p
+                .block_tokens
+                .reshape(vec![Picks.into(), total.into()])
+                .slice(1, refill, block)
+                .reshape(vec![Picks * block]);
+            let logits = x_head.clone().rms_norm(&norm, c.eps).matmul(&head);
+            let [ids, conf, corrected] = markov.walk(block, &x_head, &logits, &tok_head);
+            m.finish([
+                (Role::Tokens, &ids),
+                (Role::Taps, &conf),
+                (Role::Logits, &corrected),
+            ])
+        }
     };
     let prime = |x: &Tensor, pos: &Tensor, slots: &Tensor| {
         for (layer, cache) in layers.iter().zip(&caches) {
             let _ = layer.append(c, x, cache, [slots, pos]);
         }
     };
-    entries(&m, cfg.block, cfg.wide, host_embed, project, run, prime)
+    let out = entries(
+        &m,
+        cfg.block,
+        cfg.wide,
+        host_embed,
+        project,
+        |p, block, ctx| run(p, block, 0, ctx),
+        prime,
+    );
+    if cfg.wide.is_none() && cfg.block >= 2 {
+        let p3 = entry_ports(&m, cfg.block * 2, host_embed, false);
+        run(&p3, cfg.block, cfg.block, None)
+    } else {
+        out
+    }
 }

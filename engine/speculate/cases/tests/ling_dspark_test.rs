@@ -65,8 +65,7 @@ fn expert_pins(g: &Graph, draft: bool, ranks: usize) -> Pins {
 
 fn lower(g: &Graph, draft: bool, ranks: usize) {
     let pins = expert_pins(g, draft, ranks);
-    let mut spark = Platform::preset("cuda", "sm_121").unwrap();
-    spark.arch = "sm_121a".into();
+    let spark = Platform::preset("cuda", "sm_121").unwrap();
     let mut dev = Device::default().on(spark).with_compute(Compute::Bf16);
     let sh;
     let g = if ranks == 1 {
@@ -120,10 +119,13 @@ fn ling_lower() {
     let mut c = bailing::Config::ling33_flash(1, 4096);
     c.base.stack.taps = vec![56, 64, 72];
     let mut cfg = ling_draft(&c, 156894, 256, 2048);
+    let g_refill = ling::stepper::<mla::RotatedMoe>(&cfg, true);
+    assert_eq!(g_refill.entries.len(), 4);
     cfg.wide = Some(7);
     let g = ling::stepper::<mla::RotatedMoe>(&cfg, true);
     let target = bailing::stepper::<bailing::RotatedMoe>(&c);
     for tp in [1, 2, 4] {
+        lower(&g_refill, true, tp);
         lower(&g, true, tp);
         lower(&target, false, tp);
     }
@@ -140,10 +142,38 @@ fn ling_speculative_prefix() {
     let dg = ling::stepper::<mla::Moe>(&d, false);
     let dw = float_weights(&dg, 43);
     let host = host_settings();
-    let mut dr = Drafter::open(dg, 40, 5, 63, &Recipe::default(), &host).unwrap();
-    dr.set_causal(false);
-    dr.load(&dw).unwrap();
+    let open_dr = || {
+        let mut dr = Drafter::open(dg.clone(), 40, 5, 63, &Recipe::default(), &host).unwrap();
+        dr.set_causal(false);
+        dr.load(&dw).unwrap();
+        dr
+    };
+    let (mut da, mut dr) = (open_dr(), open_dr());
     assert!(dr.has_conf() && dr.has_ctx_pre());
+    assert_eq!(dr.refill_chain(), Some((3, d.block as usize)));
+    let (init, rbuf, seed) = ([3, 4], [5, 7, 9, 13, 17], [11]);
+    let _ = da
+        .run_cached_blocks(&[(0, 0, &init)], Wants::NONE, &[])
+        .unwrap();
+    let _ = dr
+        .run_cached_blocks(&[(0, 0, &init)], Wants::NONE, &[])
+        .unwrap();
+    let _ = da
+        .run_cached_blocks(&[(0, 2, &rbuf)], Wants::NONE, &[])
+        .unwrap();
+    let w1 = da.cached_wants_for(false, true);
+    let two = da
+        .run_cached_blocks(&[(0, 2 + d.block as usize, &seed)], w1, &[None])
+        .unwrap();
+    let w3 = dr.draft_wants_for_entry(3, false, true);
+    let fused = dr
+        .run_refill_chain(&[(0, 2, &rbuf, &seed)], w3, &[None])
+        .unwrap();
+    assert_eq!(fused[0].0, two[0].0);
+    assert!(
+        tessera_testkit::max_abs_diff(fused[0].1.as_ref().unwrap(), two[0].1.as_ref().unwrap())
+            < 1e-4
+    );
     check_replay(&mut dr);
     let tg = bailing::stepper::<bailing::Moe>(&c);
     let tw = weights(&tg, &mut Noise(29));
