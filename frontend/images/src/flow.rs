@@ -5,7 +5,7 @@ use std::path::Path;
 use tessera_bundle::family::flux2::transformer;
 use tessera_bundle::family::flux3;
 use tessera_bundle::{LoraSpec, Overrides, Weights};
-use tessera_engine::flux_host::{positions, positions_3, sinusoids};
+use tessera_engine::flux_host::{positions_3, positions_refs, sinusoids};
 use tessera_engine::flux2::{AXES, LATENT, TIME};
 use tessera_engine::flux3::rope;
 use tessera_engine::progress::{Progress, Unit};
@@ -33,6 +33,8 @@ pub struct Flow {
     model: Model,
     /// Text rows per canvas, pads included.
     text: usize,
+    /// Whether the graph accepts reference conditioning rows.
+    cond: bool,
 }
 
 impl Flow {
@@ -41,12 +43,24 @@ impl Flow {
         dir: &Path,
         settings: &Settings,
         [seqs, text, rows]: [usize; 3],
+        pair: (&Overrides, &Lower),
+        loras: &[LoraSpec],
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        Self::open_cond(dir, settings, [seqs, text, rows, 0], pair, loras, progress)
+    }
+
+    /// The diffusers model in `dir`, with optional reference rows.
+    pub fn open_cond(
+        dir: &Path,
+        settings: &Settings,
+        [seqs, text, rows, cond]: [usize; 4],
         (config, lower): (&Overrides, &Lower),
         loras: &[LoraSpec],
         progress: &Progress,
     ) -> Result<Self, Error> {
         let reading = progress.step("read model", Unit::Items, None);
-        let s = [seqs as u64, text as u64, rows as u64];
+        let s = [seqs as u64, text as u64, rows as u64, cond as u64];
         let t = transformer(dir, s, config, loras, lower.diffusers_manifest(dir, true))?;
         reading.finish();
         let built = (
@@ -55,7 +69,11 @@ impl Flow {
             t.pins.activations(tessera_engine::form::BF16_FORM),
         );
         let model = load_with(built, "transformer", lower, settings, progress)?;
-        Ok(Self { model, text })
+        Ok(Self {
+            model,
+            text,
+            cond: cond > 0,
+        })
     }
 
     /// Velocity for `[height, width]` latents at time `t`.
@@ -66,16 +84,38 @@ impl Flow {
         grid: [usize; 2],
         t: f32,
     ) -> Result<Vec<f32>, Error> {
+        self.velocity_cond(latents, &[], &[], text, grid, t)
+    }
+
+    /// Velocity with optional packed reference latents and RoPE coords.
+    pub fn velocity_cond(
+        &mut self,
+        latents: &[f32],
+        cond: &[f32],
+        ref_coords: &[[u32; AXES]],
+        text: &[f32],
+        grid: [usize; 2],
+        t: f32,
+    ) -> Result<Vec<f32>, Error> {
         let rows = grid[0] * grid[1];
         let n = latents.len() / (rows * LATENT as usize);
         let width = text.len() / (n * self.text);
-        let joint = self.text + rows;
-        let mut inputs = vec![
-            Tensor::f32(vec![n, rows, LATENT as usize], latents.to_vec()),
-            Tensor::f32(vec![n, self.text, width], text.to_vec()),
-            Tensor::f32(vec![n, TIME as usize], sinusoids(t).repeat(n)),
-        ];
-        for axis in positions(self.text, grid) {
+        let cond_rows = ref_coords.len();
+        let joint = self.text + rows + cond_rows;
+        let mut inputs = Vec::with_capacity(if self.cond { 8 } else { 7 });
+        inputs.push(Tensor::f32(
+            vec![n, rows, LATENT as usize],
+            latents.to_vec(),
+        ));
+        if self.cond {
+            inputs.push(Tensor::f32(
+                vec![n, cond_rows, LATENT as usize],
+                cond.to_vec(),
+            ));
+        }
+        inputs.push(Tensor::f32(vec![n, self.text, width], text.to_vec()));
+        inputs.push(Tensor::f32(vec![n, TIME as usize], sinusoids(t).repeat(n)));
+        for axis in positions_refs(self.text, grid, ref_coords) {
             inputs.push(Tensor::u32(vec![n, joint], axis.repeat(n)));
         }
         Ok(self.model.run(&inputs)?[0].floats()?.to_vec())

@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let root = cut.root();
     let [seqs, text] = cut.sized(512);
-    let sizes = [seqs, text, cut.at(Rows, 1024)];
+    let sizes = [seqs, text, cut.at(Rows, 1024), 0];
     let graph = graph(&root, sizes, &Overrides::default())?;
     Ok(Part::new(graph, move |g| weights(&root, g)))
 }
@@ -39,7 +39,7 @@ pub struct Transformer {
 /// `dir/transformer`, sized by `sizes`, with optional LoRA adapters.
 pub fn transformer(
     dir: &Path,
-    sizes: [u64; 3],
+    sizes: [u64; 4],
     overrides: &Overrides,
     loras: &[LoraSpec],
     manifest: Option<&str>,
@@ -61,10 +61,14 @@ pub fn transformer(
 }
 
 /// The transformer `dir/transformer/config.json` describes.
-pub fn graph(dir: &Path, [seqs, text, rows]: [u64; 3], overrides: &Overrides) -> Result<Graph> {
+pub fn graph(
+    dir: &Path,
+    [seqs, text, rows, cond]: [u64; 4],
+    overrides: &Overrides,
+) -> Result<Graph> {
     const FILE: &str = "transformer/config.json";
     let config = overrides.read(FILE, Some(&dir.join(FILE)), |k| {
-        Config::read(k, seqs, text, rows)
+        Config::read(k, seqs, text, rows).with_cond(cond)
     })?;
     Ok(program(&config))
 }

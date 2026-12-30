@@ -1,6 +1,6 @@
 //! FLUX.2 and FLUX.3 host times, positions and pipeline settings.
 
-use crate::flux2::{AXES, TIME};
+use crate::flux2::{AXES, LATENT, TIME};
 use tessera_models_core::keys::Keys;
 
 /// Cosines then sines of `1000 * t`, matching diffusers.
@@ -11,17 +11,152 @@ pub fn sinusoids(t: f32) -> Vec<f32> {
     cos.chain((0..half).map(|i| at(i).sin())).collect()
 }
 
-/// FLUX.2 positions by axis: text by index, then the grid.
-pub fn positions(text: usize, [h, w]: [usize; 2]) -> [Vec<u32>; AXES] {
+/// FLUX.2 positions by axis: text, grid, then sparse refs.
+pub fn positions_refs(text: usize, [h, w]: [usize; 2], refs: &[[u32; AXES]]) -> [Vec<u32>; AXES] {
     let mut ids: [Vec<u32>; AXES] = Default::default();
-    let text_rows = (0..text).map(|l| [0, 0, 0, l]);
-    let grid = (0..h).flat_map(|y| (0..w).map(move |x| [0, y, x, 0]));
-    for row in text_rows.chain(grid) {
-        for (axis, v) in ids.iter_mut().zip(row) {
-            axis.push(v as u32);
+    let total = text + h * w + refs.len();
+    for axis in &mut ids {
+        axis.reserve(total);
+    }
+    for l in 0..text {
+        ids[0].push(0);
+        ids[1].push(0);
+        ids[2].push(0);
+        ids[3].push(l as u32);
+    }
+    for y in 0..h {
+        for x in 0..w {
+            ids[0].push(0);
+            ids[1].push(y as u32);
+            ids[2].push(x as u32);
+            ids[3].push(0);
+        }
+    }
+    for &r in refs {
+        for (axis, v) in ids.iter_mut().zip(r) {
+            axis.push(v);
         }
     }
     ids
+}
+
+/// FLUX.2 positions by axis: text by index, then the grid.
+pub fn positions(text: usize, grid: [usize; 2]) -> [Vec<u32>; AXES] {
+    positions_refs(text, grid, &[])
+}
+
+/// Active reference tokens and `(t, y, x, 0)` RoPE coordinates.
+pub struct PackedRef {
+    pub latents: Vec<f32>,
+    pub coords: Vec<[u32; AXES]>,
+}
+
+/// Spatial placement of a reference grid on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefLayout {
+    /// Top-left `(y, x)` token offset on the target canvas.
+    pub origin: [u32; 2],
+    /// Optional `(y, x, h, w)` token crop inside the reference.
+    pub crop: Option<[usize; 4]>,
+    /// Integer `(y, x)` RoPE coordinate stride.
+    pub stride: [u32; 2],
+}
+
+impl Default for RefLayout {
+    fn default() -> Self {
+        Self {
+            origin: [0, 0],
+            crop: None,
+            stride: [1, 1],
+        }
+    }
+}
+
+/// Average normalized alpha per `patch x patch` token block.
+pub fn patch_alpha(rgba: &[u8], [h, w]: [usize; 2], patch: usize) -> Vec<f32> {
+    let (gh, gw) = (h / patch, w / patch);
+    let mut out = vec![0.0f32; gh * gw];
+    let inv = 1.0 / (patch * patch) as f32 / 255.0;
+    for ty in 0..gh {
+        for tx in 0..gw {
+            let mut sum = 0u32;
+            for dy in 0..patch {
+                let row = (ty * patch + dy) * w + tx * patch;
+                for dx in 0..patch {
+                    sum += rgba[(row + dx) * 4 + 3] as u32;
+                }
+            }
+            out[ty * gw + tx] = sum as f32 * inv;
+        }
+    }
+    out
+}
+
+/// Compacts reference tokens, omitting patches with alpha below `eps`.
+pub fn pack_ref(
+    latent: &[f32],
+    [gh, gw]: [usize; 2],
+    t_offset: u32,
+    layout: RefLayout,
+    alpha: Option<&[f32]>,
+    eps: f32,
+) -> PackedRef {
+    let ch = LATENT as usize;
+    let (y0, x0, y1, x1) = match layout.crop {
+        Some([cy, cx, ch_r, cw_r]) => (
+            cy.min(gh),
+            cx.min(gw),
+            cy.saturating_add(ch_r).min(gh),
+            cx.saturating_add(cw_r).min(gw),
+        ),
+        None => (0, 0, gh, gw),
+    };
+    let (sy, sx) = (layout.stride[0].max(1), layout.stride[1].max(1));
+    let mut latents = Vec::new();
+    let mut coords = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pos = y * gw + x;
+            if let Some(a) = alpha
+                && a[pos] < eps
+            {
+                continue;
+            }
+            latents.extend_from_slice(&latent[pos * ch..(pos + 1) * ch]);
+            let ry = layout.origin[0] + (y - y0) as u32 * sy;
+            let rx = layout.origin[1] + (x - x0) as u32 * sx;
+            coords.push([t_offset, ry, rx, 0]);
+        }
+    }
+    PackedRef { latents, coords }
+}
+
+/// Truncates `sigmas` to start at the first step `<= start_t`.
+pub fn truncate_sigmas(sigmas: &[f32], start_t: f32) -> Vec<f32> {
+    let t = start_t.clamp(0.0, 1.0);
+    if t >= 1.0 || sigmas.is_empty() {
+        return sigmas.to_vec();
+    }
+    let idx = sigmas
+        .iter()
+        .position(|&s| s <= t)
+        .unwrap_or(sigmas.len() - 1);
+    sigmas[idx..].to_vec()
+}
+
+/// Blends `source` into `noise` at Rectified Flow time `sigma`.
+pub fn blend_noise(noise: &mut [f32], source: &[f32], sigma: f32, alpha: Option<&[f32]>) {
+    let ch = LATENT as usize;
+    let keep = 1.0 - sigma.clamp(0.0, 1.0);
+    let tokens = noise.len() / ch;
+    for pos in 0..tokens {
+        let w_keep = keep * alpha.map_or(1.0, |a| a[pos].clamp(0.0, 1.0));
+        let w_noise = 1.0 - w_keep;
+        let base = pos * ch;
+        for c in 0..ch {
+            noise[base + c] = w_keep * source[base + c] + w_noise * noise[base + c];
+        }
+    }
 }
 
 /// Scales FLUX.3's image row positions.

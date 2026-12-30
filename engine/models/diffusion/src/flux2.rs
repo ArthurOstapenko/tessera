@@ -1,14 +1,15 @@
 //! FLUX.2's flow transformer: double-stream blocks, then single-stream.
 
+use crate::flux3::COND;
 use crate::joint::{Joint, joint_entry};
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{join, spread};
+use tessera_models_core::shared::{join, port, spread};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::ROPE_THETA;
 use tessera_trace::{
-    Act, Composite, Dim, DimExpr, Graph, Linear, Mask, Model, Norm, Pairs, PathSeg, Role, Tensor,
-    Weights,
+    Act, Composite, DType, Dim, DimExpr, EntryKind, Graph, Linear, Mask, Model, Norm, Pairs,
+    PathSeg, Role, Tensor, Weights,
 };
 
 /// Channels per latent token.
@@ -23,6 +24,8 @@ pub struct Stacks {
     pub double: u64,
     pub single: u64,
     pub theta: f32,
+    /// The most reference rows in one launch, or none.
+    pub max_cond: u64,
 }
 
 /// The text rows are fixed: image rows start after them.
@@ -40,13 +43,34 @@ impl Config {
             double: k.need(&["num_layers"]),
             single: k.need(&["num_single_layers"]),
             theta: k.read(&At::top(), ROPE_THETA),
+            max_cond: 0,
         };
         let bounds = [max_seqs, text, max_rows];
         Self::read_with(k, bounds, "joint_attention_dim", ffn, model)
     }
 
+    /// Enables up to `max_cond` in-context reference rows.
+    pub fn with_cond(mut self, max_cond: u64) -> Self {
+        self.model.max_cond = max_cond;
+        self
+    }
+
+    fn img_rows(&self) -> DimExpr {
+        match self.model.max_cond {
+            0 => Rows.into(),
+            _ => Rows + COND,
+        }
+    }
+
+    fn joint_rows(&self) -> DimExpr {
+        match self.model.max_cond {
+            0 => Context + Rows,
+            _ => Context + Rows + COND,
+        }
+    }
+
     pub fn dims(&self) -> Vec<Dim> {
-        vec![
+        let mut dims = vec![
             Dim::bounded(Seqs, self.max_seqs),
             Dim::bounded(Rows, self.max_rows),
             Dim::fixed(Context, self.text),
@@ -55,7 +79,11 @@ impl Config {
             Dim::fixed(HeadDim, self.hidden / self.heads),
             Dim::fixed(Ffn, self.ffn),
             Dim::fixed(Embedding, self.text_dim),
-        ]
+        ];
+        if self.model.max_cond > 0 {
+            dims.push(Dim::bounded(COND, self.model.max_cond));
+        }
+        dims
     }
 }
 
@@ -156,21 +184,62 @@ pub fn declare(m: &Model, c: &Config) -> (Flux2, Vec<Double>, Vec<Single>) {
 pub struct Inputs {
     /// Noisy latents, `[Seqs, Rows, LATENT]`.
     pub image: Tensor,
+    /// Reference latents, `[Seqs, Cond, LATENT]`.
+    pub cond: Option<Tensor>,
     /// Text features, `[Seqs, Context, Embedding]`.
     pub text: Tensor,
     /// The timestep's sinusoids, `[Seqs, TIME]`.
     pub time: Tensor,
-    /// Positions on each RoPE axis, text rows then image rows.
+    /// Positions on each RoPE axis, text then image rows.
     pub ids: [Tensor; AXES],
 }
 
-fn inputs(m: &Model) -> Inputs {
-    let ([image, text], [time], ids) = joint_entry(m, LATENT, TIME);
+fn inputs(m: &Model, c: &Config) -> Inputs {
+    if c.model.max_cond == 0 {
+        let ([image, text], [time], ids) = joint_entry(m, LATENT, TIME);
+        return Inputs {
+            image,
+            cond: None,
+            text,
+            time,
+            ids,
+        };
+    }
+    let joint = c.joint_rows();
+    let mut ports = vec![
+        port(
+            Role::Tokens,
+            vec![Seqs.into(), Rows.into(), LATENT.into()],
+            DType::F32,
+        ),
+        port(
+            Role::Keys,
+            vec![Seqs.into(), COND.into(), LATENT.into()],
+            DType::F32,
+        ),
+        port(
+            Role::Keys,
+            vec![Seqs.into(), Context.into(), Embedding.into()],
+            DType::F32,
+        ),
+        port(Role::Keys, vec![Seqs.into(), TIME.into()], DType::F32),
+    ];
+    for _ in 0..AXES {
+        ports.push(port(
+            Role::Positions,
+            vec![Seqs.into(), joint.clone()],
+            DType::U32,
+        ));
+    }
+    let mut all = m.entry_many(EntryKind::Forward, &ports);
+    let ids = all.split_off(4);
+    let [image, cond, text, time]: [Tensor; 4] = all.try_into().ok().expect("port count");
     Inputs {
         image,
+        cond: Some(cond),
         text,
         time,
-        ids,
+        ids: ids.try_into().ok().expect("axis count"),
     }
 }
 
@@ -210,7 +279,7 @@ pub(crate) fn normed(x: &Tensor, norm: &Norm, rows: DimExpr, eps: f32) -> Tensor
 
 /// Joint attention. Each RoPE axis turns its own channels.
 fn attend(m: &Model, c: &Config, [q, k, v]: [&Tensor; 3], ids: &[Tensor; AXES]) -> Tensor {
-    let rows: DimExpr = Context + Rows;
+    let rows = c.joint_rows();
     let heads = vec![Seqs.into(), rows.clone(), Heads.into(), HeadDim.into()];
     let turn = |x: &Tensor| {
         let x = x.reshape(heads.clone());
@@ -246,7 +315,7 @@ fn double(
         let y = x.matmul(w);
         norm.map_or(y.clone(), |n| normed(&y, n, rows, c.eps))
     };
-    let (ctx, img): (DimExpr, DimExpr) = (Context.into(), Rows.into());
+    let (ctx, img): (DimExpr, DimExpr) = (Context.into(), c.img_rows());
     let q = join(
         &side(&nt, &d.text_q, Some(&d.text_q_norm), ctx.clone()),
         &side(&ni, &d.q, Some(&d.q_norm), img.clone()),
@@ -258,7 +327,7 @@ fn double(
     let v = join(&nt.matmul(&d.text_v), &ni.matmul(&d.v));
     let a = attend(m, c, [&q, &k, &v], ids);
     let at = a.slice(1, 0u64, c.text).matmul(&d.text_out);
-    let ai = a.slice(1, c.text, Rows).matmul(&d.out);
+    let ai = a.slice(1, c.text, img).matmul(&d.out);
     let image = image.add(&ai.mul(&im.part(2, h)));
     let ff = glu(&im.apply(&image, 3, h).matmul(&d.ff_in), c.ffn).matmul(&d.ff_out);
     let image = image.add(&ff.mul(&im.part(5, h)));
@@ -278,7 +347,7 @@ fn single(
     ids: &[Tensor; AXES],
 ) -> Tensor {
     let h = c.hidden;
-    let rows: DimExpr = Context + Rows;
+    let rows = c.joint_rows();
     let f = mods.apply(&x, 0, h).matmul(&s.fused);
     let q = normed(&f.slice(2, 0u64, h), &s.q_norm, rows.clone(), c.eps);
     let k = normed(&f.slice(2, h, h), &s.k_norm, rows, c.eps);
@@ -297,14 +366,18 @@ pub fn forward(
     let temb = x.time.matmul(&w.time_in).act(Act::Silu).matmul(&w.time_out);
     let t = temb.act(Act::Silu);
     let set = |lin: &Linear, rows: DimExpr| (t.matmul(lin), rows);
-    let (im, ir) = set(&w.image_mod, Rows.into());
+    let (im, ir) = set(&w.image_mod, c.img_rows());
     let (tm, tr) = set(&w.text_mod, Context.into());
-    let (sm, sr) = set(&w.single_mod, Context + Rows);
+    let (sm, sr) = set(&w.single_mod, c.joint_rows());
     let (om, or) = set(&w.out_mod, Rows.into());
     let eps = c.eps;
     let mods = |all, rows| Mods { all, rows, eps };
     let (im, tm, sm, om) = (mods(&im, ir), mods(&tm, tr), mods(&sm, sr), mods(&om, or));
-    let mut streams = [x.text.matmul(&w.text_in), x.image.matmul(&w.image_in)];
+    let image_in = match &x.cond {
+        Some(cond) => join(&x.image, cond),
+        None => x.image.clone(),
+    };
+    let mut streams = [x.text.matmul(&w.text_in), image_in.matmul(&w.image_in)];
     for d in doubles {
         let block = || double(m, c, d, streams, [&tm, &im], &x.ids);
         streams = m.composite(Composite::Layer, block);
@@ -327,7 +400,6 @@ pub fn forward(
 pub fn program(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let weights = declare(&m, c);
-    let x = inputs(&m);
-    let velocity = forward(&m, c, &weights, &x);
-    m.finish([(Role::Logits, &velocity)])
+    let x = inputs(&m, c);
+    m.finish([(Role::Logits, &forward(&m, c, &weights, &x))])
 }

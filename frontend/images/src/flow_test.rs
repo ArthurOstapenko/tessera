@@ -63,6 +63,32 @@ export function step(s) {
     assert_eq!(mock(Some(&mut script)), mock(Some(&mut hold())));
 }
 
+#[test]
+fn sparse_refs() {
+    use tessera_engine::flux_host::{
+        RefLayout, blend_noise, pack_ref, patch_alpha, truncate_sigmas,
+    };
+    let ch = tessera_engine::flux2::LATENT as usize;
+    let mut rgba = vec![0u8; 64];
+    for i in 0..8 {
+        rgba[i * 4 + 3] = 255;
+    }
+    let alpha = patch_alpha(&rgba, [4, 4], 2);
+    assert_eq!(alpha, [1.0, 1.0, 0.0, 0.0]);
+    let layout = RefLayout {
+        origin: [4, 6],
+        crop: Some([0, 0, 2, 2]),
+        stride: [2, 2],
+    };
+    let packed = pack_ref(&vec![0.1; 4 * ch], [2, 2], 10, layout, Some(&alpha), 1e-3);
+    assert_eq!(packed.coords, [[10, 4, 6, 0], [10, 4, 8, 0]]);
+    assert_eq!(packed.latents.len(), 2 * ch);
+    assert_eq!(truncate_sigmas(&[1.0, 0.75, 0.5, 0.0], 0.6), [0.5, 0.0]);
+    let mut z = vec![1.0f32; 2 * ch];
+    blend_noise(&mut z, &vec![0.0; 2 * ch], 0.25, Some(&[1.0, 0.0]));
+    assert!((z[0] - 0.25).abs() < 1e-6 && (z[ch] - 1.0).abs() < 1e-6);
+}
+
 /// CPU settings for the reference tests of the image family.
 pub(crate) fn cpu() -> Settings {
     Settings {

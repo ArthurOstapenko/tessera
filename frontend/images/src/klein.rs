@@ -9,7 +9,10 @@ use std::sync::Arc;
 use tessera_bundle::family::vae;
 use tessera_bundle::{LoraSpec, Overrides};
 use tessera_engine::Settings;
-use tessera_engine::flux_host::{Kind, Pipeline, shifted, sigmas};
+use tessera_engine::flux_host::{
+    Kind, PackedRef, Pipeline, RefLayout, blend_noise, pack_ref, patch_alpha, shifted, sigmas,
+    truncate_sigmas,
+};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_tasks::Error;
 use tessera_tasks::api::{GenerateImage, Image, Sizes, Tokens};
@@ -18,6 +21,33 @@ use tessera_tokenize::hf::Hf;
 
 /// Channels per latent token.
 const LATENT: usize = tessera_engine::flux2::LATENT as usize;
+/// Alpha floor below which reference patches are omitted.
+const REF_ALPHA_EPS: f32 = 1e-3;
+/// RoPE time-axis stride between reference images.
+const REF_TIME_STEP: u32 = 10;
+
+/// Encoded reference tokens for in-context FLUX.2 editing.
+pub struct RefLatent<'a> {
+    pub latents: &'a [f32],
+    pub grid: [usize; 2],
+    pub layout: RefLayout,
+    pub alpha: Option<&'a [f32]>,
+}
+
+impl RefLatent<'_> {
+    /// Per-patch alpha from RGBA bytes for `patch`-pixel tokens.
+    pub fn patch_alpha(rgba: &[u8], size: [usize; 2], patch: usize) -> Vec<f32> {
+        patch_alpha(rgba, size, patch)
+    }
+}
+
+/// Noise priming and schedule truncation for img2img.
+pub struct Prime<'a> {
+    pub source: &'a [f32],
+    pub alpha: Option<&'a [f32]>,
+    pub noise_strength: f32,
+    pub schedule_truncation: Option<f32>,
+}
 
 /// Standard normal values from a seed, by Box-Muller.
 pub fn noise(seed: u64, n: usize) -> Vec<f32> {
@@ -237,6 +267,99 @@ impl Klein {
             };
             euler(&mut x, &mut times, grid, hook, velocity)
         })?;
+        Ok(self.stages.pictures(grid, |p| p.decode(&x))?.remove(0))
+    }
+
+    /// Paints with sparse reference latents and optional noise priming.
+    pub fn paint_refs(
+        &mut self,
+        prompt: &str,
+        grid: [usize; 2],
+        noise: &[f32],
+        refs: &[RefLatent<'_>],
+        prime: Option<Prime<'_>>,
+    ) -> Result<Image, Error> {
+        let (largest, pipeline) = (self.stages.source.largest, &self.stages.source.plan.0);
+        if pipeline.kind != Kind::Two {
+            return Err("reference conditioning is only supported on FLUX.2".into());
+        }
+        let rows = rows(grid, largest, noise, LATENT)?;
+        let (guidance, text_rows) = (pipeline.guidance, pipeline.rows);
+        let mut times = sigmas(rows, self.steps);
+        let mut x = noise.to_vec();
+        if let Some(p) = prime {
+            let trunc = p.schedule_truncation.unwrap_or(p.noise_strength);
+            times = truncate_sigmas(&times, trunc);
+            let sigma = if p.schedule_truncation.is_some() {
+                p.noise_strength
+            } else {
+                times[0]
+            };
+            blend_noise(&mut x, p.source, sigma, p.alpha);
+        }
+        let mut cond = Vec::new();
+        let mut ref_coords = Vec::new();
+        for (i, r) in refs.iter().enumerate() {
+            let t_offset = (i as u32 + 1) * REF_TIME_STEP;
+            let PackedRef { latents, coords } = pack_ref(
+                r.latents,
+                r.grid,
+                t_offset,
+                r.layout,
+                r.alpha,
+                REF_ALPHA_EPS,
+            );
+            cond.extend_from_slice(&latents);
+            ref_coords.extend_from_slice(&coords);
+        }
+        let (text, neg) = self.stages.text(|f| {
+            if guidance > 1.0 {
+                let mut both = f.encode(&[prompt, ""])?;
+                let neg = both.remove(1);
+                return Ok((both.remove(0), Some(neg)));
+            }
+            Ok((f.encode(&[prompt])?.remove(0), None))
+        })?;
+        let batch_cfg = neg.is_some();
+        let both_text = batch_cfg.then(|| {
+            let n = neg.as_ref().expect("neg");
+            let mut v = Vec::with_capacity(text.len() + n.len());
+            v.extend_from_slice(&text);
+            v.extend_from_slice(n);
+            v
+        });
+        let both_cond = batch_cfg.then(|| {
+            let mut v = Vec::with_capacity(cond.len() * 2);
+            v.extend_from_slice(&cond);
+            v.extend_from_slice(&cond);
+            v
+        });
+        let seqs = if batch_cfg { 2 } else { 1 };
+        let sizes = [seqs, text_rows, rows, ref_coords.len()];
+        let src = &self.stages.source;
+        let mut flow = Flow::open_cond(
+            &src.dir,
+            &src.settings,
+            sizes,
+            (&src.config, &src.lower),
+            &src.plan.1,
+            &Progress::default(),
+        )?;
+        let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
+        let velocity = |x: &[f32], at: [f32; 2]| {
+            if let Some(bt) = &both_text {
+                let mut bx = Vec::with_capacity(x.len() * 2);
+                bx.extend_from_slice(x);
+                bx.extend_from_slice(x);
+                let bc = both_cond.as_deref().unwrap_or(&[]);
+                let out = flow.velocity_cond(&bx, bc, &ref_coords, bt, grid, at[0])?;
+                let (pos, neg_v) = out.split_at(x.len());
+                return Ok(guide(pos, neg_v.to_vec(), guidance));
+            }
+            flow.velocity_cond(x, &cond, &ref_coords, &text, grid, at[0])
+        };
+        euler(&mut x, &mut times, grid, hook, velocity)?;
+        drop(flow);
         Ok(self.stages.pictures(grid, |p| p.decode(&x))?.remove(0))
     }
 }
