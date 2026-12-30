@@ -8,8 +8,9 @@ use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::named;
-use tessera_lower::{Backend, Device, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_lower::{Backend, Device, Pins, Plan, Settings, Source, lower};
 use tessera_metal_linear as _;
+use tessera_rule_cases::testing::head_rows;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
 
@@ -202,6 +203,8 @@ fn split_k_select() {
     }
 }
 
+type Launch = (&'static str, usize, usize);
+
 fn metal_dev(arch: &str, specs: &[&str]) -> Device {
     let dev = Device::guess(&host()).on(asked("metal", arch));
     tuned(
@@ -211,21 +214,20 @@ fn metal_dev(arch: &str, specs: &[&str]) -> Device {
     )
 }
 
-fn first_launch(
-    m: u64,
-    n: u64,
-    k: u64,
-    arch: &str,
-    specs: &[&str],
-) -> (&'static str, usize, usize) {
-    let plan = lower(&linear(16, k, n), 0, &[(Rows, m)], &metal_dev(arch, specs)).unwrap();
+/// Entry and grid of the first step, with `form` weights.
+fn launch_as(form: &str, [m, n, k]: [u64; 3], arch: &str, specs: &[&str]) -> Launch {
+    let dev = metal_dev(arch, specs).pinned(Pins::all(named(form).unwrap()));
+    let plan = lower(&linear(16, k, n), 0, &[(Rows, m)], &dev).unwrap();
     let step = &plan.steps[0];
-    let entry = match step.kernel.source() {
-        Source::Fixed { entry, .. } => entry,
-        _ => panic!("expected fixed metal source"),
+    let Source::Fixed { entry, .. } = step.kernel.source() else {
+        panic!("expected fixed metal source");
     };
     let (across, down, _) = grid(step);
     (entry, across, down)
+}
+
+fn first_launch(m: u64, n: u64, k: u64, arch: &str, specs: &[&str]) -> Launch {
+    launch_as("int4_g32", [m, n, k], arch, specs)
 }
 
 #[test]
@@ -283,75 +285,42 @@ fn fp8_g128_schedule() {
     assert!(lower(&linear(16, 64, 128), 0, &[(Rows, 4)], &dev(&[])).is_err());
     let split4 = dev(&["block_metal:splits=4"]);
     // A forced split holds past the one block.
+    let split = ["block_metal_fp8_g128", "block_metal_reduce"];
     let forced = lower(&linear(16, 128, 576), 0, &[(Rows, 8)], &split4).unwrap();
     assert_eq!(
-        names(&forced),
-        ["block_metal_fp8_g128", "block_metal_reduce"]
+        (names(&forced), grid(&forced.steps[0]).1),
+        (split.into(), 4)
     );
-    assert_eq!(grid(&forced.steps[0]).1, 4);
     let auto = lower(&linear(16, 2048, 576), 0, &[(Rows, 8)], &dev(&[])).unwrap();
-    assert_eq!(names(&auto), ["block_metal_fp8_g128", "block_metal_reduce"]);
-    assert!(matches!(
-        auto.steps[0].kernel.launches(&auto.steps[0])[0].shape,
-        Shape::Grid { down: 2, .. }
-    ));
+    assert_eq!((names(&auto), grid(&auto.steps[0]).1), (split.into(), 2));
 }
 
 #[test]
 fn mx8_chip_schedule() {
     let form = named("mxfp8").unwrap();
-    let launch_as = |form, m, n, k, arch, specs: &[&str]| {
-        let dev = metal_dev(arch, specs).pinned(Pins::all(form));
-        let plan = lower(&linear(16, k, n), 0, &[(Rows, m)], &dev).unwrap();
-        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            panic!("fixed source");
-        };
-        let (across, down, _) = grid(&plan.steps[0]);
-        (entry, across, down)
-    };
-    let launch = |m, n, k, arch, specs: &[&str]| launch_as(form, m, n, k, arch, specs);
-    let q8 = named("q8_0").unwrap();
-    assert_eq!(
-        launch_as(q8, 4, 12288, 7168, "apple9", &[]),
-        ("bm_q8_0_m4", 768, 1)
-    );
-    assert_eq!(
-        launch_as(q8, 4, 12288, 7168, "applegpu_g17d", &[]),
-        ("bm_q8_0_mx_m4_c2_sk", 1536, 4)
-    );
-    // Non-g17d preserves legacy NC=4 and lo_max_ntiles=16 defaults.
-    assert_eq!(
-        launch(1, 3072, 12288, "apple9", &[]),
-        ("bm_mxfp8_m1", 192, 1)
-    );
-    assert_eq!(
-        launch(1, 256, 2048, "apple9", &[]),
-        ("bm_mxfp8_m1_sk", 16, 8)
-    );
-    assert_eq!(launch(1, 512, 2048, "apple9", &[]), ("bm_mxfp8_m1", 32, 1));
-    assert_eq!(
-        launch(8, 3072, 12288, "apple9", &[]),
-        ("bm_mxfp8_m8_c4", 192, 1)
-    );
-    // applegpu_g17+ enables auto NC and unit-scaled split-K thresholds.
-    assert_eq!(
-        launch(1, 3072, 12288, "applegpu_g17d", &[]),
-        ("bm_mxfp8_m1_c1", 768, 1)
-    );
-    assert_eq!(
-        launch(8, 3072, 12288, "applegpu_g17d", &[]),
-        ("bm_mxfp8_m8", 384, 3)
-    );
+    // Before g17: NC=4, lo_max_ntiles=16. From g17: auto NC, unit-scaled split-K.
+    let (q8, mx) = ("q8_0", "mxfp8");
+    let (a9, g17, g18) = ("apple9", "applegpu_g17d", "applegpu_g18d");
+    for (fname, dims, arch, want) in [
+        (q8, [4, 12288, 7168], a9, ("bm_q8_0_m4", 768, 1)),
+        (q8, [4, 12288, 7168], g17, ("bm_q8_0_mx_m4_c2_sk", 1536, 4)),
+        (q8, [4, 12288, 7168], g18, ("bm_q8_0_mx_m4_c2_sk", 1536, 4)),
+        (mx, [1, 3072, 12288], a9, ("bm_mxfp8_m1", 192, 1)),
+        (mx, [1, 256, 2048], a9, ("bm_mxfp8_m1_sk", 16, 8)),
+        (mx, [1, 512, 2048], a9, ("bm_mxfp8_m1", 32, 1)),
+        (mx, [8, 3072, 12288], a9, ("bm_mxfp8_m8_c4", 192, 1)),
+        (mx, [1, 3072, 12288], g17, ("bm_mxfp8_m1_c1", 768, 1)),
+        (mx, [8, 3072, 12288], g17, ("bm_mxfp8_m8", 384, 3)),
+    ] {
+        let got = launch_as(fname, dims, arch, &[]);
+        assert_eq!(got, want, "{fname} {dims:?} {arch}");
+    }
     let m5s_dev = Device::guess(&host())
         .on(m5_max())
         .favoring("block_metal")
         .pinned(Pins::all(form));
     let p_m5s = lower(&linear(16, 12288, 1024), 0, &[(Rows, 8)], &m5s_dev).unwrap();
     assert_eq!(grid(&p_m5s.steps[0]), (128, 4, 128));
-    assert_eq!(
-        launch_as(q8, 4, 12288, 7168, "applegpu_g18d", &[]),
-        ("bm_q8_0_mx_m4_c2_sk", 1536, 4)
-    );
     // Unsupported mx_cols values are rejected.
     for (m, spec) in [(1, "block_metal:mx_cols=3"), (8, "block_metal:mx_cols=1")] {
         let dev = metal_dev("applegpu_g17d", &[spec]).pinned(Pins::all(form));
@@ -369,11 +338,7 @@ fn mx8_batch_invariance() {
     let (k, n) = (2048u64, 577u64);
     let g = linear(16, k, n);
     let w = draws.tensor(vec![n as usize, k as usize]);
-    let x8 = draws.tensor(vec![8, k as usize]);
-    let x1 = Tensor::f32(
-        vec![1, k as usize],
-        x8.floats().unwrap()[..k as usize].to_vec(),
-    );
+    let x8 = [draws.tensor(vec![8, k as usize])];
     for name in ["mxfp8", "mxint8"] {
         let form = named(name).unwrap();
         let weights = [rounded(form, &w)];
@@ -381,14 +346,10 @@ fn mx8_batch_invariance() {
             .favoring("block_metal")
             .pinned(Pins::all(form));
         let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        let r1 = run_floats(p1, &settings, &weights, std::slice::from_ref(&x1));
+        let r1 = run_floats(p1, &settings, &weights, &head_rows(&x8, 1));
         for m in [4usize, 8] {
-            let xm = Tensor::f32(
-                vec![m, k as usize],
-                x8.floats().unwrap()[..m * k as usize].to_vec(),
-            );
             let pm = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-            let rm = run_floats(pm, &settings, &weights, &[xm]);
+            let rm = run_floats(pm, &settings, &weights, &head_rows(&x8, m));
             let off = max_abs_diff(r1.floats().unwrap(), &rm.floats().unwrap()[..n as usize]);
             assert!(off < 1e-4, "{name} m={m} row0 diff={off:e}");
         }

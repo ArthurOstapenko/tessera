@@ -98,22 +98,9 @@ fn small_catrms_extreme() {
     // Raw dot overflow with finite normalized result.
     let g2 = cat_rms_graph(64, 64, 64, 1, 1e-6, 0);
     let p2 = small_plan(&g2, 4, &dev);
-    let av = Tensor::f32(vec![4, 64], vec![2.0f32.powi(32); 4 * 64]);
-    let bv = Tensor::f32(vec![4, 64], vec![0.0f32; 4 * 64]);
-    let wv = [Tensor::f32(vec![64, 128], vec![2.0f32.powi(92); 64 * 128])];
-    let inps = [av, bv];
+    let (inps, wv) = overflow_dot(4);
     let want2 = run(&g2, &wv, 0, &inps).unwrap();
-    let got2 = run_floats(p2, &settings, &wv, &inps);
-    for (&gv, &wv) in got2
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(want2[0].floats().unwrap())
-    {
-        assert!(gv.is_finite(), "small cat_rms overflowed");
-        let rel = (gv - wv).abs() / wv.abs().max(1.0);
-        assert!(rel < 1e-2, "got={gv} want={wv} rel={rel}");
-    }
+    assert_rel(&run_floats(p2, &settings, &wv, &inps), &want2[0]);
     // Sparse subnormal-square row: non-zero and zero weights.
     let g3 = cat_rms_graph(256, 64, 64, 1, 0.0, 0);
     let p3 = small_plan(&g3, 4, &dev);

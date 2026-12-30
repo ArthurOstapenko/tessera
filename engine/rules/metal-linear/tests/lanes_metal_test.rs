@@ -190,54 +190,30 @@ fn metal_picks_lanes_metal() {
     let mut ultra_p = m5_max();
     ultra_p.units = 80;
     ultra_p.bandwidth = 1228e9;
-    let ultra = Device::guess(&host())
-        .on(ultra_p.clone())
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Bf16);
-    for (k, n) in [
-        (3072, 24),
-        (3072, 72),
-        (3072, 256),
-        (3072, 512),
-        (3072, 768),
-        (3072, 1024),
-        (3072, 1536),
-        (3072, 3072),
-        (3072, 6144),
-        (3072, 262144),
-    ] {
-        let p = lower(&linear(k, n), 0, &[(Rows, 1)], &ultra).unwrap();
-        assert_eq!(names(&p), ["lanes_metal_bf16"], "m5 ultra 1x{k}->{n}");
+    let bf16_on = |on: &Platform| {
+        let dev = Device::guess(&host()).on(on.clone());
+        dev.pinned(Pins::all(BF16_FORM)).with_compute(Compute::Bf16)
+    };
+    let ultra = bf16_on(&ultra_p);
+    let widths = [24u64, 72, 256, 512, 768, 1024, 1536, 3072, 262144];
+    for n in widths.into_iter().chain([6144]) {
+        let p = lower(&linear(3072, n), 0, &[(Rows, 1)], &ultra).unwrap();
+        assert_eq!(names(&p), ["lanes_metal_bf16"], "m5 ultra 1x3072->{n}");
     }
     let pm = lower(&dense(3072, 768, 9), 0, &[(Rows, 1)], &ultra).unwrap();
     assert_eq!(names(&pm), ["lanes_metal_bf16"], "m5 ultra mul 1x3072->768");
-
     ultra_p.arch = "applegpu_g17d".into();
     ultra_p.name = "Apple M5 Ultra".into();
     ultra_p.limits.msl_bfloat = true;
-    let ultra_bf16 = Device::guess(&host())
-        .on(ultra_p)
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Bf16);
+    let ultra_bf16 = bf16_on(&ultra_p);
     let mut fell = Vec::new();
     for rows in [1u64, 4] {
-        for (k, n) in [
-            (3072, 24),
-            (3072, 72),
-            (3072, 256),
-            (3072, 512),
-            (3072, 768),
-            (3072, 1024),
-            (3072, 1536),
-            (3072, 3072),
-            (3072, 9216),
-            (3072, 262144),
-        ] {
-            let p = lower(&linear(k, n), 0, &[(Rows, rows)], &ultra_bf16).unwrap();
+        for n in widths.into_iter().chain([9216]) {
+            let p = lower(&linear(3072, n), 0, &[(Rows, rows)], &ultra_bf16).unwrap();
             let got = names(&p);
             let e = p.steps[0].kernel.source().entry().to_string();
             if got != ["lanes_metal_bf16"] || !e.starts_with("lm_") {
-                fell.push((rows, k, n, got, e));
+                fell.push((rows, n, got, e));
             }
         }
     }

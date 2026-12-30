@@ -3,6 +3,7 @@
 
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
+use tessera_interp::Tensor;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Pins, Plan, Recipe, Scoped};
@@ -93,6 +94,23 @@ pub fn concat_k(
         None => mm,
     };
     m.finish([(Role::Logits, &out)])
+}
+
+/// Cat-rms inputs and weights whose raw dot overflows f32.
+pub fn overflow_dot(rows: usize) -> ([Tensor; 2], [Tensor; 1]) {
+    let av = Tensor::f32(vec![rows, 64], vec![2.0f32.powi(32); rows * 64]);
+    let bv = Tensor::f32(vec![rows, 64], vec![0.0f32; rows * 64]);
+    let wv = Tensor::f32(vec![64, 128], vec![2.0f32.powi(92); 64 * 128]);
+    ([av, bv], [wv])
+}
+
+/// `got` is finite and within 1e-2 of `want`, relative.
+pub fn assert_rel(got: &Tensor, want: &Tensor) {
+    for (g, w) in got.floats().unwrap().iter().zip(want.floats().unwrap()) {
+        assert!(g.is_finite(), "cat_rms overflowed");
+        let rel = (g - w).abs() / w.abs().max(1.0);
+        assert!(rel < 1e-2, "got={g} want={w} rel={rel}");
+    }
 }
 
 /// A bf16 recipe favoring `rule`, with `layer.0` on `inner`.
