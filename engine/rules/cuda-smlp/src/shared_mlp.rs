@@ -18,6 +18,7 @@ const THREADS: usize = WARPS * 32;
 const WIDE_WARPS: usize = 4;
 const WIDE_THREADS: usize = WIDE_WARPS * 32;
 const MXFP8_WARP_SMEM: usize = 136 * 4;
+const INT4_WARP_SMEM: usize = 72 * 4;
 pub(crate) const MAX_SITU_M: usize = 8;
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - WARPS;
 const MAX_WIDE_ROWS: usize = (u32::MAX as usize) - WIDE_WARPS;
@@ -38,6 +39,8 @@ kernel_file! {
         down_add_blk: SMLP_DOWN_ADD_BLK = 4, knob 1..=8;
     }
     entries {
+        situ_m1_blk = 6, chip "sm_120";
+        situ_b_m4_blk = 6, chip "sm_120";
         situ_m1_blk = 6, chip "sm_121";
         situ_b_m4_blk = 6, chip "sm_121";
     }
@@ -55,8 +58,13 @@ tessera_lower::knob_table! {
 }
 
 fn smlp_evict(knobs: &Knobs, target: Target<'_>) -> bool {
-    let default = usize::from(target.chip.starts_with("sm_121"));
+    let default =
+        usize::from(target.chip.starts_with("sm_120") || target.chip.starts_with("sm_121"));
     DownTune::at(knobs, target).evict().unwrap_or(default) != 0
+}
+
+fn smlp_uses_fast(kind: WeightKind, k: usize) -> bool {
+    matches!(kind, WeightKind::Bf16 | WeightKind::Mxfp8p) || k.is_multiple_of(512)
 }
 
 fn smlp_source(
@@ -191,11 +199,22 @@ fn down_add_entry(m: usize, k: usize, io_flags: u32) -> &'static str {
     }
 }
 
+fn single_smem(kind: WeightKind, dual: bool) -> usize {
+    let per_w = match kind {
+        WeightKind::Mxfp8 | WeightKind::Mxint8 => MXFP8_WARP_SMEM,
+        WeightKind::Int4 => INT4_WARP_SMEM,
+        WeightKind::Bf16 | WeightKind::Mxfp8p => 0,
+    };
+    WARPS * (1 + usize::from(dual)) * per_w
+}
+
 fn situ_smem(kind: WeightKind, k: usize) -> usize {
-    if kind.is_mx8() && k.is_multiple_of(512) {
-        WIDE_WARPS * 2 * MXFP8_WARP_SMEM
-    } else {
-        0
+    match kind {
+        WeightKind::Mxfp8 | WeightKind::Mxint8 if k.is_multiple_of(512) => {
+            WIDE_WARPS * 2 * MXFP8_WARP_SMEM
+        }
+        WeightKind::Int4 => WIDE_WARPS * 2 * INT4_WARP_SMEM,
+        _ => 0,
     }
 }
 
@@ -220,7 +239,7 @@ fn smlp_load(n: usize, k: usize, kind: WeightKind, dual: bool, reads: Vec<f64>) 
         reads,
         written: (4 * n) as f64,
         flight: 512.0,
-        ..Load::default()
+        group_bytes: single_smem(kind, dual) as f64,
     })
 }
 
@@ -231,14 +250,23 @@ fn smlp_load(n: usize, k: usize, kind: WeightKind, dual: bool, reads: Vec<f64>) 
     work = 2 * self.n * self.k,
     guess = GUESS * 0.2,
     order = Order::PerConfig,
-    needs = PORT.module.needs(0, THREADS),
+    needs = PORT.module.needs(single_smem(self.kind, true), THREADS),
     accepts = swiglu_accepts,
     emits = f32_only,
-    source = PORT.source((self.tune, tessera_device::mx8_code(self.form)), smlp_entry!(self.kind, "swiglu")),
+    source = smlp_source(
+        self.tune,
+        self.form,
+        smlp_entry!(self.kind, "swiglu"),
+        self.evict,
+        self.early,
+    ),
     launches = swiglu_launches,
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = swiglu_load,
-    load_key = load_key((self.n, self.k, self.kind, self.tune, self.form.name())),
+    load_key = load_key((
+        (self.n, self.k, self.kind, self.tune),
+        (self.evict, self.early, self.form.name()),
+    )),
     pdl,
 )]
 struct SharedSwigluCuda {
@@ -247,6 +275,8 @@ struct SharedSwigluCuda {
     kind: WeightKind,
     form: &'static dyn Stored,
     tune: base::Tune,
+    evict: bool,
+    early: bool,
 }
 
 fn swiglu_accepts(k: &SharedSwigluCuda, input: usize, form: &dyn Stored) -> bool {
@@ -339,7 +369,7 @@ struct SharedSituCuda {
 }
 
 fn situ_source(k: &SharedSituCuda) -> Source {
-    let early = k.early && k.kind.is_mx8() && k.k.is_multiple_of(512);
+    let early = k.early && smlp_uses_fast(k.kind, k.k);
     smlp_source(
         k.tune,
         k.form,
@@ -479,7 +509,7 @@ fn situ_launches(k: &SharedSituCuda, step: &Step) -> Vec<Launch> {
     work = self.n * self.k,
     guess = GUESS * 0.2,
     order = Order::PerConfig,
-    needs = PORT.module.needs(0, THREADS),
+    needs = PORT.module.needs(single_smem(self.kind, false), THREADS),
     accepts = down_accepts,
     emits = f32_only,
     source = down_source(self),
@@ -487,12 +517,8 @@ fn situ_launches(k: &SharedSituCuda, step: &Step) -> Vec<Launch> {
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = down_load,
     load_key = load_key((
-        self.n,
-        self.k,
-        self.kind,
-        self.has_residual,
-        self.down_min_groups,
-        self.form.name(),
+        (self.n, self.k, self.kind, self.has_residual),
+        (self.down_min_groups, self.evict, self.early, self.form.name()),
     )),
     pdl,
 )]
@@ -503,17 +529,26 @@ struct SharedDownScaledCuda {
     has_residual: bool,
     form: &'static dyn Stored,
     down_min_groups: usize,
+    evict: bool,
+    early: bool,
 }
 
 fn down_source(k: &SharedDownScaledCuda) -> Source {
-    let base = PORT.source(
+    let mut src = PORT.source(
         (
             PORT.tune(&Knobs::default(), &Target::NONE),
             tessera_device::mx8_code(k.form),
         ),
         smlp_entry!(k.kind, "down"),
     );
-    with_cuda_define(base, "SMLP_DOWN_MIN_GROUPS", k.down_min_groups)
+    src = with_cuda_define(src, "SMLP_DOWN_MIN_GROUPS", k.down_min_groups);
+    if k.early {
+        src = with_cuda_define(src, "SMLP_EARLY", 1);
+    }
+    match k.evict {
+        true => with_cuda_define(src, "SMLP_EVICT", 1),
+        false => src,
+    }
 }
 
 fn down_accepts(k: &SharedDownScaledCuda, input: usize, form: &dyn Stored) -> bool {
@@ -704,6 +739,7 @@ fn propose_situ(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dra
     if probe.m > max_rows {
         return None;
     }
+    let fast = smlp_uses_fast(probe.kind, probe.k);
     let kernel = SharedSituCuda {
         m: probe.m,
         n: probe.n,
@@ -714,10 +750,10 @@ fn propose_situ(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dra
         g_half: probe.g_half,
         u_inv: probe.u_inv,
         u_cap: probe.u_cap,
-        early: tree.weighed(probe.w_gate) && tree.weighed(probe.w_up),
+        early: fast && tree.weighed(probe.w_gate) && tree.weighed(probe.w_up),
         form: probe.form,
         tune: port.tune(&tree.knobs, &tgt),
-        evict: probe.kind.is_mx8() && probe.k.is_multiple_of(512) && smlp_evict(&tree.knobs, tgt),
+        evict: fast && smlp_evict(&tree.knobs, tgt),
     };
     Some(vec![Draft::new(
         kernel,
@@ -770,12 +806,16 @@ fn propose_swiglu(
             continue;
         }
         check_single_row_bounds(dm.kind, dm.n, dm.k)?;
+        let tgt = plan_target(tree, 1);
+        let fast = smlp_uses_fast(dm.kind, dm.k);
         let kernel = SharedSwigluCuda {
             n: dm.n,
             k: dm.k,
             kind: dm.kind,
             form: dm.form,
-            tune: port.tune(&tree.knobs, &plan_target(tree, 1)),
+            tune: port.tune(&tree.knobs, &tgt),
+            evict: fast && smlp_evict(&tree.knobs, tgt),
+            early: fast && tree.weighed(dm.w_gate) && tree.weighed(dm.w_up),
         };
         return Some(Ok(vec![Draft::new(
             kernel,
@@ -884,13 +924,17 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             _ => None,
         };
         if let Some((site, residual)) = matched {
+            let tgt = plan_target(tree, 1);
+            let fast = smlp_uses_fast(site.kind, site.k);
             let kernel = SharedDownScaledCuda {
                 n: site.n,
                 k: site.k,
                 kind: site.kind,
                 has_residual: residual.is_some(),
                 form: site.form,
-                down_min_groups: DownTune::at(&tree.knobs, plan_target(tree, 1)).down_min_groups(),
+                down_min_groups: DownTune::at(&tree.knobs, tgt).down_min_groups(),
+                evict: fast && smlp_evict(&tree.knobs, tgt),
+                early: fast && tree.weighed(site.w),
             };
             let reads = [site.x, site.w, site.scale].into_iter().chain(residual);
             drafts.push(Draft::new(kernel, reads, site.n));
