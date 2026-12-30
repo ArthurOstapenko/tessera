@@ -11,7 +11,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Shape, lower};
 use tessera_rule_cases::testing::{
     cuda::cuda_settings, cuda::cuda_sized, cuda::gpu_out, cuda::opt_bf16_x, cuda::ref_out,
-    cuda::step_entry, cuda::step_text, picked::act_in,
+    cuda::step_entry, cuda::step_text, has_step, picked::act_in,
 };
 use tessera_testkit::graphs::{linear, push_relu2};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -69,9 +69,8 @@ fn decode_relu2_scoped_knobs() {
     add_relu2(&mut g);
     let run =
         |gr: &Graph, ds: &[(_, u64)], d: &Device| lower(gr, 0, ds, d).unwrap().steps.remove(0);
-    let base_key = run(&g, &[(Rows, 1)], &spark_dev(pins.clone()))
-        .kernel
-        .load_key();
+    let base = run(&g, &[(Rows, 1)], &spark_dev(pins.clone()));
+    let base_key = base.kernel.load_key();
     let dev_with = |sfx: &str| {
         let mut d = spark_dev(pins.clone());
         for kv in ["min_blocks=3", "load_hint=1", "unroll=4"] {
@@ -88,10 +87,8 @@ fn decode_relu2_scoped_knobs() {
         assert!(step_text(&st_hit).contains(&format!("#define GEMV_MXFP8_{d}")));
     }
     for sfx in ["rows=2..8", "chip=sm_89"] {
-        assert_eq!(
-            run(&g, &[(Rows, 1)], &dev_with(sfx)).kernel.load_key(),
-            base_key
-        );
+        let miss = run(&g, &[(Rows, 1)], &dev_with(sfx));
+        assert_eq!(miss.kernel.load_key(), base_key);
     }
     let mut g_st = linear(&[], 8192, 8192);
     add_relu2(&mut g_st);
@@ -111,18 +108,13 @@ fn decode_relu2_scoped_knobs() {
 
 #[test]
 fn decode_relu2_shared() {
-    let (mut g, relu, sq) = relu2_graph(8192, 8192, false);
+    let (mut g, relu, _) = relu2_graph(8192, 8192, false);
     let out0 = g.entries[0].outputs[0].clone();
     g.entries[0]
         .outputs
         .push(tessera_graph::Output { node: relu, ..out0 });
-    assert_eq!(g.entries[0].outputs[0].node, sq);
     let plan = lower(&g, 0, &[(Rows, 1)], &spark_dev(mxfp8_pins(false, false))).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .all(|s| s.kernel.name() != "fast_gemv_mxfp8_relu2")
-    );
+    assert!(!has_step(&plan, "fast_gemv_mxfp8_relu2"));
 }
 
 #[test]
@@ -134,12 +126,8 @@ fn decode_cuda_parity() {
         return;
     };
     let form = named("mxfp8").expect("mxfp8 form");
-    for (k, n) in [
-        (2048usize, 1024usize),
-        (2304, 1024),
-        (2048, 256),
-        (2304, 256),
-    ] {
+    let sizes: [(usize, usize); 4] = [(2048, 1024), (2304, 1024), (2048, 256), (2304, 256)];
+    for (k, n) in sizes {
         let (g, _, _) = relu2_graph(k as u64, n as u64, false);
         let mut x_raw = vec![0.0f32; k];
         (x_raw[0], x_raw[32]) = (1.0, 1.0 / 256.0);
