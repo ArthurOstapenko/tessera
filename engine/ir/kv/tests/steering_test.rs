@@ -126,6 +126,22 @@ fn signed_add() {
     let forced = plan.resolve(None, None).unwrap();
     assert_eq!(forced.scale_bits, (-4f32).to_bits());
     assert_eq!(plan.resolve(Some("example"), Some(-4.0)).unwrap(), forced);
+    let rot = SteeringPlan::load_with_mode(
+        dir.to_str().unwrap(),
+        Some(-4.0),
+        Some(Mode::Rotate),
+        2,
+        3,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rot.profiles()[0].mode, Mode::Rotate);
+    assert_ne!(forced.namespace, rot.resolve(None, None).unwrap().namespace,);
+    raw["mode"] = json!("rotate");
+    write(&raw);
+    assert_eq!(load(None).unwrap().profiles()[0].mode, Mode::Rotate);
+    assert_eq!(Mode::parse("rotate").unwrap(), Mode::Rotate);
+    assert!(Mode::parse("invalid").is_err());
     for scale in [-4.00000001, -1e-100, 0.0, f64::NAN, f64::INFINITY] {
         assert!(load(Some(scale)).is_err());
     }

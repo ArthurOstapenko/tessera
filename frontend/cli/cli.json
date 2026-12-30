@@ -267,6 +267,10 @@
           "takes": true
         },
         {
+          "flag": "--steering-mode",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -742,6 +746,10 @@
         },
         {
           "flag": "--steering-force",
+          "takes": true
+        },
+        {
+          "flag": "--steering-mode",
           "takes": true
         },
         {
@@ -1306,6 +1314,10 @@
         },
         {
           "flag": "--steering-force",
+          "takes": true
+        },
+        {
+          "flag": "--steering-mode",
           "takes": true
         },
         {
@@ -1883,6 +1895,10 @@
           "takes": true
         },
         {
+          "flag": "--steering-mode",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -2138,6 +2154,10 @@
               "takes": true
             },
             {
+              "flag": "--steering-mode",
+              "takes": true
+            },
+            {
               "flag": "--bounded-kv",
               "takes": true
             },
@@ -2245,6 +2265,10 @@
             },
             {
               "flag": "--steering-force",
+              "takes": true
+            },
+            {
+              "flag": "--steering-mode",
               "takes": true
             },
             {
@@ -2644,6 +2668,10 @@
             },
             {
               "flag": "--steering-force",
+              "takes": true
+            },
+            {
+              "flag": "--steering-mode",
               "takes": true
             },
             {

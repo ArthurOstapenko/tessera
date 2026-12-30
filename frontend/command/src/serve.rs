@@ -18,11 +18,12 @@ pub(crate) struct Serve {
 impl Run<Source> for Serve {
     fn run(self, mut source: Source, _: &mut dyn Sink) -> Result<(), Error> {
         let mut probe = source.serve_probe(&self.flags)?;
-        probe.defer_bind = self
-            .flags
-            .iter()
-            .skip_while(|f| *f != "--also")
-            .any(|s| matches!(s.as_str(), "--steering-profile" | "--steering-force"));
+        probe.defer_bind = self.flags.iter().skip_while(|f| *f != "--also").any(|s| {
+            matches!(
+                s.as_str(),
+                "--steering-profile" | "--steering-force" | "--steering-mode"
+            )
+        });
         // No-op when the Tern views already watch.
         let progress = probe.progress.clone();
         let probe_name = probe.name.clone();

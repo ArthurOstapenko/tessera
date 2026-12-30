@@ -2,7 +2,7 @@
 
 use crate::bounded_kv::{cfg_err, named_intact, node_owners};
 use std::collections::BTreeMap;
-use tessera_engine_hooks::steering::{Mode, Scope, SteeringPlan};
+use tessera_engine_hooks::steering::{Scope, SteeringPlan};
 use tessera_graph::{
     Composite, DType, DimExpr, DimName, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port,
     Region, Role, Row, Shape, Stage, TensorType, VerifyError, Weight, verify,
@@ -338,7 +338,7 @@ impl Tables {
                 && (site == Site::Both || (site == Site::Full) == (p.scope == Scope::Full))
             {
                 params[s * 2] = p.alphas[i];
-                params[s * 2 + 1] = if p.mode == Mode::Add { 1. } else { 0. };
+                params[s * 2 + 1] = p.mode.code();
                 any = true;
             }
         }

@@ -19,13 +19,31 @@ pub enum Mode {
     #[default]
     Project,
     Add,
+    Rotate,
 }
 
 impl Mode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "project" => Ok(Self::Project),
+            "add" => Ok(Self::Add),
+            "rotate" => Ok(Self::Rotate),
+            _ => Err(format!("invalid steering mode: {raw}")),
+        }
+    }
+
+    pub fn code(self) -> f32 {
+        match self {
+            Self::Project => 0.0,
+            Self::Add => 1.0,
+            Self::Rotate => 2.0,
+        }
+    }
+
     fn range(self) -> std::ops::RangeInclusive<f64> {
         match self {
             Self::Project => 0.0..=4.0,
-            Self::Add => -4.0..=4.0,
+            Self::Add | Self::Rotate => -4.0..=4.0,
         }
     }
 }
@@ -88,10 +106,24 @@ impl SteeringPlan {
         layers: usize,
         revision: Option<&str>,
     ) -> Result<Self, String> {
-        if paths.is_empty() && force.is_none() {
+        Self::load_with_mode(paths, force, None, hidden, layers, revision)
+    }
+
+    pub fn load_with_mode(
+        paths: &str,
+        force: Option<f64>,
+        mode: Option<Mode>,
+        hidden: usize,
+        layers: usize,
+        revision: Option<&str>,
+    ) -> Result<Self, String> {
+        if paths.is_empty() && force.is_none() && mode.is_none() {
             return Ok(Self::default());
         }
-        if force.is_some() && (paths.is_empty() || paths.contains(',')) {
+        if paths.is_empty() {
+            return Err("--steering-profile is required".into());
+        }
+        if force.is_some() && paths.contains(',') {
             return Err("--steering-force requires exactly one profile".into());
         }
         let model = Model {
@@ -105,8 +137,17 @@ impl SteeringPlan {
             if path.is_empty() {
                 return Err("empty steering profile path".into());
             }
-            let profile = load_profile(Path::new(path), model)
+            let mut profile = load_profile(Path::new(path), model)
                 .map_err(|e| format!("steering profile {path}: {e}"))?;
+            if let Some(m) = mode
+                && m != profile.mode
+            {
+                profile.mode = m;
+                let mut h = Sha256::new();
+                h.update(profile.schedule);
+                h.update([m as u8]);
+                profile.schedule = h.finalize().into();
+            }
             if !names.insert(profile.name.clone()) {
                 return Err(format!("duplicate steering profile {}", profile.name));
             }

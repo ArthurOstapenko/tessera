@@ -31,6 +31,7 @@ super::serve_entry!("generate" {
         Flag::switch("--guided"),
         Flag::text("--steering-profile","<paths>"),
         Flag::text("--steering-force","<scale>"),
+        Flag::text("--steering-mode","<mode>"),
         super::bounded::MODE,
         Flag::count("--bounded-kv-prefix", "<tokens>"),
         Flag::text("--bounded-kv-bias-scale", "<scale>"),

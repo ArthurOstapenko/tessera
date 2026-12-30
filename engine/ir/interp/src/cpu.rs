@@ -573,8 +573,30 @@ pub(crate) fn stage(
                     continue;
                 }
                 let d = &operands[1].floats()?[slot * width..][..width];
+                let mode = params[2 * slot + 1];
+                if mode == 2.0 {
+                    let mut dot = 0.0f64;
+                    let mut y2 = 0.0f64;
+                    for (&v, &w) in row.iter().zip(d) {
+                        let vf = f64::from(v);
+                        dot += vf * f64::from(w);
+                        y2 += vf * vf;
+                    }
+                    let r2 = y2 - dot * dot;
+                    if y2 > 0.0 && r2 > 1e-12 * y2 {
+                        let theta = f64::from(eff) * (dot / y2.sqrt());
+                        let (sn, cs) = theta.sin_cos();
+                        let inv_r = 1.0 / r2.sqrt();
+                        let a = cs + (dot * inv_r) * sn;
+                        let b = -(y2 * inv_r) * sn;
+                        for (v, &w) in row.iter_mut().zip(d) {
+                            *v = (a * f64::from(*v) + b * f64::from(w)) as f32;
+                        }
+                    }
+                    continue;
+                }
                 let mut gain = f64::from(eff);
-                if params[2 * slot + 1] == 0.0 {
+                if mode == 0.0 {
                     let dot = row
                         .iter()
                         .zip(d)

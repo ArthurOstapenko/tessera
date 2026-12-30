@@ -52,7 +52,10 @@ fn steer<const WIDE: u32>(
         return;
     }
     let base = slot as u64 * width as u64;
-    if params[param + 1u64] == 0.0f32 {
+    let mode = params[param + 1u64];
+    let mut a = 1.0f32;
+    let mut b = eff;
+    if mode == 0.0f32 {
         let mut dot = 0.0f32;
         if vector {
             for i in (lane() * WIDE..width).by(lanes * WIDE).unroll(ahead) {
@@ -66,23 +69,53 @@ fn steer<const WIDE: u32>(
                 dot += x[at + i as u64] * dirs[base + i as u64];
             }
         }
-        eff *= -dot;
+        b = -eff * dot;
+    } else if mode == 2.0f32 {
+        let mut dot = 0.0f32;
+        let mut y2 = 0.0f32;
+        if vector {
+            for i in (lane() * WIDE..width).by(lanes * WIDE).unroll(ahead) {
+                let y = x.load4(at + i as u64);
+                let d = dirs.load4(base + i as u64);
+                dot += (y.x * d.x + y.y * d.y) + (y.z * d.z + y.w * d.w);
+                y2 += (y.x * y.x + y.y * y.y) + (y.z * y.z + y.w * y.w);
+            }
+            dot = sum32(dot);
+            y2 = sum32(y2);
+        } else {
+            for i in 0..width {
+                let y = x[at + i as u64];
+                dot += y * dirs[base + i as u64];
+                y2 += y * y;
+            }
+        }
+        let r2 = y2 - dot * dot;
+        if y2 > 0.0f32 && r2 > 1.0e-12f32 * y2 {
+            let theta = eff * (dot * rsqrt(y2));
+            let cs = cos(theta);
+            let sn = sin(theta);
+            let inv_r = rsqrt(r2);
+            a = cs + (dot * inv_r) * sn;
+            b = -(y2 * inv_r) * sn;
+        } else {
+            b = 0.0f32;
+        }
     }
     if vector {
         for i in (lane() * WIDE..width).by(lanes * WIDE).unroll(ahead) {
             let y = x.load4(at + i as u64);
             let d = dirs.load4(base + i as u64);
             let v = F32x4::new(
-                y.x + eff * d.x,
-                y.y + eff * d.y,
-                y.z + eff * d.z,
-                y.w + eff * d.w,
+                a * y.x + b * d.x,
+                a * y.y + b * d.y,
+                a * y.z + b * d.z,
+                a * y.w + b * d.w,
             );
             out.store4(at + i as u64, v);
         }
     } else {
         for i in 0..width {
-            out[at + i as u64] = x[at + i as u64] + eff * dirs[base + i as u64];
+            out[at + i as u64] = a * x[at + i as u64] + b * dirs[base + i as u64];
         }
     }
 }
