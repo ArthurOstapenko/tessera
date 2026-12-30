@@ -378,32 +378,27 @@ pub(super) fn check_lowering(
             }
             Ok(fell)
         });
-        match res {
-            Ok(true) if o.require_fast_path => {
-                Err("lowering fell off fast path and --require-fast-path is set".into())
-            }
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        res.and_then(|fell| {
+            (!fell || !o.require_fast_path)
+                .then_some(())
+                .ok_or_else(|| "lowering fell off fast path and --require-fast-path is set".into())
+        })
     } else {
         Ok(())
     };
     agree_verdict(engine, &lowered)?;
-    let Some(only) = selection else {
-        return Ok(());
-    };
+    let Some(only) = selection else { return Ok(()) };
     let selected = |r: &usize| only.is_empty() || only.contains(r);
     if !checking {
-        let mut minimal = vec![("decode", 1, false, 1)];
-        if chunk >= 2 {
-            minimal.push(("prefill", 2, true, 2));
-        }
-        for (kind, rows, prefill, context) in minimal {
-            if !selected(&rows) {
+        for (kind, rows, prefill, context) in [("decode", 1, false, 1), ("prefill", 2, true, 2)] {
+            if (rows == 2 && chunk < 2) || !selected(&rows) {
                 continue;
             }
-            let w = engine.warm_minimal(rows, prefill);
-            let r = warm_bucket((false, show, true), (kind, rows, context), w);
+            let r = warm_bucket(
+                (false, show, true),
+                (kind, rows, context),
+                engine.warm_minimal(rows, prefill),
+            );
             agree_verdict(engine, &r)?;
         }
     }
@@ -448,6 +443,10 @@ pub(super) fn check_lowering(
     }
     warming.finish();
     engine.building(o.progress.root());
+    if !checking && engine.integrated() {
+        let _ = (chunk >= 256 && selected(&chunk)).then(|| engine.warm_at(chunk, true, chunk));
+        let _ = engine.trim_scratch();
+    }
     Ok(())
 }
 

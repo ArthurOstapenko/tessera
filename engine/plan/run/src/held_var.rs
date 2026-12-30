@@ -451,3 +451,63 @@ impl Held {
         Ok(retired)
     }
 }
+
+/// Transient kept-buffer bytes held alongside replacements during `bind_kept`.
+pub fn kept_grow_overlap(base: &Plan, plan: &Plan) -> u64 {
+    let mut base_entries: Vec<Vec<(u32, usize)>> = vec![Vec::new(); base.buffers.len()];
+    for &(index, slot) in &base.kept {
+        base_entries[slot.buffer as usize].push((index, slot.start()));
+    }
+    let mut base_of: HashMap<u32, (usize, usize, usize, bool)> = HashMap::new();
+    for (b, entries) in base_entries.iter_mut().enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let spans = crate::held::kept_spans(entries, base.buffers[b]);
+        let ded = spans.len() == 1;
+        for (index, offset, bytes) in spans {
+            base_of.insert(index, (b, offset, bytes, ded));
+        }
+    }
+    let mut plan_entries: Vec<Vec<(u32, usize)>> = vec![Vec::new(); plan.buffers.len()];
+    for &(index, slot) in &plan.kept {
+        plan_entries[slot.buffer as usize].push((index, slot.start()));
+    }
+    let (mut max_ded, mut shared, mut split_old) = (0u64, 0u64, 0u64);
+    let mut split_bufs = std::collections::HashSet::new();
+    for (b, entries) in plan_entries.iter_mut().enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let bytes = plan.buffers[b];
+        let need = bytes.max(LEAST);
+        let zone = plan.zone(b as u32);
+        let spans = crate::held::kept_spans(entries, bytes);
+        let reused = base_of.get(&spans[0].0).is_some_and(|&(ob, _, _, _)| {
+            base.zone(ob as u32) == zone
+                && base.buffers[ob].max(LEAST) >= need
+                && spans.iter().all(|&(idx, off, len)| {
+                    base_of
+                        .get(&idx)
+                        .is_some_and(|&(b0, o0, l0, _)| b0 == ob && o0 == off && l0 == len)
+                })
+        });
+        if reused {
+            continue;
+        }
+        if spans.len() == 1 {
+            let mut ded_bytes = bytes;
+            if let Some(&(ob, _, _, ded)) = base_of.get(&spans[0].0) {
+                if !ded && split_bufs.insert(ob) {
+                    split_old = split_old.saturating_add(base.buffers[ob] as u64);
+                } else if ded {
+                    ded_bytes = ded_bytes.max(base.buffers[ob]);
+                }
+            }
+            max_ded = max_ded.max(ded_bytes as u64);
+        } else {
+            shared = shared.saturating_add(bytes as u64);
+        }
+    }
+    shared.saturating_add(max_ded).saturating_add(split_old)
+}

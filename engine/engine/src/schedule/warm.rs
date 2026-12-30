@@ -41,19 +41,24 @@ impl Engine {
         self.row_bucket_ctx().fine
     }
 
-    /// Max decode verify rows per slot warmed for sub-slot batches.
-    pub(crate) fn warm_per_slot(&self) -> usize {
+    /// Uncapped single-slot decode verify rows warmed for suffix flushes.
+    pub(crate) fn warm_solo_per_slot(&self) -> usize {
         let knob = self.knob_reader();
         let raw = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
-            knob("spec", "suffix_max").unwrap_or(15).saturating_add(1)
+            knob("spec", "suffix_max")
+                .unwrap_or(15)
+                .max(15)
+                .saturating_add(1)
         } else {
             1
         };
-        let capped = match knob("warm", "per_slot_cap") {
-            Some(cap) => raw.min(cap.max(1)),
-            None => raw,
-        };
-        capped.min(self.context.max(16))
+        raw.min(self.context.max(16))
+    }
+
+    /// Max decode verify rows per slot warmed for sub-slot batches.
+    pub(crate) fn warm_per_slot(&self) -> usize {
+        let raw = self.warm_solo_per_slot();
+        self.knob_reader()("warm", "per_slot_cap").map_or(raw, |cap| raw.min(cap.max(1)))
     }
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
@@ -72,7 +77,12 @@ impl Engine {
         warms: impl IntoIterator<Item = (usize, bool, usize)>,
     ) -> Result<(), Error> {
         if let Some(steps) = self.runner.sync_cache_budget()? {
-            self.plans.set_max_steps(steps);
+            let floor = if self.runner.platform().integrated {
+                tessera_run::lowered_unified_floor()
+            } else {
+                0
+            };
+            self.plans.set_max_steps(steps.max(floor));
         }
         let _trim = tessera_run::TrimGuard;
         let mut jobs = Vec::new();
@@ -175,6 +185,11 @@ impl Engine {
             .collect()
     }
 
+    /// Reclaims oversized scratch buffers on unified memory after warming.
+    pub fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.runner.trim_scratch().map_err(Error::from)
+    }
+
     /// Lowers and compiles plans for `rows` rows.
     pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
         let at = if prefill { rows } else { 1 };
@@ -209,6 +224,14 @@ impl Engine {
 
     /// Lowers and compiles plans for `rows` rows at `context`.
     pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        if let Some(steps) = self.runner.sync_cache_budget()? {
+            let floor = if self.runner.platform().integrated {
+                tessera_run::lowered_unified_floor()
+            } else {
+                0
+            };
+            self.plans.set_max_steps(steps.max(floor));
+        }
         let _trim = tessera_run::TrimGuard;
         let res = (|| {
             let (mut entries, mut checks) = (Vec::new(), Vec::new());

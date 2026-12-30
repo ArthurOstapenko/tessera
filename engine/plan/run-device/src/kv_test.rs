@@ -47,6 +47,13 @@ fn kept_resize_drops() {
         crate::device::Runner::<TinyDevice>::new((*decode).clone(), &Default::default()).unwrap();
     let data = vec![0x5au8; 4096];
     r.held_mut().upload(decode.kept[0].1, &data).unwrap();
+    r.replan_shared(Arc::clone(&warm)).unwrap();
+    r.replan_shared(Arc::clone(&decode)).unwrap();
+    assert_eq!(r.held().scratch_bytes(), 2 << 20);
+    let c0 = ctx.state().compiles;
+    r.trim_scratch().unwrap();
+    assert_eq!((r.held().scratch_bytes(), ctx.state().compiles), (1024, c0));
+    assert_eq!(r.held().bytes(decode.kept[0].1).unwrap(), data);
     r.replan_shared(warm).unwrap();
     assert_eq!(r.held().scratch_bytes(), 2 << 20);
     r.replan_shared(Arc::clone(&grown)).unwrap();

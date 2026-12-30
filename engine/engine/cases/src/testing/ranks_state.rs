@@ -384,3 +384,38 @@ pub fn glm54_split_phased() {
     assert_eq!(format!("{:?}", lowered.picked), "Split");
     assert_eq!(lowered.plan.steps.len(), lowered.report.total_ops);
 }
+
+/// Verifies dynamic KV row bounds alignment and device override.
+pub fn kv_bounds_align() {
+    use tessera_engine::LAYOUTS;
+    use tessera_engine_hooks::lanes::{INITIAL_DYNAMIC_KV_ROWS as I, dynamic_kv_bounds as b};
+    use tessera_lower::{Device, Knobs};
+
+    let layout = LAYOUTS
+        .iter()
+        .find_map(|e| (e.value.page() == Some(16)).then_some(e.value))
+        .unwrap();
+    let (p, s, ip) = (layout.page().unwrap(), Settings::default(), I / 16);
+    assert_eq!(p, 16);
+    let mk = |r, f: &[&str]| {
+        let mut shape = Knobs::default();
+        f.iter().for_each(|x| shape.parse(x).unwrap());
+        let mut rec = Recipe::default();
+        (rec.kept, rec.kept_rows, rec.shape) = (layout, Some(r), shape);
+        rec
+    };
+    let mut d = Device::default();
+    let f = &["kv:initial_rows=1025"][..];
+    for (be, r, fl, sl, w) in [
+        ("metal", I, &[][..], 2, (None, ip, ip)),
+        ("metal", I * 2, &[], 4, (Some(I), ip, ip * 2)),
+        ("metal", 65 * p, f, 2, (None, 65, 65)),
+        ("metal", 128 * p, f, 4, (Some(65 * p), 65, 128)),
+        ("cuda", I * 2, &[], 4, (Some(I), ip, ip * 2)),
+    ] {
+        d.platform.backend = be.into();
+        assert_eq!(b(&mk(r, fl), sl, p, &d, &s), w);
+    }
+    d.kept_alloc_rows = Some(p + 1);
+    assert_eq!(b(&mk(p * 2, &[]), 2, p, &d, &s), (Some(p * 2), 2, 2));
+}

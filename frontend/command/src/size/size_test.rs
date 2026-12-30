@@ -127,6 +127,10 @@ fn checks_clamp_kv() {
             "{want}"
         );
     }
+    let mut kb = Sizes::default();
+    (kb.weights, kb.kept, kb.largest, kb.max_buffer) = (4 * G, 10 * G, 2 * G, 10 * G);
+    let e = check_plan_mode(&mk_plan(kb, 20 * G, full, None), &sp(mem), false).unwrap_err();
+    assert!(e.to_string().contains("max buffer"), "{e}");
     let (page, u_mem) = (kv_page_rows(), 128u64 << 30);
     let u_db = tessera_engine::device_budget(Device, u_mem, true).unwrap();
     assert_eq!(u_mem - u_db, 2u64 << 30);

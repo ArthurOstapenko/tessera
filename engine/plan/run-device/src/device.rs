@@ -819,6 +819,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
     }
 
+    fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.trim_scratch_impl()
+    }
+
     fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {
         let trim = self.cache_pressure(p, s);
         if trim != CacheTrim::None {

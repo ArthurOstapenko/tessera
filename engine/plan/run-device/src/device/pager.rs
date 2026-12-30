@@ -323,4 +323,26 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         (Cow::Owned(layout.rewrite(plan)), fixed)
     }
+
+    /// Reclaims oversized scratch buffers on unified memory without recompiling kernels.
+    pub(crate) fn trim_scratch_impl(&mut self) -> Result<(), Error> {
+        if !self.ctx.unified()
+            || self.base.plan.zoned()
+            || self.base.plan.buffers.is_empty()
+            || self.base.held.scratch_reclaimable(&self.base.plan) == 0
+        {
+            return Ok(());
+        }
+        self.clear_graphs()?;
+        if let Some(pager) = &mut self.pager {
+            pager.unlend(self.ctx, None)?;
+        }
+        self.base.held.drop_scratch(&mut self.retired);
+        self.dirty = true;
+        self.retire(None, false)?;
+        let plan = std::sync::Arc::clone(&self.base.plan);
+        self.replan_shared_with(plan, None)?;
+        tessera_gpukit::heap::trim_heap();
+        Ok(())
+    }
 }

@@ -46,17 +46,55 @@ pub(crate) fn try_read_batch(_spans: &[SpanIo]) -> io::Result<bool> {
 pub(crate) mod linux {
     use super::SpanIo;
     use crate::file_at::{FileExt, read_direct_at};
-    use crate::uring::raw::{RawDrainGuard, RawRing};
+    use crate::uring::raw::{MAX_REG_FILES, RawDrainGuard, RawRing, ReadReq};
     use std::cell::RefCell;
     use std::ffi::c_int;
+    use std::fs::File;
     use std::io;
     use std::marker::PhantomData;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     use std::ptr;
     use std::sync::{Mutex, OnceLock, mpsc};
 
     const EINVAL: i32 = -22;
+    const F_GETFL: c_int = 3;
     const RING_DEPTH: u32 = 256;
+
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct FileId {
+        fd: c_int,
+        dev: u64,
+        ino: u64,
+        fl: c_int,
+    }
+
+    fn file_id(f: &File) -> Option<FileId> {
+        let fd = f.as_raw_fd();
+        let meta = f.metadata().ok()?;
+        // SAFETY: `fd` belongs to the live `&File`.
+        let fl = unsafe { fcntl(fd, F_GETFL) };
+        if fl < 0 {
+            return None;
+        }
+        Some(FileId {
+            fd,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            fl,
+        })
+    }
+
+    fn fixed_fd(reg_files: &[FileId], fd: c_int, active: bool) -> (c_int, bool) {
+        if active && let Some(idx) = reg_files.iter().position(|id| id.fd == fd) {
+            return (idx as c_int, true);
+        }
+        (fd, false)
+    }
     const REAP_BATCH: u32 = 32;
     const PAR_MIN_SPANS: usize = 512;
     const SPANS_PER_WORKER: usize = 256;
@@ -137,6 +175,9 @@ pub(crate) mod linux {
         slab: Slab,
         buf_reg: bool,
         reg_failed: bool,
+        reg_files: Vec<FileId>,
+        batch_files: Vec<FileId>,
+        file_reg_failed: bool,
         align: usize,
         slots: Vec<Slot>,
         free_slots: Vec<u16>,
@@ -146,6 +187,10 @@ pub(crate) mod linux {
 
     impl Drop for DirectRing {
         fn drop(&mut self) {
+            if !self.reg_files.is_empty() {
+                self.ring.unregister_files();
+                self.reg_files.clear();
+            }
             if self.buf_reg {
                 self.ring.unregister_buffers();
                 self.buf_reg = false;
@@ -166,12 +211,67 @@ pub(crate) mod linux {
                 slab: Slab::new(),
                 buf_reg: false,
                 reg_failed: false,
+                reg_files: Vec::new(),
+                batch_files: Vec::new(),
+                file_reg_failed: false,
                 align: MIN_DIRECT_ALIGN,
                 slots: Vec::with_capacity(cap),
                 free_slots: Vec::with_capacity(cap),
                 fallbacks: Vec::new(),
                 _not_send: PhantomData,
             })
+        }
+
+        fn ensure_files(&mut self, spans: &[SpanIo]) -> bool {
+            if self.file_reg_failed {
+                return false;
+            }
+            self.batch_files.clear();
+            for s in spans {
+                if s.bytes == 0 || s.bytes > MAX_RING_SPAN {
+                    continue;
+                }
+                let fp = s.direct.unwrap_or(s.file);
+                // SAFETY: Caller keeps span file handles live for `read_all`.
+                let fd = unsafe { (*fp).as_raw_fd() };
+                if self.batch_files.iter().any(|id| id.fd == fd) {
+                    continue;
+                }
+                if self.batch_files.len() >= MAX_REG_FILES {
+                    return false;
+                }
+                // SAFETY: Caller keeps span file handles live for `read_all`.
+                let Some(id) = file_id(unsafe { &*fp }) else {
+                    return false;
+                };
+                self.batch_files.push(id);
+            }
+            if self.batch_files.is_empty() {
+                return false;
+            }
+            if self
+                .batch_files
+                .iter()
+                .all(|id| self.reg_files.contains(id))
+            {
+                return true;
+            }
+            if !self.reg_files.is_empty() {
+                self.ring.unregister_files();
+                self.reg_files.clear();
+            }
+            let mut raw_fds = [0 as c_int; MAX_REG_FILES];
+            let n = self.batch_files.len();
+            for (dst, id) in raw_fds[..n].iter_mut().zip(&self.batch_files) {
+                *dst = id.fd;
+            }
+            if self.ring.register_files(&raw_fds[..n]) {
+                self.reg_files.extend_from_slice(&self.batch_files);
+                true
+            } else {
+                self.file_reg_failed = true;
+                false
+            }
         }
 
         fn ensure_slab(&mut self, total: usize) -> *mut u8 {
@@ -194,6 +294,15 @@ pub(crate) mod linux {
             self.slab.ptr
         }
 
+        #[cfg(test)]
+        pub(crate) fn is_files_registered(&self) -> bool {
+            !self.reg_files.is_empty()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn slab_cap(&self) -> usize {
+            self.slab.cap
+        }
         pub(crate) fn read_all(&mut self, spans: &[SpanIo]) -> io::Result<()> {
             if spans.is_empty() {
                 return Ok(());
@@ -204,7 +313,7 @@ pub(crate) mod linux {
                 .min(RING_DEPTH as usize)
                 .max(1);
             let multi = spans.len() > cap;
-            let stride_align = if multi { SLAB_ALIGN } else { self.align };
+            let stride_align = self.align;
             let stride_mask = (stride_align - 1) as u64;
             let mut in_ring = 0usize;
             let mut slot_stride = 0usize;
@@ -242,6 +351,7 @@ pub(crate) mod linux {
             let total_slab = pad_slab_off + pad_count * pad_align;
             let slab_ptr = self.ensure_slab(total_slab);
             let buf_reg = self.buf_reg;
+            let files_reg = self.ensure_files(spans);
             self.slots.clear();
             self.slots.resize(slot_count, Slot::default());
             self.free_slots.clear();
@@ -252,6 +362,7 @@ pub(crate) mod linux {
 
             let Self {
                 ring,
+                reg_files,
                 align,
                 slots,
                 free_slots,
@@ -284,6 +395,11 @@ pub(crate) mod linux {
                                     let lead = (s.at - base) as usize;
                                     let need = lead + s.bytes;
                                     let alen = need.next_multiple_of(da);
+                                    if alen > slot_stride {
+                                        fallbacks.push(span_idx);
+                                        free_slots.push(slot_id);
+                                        continue;
+                                    }
                                     // SAFETY: Direct file handle and slab slot stay valid.
                                     unsafe {
                                         (
@@ -317,15 +433,21 @@ pub(crate) mod linux {
                                 direct,
                                 active: true,
                             };
-                            if direct && buf_reg {
-                                g.0.stage_read_fixed(fd, off, addr, len, slot_id as u64);
-                            } else {
-                                g.0.stage_read(fd, off, addr, len, slot_id as u64);
-                            }
+                            let (sqe_fd, fixed_file) = fixed_fd(reg_files, fd, files_reg);
+                            g.0.stage_read_req(ReadReq {
+                                fd: sqe_fd,
+                                off,
+                                addr,
+                                len,
+                                user_data: slot_id as u64,
+                                fixed_file,
+                                fixed_buf: direct && buf_reg,
+                            });
                         }
                         if !padded && pad_count > 0 {
                             padded = true;
                             if let Some((pfd, max_at)) = pad_src {
+                                let (sqe_fd, fixed_file) = fixed_fd(reg_files, pfd, files_reg);
                                 for p in 0..pad_count {
                                     let cand = (p as u64) * (SLAB_ALIGN as u64);
                                     let off = if cand < max_at { cand } else { 0 };
@@ -333,17 +455,15 @@ pub(crate) mod linux {
                                     let addr = unsafe {
                                         slab_ptr.add(pad_slab_off + p * pad_align) as u64
                                     };
-                                    if buf_reg {
-                                        g.0.stage_read_fixed(
-                                            pfd,
-                                            off,
-                                            addr,
-                                            pad_align as u32,
-                                            u64::MAX,
-                                        );
-                                    } else {
-                                        g.0.stage_read(pfd, off, addr, pad_align as u32, u64::MAX);
-                                    }
+                                    g.0.stage_read_req(ReadReq {
+                                        fd: sqe_fd,
+                                        off,
+                                        addr,
+                                        len: pad_align as u32,
+                                        user_data: u64::MAX,
+                                        fixed_file,
+                                        fixed_buf: buf_reg,
+                                    });
                                 }
                             }
                         }

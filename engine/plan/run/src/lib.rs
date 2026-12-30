@@ -62,6 +62,51 @@ pub struct SplitSum {
 pub const PRESSURE_KEEP_PLANS: usize = 96;
 pub const PRESSURE_KEEP_GRAPHS: usize = 128;
 pub const PRESSURE_KEEP_STEPS: usize = 131_072;
+/// Lowered IR caps on >= 64 GiB unified hosts under pressure.
+pub const PRESSURE_KEEP_LOWERED_PLANS: usize = 384;
+pub const PRESSURE_KEEP_LOWERED_STEPS: usize = 786_432;
+/// Lowered IR caps kept on non-emergency full trim.
+pub const PRESSURE_FULL_LOWERED_PLANS: usize = 256;
+pub const PRESSURE_FULL_LOWERED_STEPS: usize = 524_288;
+/// Unified RAM threshold for expanded lowered-plan retention (64 GiB).
+pub const LARGE_UNIFIED_RAM: u64 = 64 << 30;
+/// Headroom below which lowered plans wipe completely (256 MiB).
+pub const PRESSURE_WIPE_FLOOR: u64 = 256 << 20;
+
+/// Lowered IR `(max_plans, max_steps)` under unified pressure trim.
+pub fn lowered_trim_caps_for(total: u64, avail: Option<u64>, full: bool) -> (usize, usize) {
+    if total < LARGE_UNIFIED_RAM {
+        return if full {
+            (0, 0)
+        } else {
+            (PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS)
+        };
+    }
+    if !full {
+        return (PRESSURE_KEEP_LOWERED_PLANS, PRESSURE_KEEP_LOWERED_STEPS);
+    }
+    if avail.is_some_and(|a| a < PRESSURE_WIPE_FLOOR) {
+        (0, 0)
+    } else {
+        (PRESSURE_FULL_LOWERED_PLANS, PRESSURE_FULL_LOWERED_STEPS)
+    }
+}
+
+/// Current host lowered IR caps under unified trim.
+pub fn lowered_trim_caps(full: bool) -> (usize, usize) {
+    lowered_trim_caps_for(
+        tessera_gpukit::platform::host_memory(),
+        tessera_gpukit::platform::host_headroom_opt(),
+        full,
+    )
+}
+
+/// Lowered IR step floor for unified hosts.
+pub fn lowered_unified_floor() -> usize {
+    let total = tessera_gpukit::platform::host_memory();
+    let scaled = usize::try_from((total / 256) / 2048).unwrap_or(usize::MAX);
+    scaled.max(lowered_trim_caps(false).1)
+}
 
 pub use tessera_profile::cache::CacheTrim;
 

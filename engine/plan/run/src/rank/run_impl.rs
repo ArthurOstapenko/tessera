@@ -183,6 +183,7 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(ref base() -> &Base);
     fwd_run!(mut base_mut() -> &mut Base);
     fwd_run!(ref attic_bytes() -> u64);
+    fwd_run!(pause trim_scratch() -> Result<(), Error>);
     fwd_run!(pause make_room(bytes: u64) -> Result<(), Error>);
     fwd_run!(pause page_weight(w: u32, file: &Arc<dyn tessera_lower::Filed>) -> Result<bool, Error>);
     fwd_run!(ref validate_plan(plan: &Plan) -> Result<(), Error>);

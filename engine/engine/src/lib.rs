@@ -22,7 +22,7 @@ use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{Context, EditWords, Segments, Seqs, VocabWords};
 use tessera_lower::{Cache, Device};
-use tessera_run::{CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, Run, open};
+use tessera_run::{Run, lowered_unified_floor, open};
 use tessera_run_device as _;
 
 mod bounded;
@@ -261,8 +261,6 @@ pub struct Engine {
 
 /// Launches between unified-memory pressure checks.
 const PRESSURE_CHECK_STEPS: u32 = 64;
-/// Active prefill + decode-1 plans kept on first `CacheTrim::Full`.
-const FULL_KEEP_PLANS: usize = 2;
 
 /// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
 fn flatten_override(
@@ -384,7 +382,11 @@ impl Engine {
         let loaded = Loaded::from_plan(&plan);
         let lanes = lanes::plan_lanes(&plan, recipe.kept.page(), slots);
         let mut runner = run(plan)?;
-        plans.set_unified(runner.platform().integrated);
+        let unified = runner.platform().integrated;
+        plans.set_unified(unified);
+        if unified {
+            plans.set_max_steps(lowered_unified_floor());
+        }
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
@@ -961,28 +963,6 @@ impl Engine {
             self.runner.note(name, dt.as_secs_f64());
         }
         Ok(out)
-    }
-
-    /// Checks unified host memory periodically and evicts caches across ranks.
-    fn trim_pressure(&mut self) -> Result<(), Error> {
-        self.pressure_steps = self.pressure_steps.wrapping_add(1);
-        let (n, steps) = (self.plans.len(), self.plans.total_steps());
-        let trim = self.runner.check_memory_pressure(n, steps)?;
-        self.pressure_full = matches!(trim, CacheTrim::Full) && !self.pressure_full;
-        let trimmed = match trim {
-            CacheTrim::None => return Ok(()),
-            CacheTrim::Partial => self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0,
-            CacheTrim::Full => {
-                match self.pressure_full {
-                    true => _ = self.plans.trim_to(FULL_KEEP_PLANS, PRESSURE_KEEP_STEPS),
-                    false => self.plans.clear(),
-                }
-                self.plans.set_unified(self.runner.platform().integrated);
-                true
-            }
-        };
-        _ = trimmed.then(trim_heap);
-        Ok(())
     }
 
     /// Rejects control exchanges after an earlier failed visual round.

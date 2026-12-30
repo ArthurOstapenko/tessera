@@ -36,12 +36,10 @@ impl Engine {
                 continue;
             }
             any = true;
-            let repl = self
-                .graph
-                .kept
-                .get(index as usize)
-                .is_some_and(|k| k.placement == tessera_graph::Placement::Replicated);
-            if !info.replicated || !repl {
+            let kept = self.graph.kept.get(index as usize);
+            if !info.replicated
+                || !kept.is_some_and(|k| k.placement == tessera_graph::Placement::Replicated)
+            {
                 return false;
             }
         }
@@ -231,7 +229,8 @@ impl Engine {
         if cap < need {
             return Err(Error::Kept(tessera_kv::Error::NoRoom(need - cur)));
         }
-        let target = (cur * 2).max(need).min(cap);
+        let g = cur.saturating_mul(self.grow_percent(0)) / 100;
+        let target = g.max(need).min(cap);
         let got = self.agree_kv_pool(cur, page, target)?;
         if got < need {
             return Err(Error::Kept(tessera_kv::Error::NoRoom(need - got)));

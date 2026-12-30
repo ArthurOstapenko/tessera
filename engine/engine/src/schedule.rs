@@ -115,10 +115,15 @@ impl Engine {
                     push(&sample, &picks, wants, true);
                     push(&sample, &picks, logits_wants, true);
                 }
-                let per_slot = self.warm_per_slot();
+                let (solo, cap) = (self.warm_solo_per_slot(), self.warm_per_slot());
                 let mut segs = 1usize;
                 while rows > segs && segs < self.slots {
-                    if rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
+                    let lim = if segs == 1 {
+                        solo
+                    } else {
+                        segs.saturating_mul(cap)
+                    };
+                    if rows <= self.launch_bucket(lim) {
                         let (seg_rows, seg_picks) =
                             sample_at(rows, false, segs, self.context, context);
                         push(&seg_rows, &seg_picks, wants, peek);

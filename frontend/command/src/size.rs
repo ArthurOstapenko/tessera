@@ -441,12 +441,13 @@ pub(crate) fn check_plan_mode(
 }
 
 fn check_buffer(plan: &PlanResult, specs: &Specs) -> Result<(), Stop> {
+    let largest = plan.sizes.max_buffer.max(plan.sizes.largest);
     if let Some(limit) = specs.max_buffer
-        && plan.sizes.largest > limit
+        && largest > limit
     {
         return Err(Stop::Failed(format!(
             "largest buffer needs {:.2} GB but device max buffer is {:.2} GB",
-            crate::source::gb(plan.sizes.largest),
+            crate::source::gb(largest),
             crate::source::gb(limit),
         )));
     }

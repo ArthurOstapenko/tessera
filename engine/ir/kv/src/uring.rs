@@ -106,9 +106,13 @@ pub(crate) mod raw {
     const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
     const IORING_REGISTER_BUFFERS: u32 = 0;
     const IORING_UNREGISTER_BUFFERS: u32 = 1;
+    const IORING_REGISTER_FILES: u32 = 2;
+    const IORING_UNREGISTER_FILES: u32 = 3;
     const IORING_REGISTER_PROBE: u32 = 8;
+    const IOSQE_FIXED_FILE: u8 = 1 << 0;
     const IO_URING_OP_SUPPORTED: u16 = 1;
     const MAX_REG_BUF_LEN: usize = 1 << 30;
+    pub(crate) const MAX_REG_FILES: usize = 128;
 
     const IORING_OFF_SQ_RING: i64 = 0;
     const IORING_OFF_CQ_RING: i64 = 0x0800_0000;
@@ -207,6 +211,17 @@ pub(crate) mod raw {
         pub(crate) user_data: u64,
         pub(crate) res: i32,
         pub(crate) flags: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct ReadReq {
+        pub(crate) fd: c_int,
+        pub(crate) off: u64,
+        pub(crate) addr: u64,
+        pub(crate) len: u32,
+        pub(crate) user_data: u64,
+        pub(crate) fixed_file: bool,
+        pub(crate) fixed_buf: bool,
     }
 
     #[repr(C)]
@@ -501,24 +516,16 @@ pub(crate) mod raw {
             self.sq_tail = head;
         }
 
-        /// Registers one fixed slab buffer while idle.
-        pub(crate) unsafe fn register_buffer(&mut self, ptr: *mut u8, len: usize) -> bool {
-            if self.live() != 0 || ptr.is_null() || len == 0 || len > MAX_REG_BUF_LEN {
-                return false;
-            }
-            let iov = IoVec {
-                base: ptr.cast::<c_void>(),
-                len,
-            };
+        fn register_op(&self, op: u32, arg: *const c_void, nr: u32) -> bool {
             for _ in 0..4 {
-                // SAFETY: `iov` stays valid until unregistered or ring closes.
+                // SAFETY: Caller guarantees `arg` and `nr` match `op` while idle.
                 let r = unsafe {
                     syscall(
                         SYS_IO_URING_REGISTER,
                         self.fd.0 as c_uint,
-                        IORING_REGISTER_BUFFERS as c_uint,
-                        (&raw const iov).cast::<c_void>(),
-                        1 as c_uint,
+                        op as c_uint,
+                        arg,
+                        nr as c_uint,
                     )
                 };
                 if r == 0 {
@@ -531,24 +538,36 @@ pub(crate) mod raw {
             false
         }
 
+        /// Registers one fixed slab buffer while idle.
+        pub(crate) unsafe fn register_buffer(&mut self, ptr: *mut u8, len: usize) -> bool {
+            if self.live() != 0 || ptr.is_null() || len == 0 || len > MAX_REG_BUF_LEN {
+                return false;
+            }
+            let iov = IoVec {
+                base: ptr.cast::<c_void>(),
+                len,
+            };
+            self.register_op(IORING_REGISTER_BUFFERS, (&raw const iov).cast(), 1)
+        }
+
         /// Unregisters the fixed slab buffer while idle.
         pub(crate) fn unregister_buffers(&mut self) {
             debug_assert_eq!(self.live(), 0);
-            for _ in 0..4 {
-                // SAFETY: Valid ring fd with zero inflight operations.
-                let r = unsafe {
-                    syscall(
-                        SYS_IO_URING_REGISTER,
-                        self.fd.0 as c_uint,
-                        IORING_UNREGISTER_BUFFERS as c_uint,
-                        std::ptr::null::<c_void>(),
-                        0 as c_uint,
-                    )
-                };
-                if r == 0 || io::Error::last_os_error().raw_os_error() != Some(EINTR) {
-                    break;
-                }
+            let _ = self.register_op(IORING_UNREGISTER_BUFFERS, std::ptr::null(), 0);
+        }
+
+        /// Registers fixed file descriptors while idle.
+        pub(crate) fn register_files(&mut self, fds: &[c_int]) -> bool {
+            if self.live() != 0 || fds.is_empty() || fds.len() > MAX_REG_FILES {
+                return false;
             }
+            self.register_op(IORING_REGISTER_FILES, fds.as_ptr().cast(), fds.len() as u32)
+        }
+
+        /// Unregisters fixed file descriptors while idle.
+        pub(crate) fn unregister_files(&mut self) {
+            debug_assert_eq!(self.live(), 0);
+            let _ = self.register_op(IORING_UNREGISTER_FILES, std::ptr::null(), 0);
         }
 
         fn push_sqe(&mut self, sqe: Sqe) {
@@ -581,21 +600,19 @@ pub(crate) mod raw {
             });
         }
 
-        pub(crate) fn stage_read_fixed(
-            &mut self,
-            fd: c_int,
-            off: u64,
-            addr: u64,
-            len: u32,
-            user_data: u64,
-        ) {
+        pub(crate) fn stage_read_req(&mut self, req: ReadReq) {
             self.push_sqe(Sqe {
-                opcode: IORING_OP_READ_FIXED,
-                fd,
-                off,
-                addr,
-                len,
-                user_data,
+                opcode: if req.fixed_buf {
+                    IORING_OP_READ_FIXED
+                } else {
+                    IORING_OP_READ
+                },
+                flags: if req.fixed_file { IOSQE_FIXED_FILE } else { 0 },
+                fd: req.fd,
+                off: req.off,
+                addr: req.addr,
+                len: req.len,
+                user_data: req.user_data,
                 buf_index: 0,
                 ..Sqe::default()
             });

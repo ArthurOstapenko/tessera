@@ -1,7 +1,7 @@
 //! Peak bytes a drafter needs, probed over row buckets.
 
 use tessera_run::Run;
-use tessera_run::sizer::plan_parts;
+use tessera_run::sizer::{kept_grow_overlap, plan_parts};
 
 /// Peak bytes a drafter needs across solo and batched launches.
 pub(crate) fn probe_draft_peak(
@@ -23,6 +23,7 @@ pub(crate) fn probe_draft_peak(
     );
     let base = plan_parts(runner.plan());
     let mut max = base;
+    let mut kept_ov = 0u64;
     max[0] = max[0].saturating_add(pending);
     let chip = &device.platform.arch;
     let knob_rows = (0..=slots)
@@ -118,6 +119,7 @@ pub(crate) fn probe_draft_peak(
         {
             let p = plan_parts(plan);
             max = std::array::from_fn(|i| max[i].max(p[i]));
+            kept_ov = kept_ov.max(kept_grow_overlap(runner.plan(), plan));
         }
     };
     for rows in rows_list {
@@ -135,7 +137,9 @@ pub(crate) fn probe_draft_peak(
     // Non-zoned scratch drops before growing, avoiding overlap spikes.
     let zoned = runner.plan().zoned();
     let peak_of = |i: usize, max: u64, base: u64| {
-        if max > base && (zoned || i < 4) {
+        if max > base && i == 1 {
+            max.saturating_add(kept_ov.min(max))
+        } else if max > base && (zoned || i < 4) {
             max.saturating_mul(2)
         } else {
             max

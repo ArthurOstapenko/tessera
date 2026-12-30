@@ -168,11 +168,12 @@ fn stage_owned(
         delta,
         sizer::largest_full_weight(base, runner.plan(), &plan, ranks),
     );
-    let (mut high, mut need) = ([0u64; 5], 0u64);
+    let (mut high, mut kept_ov, mut need) = ([0u64; 5], 0u64, 0u64);
     let mut admit = |p: &Plan| {
         let pp = sizer::plan_parts(p);
         high = std::array::from_fn(|i| high[i].max(pp[i + 1]));
-        let Some(n) = sizer::stage_fits(runner, stats, high, reserve) else {
+        kept_ov = kept_ov.max(sizer::kept_grow_overlap(runner.plan(), p));
+        let Some(n) = sizer::stage_fits_overlap(runner, stats, high, kept_ov, reserve) else {
             return false;
         };
         need = need.max(n);

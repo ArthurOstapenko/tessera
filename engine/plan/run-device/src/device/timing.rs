@@ -527,9 +527,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         match level {
             CacheTrim::None => CacheTrim::None,
             CacheTrim::Full => {
+                let (max_p, max_s) = tessera_run::lowered_trim_caps(true);
+                let plans_over = (max_p == 0 && plans_len > 1)
+                    || (max_p > 0 && (plans_len > max_p || plans_steps > max_s));
                 let any = self.graphs.len() > 1
                     || !self.plans.is_empty()
-                    || plans_len > 1
+                    || plans_over
                     || self.has_idle_kn();
                 if any {
                     CacheTrim::Full
@@ -538,6 +541,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
             }
             CacheTrim::Partial => {
+                let (max_p, max_s) = tessera_run::lowered_trim_caps(false);
                 let over = |n: usize, w: usize, mn, mw| n > 1 && (n > mn || w > mw);
                 let over_hot = over(
                     self.graphs.len(),
@@ -549,12 +553,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     self.plans.total_weight(),
                     PRESSURE_KEEP_PLANS,
                     PRESSURE_KEEP_STEPS,
-                ) || over(
-                    plans_len,
-                    plans_steps,
-                    PRESSURE_KEEP_PLANS,
-                    PRESSURE_KEEP_STEPS,
-                );
+                ) || over(plans_len, plans_steps, max_p, max_s);
                 if over_hot {
                     CacheTrim::Partial
                 } else {

@@ -101,6 +101,11 @@ impl Engine {
         })
     }
 
+    /// Pool growth percent from `kv:grow_percent` at `rows`.
+    pub(crate) fn grow_percent(&self, rows: usize) -> usize {
+        KvKnobs::at(&self.device.knobs, self.target(rows)).grow_percent()
+    }
+
     /// Idle pool size threshold as a percent of minimum pages.
     pub(super) fn keep_percent(&self) -> usize {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
@@ -234,6 +239,61 @@ impl Engine {
             };
             ok.then_some(()).ok_or(Error::RowPlace)?;
         }
+        Ok(())
+    }
+
+    /// Checks unified host memory periodically and evicts caches across ranks.
+    pub(crate) fn trim_pressure(&mut self) -> Result<(), Error> {
+        use tessera_run::{
+            CacheTrim, LARGE_UNIFIED_RAM, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS,
+            lowered_trim_caps, lowered_unified_floor,
+        };
+        self.pressure_steps = self.pressure_steps.wrapping_add(1);
+        let (n, steps) = (self.plans.len(), self.plans.total_steps());
+        let trim = self.runner.check_memory_pressure(n, steps)?;
+        if trim == CacheTrim::None {
+            return Ok(());
+        }
+        let full = trim == CacheTrim::Full;
+        let platform = self.runner.platform();
+        let unified = platform.integrated;
+        let cap_ram = if self.runner.base().device_memory {
+            platform.memory
+        } else {
+            self.runner.base().budget.unwrap_or(platform.memory)
+        };
+        let large_unified = unified && cap_ram >= LARGE_UNIFIED_RAM;
+        let trimmed = if large_unified {
+            let (max_p, max_s) = lowered_trim_caps(full);
+            if max_p == 0 {
+                self.plans.clear();
+                true
+            } else {
+                self.plans.trim_to(max_p, max_s) > 0
+            }
+        } else {
+            self.pressure_full = full && !self.pressure_full;
+            match trim {
+                CacheTrim::None => false,
+                CacheTrim::Partial => {
+                    self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0
+                }
+                CacheTrim::Full => {
+                    match self.pressure_full {
+                        true => _ = self.plans.trim_to(2, PRESSURE_KEEP_STEPS),
+                        false => self.plans.clear(),
+                    }
+                    true
+                }
+            }
+        };
+        if full {
+            self.plans.set_unified(unified);
+            if large_unified {
+                self.plans.set_max_steps(lowered_unified_floor());
+            }
+        }
+        _ = (full || trimmed).then(crate::trim_heap);
         Ok(())
     }
 }

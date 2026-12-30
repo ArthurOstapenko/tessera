@@ -15,6 +15,25 @@ use tessera_speculate_core::dfly::fill_d2d;
 pub(crate) const PRESSURE_CHECK_STEPS: u32 = 64;
 
 impl DraftCore {
+    /// Trims cached lowered plans under partial unified-memory pressure.
+    fn trim_partial_plans(&mut self) {
+        let (max_p, max_s) = tessera_run::lowered_trim_caps(false);
+        if self.plans.trim_to(max_p, max_s) > 0 {
+            tessera_run::trim_heap();
+        }
+    }
+
+    /// Trims or wipes cached lowered plans under full unified-memory pressure.
+    fn trim_full_plans(&mut self) {
+        let (max_p, max_s) = tessera_run::lowered_trim_caps(true);
+        if max_p == 0 {
+            self.plans.clear();
+        } else {
+            self.plans.trim_to(max_p, max_s);
+        }
+        tessera_run::trim_heap();
+    }
+
     /// Checks unified host memory periodically and evicts caches across ranks.
     pub(crate) fn maybe_trim_pressure(&mut self) -> Result<(), Error> {
         self.pressure_steps = self.pressure_steps.wrapping_add(1);
@@ -26,19 +45,8 @@ impl DraftCore {
             .check_memory_pressure(self.plans.len(), self.plans.total_steps())?
         {
             tessera_run::CacheTrim::None => {}
-            tessera_run::CacheTrim::Partial => {
-                if self.plans.trim_to(
-                    tessera_run::PRESSURE_KEEP_PLANS,
-                    tessera_run::PRESSURE_KEEP_STEPS,
-                ) > 0
-                {
-                    tessera_run::trim_heap();
-                }
-            }
-            tessera_run::CacheTrim::Full => {
-                self.plans.clear();
-                tessera_run::trim_heap();
-            }
+            tessera_run::CacheTrim::Partial => self.trim_partial_plans(),
+            tessera_run::CacheTrim::Full => self.trim_full_plans(),
         }
         Ok(())
     }
@@ -460,18 +468,6 @@ impl Drafter {
     ) -> Result<Vec<Slot>, Error> {
         let gumbels = vec![None; jobs.len()];
         self.run_cached_batch_coupled(jobs, &gumbels, wants)
-    }
-
-    /// Runs Entry 1 with cached KV and optional device Gumbel.
-    pub fn run_cached_query_coupled(
-        &mut self,
-        slot: u32,
-        anchor: u32,
-        d_start: usize,
-        gumbel: Option<GumbelKey>,
-        wants: Wants,
-    ) -> Result<Vec<Slot>, Error> {
-        self.run_cached_batch_wide(&[(slot, anchor, d_start)], &[gumbel], wants, false)
     }
 
     /// Runs Entry 1 for batched slots with optional device Gumbel.
