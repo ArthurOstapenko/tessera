@@ -107,7 +107,9 @@ fn cuda_delta_parity() {
     let Some(settings) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
-    let dev_bf16 = Device::guess(&settings).with_compute(Compute::Bf16);
+    // sm_121 takes fast_delta for scalar decay. These cases check wy128.
+    let dev = Device::guess(&settings).with_compute(Compute::Bf16);
+    let dev_bf16 = tuned(&dev, &["fast_delta_rows:scalar_wy=0"]);
     let lim = dev_bf16.platform.limits.dynamic_group_bytes;
     if dev_bf16.platform.bf16_tile().is_none() || lim < WY128_SMEM {
         return;
