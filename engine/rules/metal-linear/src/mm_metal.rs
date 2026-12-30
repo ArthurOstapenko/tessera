@@ -174,8 +174,22 @@ struct MetalMm {
     y_fmt: u8,
     h16: bool,
     priced: bool,
+    threads: usize,
+    smem: Option<usize>,
+    x: TxX,
     form: &'static dyn Stored,
     entry: &'static str,
+}
+
+/// How an MXFP8 tensor entry reads activations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxX {
+    /// Plain activations in `x_fmt`.
+    Plain,
+    /// BF16 rows from `mm_cast_bf16_pad`.
+    Bf16,
+    /// F32 activations into an `MM_TX_MX8_F32S` tile.
+    F32s,
 }
 
 fn mm_source(k: &MetalMm) -> tessera_lower::Source {
@@ -194,95 +208,6 @@ fn mm_accepts(k: &MetalMm, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn is_mx8_sg2_entry(entry: &str) -> bool {
-    matches!(
-        entry,
-        "mm_tx16_mx8_32_b64"
-            | "mm_tx24_mx8_32_b64"
-            | "mm_tx32_mx8_32_b64"
-            | "mm_tx40_mx8_32_b64"
-            | "mm_tx48_mx8_32_b64"
-            | "mm_tx64_mx8_32_b64"
-    )
-}
-
-fn mm_threads(k: &MetalMm) -> usize {
-    if k.tensor {
-        if k.bn >= 128 {
-            256
-        } else if is_mx8_sg2_entry(k.entry) {
-            64
-        } else {
-            128
-        }
-    } else if k.bm > 32 {
-        256
-    } else {
-        128
-    }
-}
-
-fn mx8_opt_smem(entry: &str) -> Option<usize> {
-    match entry {
-        "mm_tx40_mx8_64_b32" | "mm_tx48_mx8_64_b32" | "mm_tx80_mx8_32_b64"
-        | "mm_tx96_mx8_32_b64" | "mm_tx16_mx8_32_b64" | "mm_tx24_mx8_32_b64"
-        | "mm_tx32_mx8_32_b64" | "mm_tx40_mx8_32_b64" | "mm_tx48_mx8_32_b64"
-        | "mm_tx64_mx8_32_b64" => Some(8_192),
-        "mm_tx48_mx8_128_rp"
-        | "mm_tx48_mx8_128_pf"
-        | "mm_tx24_mx8_64_b32"
-        | "mm_tx32_mx8_64_b32"
-        | "mm_tx40_mx8_64_b32_4sg"
-        | "mm_tx48_mx8_64_b32_4sg"
-        | "mm_tx64_mx8_64_b32" => Some(10_240),
-        "mm_tx8_mx8_32_b64s" => Some(11_520),
-        "mm_tx16_mx8_64_b32s" => Some(5_120),
-        "mm_tx16_mx8_32_b64s" => Some(12_288),
-        "mm_tx24_mx8_32_b64s" => Some(14_336),
-        "mm_tx32_mx8_32_b64s"
-        | "mm_tx40_mx8_64_b64"
-        | "mm_tx48_mx8_64_b64"
-        | "mm_tx64_mx8_64_b64" => Some(16_384),
-        "mm_tx32_mx8_32" | "mm_tx48_mx8_32" | "mm_tx48_mx8_32_pf" | "mm_tx64_mx8_32" => Some(9_216),
-        _ => None,
-    }
-}
-
-fn is_mx8_f32s_entry(entry: &str) -> bool {
-    matches!(
-        entry,
-        "mm_tx8_mx8_32_b64s"
-            | "mm_tx16_mx8_64_b32s"
-            | "mm_tx16_mx8_32_b64s"
-            | "mm_tx24_mx8_32_b64s"
-            | "mm_tx32_mx8_32_b64s"
-    )
-}
-
-fn is_mx8_bf_entry(entry: &str) -> bool {
-    matches!(
-        entry,
-        "mm_tx24_mx8_64_b32"
-            | "mm_tx32_mx8_64_b32"
-            | "mm_tx40_mx8_64_b32"
-            | "mm_tx40_mx8_64_b32_4sg"
-            | "mm_tx48_mx8_64_b32"
-            | "mm_tx48_mx8_64_b32_4sg"
-            | "mm_tx64_mx8_64_b32"
-            | "mm_tx80_mx8_32_b64"
-            | "mm_tx96_mx8_32_b64"
-            | "mm_tx16_mx8_32_b64"
-            | "mm_tx24_mx8_32_b64"
-            | "mm_tx32_mx8_32_b64"
-            | "mm_tx40_mx8_32_b64"
-            | "mm_tx48_mx8_32_b64"
-            | "mm_tx64_mx8_32_b64"
-            | "mm_tx40_mx8_64_b64"
-            | "mm_tx48_mx8_64_b64"
-            | "mm_tx64_mx8_64_b64"
-    )
-}
-
 fn fp8_lut_bytes(form: &str) -> usize {
     if matches!(form, "mxfp8" | "fp8") {
         512
@@ -292,7 +217,7 @@ fn fp8_lut_bytes(form: &str) -> usize {
 }
 
 fn mm_smem(k: &MetalMm) -> usize {
-    if let Some(bytes) = mx8_opt_smem(k.entry) {
+    if let Some(bytes) = k.smem {
         bytes
     } else if k.tensor {
         let bufs = if k.bn <= 32 { 2 } else { 1 };
@@ -309,7 +234,7 @@ fn mm_needs(k: &MetalMm) -> Needs {
         tile: !k.tensor,
         msl_bfloat: k.tensor,
         tensor_ops: k.tensor,
-        ..Needs::metal(mm_threads(k), mm_smem(k))
+        ..Needs::metal(k.threads, mm_smem(k))
     }
 }
 
@@ -319,12 +244,9 @@ fn g17_split_priced(form: &str) -> bool {
 
 fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     let (gm, gn) = (k.m.div_ceil(k.bm), k.n.div_ceil(k.bn));
-    let threads = mm_threads(k);
+    let threads = k.threads;
     let bytes = |half: bool| if half { 2 } else { 4 };
-    let (x_b, y_b) = (
-        bytes(k.x_fmt != 0 || is_mx8_bf_entry(k.entry)),
-        bytes(k.y_fmt != 0),
-    );
+    let (x_b, y_b) = (bytes(k.x_fmt != 0 || k.x == TxX::Bf16), bytes(k.y_fmt != 0));
     let o_b = bytes((k.epi & (EPI_BIAS_BF16 | EPI_O_F16)) != 0);
     let mut reads = vec![
         (x_b * k.m * k.k) as f64,
@@ -347,7 +269,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     if k.priced {
         let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
         if k.tensor {
-            let scale = if k.x_fmt == 2 || is_mx8_bf_entry(k.entry) || is_mx8_f32s_entry(k.entry) {
+            let scale = if k.x_fmt == 2 || k.x != TxX::Plain {
                 1.0
             } else {
                 1.44
@@ -359,7 +281,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
             load.trip.shared = (2 * (k.bm + k.bn) * k.bk / threads) as f64;
         }
         load.trip.held = (k.bm * k.bn / threads) as f64;
-        if !is_mx8_f32s_entry(k.entry) {
+        if k.x != TxX::F32s {
             load.trip.decode = (8 * k.bn * k.bk / threads) as f64;
         }
     }
@@ -369,7 +291,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
 fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
     let shape = Shape::grid(
         (k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn), k.splits),
-        mm_threads(k),
+        k.threads,
     );
     let cap = f32::from_bits(k.cap_bits);
     let mut args = vec![step.read(0), step.read(1), step.out()];
@@ -590,6 +512,7 @@ fn tx_kernel(
     units: usize,
     cfg: MmKnobs<'_>,
 ) -> Option<MetalMm> {
+    use TxX::{Bf16, F32s};
     let wide = site.m >= cfg.tx_wide_min_rows()
         && site.n >= 128
         && site.m.div_ceil(64) * site.n.div_ceil(128) >= cfg.tx_wide_min_tiles();
@@ -600,6 +523,7 @@ fn tx_kernel(
     };
     let mut bk = base.bk;
     let mut entry = tx_entry(site.form.name(), tier, base.x_fmt == 2)?;
+    let (mut smem, mut x) = (None, TxX::Plain);
     let opt = cfg.tx_mx8_opt();
     let explicit_pipe = cfg.tx_mx8_pipe();
     let pipe = explicit_pipe.unwrap_or(if g17d { 2 } else { 0 });
@@ -628,25 +552,25 @@ fn tx_kernel(
         } else {
             pipe
         };
-        (bm, bn, bk, threads, entry) = if bm32 >= 2 && site.m > 32 {
-            (32, 32, 64, 64, "mm_tx32_mx8_32_b64")
+        (bm, bn, bk, threads, entry, smem, x) = if bm32 >= 2 && site.m > 32 {
+            (32, 32, 64, 64, "mm_tx32_mx8_32_b64", Some(8_192), Bf16)
         } else {
             match (p, site.m) {
-                (_, ..=8) => (8, 32, 64, 128, "mm_tx8_mx8_32_b64s"),
-                (3, 9..=16) => (16, 32, 64, 128, "mm_tx16_mx8_32_b64s"),
-                (3, 17..=24) => (24, 32, 64, 128, "mm_tx24_mx8_32_b64s"),
-                (3, 25..=32) => (32, 32, 64, 128, "mm_tx32_mx8_32_b64s"),
-                (3, 33..=40) => (40, 32, 64, 64, "mm_tx40_mx8_32_b64"),
-                (3, 41..=48) => (48, 32, 64, 64, "mm_tx48_mx8_32_b64"),
-                (3, 49..=64) => (64, 32, 64, 64, "mm_tx64_mx8_32_b64"),
-                (_, 9..=16) => (16, 32, 64, 64, "mm_tx16_mx8_32_b64"),
-                (_, 17..=24) => (24, 32, 64, 64, "mm_tx24_mx8_32_b64"),
-                (_, 25..=32) => (32, 32, 64, 64, "mm_tx32_mx8_32_b64"),
-                (_, 33..=40) => (40, 64, 64, 128, "mm_tx40_mx8_64_b64"),
-                (_, 41..=48) => (48, 64, 64, 128, "mm_tx48_mx8_64_b64"),
-                (_, 49..=64) => (64, 64, 64, 128, "mm_tx64_mx8_64_b64"),
-                (_, 65..=80) => (80, 32, 64, 128, "mm_tx80_mx8_32_b64"),
-                _ => (96, 32, 64, 128, "mm_tx96_mx8_32_b64"),
+                (_, ..=8) => (8, 32, 64, 128, "mm_tx8_mx8_32_b64s", Some(11_520), F32s),
+                (3, 9..=16) => (16, 32, 64, 128, "mm_tx16_mx8_32_b64s", Some(12_288), F32s),
+                (3, 17..=24) => (24, 32, 64, 128, "mm_tx24_mx8_32_b64s", Some(14_336), F32s),
+                (3, 25..=32) => (32, 32, 64, 128, "mm_tx32_mx8_32_b64s", Some(16_384), F32s),
+                (3, 33..=40) => (40, 32, 64, 64, "mm_tx40_mx8_32_b64", Some(8_192), Bf16),
+                (3, 41..=48) => (48, 32, 64, 64, "mm_tx48_mx8_32_b64", Some(8_192), Bf16),
+                (3, 49..=64) => (64, 32, 64, 64, "mm_tx64_mx8_32_b64", Some(8_192), Bf16),
+                (_, 9..=16) => (16, 32, 64, 64, "mm_tx16_mx8_32_b64", Some(8_192), Bf16),
+                (_, 17..=24) => (24, 32, 64, 64, "mm_tx24_mx8_32_b64", Some(8_192), Bf16),
+                (_, 25..=32) => (32, 32, 64, 64, "mm_tx32_mx8_32_b64", Some(8_192), Bf16),
+                (_, 33..=40) => (40, 64, 64, 128, "mm_tx40_mx8_64_b64", Some(16_384), Bf16),
+                (_, 41..=48) => (48, 64, 64, 128, "mm_tx48_mx8_64_b64", Some(16_384), Bf16),
+                (_, 49..=64) => (64, 64, 64, 128, "mm_tx64_mx8_64_b64", Some(16_384), Bf16),
+                (_, 65..=80) => (80, 32, 64, 128, "mm_tx80_mx8_32_b64", Some(8_192), Bf16),
+                _ => (96, 32, 64, 128, "mm_tx96_mx8_32_b64", Some(8_192), Bf16),
             }
         };
     } else if mx8_base && pipe >= 2 {
@@ -655,39 +579,41 @@ fn tx_kernel(
                 return None;
             }
             (bm, bn, bk, threads, entry) = (8, 32, 64, 128, "mm_tx8_mx8_32_b64s");
+            (smem, x) = (Some(11_520), F32s);
         } else if (bm32 >= 2 && site.m > 32)
             || (bm32 == 1 && (49..=64).contains(&site.m) && site.n <= 1024)
         {
             (bm, bn, bk, threads, entry) = (32, 64, 32, 128, "mm_tx32_mx8_64_b32");
+            (smem, x) = (Some(10_240), Bf16);
         } else if site.m >= 65 && site.k.is_multiple_of(64) {
             (bm, entry) = if site.m <= 80 {
                 (80, "mm_tx80_mx8_32_b64")
             } else {
                 (96, "mm_tx96_mx8_32_b64")
             };
-            (bn, bk, threads) = (32, 64, 128);
+            (bn, bk, threads, smem, x) = (32, 64, 128, Some(8_192), Bf16);
         } else {
-            (bm, entry) = match site.m {
-                9..=16 => (16, "mm_tx16_mx8_64_b32s"),
-                17..=24 => (24, "mm_tx24_mx8_64_b32"),
-                25..=32 => (32, "mm_tx32_mx8_64_b32"),
-                33..=40 => (40, "mm_tx40_mx8_64_b32"),
-                41..=48 => (48, "mm_tx48_mx8_64_b32"),
-                _ => (64, "mm_tx64_mx8_64_b32"),
+            (bm, entry, smem, x) = match site.m {
+                9..=16 => (16, "mm_tx16_mx8_64_b32s", Some(5_120), F32s),
+                17..=24 => (24, "mm_tx24_mx8_64_b32", Some(10_240), Bf16),
+                25..=32 => (32, "mm_tx32_mx8_64_b32", Some(10_240), Bf16),
+                33..=40 => (40, "mm_tx40_mx8_64_b32", Some(8_192), Bf16),
+                41..=48 => (48, "mm_tx48_mx8_64_b32", Some(8_192), Bf16),
+                _ => (64, "mm_tx64_mx8_64_b32", Some(10_240), Bf16),
             };
             (bn, bk, threads) = (64, 32, 128);
         }
     } else if site.form.name() == "mxfp8" && base.x_fmt == 0 && base.y_fmt == 0 && opt != 0 {
         if wide && (33..=48).contains(&site.m) && opt == 1 {
             (bm, bn, bk, threads) = (48, 128, 32, 256);
-            entry = "mm_tx48_mx8_128_rp";
+            (entry, smem) = ("mm_tx48_mx8_128_rp", Some(10_240));
         } else if !wide && (17..=64).contains(&site.m) && site.k.is_multiple_of(64) {
             (bm, entry) = match site.m {
                 ..=32 => (32, "mm_tx32_mx8_32"),
                 33..=48 => (48, "mm_tx48_mx8_32"),
                 _ => (64, "mm_tx64_mx8_32"),
             };
-            (bn, bk, threads) = (32, 64, 128);
+            (bn, bk, threads, smem) = (32, 64, 128, Some(9_216));
         }
     }
     if i32::try_from(bm.saturating_mul(site.k)).is_err()
@@ -695,13 +621,13 @@ fn tx_kernel(
     {
         return None;
     }
-    let bf_tile = is_mx8_bf_entry(entry) || is_mx8_f32s_entry(entry);
+    let bf_tile = x != TxX::Plain;
     let splits = tx_splits(site, [bm, bn, bk, threads], g17_priced, units, bf_tile, cfg);
     if (site.k / bk).div_ceil(splits) > 64 {
-        entry = match entry {
-            "mm_tx40_mx8_64_b32" => "mm_tx40_mx8_64_b32_4sg",
-            "mm_tx48_mx8_64_b32" => "mm_tx48_mx8_64_b32_4sg",
-            _ => entry,
+        (entry, smem) = match entry {
+            "mm_tx40_mx8_64_b32" => ("mm_tx40_mx8_64_b32_4sg", Some(10_240)),
+            "mm_tx48_mx8_64_b32" => ("mm_tx48_mx8_64_b32_4sg", Some(10_240)),
+            _ => (entry, smem),
         };
     }
     let epi = if splits > 1 { 0 } else { base.epi };
@@ -722,6 +648,9 @@ fn tx_kernel(
         tensor: true,
         y_fmt: if splits > 1 { 0 } else { base.y_fmt },
         h16: false,
+        threads,
+        smem,
+        x,
         entry,
         ..base
     })
@@ -867,6 +796,9 @@ fn base_site(
             || (matches!(fname, "q8_0" | "int4_g32")
                 && tree.tensor_ops
                 && compute == Compute::Bf16),
+        threads: if bm > 32 { 256 } else { 128 },
+        smem: None,
+        x: TxX::Plain,
         form,
         entry,
     };
@@ -875,19 +807,19 @@ fn base_site(
         let g17_priced = g17_split_priced(fname) && g17;
         let g17d = tree.chip == "applegpu_g17d";
         if let Some(tx_k) = tx_kernel(&site, kernel, g17_priced, g17d, tree.units, cfg)
-            && (!low_m_mx8 || is_mx8_bf_entry(tx_k.entry) || is_mx8_f32s_entry(tx_k.entry))
+            && (!low_m_mx8 || tx_k.x != TxX::Plain)
         {
             let splits = tx_k.splits;
             let mut mm_reads = reads.clone();
             let mut mm_idx = 0usize;
-            if is_mx8_bf_entry(tx_k.entry) {
+            if tx_k.x == TxX::Bf16 {
                 let pad_m = m.next_multiple_of(tx_k.bm);
                 let cast = MetalMmCastPad { m, pad_m, k };
                 drafts.push(Draft::new(cast, [reads[0]], (pad_m * k) / 2).choice(choice));
                 mm_reads[0] = Read::Draft(0);
                 mm_idx = 1;
                 skip_plain = tree.tensor_ops;
-            } else if is_mx8_f32s_entry(tx_k.entry) {
+            } else if tx_k.x == TxX::F32s {
                 skip_plain = tree.tensor_ops;
             }
             drafts.push(Draft::new(tx_k, mm_reads, splits * m * n).choice(choice));
