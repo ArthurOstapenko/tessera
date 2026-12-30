@@ -2,6 +2,7 @@
 
 mod dspark_markov;
 mod dspark_shortlist;
+mod dual_tx_metal;
 mod fp8_row_rms;
 mod idx_fused_metal;
 mod idx_score_metal;

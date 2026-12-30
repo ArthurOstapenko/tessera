@@ -5,6 +5,7 @@ mod check;
 pub mod cuda;
 pub mod delta;
 pub mod dense;
+pub mod ds41_dual_tx;
 pub mod ds41_fp8_rms;
 pub mod ds41_fused_idx;
 pub mod ds41_pool;
