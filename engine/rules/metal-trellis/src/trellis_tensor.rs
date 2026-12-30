@@ -1,7 +1,7 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
 use crate::dense::{MetalTurnIn, TrellisTune};
-use crate::fast_tx::{k4_sg_entry, use_k4_sg};
+use crate::fast_tx::{k4_sg_entry, k4_sg_mode, k4_sg_smem, k4_sg_threads};
 use crate::trellis_metal::{
     GUESS, ScaleForm, book_slot, fixed, group_draft, grouped_accepts, grouped_load, lut_smem,
     picked_scale_args,
@@ -148,13 +148,19 @@ pub(crate) fn dense_tx_bm(
     if deq {
         return 128;
     }
-    if use_k4_sg(m, book, bits, tune, a8, deq) {
+    let sg = k4_sg_mode(m, book, bits, tune, a8, deq);
+    if sg != 0 {
+        let sub_bm = (2..=4).contains(&sg);
         return if m <= 8 {
             8
         } else if m <= 16 {
             16
+        } else if sub_bm && m <= 24 {
+            24
         } else if m <= 32 {
             32
+        } else if sub_bm && m <= 40 {
+            40
         } else if m <= 48 || (m > ROWS && m.div_ceil(48) == m.div_ceil(ROWS)) {
             48
         } else {
@@ -221,8 +227,10 @@ pub(crate) fn dense_fast_active(book: u32, bits: u32, a8: u32, tx_mode: usize) -
     a8 == 0 && (1..=6).contains(&tx_mode) && book == MUL1_F16_BOOK && bits == 12
 }
 
-pub(crate) fn dense_tx_threads(book: u32, bits: u32, a8: u32, tx_mode: usize) -> usize {
-    if dense_fast_active(book, bits, a8, tx_mode) && matches!(tx_mode, 1 | 4 | 5) {
+pub(crate) fn dense_tx_threads(book: u32, bits: u32, a8: u32, tx_mode: usize, k4_sg: u8) -> usize {
+    if k4_sg >= 2 && book == 3 && bits == 8 {
+        k4_sg_threads(k4_sg)
+    } else if dense_fast_active(book, bits, a8, tx_mode) && matches!(tx_mode, 1 | 4 | 5) {
         128
     } else {
         TX_THREADS
@@ -235,7 +243,7 @@ pub(crate) fn dense_source(
     bm: usize,
     a8: u32,
     deq: bool,
-    k4_sg: bool,
+    k4_sg: u8,
     tx_mode: usize,
 ) -> Source {
     const SET: [[&str; 6]; 3] = [
@@ -284,8 +292,8 @@ pub(crate) fn dense_source(
     if deq {
         return source("tm_densetx_deq128");
     }
-    if k4_sg && book == 3 && bits == 8 {
-        return source(k4_sg_entry(bm, false));
+    if k4_sg != 0 && book == 3 && bits == 8 {
+        return source(k4_sg_entry(k4_sg, bm, false));
     }
     let row = match bm {
         16 => 0,
@@ -442,15 +450,15 @@ pub(crate) fn tx_smem(
     a8: u32,
     bm: usize,
     deq: bool,
-    k4_sg: bool,
+    k4_sg: u8,
     tx_mode: usize,
 ) -> usize {
     if a8 != 0 {
         tessera_metal_trellis_a8::dense_smem(bm, a8)
     } else if deq {
         DEQ_TX_SMEM
-    } else if k4_sg && book == 3 && bits == 8 {
-        DB32_SMEM
+    } else if k4_sg != 0 && book == 3 && bits == 8 {
+        k4_sg_smem(k4_sg, bm)
     } else if dense_fast_active(book, bits, a8, tx_mode) {
         match tx_mode {
             5 => 2 * 128 * 32 * 2,
@@ -467,7 +475,7 @@ pub(crate) fn tx_smem(
 /// Tensor-op matmul input bytes for tiles of `bm` rows.
 pub(crate) fn tx_in_bytes(m: usize, k: usize, bm: usize, a8: u32) -> usize {
     if a8 != 0 {
-        4 * tessera_metal_trellis_a8::prep_words(m, k, a8)
+        4 * tessera_metal_trellis_a8::prep_words(m, k, a8, bm)
     } else {
         2 * m.next_multiple_of(bm) * k
     }
@@ -478,14 +486,16 @@ pub(crate) fn tx_rows(turn_in: MetalTurnIn, reads: Vec<Read>, a8: u32) -> Draft 
     use tessera_metal_trellis_a8::{A8Prep, prep_words};
     let [m, k] = turn_in.shape;
     if a8 != 0 {
+        let pad = turn_in.pad;
         let text = a8_text();
         let prep = A8Prep {
             m,
             k,
+            pad,
             mode: a8,
             text,
         };
-        return Draft::new(prep, reads, prep_words(m, k, a8)).choice(1);
+        return Draft::new(prep, reads, prep_words(m, k, a8, pad)).choice(1);
     }
     let padded = m.next_multiple_of(turn_in.pad);
     Draft::new(turn_in, reads, (padded * k) / 2).choice(1)
@@ -629,6 +639,7 @@ pub(crate) fn tensor_way(
             su_form: scales[0].name(),
             su_bytes_per_elem: if scales[0] == ScaleForm::F16 { 2 } else { 4 },
             mode: a8,
+            indirect_offset: None,
             text: a8_text(),
         };
         let words = tessera_metal_trellis_a8::pick_prep_words(tiles, bm, site.k, a8);

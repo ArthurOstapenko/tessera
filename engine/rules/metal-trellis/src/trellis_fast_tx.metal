@@ -63,7 +63,7 @@ static inline auto tm_tx_fast_accum(
 }
 
 // Pipelined sub-16KB static-extents matmul2d K-loop (single-simdgroup).
-template <uint K2, uint BOOK, uint KC, uint WS, uint BM, bool DBUF, typename E, typename AccT, bool TWO_T = false>
+template <uint K2, uint BOOK, uint KC, uint WS, uint BM, bool TWO_T, bool DBUF, typename E, typename AccT>
 static inline auto tm_tx_fast_accum_pipe(
     device const E *xrow, uint x_first, TmWalk walk, uint k, uint tid, threadgroup E *ws) {
     constexpr uint BN_SG = TWO_T ? 32u : 16u;
@@ -171,7 +171,7 @@ static inline void tm_tx_dense_fast(
         constexpr uint NSG = TWO_T ? 4u : 8u;
         uint simd = tid >> 5u;
         uint col_off = simd * (TWO_T ? 32u : 16u);
-        auto acc = tm_tx_fast_accum_pipe<K2, BOOK, KC, WS, BM, DBUF, half, float, TWO_T>(
+        auto acc = tm_tx_fast_accum_pipe<K2, BOOK, KC, WS, BM, TWO_T, DBUF, half, float>(
             xt, walk.first, walk, k, tid, ws);
         tm_tx_store_ex<false, 16u, NSG>(
             acc, acc, tm_book_scale<BOOK>(), sv, 0ull, nullptr, out, n, 0u, 0.0f,
@@ -223,7 +223,7 @@ static inline void tm_tx_dense_pipe(
     uint n, uint k, uint turned, uint ob, uint r0, uint nr, uint tid,
     threadgroup half *ws, threadgroup float *os, uint m, uint ks, uint p) {
     uint simd = tid >> 5u;
-    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, TM_TX32_WS, BM, false, half, float>(
+    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, TM_TX32_WS, BM, false, false, half, float>(
         xt, walk.first, walk, k, tid, ws);
     tm_tx_store_ex<false, 16u, 8u>(
         acc, acc, tm_book_scale<BOOK>(), sv, 0ull, nullptr, out, n, 0u, 0.0f,
@@ -265,7 +265,7 @@ static inline void tm_tx_pick_pipe(
     uint turned, uint ob, uint nr, uint tid, threadgroup half *ws, threadgroup float *os,
     threadgroup const uint *row_ids) {
     uint simd = tid >> 5u;
-    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, TM_TX32_WS, BM, false, half, float>(
+    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, TM_TX32_WS, BM, false, false, half, float>(
         xt, 0u, walk, k, tid, ws);
     tm_tx_store_ex<true, 16u, 8u>(
         acc, acc, tm_book_scale<BOOK>(), sv, sv_off, extra, out, n, post, cap,
@@ -299,14 +299,26 @@ TM_PICKTX_PIPE_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
 TM_PICKTX_PIPE_SET(q7x, k1, 4u, TM_BOOK_Q7X)
 TM_PICKTX_PIPE_SET(q7x, k1p25, 5u, TM_BOOK_Q7X)
 
-// Decodes two k4 pmul1x-f16 tiles into stride-32 half scratch.
-static inline void tm_k4_sg_dec2(
-    uint raw0, uint raw1, TmWordMap wm, threadgroup half *dst, uint wrt0) {
+// Decodes one or two k4 tiles into stride-WS scratch.
+template <uint WS = 32u, bool COOP = false>
+static inline void tm_k4_sg_dec(
+    uint raw0, uint raw1, TmWordMap wm, threadgroup half *dst, uint wrt) {
     half4 wa, wb;
     tm_decode_tile<8u, TM_BOOK_PMUL1X_F16>(raw0, wm, wa, wb);
-    tm_tx_put<half, 32u>(dst + wrt0, wa, wb);
-    tm_decode_tile<8u, TM_BOOK_PMUL1X_F16>(raw1, wm, wa, wb);
-    tm_tx_put<half, 32u>(dst + 16u + wrt0, wa, wb);
+    tm_tx_put<half, WS>(dst + wrt, wa, wb);
+    if constexpr (!COOP) {
+        tm_decode_tile<8u, TM_BOOK_PMUL1X_F16>(raw1, wm, wa, wb);
+        tm_tx_put<half, WS>(dst + 16u + wrt, wa, wb);
+    } else {
+        (void)raw1;
+    }
+}
+
+// Synchronizes threadgroup or simdgroup scratch between decode chunks.
+template <bool COOP>
+static inline void tm_k4_sg_sync() {
+    if constexpr (COOP) threadgroup_barrier(mem_flags::mem_threadgroup);
+    else simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 // Emits split-K partials or rotated full output from scratch.
@@ -365,97 +377,146 @@ static inline void tm_k4_sg_run_chunk(
     op1.run(ta1, tb, acc1);
     if constexpr (H2 > 0u) {
         using Ta2 = tensor<device half, extents<int32_t, 32, int32_t(H2)>, tensor_inline>;
-        Ta2 ta2((device half *)(xp + 32ull * k), extents<int32_t, 32, int32_t(H2)>(),
+        Ta2 ta2((device half *)(xp + ulong(H1) * k), extents<int32_t, 32, int32_t(H2)>(),
                 array<int32_t, 2>({1, int(k)}));
         op2.run(ta2, tb, acc2);
     }
 }
 
-// Double-buffered 16KB single-simdgroup k4 K-loop with 4-tile prefetch.
-template <uint H1, uint H2, typename Op1, typename Acc1, typename Op2, typename Acc2>
-static inline void tm_k4_sg_loop(
-    device const half *xt, TmWalk walk, uint k, uint simd, uint lane,
-    threadgroup half *ws, thread Op1 &op1, thread Acc1 &acc1, thread Op2 &op2, thread Acc2 &acc2) {
+// Double-buffered single-SG or cooperative k4 K-loop with stride WS.
+template <uint H1, uint H2, uint WS, bool COOP,
+          typename Op1, typename Acc1, typename Op2, typename Acc2>
+static inline void tm_k4_sg_loop_ex(
+    device const half *xt, TmWalk walk, uint k, uint ws_idx, uint cg, uint lane,
+    threadgroup half *ws, thread Op1 &op1, thread Acc1 &acc1, thread Op2 &op2, thread Acc2 &acc2,
+    uint sg_p = 0u) {
     if (walk.blocks == 0u) return;
-    constexpr uint WS = 32u;
     using TbS = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
     TmWordMap wm = tm_word_map<8u, TM_BOOK_PMUL1X_F16>(lane);
-    uint wrt0 = (lane >> 2u) * WS + ((lane & 3u) << 1u);
-    // Per-simdgroup 2 KB scratch avoids cross-warp split-K barriers.
-    threadgroup half *ws0 = ws + simd * (2u * 16u * WS);
+    uint wrt = (lane >> 2u) * WS + ((lane & 3u) << 1u) + (COOP ? (sg_p << 4u) : 0u);
+    threadgroup half *ws0 = ws + ws_idx * (2u * 16u * WS);
     threadgroup half *ws1 = ws0 + (16u * WS);
     auto tb_e = extents<int32_t, 32, 16>();
     TbS tb0(ws0, tb_e, array<int32_t, 2>({1, int(WS)}));
     TbS tb1(ws1, tb_e, array<int32_t, 2>({1, int(WS)}));
-    device const uint *tp = (device const uint *)walk.at + simd * 32u + lane;
+    device const uint *tp =
+        (device const uint *)walk.at + cg * 32u + (COOP ? (sg_p * 256u) : 0u) + lane;
     ulong wstride = walk.stride >> 2u;
     device const half *xp = xt + (ulong(walk.first) << 7u);
-    uint r0w = tp[0u], r1w = tp[256u], r2w = tp[512u], r3w = tp[768u];
-    tm_k4_sg_dec2(r0w, r1w, wm, ws0, wrt0);
-    r0w = tp[1024u]; r1w = tp[1280u];
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint r0w = tp[0u], r1w = 0u, r2w = tp[512u], r3w = 0u;
+    if constexpr (!COOP) { r1w = tp[256u]; r3w = tp[768u]; }
+    tm_k4_sg_dec<WS, COOP>(r0w, r1w, wm, ws0, wrt);
+    r0w = tp[1024u];
+    if constexpr (!COOP) r1w = tp[1280u];
+    tm_k4_sg_sync<COOP>();
     for (uint b = 0u; b < walk.blocks; b++) {
         bool has_nxt = (b + 1u) < walk.blocks;
         tm_k4_sg_run_chunk<H1, H2>(xp, k, tb0, op1, acc1, op2, acc2);
-        tm_k4_sg_dec2(r2w, r3w, wm, ws1, wrt0);
-        r2w = tp[1536u]; r3w = tp[1792u];
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        tm_k4_sg_dec<WS, COOP>(r2w, r3w, wm, ws1, wrt);
+        r2w = tp[1536u];
+        if constexpr (!COOP) r3w = tp[1792u];
+        tm_k4_sg_sync<COOP>();
 
         tm_k4_sg_run_chunk<H1, H2>(xp + 32u, k, tb1, op1, acc1, op2, acc2);
-        tm_k4_sg_dec2(r0w, r1w, wm, ws0, wrt0);
-        if (has_nxt) { tp += wstride; r0w = tp[0u]; r1w = tp[256u]; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        tm_k4_sg_dec<WS, COOP>(r0w, r1w, wm, ws0, wrt);
+        if (has_nxt) {
+            tp += wstride;
+            r0w = tp[0u];
+            if constexpr (!COOP) r1w = tp[256u];
+        }
+        tm_k4_sg_sync<COOP>();
 
         tm_k4_sg_run_chunk<H1, H2>(xp + 64u, k, tb0, op1, acc1, op2, acc2);
-        tm_k4_sg_dec2(r2w, r3w, wm, ws1, wrt0);
-        if (has_nxt) { r2w = tp[512u]; r3w = tp[768u]; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        tm_k4_sg_dec<WS, COOP>(r2w, r3w, wm, ws1, wrt);
+        if (has_nxt) {
+            r2w = tp[512u];
+            if constexpr (!COOP) r3w = tp[768u];
+        }
+        tm_k4_sg_sync<COOP>();
 
         tm_k4_sg_run_chunk<H1, H2>(xp + 96u, k, tb1, op1, acc1, op2, acc2);
         if (has_nxt) {
-            tm_k4_sg_dec2(r0w, r1w, wm, ws0, wrt0);
-            r0w = tp[1024u]; r1w = tp[1280u];
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            tm_k4_sg_dec<WS, COOP>(r0w, r1w, wm, ws0, wrt);
+            r0w = tp[1024u];
+            if constexpr (!COOP) r1w = tp[1280u];
+            tm_k4_sg_sync<COOP>();
         }
         xp += 128u;
     }
 }
 
-// Single-simdgroup double-buffered 16KB dense k4 matmul body.
-template <uint BM, bool FORCE_SK = false>
+// Emits sub-128 BN k4 accumulators to partial or direct output.
+template <uint H, bool FORCE_SK, typename Acc>
+static inline void tm_densetx_sg_emit_sub(
+    thread Acc &acc, device float *out, uint m, uint n, uint turned,
+    uint ob, uint p, uint ks, uint r0, uint nr, uint r_base,
+    uint cg, uint lane, threadgroup float *dst) {
+    using TgF = tensor<threadgroup float, extents<int32_t, 16, int32_t(H)>, tensor_inline>;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    TgF to(dst, extents<int32_t, 16, int32_t(H)>(), array<int32_t, 2>({1, 16}));
+    acc.store(to);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float bscale = tm_book_scale<TM_BOOK_PMUL1X_F16>();
+    uint lr = lane >> 2u, lc4 = (lane & 3u) << 2u;
+    bool part_out = FORCE_SK || ks > 1u || ((turned & 4096u) != 0u);
+    ulong row_stride = part_out ? 128ull : ulong(n);
+    device float *pbase = part_out
+        ? (out + (ulong(ob) * ks + p) * ulong(m) * 128ull + (cg << 4u) + lc4)
+        : (out + (ulong(ob) << 7u) + (cg << 4u) + lc4);
+    #pragma unroll
+    for (uint r = 0u; r < H; r += 8u) {
+        uint row = r + lr;
+        if (r_base + row < nr) {
+            float4 y = *(threadgroup const float4 *)(dst + row * 16u + lc4) * bscale;
+            *(device float4 *)(pbase + ulong(r0 + r_base + row) * row_stride) = y;
+        }
+    }
+}
+
+// Zero-initialized single-simdgroup Hx16x32 cooperative accumulator.
+template <uint H, typename Op>
+static inline auto tm_k4_sg_zero_acc(thread Op &op) {
+    using Ta = tensor<device half, extents<int32_t, 32, int32_t(H)>, tensor_inline>;
+    using Tb = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<Ta, Tb, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    return acc;
+}
+
+#define TM_K4_SG_ACC(H, OP, ACC)                                                                 \
+    constexpr auto OP##_desc = matmul2d_descriptor(                                              \
+        (H), 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);        \
+    matmul2d<OP##_desc, execution_simdgroup> OP;                                                 \
+    auto ACC = tm_k4_sg_zero_acc<(H)>(OP)
+
+// Single-simdgroup double-buffered dense k4 matmul body.
+template <uint BM, bool FORCE_SK = false, bool SUB_BN = false>
 static inline void tm_densetx_sg_k4_body(
     device const half *xt, device const uchar *w, device const float *svh,
     device float *out, uint m, uint n, uint k, uint ks, uint turned,
     uint ob, uint p, uint r0, uint nr, uint tid,
-    threadgroup half *ws, threadgroup float *os) {
+    threadgroup half *ws, threadgroup float *os, uint sg_off = 0u) {
     constexpr uint H1 = (BM > 32u) ? 32u : BM;
     constexpr uint H2 = (BM > 32u) ? (BM - 32u) : 0u;
-    using Ta1 = tensor<device half, extents<int32_t, 32, int32_t(H1)>, tensor_inline>;
-    using TbS = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
-    uint simd = tid >> 5u, lane = tid & 31u;
+    constexpr uint WS = SUB_BN ? 40u : 32u;
+    uint simd = tid >> 5u, cg = SUB_BN ? (sg_off + simd) : simd, lane = tid & 31u;
+    threadgroup float *priv = (threadgroup float *)(ws + simd * (2u * 16u * 40u));
     TmWalk walk = tm_walk<8u, TM_BOOK_PMUL1X_F16>(w, n, k, ks, ob, p);
-    constexpr auto desc1 = matmul2d_descriptor(
-        H1, 16, 32, false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc1, execution_simdgroup> op1;
-    auto acc1 = op1.template get_destination_cooperative_tensor<Ta1, TbS, float>();
-    #pragma unroll
-    for (uint16_t i = 0; i < acc1.get_capacity(); ++i) {
-        if (acc1.is_valid_element(i)) acc1[i] = 0.0f;
-    }
+    TM_K4_SG_ACC(H1, op1, acc1);
     if constexpr (H2 > 0u) {
-        using Ta2 = tensor<device half, extents<int32_t, 32, int32_t(H2)>, tensor_inline>;
-        constexpr auto desc2 = matmul2d_descriptor(
-            H2, 16, 32, false, true, false,
-            matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<desc2, execution_simdgroup> op2;
-        auto acc2 = op2.template get_destination_cooperative_tensor<Ta2, TbS, float>();
-        #pragma unroll
-        for (uint16_t i = 0; i < acc2.get_capacity(); ++i) {
-            if (acc2.is_valid_element(i)) acc2[i] = 0.0f;
-        }
-        tm_k4_sg_loop<H1, H2>(xt, walk, k, simd, lane, ws, op1, acc1, op2, acc2);
-        if (FORCE_SK || ks > 1u) {
+        TM_K4_SG_ACC(H2, op2, acc2);
+        tm_k4_sg_loop_ex<H1, H2, WS, false>(xt, walk, k, simd, cg, lane, ws, op1, acc1, op2, acc2);
+        if constexpr (SUB_BN) {
+            tm_densetx_sg_emit_sub<H1, FORCE_SK>(
+                acc1, out, m, n, turned, ob, p, ks, r0, nr, 0u, cg, lane, priv);
+            if (nr > 32u) {
+                tm_densetx_sg_emit_sub<H2, FORCE_SK>(
+                    acc2, out, m, n, turned, ob, p, ks, r0, nr, 32u, cg, lane, priv);
+            }
+        } else if (FORCE_SK || ks > 1u) {
             tm_densetx_sg_emit<H1, true>(
                 acc1, svh, out, m, n, turned, ob, p, ks, r0, nr, 0u, simd, lane, os);
             if (nr > 32u) {
@@ -471,8 +532,11 @@ static inline void tm_densetx_sg_k4_body(
             }
         }
     } else {
-        tm_k4_sg_loop<H1, 0u>(xt, walk, k, simd, lane, ws, op1, acc1, op1, acc1);
-        if (FORCE_SK || ks > 1u) {
+        tm_k4_sg_loop_ex<H1, 0u, WS, false>(xt, walk, k, simd, cg, lane, ws, op1, acc1, op1, acc1);
+        if constexpr (SUB_BN) {
+            tm_densetx_sg_emit_sub<H1, FORCE_SK>(
+                acc1, out, m, n, turned, ob, p, ks, r0, nr, 0u, cg, lane, priv);
+        } else if (FORCE_SK || ks > 1u) {
             tm_densetx_sg_emit<H1, true>(
                 acc1, svh, out, m, n, turned, ob, p, ks, r0, nr, 0u, simd, lane, os);
         } else {
@@ -546,30 +610,52 @@ TM_DENSETX_SG_K4(tm_densetx32_sg_pmul1xf16_k4, 32u)
 TM_DENSETX_SG_K4(tm_densetx48_sg_pmul1xf16_k4, 48u)
 TM_DENSETX_SG_K4(tm_densetx64_sg_pmul1xf16_k4, 64u)
 
+#define TM_DENSETX_GU_ARGS                                                                       \
+    device const half *xh [[buffer(0)]], device const uchar *g_w [[buffer(1)]],                  \
+    device const uchar *u_w [[buffer(2)]], device float *out [[buffer(3)]],                      \
+    constant uint &m [[buffer(4)]], constant uint &n [[buffer(5)]],                              \
+    constant uint &k [[buffer(6)]], constant uint &ks [[buffer(7)]],                             \
+    constant uint &u_xh_off [[buffer(8)]],                                                       \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+
+// Unpacked dual gate+up grid coordinates and projection pointers.
+struct TmGuGrid {
+    device const half *xs;
+    device const uchar *w;
+    device float *out;
+    uint ob, p, r0, sg_off;
+    bool ok;
+};
+
+template <uint BM, uint BN>
+static inline TmGuGrid tm_gu_grid(
+    device const half *xh, device const uchar *g_w, device const uchar *u_w, device float *out,
+    uint m, uint n, uint k, uint ks, uint u_xh_off, uint3 tg) {
+    constexpr uint NSG = BN >> 4u, SUB = 128u / BN;
+    uint nblk = n / BN, half_x = nblk * ks, r0 = tg.y * BM;
+    if (tg.x >= 2u * half_x || r0 >= m) return {nullptr, nullptr, nullptr, 0u, 0u, 0u, 0u, false};
+    uint proj = uint(tg.x >= half_x), lx = tg.x - proj * half_x;
+    uint ob_raw = lx % nblk, p = lx / nblk;
+    return {
+        xh + (proj ? ulong(u_xh_off) : 0ull) + ulong(r0) * k,
+        proj ? u_w : g_w,
+        out + (proj ? (ulong(ks) * ulong(m) * ulong(n)) : 0ull),
+        ob_raw / SUB, p, r0, (ob_raw % SUB) * NSG, true,
+    };
+}
+
 // Fused dual gate+up single-simdgroup 16KB dense k4 partial matmul.
 #define TM_DENSETX_GU_SG_K4(NAME, BM)                                                            \
-    kernel void NAME(                                                                            \
-        device const half *xh [[buffer(0)]], device const uchar *g_w [[buffer(1)]],              \
-        device const uchar *u_w [[buffer(2)]], device float *out [[buffer(3)]],                  \
-        constant uint &m [[buffer(4)]], constant uint &n [[buffer(5)]],                          \
-        constant uint &k [[buffer(6)]], constant uint &ks [[buffer(7)]],                         \
-        constant uint &u_xh_off [[buffer(8)]],                                                   \
-        uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {   \
-        uint nblk = n >> 7u, half_x = nblk * ks;                                                 \
-        uint r0 = tg.y * uint(BM);                                                               \
-        if (tg.x >= 2u * half_x || r0 >= m) return;                                              \
-        uint proj = uint(tg.x >= half_x);                                                        \
-        uint lx = tg.x - proj * half_x, ob = lx % nblk, p = lx / nblk;                           \
+    kernel void NAME(TM_DENSETX_GU_ARGS) {                                                       \
+        TmGuGrid g = tm_gu_grid<BM, 128u>(xh, g_w, u_w, out, m, n, k, ks, u_xh_off, tg);         \
+        if (!g.ok) return;                                                                       \
         threadgroup union {                                                                      \
             half ws[2u * 128u * 32u];                                                            \
             float os[32u * 128u];                                                                \
         } scratch;                                                                               \
-        device const half *xs = xh + (proj ? ulong(u_xh_off) : 0ull) + ulong(r0) * k;            \
-        device const uchar *ws_dev = proj ? u_w : g_w;                                           \
-        device float *os_dev = out + (proj ? (ulong(ks) * ulong(m) * ulong(n)) : 0ull);          \
         tm_densetx_sg_k4_dispatch<BM, true>(                                                     \
-            xs, ws_dev, nullptr, os_dev, m, n, k, ks, 0u,                                        \
-            ob, p, r0, min(uint(BM), m - r0), tid, scratch.ws, scratch.os);                      \
+            g.xs, g.w, nullptr, g.out, m, n, k, ks, 0u,                                          \
+            g.ob, g.p, g.r0, min(uint(BM), m - g.r0), tid, scratch.ws, scratch.os);              \
     }
 
 TM_DENSETX_GU_SG_K4(tm_densetx8_gu_sg_pmul1xf16_k4, 8u)
@@ -577,3 +663,143 @@ TM_DENSETX_GU_SG_K4(tm_densetx16_gu_sg_pmul1xf16_k4, 16u)
 TM_DENSETX_GU_SG_K4(tm_densetx32_gu_sg_pmul1xf16_k4, 32u)
 TM_DENSETX_GU_SG_K4(tm_densetx48_gu_sg_pmul1xf16_k4, 48u)
 TM_DENSETX_GU_SG_K4(tm_densetx64_gu_sg_pmul1xf16_k4, 64u)
+
+// Cooperative two-SG dense k4 matmul (split-K or row-half).
+template <uint BM, uint BN, bool FORCE_SK>
+static inline void tm_densetx_sg_k4_coop(
+    device const half *xt, device const uchar *w, device float *out,
+    uint m, uint n, uint k, uint ks, uint turned,
+    uint ob, uint p, uint r0, uint nr, uint sg_off, uint tid,
+    threadgroup half *ws) {
+    constexpr uint H = (BM <= 8u) ? 8u : (BM >> 1u), NSG_N = BN >> 4u;
+    uint simd = tid >> 5u, lane = tid & 31u;
+    uint sg_p = (NSG_N == 2u) ? (simd >> 1u) : simd;
+    uint sg_n = (NSG_N == 2u) ? (simd & 1u) : 0u;
+    uint cg = sg_off + sg_n;
+    TmWalk walk = tm_walk<8u, TM_BOOK_PMUL1X_F16>(w, n, k, ks, ob, p);
+    TM_K4_SG_ACC(H, op, acc);
+    if constexpr (BM <= 8u) {
+        using TgF = tensor<threadgroup float, extents<int32_t, 16, 8>, tensor_inline>;
+        uint mid = (walk.blocks + 1u) >> 1u;
+        uint b0 = (sg_p == 0u) ? 0u : mid, b1 = (sg_p == 0u) ? mid : walk.blocks;
+        TmWalk sub = {b1 - b0, walk.first + b0, walk.stride, walk.at + ulong(b0) * walk.stride};
+        tm_k4_sg_loop_ex<8u, 0u, 40u, false>(xt, sub, k, simd, cg, lane, ws, op, acc, op, acc);
+        threadgroup float *priv = (threadgroup float *)(ws + simd * (2u * 16u * 40u));
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        TgF to(priv, extents<int32_t, 16, 8>(), array<int32_t, 2>({1, 16}));
+        acc.store(to);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_p == 0u) {
+            threadgroup const float *p0 = (threadgroup const float *)(ws + sg_n * (2u * 16u * 40u));
+            threadgroup const float *p1 =
+                (threadgroup const float *)(ws + (NSG_N + sg_n) * (2u * 16u * 40u));
+            uint row = lane >> 2u, lc4 = (lane & 3u) << 2u;
+            if (row < nr) {
+                bool part_out = FORCE_SK || ks > 1u || ((turned & 4096u) != 0u);
+                ulong row_stride = part_out ? 128ull : ulong(n);
+                device float *pbase = part_out
+                    ? (out + (ulong(ob) * ks + p) * ulong(m) * 128ull + (cg << 4u) + lc4)
+                    : (out + (ulong(ob) << 7u) + (cg << 4u) + lc4);
+                float4 y = (*(threadgroup const float4 *)(p0 + row * 16u + lc4)
+                            + *(threadgroup const float4 *)(p1 + row * 16u + lc4))
+                    * tm_book_scale<TM_BOOK_PMUL1X_F16>();
+                *(device float4 *)(pbase + ulong(r0 + row) * row_stride) = y;
+            }
+        }
+        return;
+    }
+    tm_k4_sg_loop_ex<H, 0u, 40u, true>(
+        xt + (sg_p ? ulong(H) * k : 0ull), walk, k, sg_n, cg, lane, ws, op, acc, op, acc, sg_p);
+    threadgroup float *priv = (threadgroup float *)(ws + sg_n * (2u * 16u * 40u));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_p == 0u) {
+        tm_densetx_sg_emit_sub<H, FORCE_SK>(
+            acc, out, m, n, turned, ob, p, ks, r0, nr, 0u, cg, lane, priv);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_p == 1u) {
+        tm_densetx_sg_emit_sub<H, FORCE_SK>(
+            acc, out, m, n, turned, ob, p, ks, r0, nr, H, cg, lane, priv);
+    }
+}
+
+// Dispatches sub-128 BN dense k4 single-SG or cooperative body.
+template <uint BM, uint BN, bool COOP, bool FORCE_SK>
+static inline void tm_densetx_sg_k4_run(
+    device const half *xt, device const uchar *w, device float *out,
+    uint m, uint n, uint k, uint ks, uint turned,
+    uint ob, uint p, uint r0, uint nr, uint sg_off, uint tid,
+    threadgroup half *ws) {
+    if constexpr (!COOP) {
+        tm_densetx_sg_k4_body<BM, FORCE_SK, true>(
+            xt, w, nullptr, out, m, n, k, ks, turned, ob, p, r0, nr, tid, ws, nullptr, sg_off);
+    } else {
+        tm_densetx_sg_k4_coop<BM, BN, FORCE_SK>(
+            xt, w, out, m, n, k, ks, turned, ob, p, r0, nr, sg_off, tid, ws);
+    }
+}
+
+#define TM_DENSETX_SG_SUB(NAME, BM, BN, COOP)                                                    \
+    kernel void NAME(TM_ARGS) {                                                                  \
+        (void)suh; (void)svh; (void)book; (void)bias; (void)bits;                                \
+        constexpr uint NSG = (BN) >> 4u, SUB = 128u / (BN);                                      \
+        constexpr uint SM_MULT = ((COOP) && (BM) <= 8u) ? 2u : 1u;                               \
+        uint nblk = n / (BN), ob_raw = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * uint(BM);       \
+        if (ob_raw >= nblk || p >= ks || r0 >= m) return;                                        \
+        uint ob = ob_raw / SUB, sg_off = (ob_raw % SUB) * NSG;                                   \
+        threadgroup union {                                                                      \
+            half ws[2u * SM_MULT * (BN) * 40u];                                                  \
+            float4 align;                                                                        \
+        } scratch;                                                                               \
+        tm_densetx_sg_k4_run<BM, BN, COOP, false>(                                               \
+            (device const half *)x + ulong(r0) * k, w, out, m, n, k, ks, turned,                 \
+            ob, p, r0, min(uint(BM), m - r0), sg_off, tid, scratch.ws);                          \
+    }
+
+#define TM_DENSETX_GU_SG_SUB(NAME, BM, BN, COOP)                                                 \
+    kernel void NAME(TM_DENSETX_GU_ARGS) {                                                       \
+        constexpr uint SM_MULT = ((COOP) && (BM) <= 8u) ? 2u : 1u;                               \
+        TmGuGrid g = tm_gu_grid<BM, BN>(xh, g_w, u_w, out, m, n, k, ks, u_xh_off, tg);           \
+        if (!g.ok) return;                                                                       \
+        threadgroup union {                                                                      \
+            half ws[2u * SM_MULT * (BN) * 40u];                                                  \
+            float4 align;                                                                        \
+        } scratch;                                                                               \
+        tm_densetx_sg_k4_run<BM, BN, COOP, true>(                                                \
+            g.xs, g.w, g.out, m, n, k, ks, 0u,                                                   \
+            g.ob, g.p, g.r0, min(uint(BM), m - g.r0), g.sg_off, tid, scratch.ws);                \
+    }
+
+#define TM_DENSETX_SUB_SET(TAG, BN)                                                              \
+    TM_DENSETX_SG_SUB(tm_densetx8_sg##TAG##_pmul1xf16_k4, 8u, BN, false)                         \
+    TM_DENSETX_SG_SUB(tm_densetx16_sg##TAG##_pmul1xf16_k4, 16u, BN, false)                       \
+    TM_DENSETX_SG_SUB(tm_densetx24_sg##TAG##_pmul1xf16_k4, 24u, BN, false)                       \
+    TM_DENSETX_SG_SUB(tm_densetx32_sg##TAG##_pmul1xf16_k4, 32u, BN, false)                       \
+    TM_DENSETX_SG_SUB(tm_densetx40_sg##TAG##_pmul1xf16_k4, 40u, BN, false)                       \
+    TM_DENSETX_SG_SUB(tm_densetx48_sg##TAG##_pmul1xf16_k4, 48u, BN, false)                       \
+    TM_DENSETX_SG_SUB(tm_densetx64_sg##TAG##_pmul1xf16_k4, 64u, BN, false)                       \
+    TM_DENSETX_GU_SG_SUB(tm_densetx8_gu_sg##TAG##_pmul1xf16_k4, 8u, BN, false)                   \
+    TM_DENSETX_GU_SG_SUB(tm_densetx16_gu_sg##TAG##_pmul1xf16_k4, 16u, BN, false)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx24_gu_sg##TAG##_pmul1xf16_k4, 24u, BN, false)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx32_gu_sg##TAG##_pmul1xf16_k4, 32u, BN, false)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx40_gu_sg##TAG##_pmul1xf16_k4, 40u, BN, false)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx48_gu_sg##TAG##_pmul1xf16_k4, 48u, BN, false)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx64_gu_sg##TAG##_pmul1xf16_k4, 64u, BN, false)
+
+#define TM_DENSETX_COOP_SET(TAG, BN)                                                             \
+    TM_DENSETX_SG_SUB(tm_densetx8_sg##TAG##c_pmul1xf16_k4, 8u, BN, true)                         \
+    TM_DENSETX_SG_SUB(tm_densetx16_sg##TAG##c_pmul1xf16_k4, 16u, BN, true)                       \
+    TM_DENSETX_SG_SUB(tm_densetx32_sg##TAG##c_pmul1xf16_k4, 32u, BN, true)                       \
+    TM_DENSETX_SG_SUB(tm_densetx48_sg##TAG##c_pmul1xf16_k4, 48u, BN, true)                       \
+    TM_DENSETX_SG_SUB(tm_densetx64_sg##TAG##c_pmul1xf16_k4, 64u, BN, true)                       \
+    TM_DENSETX_GU_SG_SUB(tm_densetx8_gu_sg##TAG##c_pmul1xf16_k4, 8u, BN, true)                   \
+    TM_DENSETX_GU_SG_SUB(tm_densetx16_gu_sg##TAG##c_pmul1xf16_k4, 16u, BN, true)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx32_gu_sg##TAG##c_pmul1xf16_k4, 32u, BN, true)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx48_gu_sg##TAG##c_pmul1xf16_k4, 48u, BN, true)                 \
+    TM_DENSETX_GU_SG_SUB(tm_densetx64_gu_sg##TAG##c_pmul1xf16_k4, 64u, BN, true)
+
+TM_DENSETX_SUB_SET(64, 64u)
+TM_DENSETX_SUB_SET(32, 32u)
+TM_DENSETX_SUB_SET(16, 16u)
+TM_DENSETX_COOP_SET(32, 32u)
+TM_DENSETX_COOP_SET(16, 16u)

@@ -1,13 +1,15 @@
 //! Dense Metal split-K reduction, input turn-in, and gated MLP fusion.
 
 use crate::dense::{
-    TrellisMetal, TrellisTune, dense_tx_split_goal, split_k, tx_split_k, tx_split_k_scaled,
+    TrellisMetal, TrellisTune, dense_tx_split_goal, split_k, split_k_goal, tx_split_k_scaled,
     uses_inline,
 };
-use crate::fast_tx::{k4_sg_entry, use_k4_sg};
+use crate::fast_tx::{
+    MetalTurnIn2, TrellisMetalGuSc, TrellisMetalGuSg, k4_sg_mode, k4_sg_mult, sc_bn,
+};
 use crate::site::{GatedAct, MetalSite, find_gated, find_site, io};
 use crate::trellis_metal::{EPI_BIAS, GUESS, fixed};
-use crate::trellis_tensor::{DB32_SMEM, TX_THREADS, dense_tx_bm, source as tx_source, use_tx_deq};
+use crate::trellis_tensor::{dense_tx_bm, use_tx_deq};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::elem;
@@ -149,7 +151,7 @@ fn turn_in_accepts(t: &MetalTurnIn, input: usize, form: &dyn Stored) -> bool {
     form.name() == io(bf16)
 }
 
-fn turn_in_threads(m: usize, swiz: bool) -> usize {
+pub(crate) fn turn_in_threads(m: usize, swiz: bool) -> usize {
     if swiz {
         (m * 32).clamp(32, THREADS)
     } else {
@@ -157,36 +159,44 @@ fn turn_in_threads(m: usize, swiz: bool) -> usize {
     }
 }
 
-fn turn_in_rows(t: &MetalTurnIn) -> usize {
-    t.shape[0].next_multiple_of(t.pad.max(1))
-}
-
-fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
-    let [m, k] = t.shape;
-    let m_out = turn_in_rows(t);
-    let th = turn_in_threads(m, t.swiz);
-    let mut reads = vec![(elem(t.x_bf16) * m * k) as f64];
-    if let Some((u_bf16, _)) = t.gated {
+pub(crate) fn turn_in_cost(
+    [m, k]: [usize; 2],
+    [pad, su_reads]: [usize; 2],
+    [swiz, x_bf16, dual_out]: [bool; 3],
+    extra_x: Option<bool>,
+) -> Load {
+    let m_out = m.next_multiple_of(pad.max(1));
+    let th = turn_in_threads(m, swiz);
+    let mut reads = vec![(elem(x_bf16) * m * k) as f64];
+    if let Some(u_bf16) = extra_x {
         reads.push((elem(u_bf16) * m * k) as f64);
     }
-    if t.turned {
-        reads.push((4 * k) as f64);
-    }
-    Some(Load {
+    reads.resize(reads.len() + su_reads, (4 * k) as f64);
+    Load {
         threads: (k / BLOCK) * m_out.div_ceil(8) * th,
         group: th,
         trips: 1.0,
         reads,
-        written: (2 * m_out * k) as f64,
+        written: (if dual_out { 4 } else { 2 } * m_out * k) as f64,
         flight: 512.0,
         ..Load::default()
-    })
+    }
+}
+
+fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
+    Some(turn_in_cost(
+        t.shape,
+        [t.pad, usize::from(t.turned)],
+        [t.swiz, t.x_bf16, false],
+        t.gated.map(|(u_bf16, _)| u_bf16),
+    ))
 }
 
 fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
     let [m, k] = t.shape;
     let th = turn_in_threads(m, t.swiz);
-    let shape = Shape::grid((k / BLOCK, turn_in_rows(t).div_ceil(8)), th);
+    let m_out = m.next_multiple_of(t.pad.max(1));
+    let shape = Shape::grid((k / BLOCK, m_out.div_ceil(8)), th);
     if let Some((u_bf16, act)) = t.gated {
         let suh = if t.turned { step.read(2) } else { step.read(0) };
         let flags = usize::from(t.turned)
@@ -210,129 +220,16 @@ fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Hoisted dual half4 input transform for gate and up.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "trellis_turn_in_pf2",
-    sizes = [self.shape[0], self.shape[1]],
-    work = 2 * self.shape[0] * self.shape[1],
-    guess = GUESS,
-    accepts = input == 0 && form.name() == io(self.x_bf16) || input > 0 && form.name() == "f32",
-    emits = tessera_linear::f32_only,
-    needs = Needs::metal(THREADS, 0),
-    order = Order::PerConfig,
-    source = fixed("tm_turn_in_pf2"),
-    launches = turn_in2_launches,
-    load = turn_in2_load,
-    shared,
-    load_key = tessera_lower::load_key((self.shape, self.turned, self.pad, self.x_bf16)),
-)]
-struct MetalTurnIn2 {
-    shape: [usize; 2],
-    turned: bool,
-    pad: usize,
-    x_bf16: bool,
-}
-
-impl MetalTurnIn2 {
-    fn m_out(self) -> usize {
-        self.shape[0].next_multiple_of(self.pad.max(1))
-    }
-}
-
-fn turn_in2_load(t: &MetalTurnIn2, _: usize) -> Option<Load> {
-    let [m, k] = t.shape;
-    let m_out = t.m_out();
-    let mut reads = vec![(elem(t.x_bf16) * m * k) as f64];
-    if t.turned {
-        reads.push((4 * k) as f64);
-        reads.push((4 * k) as f64);
-    }
-    Some(Load {
-        threads: (k / BLOCK) * m_out.div_ceil(8) * THREADS,
-        group: THREADS,
-        trips: 1.0,
-        reads,
-        written: (4 * m_out * k) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
-}
-
-fn turn_in2_launches(t: &MetalTurnIn2, step: &Step) -> Vec<Launch> {
-    let [m, k] = t.shape;
-    let m_out = t.m_out();
-    let (su0, su1) = if t.turned {
-        (step.read(1), step.read(2))
-    } else {
-        (step.read(0), step.read(0))
-    };
-    let flags = usize::from(t.turned) | (usize::from(t.x_bf16) << 2);
-    let mut args = vec![step.read(0), su0, su1, step.out()];
-    args.extend([m, m_out, k, flags].map(Arg::count));
-    let shape = Shape::grid((k / BLOCK, m_out.div_ceil(8)), THREADS);
-    vec![Launch { args, shape }]
-}
-
-/// Fused dual gate+up single-simdgroup 16KB dense k4 partial matmul.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = self.form.suffixed("trellis_metal_gu_sg"),
-    sizes = [self.shape[0], self.shape[1], self.shape[2], self.splits],
-    work = 2 * self.shape[0] * self.shape[1] * self.shape[2],
-    guess = GUESS,
-    accepts = if input == 0 { form.name() == "f32" } else { form.name() == self.form.name() },
-    emits = tessera_linear::f32_only,
-    needs = Needs {
-        tensor_ops: true,
-        ..Needs::metal(TX_THREADS, DB32_SMEM)
-    },
-    order = Order::PerConfig,
-    source = tx_source(k4_sg_entry(self.bm, true)),
-    launches = gu_sg_launches,
-    load = gu_sg_load,
-    load_key = tessera_lower::load_key((self.shape, self.splits, self.bm, self.u_xh_off, self.form.name())),
-)]
-struct TrellisMetalGuSg {
-    shape: [usize; 3],
-    splits: usize,
-    bm: usize,
-    u_xh_off: usize,
-    form: &'static dyn Stored,
-}
-
-fn gu_sg_load(t: &TrellisMetalGuSg, _: usize) -> Option<Load> {
-    let [m, n, k] = t.shape;
-    let down = m.div_ceil(t.bm);
-    let groups = 2 * (n / BLOCK) * t.splits * down;
-    let w_bytes = t.form.bytes(n * k) as f64;
-    let x_bytes = (2 * (1 + usize::from(t.u_xh_off > 0)) * down * t.bm * k) as f64;
-    let mut load = Load {
-        threads: groups * TX_THREADS,
-        group: TX_THREADS,
-        trips: (k / BLOCK).div_ceil(t.splits) as f64,
-        reads: vec![x_bytes, w_bytes, w_bytes],
-        written: (4 * 2 * t.splits * m * n) as f64,
-        flight: 2048.0,
-        ..Load::default()
-    };
-    load.trip.tensor_flops =
-        2.0 * (2 * down * t.bm * n * k) as f64 / (load.threads as f64 * load.trips);
-    Some(load)
-}
-
-fn gu_sg_launches(t: &TrellisMetalGuSg, step: &Step) -> Vec<Launch> {
-    let [m, n, k] = t.shape;
-    let shape = Shape::grid((2 * (n / BLOCK) * t.splits, m.div_ceil(t.bm)), TX_THREADS);
-    let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
-    args.extend([m, n, k, t.splits, t.u_xh_off].map(Arg::count));
-    vec![Launch { args, shape }]
-}
-
 /// Fused dual dense split-K reduce, gated activation, and optional turn-in.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.emit_half { "trellis_reduce_gated_turn" } else { "trellis_reduce_gated" },
+    name = if self.emit_swiz {
+        "trellis_reduce_gated_swiz"
+    } else if self.emit_half {
+        "trellis_reduce_gated_turn"
+    } else {
+        "trellis_reduce_gated"
+    },
     sizes = [self.shape[0], self.shape[1], self.g_ks, self.u_ks],
     work = self.shape[0] * self.shape[1] * (self.g_ks + self.u_ks),
     guess = GUESS,
@@ -353,6 +250,7 @@ fn gu_sg_launches(t: &TrellisMetalGuSg, step: &Step) -> Vec<Launch> {
             self.u_scale,
             self.d_turn,
             self.emit_half,
+            self.emit_swiz,
             self.single_part,
         ],
         [self.act.code(), self.act.cap_bits()],
@@ -370,6 +268,7 @@ struct MetalReduceGated {
     u_scale: bool,
     d_turn: bool,
     emit_half: bool,
+    emit_swiz: bool,
     single_part: bool,
     act: GatedAct,
 }
@@ -437,6 +336,7 @@ fn red_gated_launches(r: &MetalReduceGated, step: &Step) -> Vec<Launch> {
         | (usize::from(r.u_scale) << 3)
         | (usize::from(r.d_turn) << 4)
         | (usize::from(r.emit_half) << 5)
+        | (usize::from(r.emit_swiz) << 6)
         | ((r.act.code() as usize) << 8)
         | (rpt << 12);
     let cap = r.act.cap();
@@ -537,16 +437,16 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
         return None;
     }
     let h_k = g_s.shape[2];
-    let g_k4_sg = use_k4_sg(m, g_s.book, g_s.bits, tune, 0, false);
-    let u_k4_sg = use_k4_sg(m, u_s.book, u_s.bits, tune, 0, false);
-    let d_k4_sg = use_k4_sg(m, down.book, down.bits, tune, 0, false);
+    let g_k4_sg = k4_sg_mode(m, g_s.book, g_s.bits, tune, 0, false);
+    let u_k4_sg = k4_sg_mode(m, u_s.book, u_s.bits, tune, 0, false);
+    let d_k4_sg = k4_sg_mode(m, down.book, down.bits, tune, 0, false);
     let g_bm = dense_tx_bm(m, k, g_s.book, g_s.bits, tune, 0);
     let u_bm = dense_tx_bm(m, k, u_s.book, u_s.bits, tune, 0);
     let d_bm = dense_tx_bm(m, n, down.book, down.bits, tune, 0);
     let tx_goal = dense_tx_split_goal(tune, tree);
-    let g_tx_ks = tx_split_k(tune, tx_goal, m, k, h_k, g_bm);
-    let u_tx_ks = tx_split_k(tune, tx_goal, m, k, h_k, u_bm);
-    let d_tx_ks = tx_split_k(tune, tx_goal, m, n, k, d_bm);
+    let g_tx_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, g_bm, k4_sg_mult(g_k4_sg));
+    let u_tx_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, u_bm, k4_sg_mult(u_k4_sg));
+    let d_tx_ks = tx_split_k_scaled(tune, tx_goal, m, n, k, d_bm, k4_sg_mult(d_k4_sg));
     let g_sk = split_k(tune, tree, m, k, h_k);
     let u_sk = split_k(tune, tree, m, k, h_k);
     let d_sk = split_k(tune, tree, m, n, k);
@@ -555,7 +455,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
     let u_k_sc = TrellisMetal::new(&u_s, tune, u_sk);
     let d_k_sc = TrellisMetal::new(&down, tune, d_sk);
 
-    let mk_red = |g_ks, u_ks, goal, emit_half, pad, single_part| {
+    let mk_red = |g_ks, u_ks, goal, [emit_half, emit_swiz, single_part]: [bool; 3], pad| {
         let mut r = if single_part {
             vec![Read::Draft(0)]
         } else {
@@ -573,6 +473,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
             u_scale: u_s.turn[1].is_some(),
             d_turn: down.turn[0].is_some(),
             emit_half,
+            emit_swiz,
             single_part,
             act,
         };
@@ -601,10 +502,114 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
     let mut out = Vec::new();
     let mut choice = 0usize;
 
+    // Fused low-M scalar k4 gate+up feeding swizzled down.
+    let fuse_sc = m > 0
+        && m <= tune.swiglu_sc_rows()
+        && tune.swiglu_gu_fuse() != 0
+        && g_s.book == 3
+        && g_s.bits == 8
+        && u_s.book == 3
+        && u_s.bits == 8
+        && g_s.turn[0].is_some() == u_s.turn[0].is_some();
+    if fuse_sc {
+        let sc_mode = tune.swiglu_sc_bn();
+        let sc_mult = BLOCK / sc_bn(sc_mode);
+        let sg_goal = (sc_mode == 3).then(|| (crate::g17_units(tree.units) * 16).clamp(128, 4096));
+        let gu_sk = split_k_goal(tune, tree, m, k, h_k, 2 * sc_mult, sg_goal);
+        let d_sc_mode = if down.book == 3 && down.bits == 8 {
+            sc_mode
+        } else {
+            0
+        };
+        let d_sk_sc = if d_sc_mode != 0 {
+            split_k_goal(tune, tree, m, n, k, BLOCK / sc_bn(d_sc_mode), sg_goal)
+        } else {
+            d_sk
+        };
+        let red_goal = tx_goal.max(tune.pf_split_goal());
+        let mut way = Vec::new();
+        let gui = if sc_mode == 0 && tune.inline_in() != 0 {
+            let mut reads = vec![
+                Read::Node(g_s.xw[0]),
+                Read::Node(g_s.xw[1]),
+                Read::Node(u_s.xw[1]),
+            ];
+            if let (Some(su0), Some(su1)) = (g_s.turn[0], u_s.turn[0]) {
+                reads.push(Read::Node(su0));
+                reads.push(Read::Node(su1));
+            }
+            let gu = TrellisMetalGuSc {
+                shape: [m, k, h_k],
+                splits: gu_sk,
+                turned: g_s.turn[0].is_some(),
+                inline_in: true,
+                x_bf16: g_s.x_bf16,
+                u_xh_off: 0,
+                bn_mode: 0,
+                form: g_s.form,
+            };
+            way.push(Draft::new(gu, reads, 2 * gu_sk * m * k));
+            0usize
+        } else {
+            let u_xh_off = push_dual_turn(&mut way, g_s, u_s, g_k_sc, true, 0);
+            let gu = TrellisMetalGuSc {
+                shape: [m, k, h_k],
+                splits: gu_sk,
+                turned: false,
+                inline_in: false,
+                x_bf16: false,
+                u_xh_off,
+                bn_mode: sc_mode as u8,
+                form: g_s.form,
+            };
+            let idx = way.len();
+            way.push(Draft::new(
+                gu,
+                [Read::Draft(0), Read::Node(g_s.xw[1]), Read::Node(u_s.xw[1])],
+                2 * gu_sk * m * k,
+            ));
+            idx
+        };
+        let (k_red, mut r_red, red_w) = mk_red(gu_sk, gu_sk, red_goal, [true, true, true], 0);
+        r_red[0] = Read::Draft(gui);
+        let ri = way.len();
+        way.push(Draft::new(k_red, r_red, red_w));
+        let d_k = TrellisMetal {
+            inline_in: false,
+            pf_split_goal: red_goal,
+            splits: d_sk_sc,
+            sc_bn: d_sc_mode as u8,
+            ..d_k_sc
+        };
+        if d_sc_mode != 0 || d_sk_sc > 1 {
+            let di = way.len();
+            way.push(Draft::new(
+                TrellisMetal {
+                    partial_out: true,
+                    ..d_k.partial(false)
+                },
+                [Read::Draft(ri), Read::Node(down.xw[1])],
+                d_sk_sc * m * n,
+            ));
+            let rr: Vec<Read> = std::iter::once(Read::Draft(di))
+                .chain(d_tail.iter().copied())
+                .collect();
+            way.push(Draft::new(d_k.reduce(), rr, m * n));
+        } else {
+            let dr: Vec<Read> = [Read::Draft(ri), Read::Node(down.xw[1])]
+                .into_iter()
+                .chain(d_tail.iter().copied())
+                .collect();
+            way.push(Draft::new(d_k.after_turn(false), dr, m * n));
+        }
+        push_choice(&mut out, way, choice);
+        choice += 1;
+    }
+
     // Scalar/MMA gate+up split-K path.
     let sc_inline_ok =
         m > 8 || (uses_inline(&g_k_sc) && uses_inline(&u_k_sc) && uses_inline(&d_k_sc));
-    if g_sk > 1 && u_sk > 1 && sc_inline_ok {
+    if !fuse_sc && g_sk > 1 && u_sk > 1 && sc_inline_ok {
         let emit_gu_sc = |way: &mut Vec<Draft>| -> [usize; 2] {
             if m > tune.mid_rows() {
                 let [t0, t1] = emit_gu_turns(way, [g_s, u_s], [g_k_sc, u_k_sc], [0, 0]);
@@ -644,8 +649,13 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
         let mut way = Vec::new();
         let [gi, ui] = emit_gu_sc(&mut way);
         let half_down = m > tune.mid_rows();
-        let (k_red, mut r_red, red_w) =
-            mk_red(g_sk, u_sk, tune.pf_split_goal(), half_down, 0, false);
+        let (k_red, mut r_red, red_w) = mk_red(
+            g_sk,
+            u_sk,
+            tune.pf_split_goal(),
+            [half_down, false, false],
+            0,
+        );
         (r_red[0], r_red[1]) = (Read::Draft(gi), Read::Draft(ui));
         let ri = way.len();
         way.push(Draft::new(k_red, r_red, red_w));
@@ -696,7 +706,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
         if d_bm > 0 && i32::try_from(d_bm * k).is_ok() {
             let mut way = Vec::new();
             let [gi, ui] = emit_gu_sc(&mut way);
-            let (k_red, mut r_red, red_w) = mk_red(g_sk, u_sk, tx_goal, true, d_bm, false);
+            let (k_red, mut r_red, red_w) = mk_red(g_sk, u_sk, tx_goal, [true, false, false], d_bm);
             (r_red[0], r_red[1]) = (Read::Draft(gi), Read::Draft(ui));
             let ri = way.len();
             way.push(Draft::new(k_red, r_red, red_w));
@@ -715,58 +725,32 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
     }
 
     // Tensor-op gate+up split-K path.
-    if g_bm > 0
+    let sub_sg =
+        g_k4_sg >= 2 && u_k4_sg >= 2 && g_k4_sg == u_k4_sg && m <= tune.tx_split_max_rows();
+    if !fuse_sc
+        && g_bm > 0
         && u_bm > 0
         && d_bm > 0
-        && g_tx_ks > 1
-        && u_tx_ks > 1
+        && ((g_tx_ks > 1 && u_tx_ks > 1) || sub_sg)
         && i32::try_from(g_bm * h_k).is_ok()
         && i32::try_from(u_bm * h_k).is_ok()
         && i32::try_from(d_bm * k).is_ok()
     {
         let fuse_gu = tune.swiglu_gu_fuse() != 0
-            && g_k4_sg
-            && u_k4_sg
+            && g_k4_sg != 0
+            && g_k4_sg == u_k4_sg
             && g_bm == u_bm
             && g_s.turn[0].is_some() == u_s.turn[0].is_some();
         if fuse_gu {
             let mut way = Vec::new();
-            let gu_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, g_bm, 2);
-            let m_pad = m.next_multiple_of(g_bm);
-            let u_xh_off = if g_s.turn[0] == u_s.turn[0] {
-                let reads: Vec<Read> = [Some(g_s.xw[0]), g_s.turn[0]]
-                    .into_iter()
-                    .flatten()
-                    .map(Read::Node)
-                    .collect();
-                way.push(Draft::new(
-                    g_k_sc.turn_in(false, g_bm, None),
-                    reads,
-                    (m_pad * h_k) / 2,
-                ));
-                0usize
-            } else {
-                let mut reads = vec![Read::Node(g_s.xw[0])];
-                if let Some(su0) = g_s.turn[0] {
-                    reads.push(Read::Node(su0));
-                }
-                if let Some(su1) = u_s.turn[0] {
-                    reads.push(Read::Node(su1));
-                }
-                let t2 = MetalTurnIn2 {
-                    shape: [m, h_k],
-                    turned: g_s.turn[0].is_some(),
-                    pad: g_bm,
-                    x_bf16: g_s.x_bf16,
-                };
-                way.push(Draft::new(t2, reads, m_pad * h_k));
-                m_pad * h_k
-            };
+            let gu_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, g_bm, 2 * k4_sg_mult(g_k4_sg));
+            let u_xh_off = push_dual_turn(&mut way, g_s, u_s, g_k_sc, false, g_bm);
             let gu_mm = TrellisMetalGuSg {
                 shape: [m, k, h_k],
                 splits: gu_ks,
                 bm: g_bm,
                 u_xh_off,
+                sg_mode: g_k4_sg,
                 form: g_s.form,
             };
             let gui = way.len();
@@ -775,7 +759,8 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 [Read::Draft(0), Read::Node(g_s.xw[1]), Read::Node(u_s.xw[1])],
                 2 * gu_ks * m * k,
             ));
-            let (k_red, mut r_red, red_w) = mk_red(gu_ks, gu_ks, tx_goal, true, d_bm, true);
+            let (k_red, mut r_red, red_w) =
+                mk_red(gu_ks, gu_ks, tx_goal, [true, false, true], d_bm);
             r_red[0] = Read::Draft(gui);
             let ri = way.len();
             way.push(Draft::new(k_red, r_red, red_w));
@@ -797,6 +782,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 splits: g_tx_ks,
                 tx_split: true,
                 k4_sg: g_k4_sg,
+                partial_out: true,
                 ..g_k_sc.partial(true)
             };
             let u_mm = TrellisMetal {
@@ -804,6 +790,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 splits: u_tx_ks,
                 tx_split: true,
                 k4_sg: u_k4_sg,
+                partial_out: true,
                 ..u_k_sc.partial(true)
             };
             let gi = way.len();
@@ -818,7 +805,8 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 [Read::Draft(t1), Read::Node(u_s.xw[1])],
                 u_tx_ks * m * k,
             ));
-            let (k_red, mut r_red, red_w) = mk_red(g_tx_ks, u_tx_ks, tx_goal, true, d_bm, false);
+            let (k_red, mut r_red, red_w) =
+                mk_red(g_tx_ks, u_tx_ks, tx_goal, [true, false, false], d_bm);
             (r_red[0], r_red[1]) = (Read::Draft(gi), Read::Draft(ui));
             let ri = way.len();
             way.push(Draft::new(k_red, r_red, red_w));
@@ -838,22 +826,64 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
     (!out.is_empty()).then_some(out)
 }
 
+fn push_dual_turn(
+    way: &mut Vec<Draft>,
+    g_s: MetalSite,
+    u_s: MetalSite,
+    g_k_sc: TrellisMetal,
+    swiz: bool,
+    pad: usize,
+) -> usize {
+    let [m, _, h_k] = g_s.shape;
+    let m_pad = m.next_multiple_of(pad.max(1));
+    if g_s.turn[0] == u_s.turn[0] {
+        let reads: Vec<Read> = [Some(g_s.xw[0]), g_s.turn[0]]
+            .into_iter()
+            .flatten()
+            .map(Read::Node)
+            .collect();
+        way.push(Draft::new(
+            g_k_sc.turn_in(swiz, pad, None),
+            reads,
+            (m_pad * h_k) / 2,
+        ));
+        return 0;
+    }
+    let reads: Vec<Read> = [Some(g_s.xw[0]), g_s.turn[0], u_s.turn[0]]
+        .into_iter()
+        .flatten()
+        .map(Read::Node)
+        .collect();
+    let t2 = MetalTurnIn2 {
+        shape: [m, h_k],
+        turned: g_s.turn[0].is_some(),
+        swiz,
+        pad,
+        x_bf16: g_s.x_bf16,
+    };
+    way.push(Draft::new(t2, reads, m_pad * h_k));
+    if swiz { (m_pad * h_k) / 4 } else { m_pad * h_k }
+}
+
 fn emit_tx_down(
     way: &mut Vec<Draft>,
     d_k: TrellisMetal,
     down: MetalSite,
     [d_bm, d_tx_ks, goal]: [usize; 3],
-    k4_sg: bool,
+    k4_sg: u8,
     ri: usize,
     d_tail: &[Read],
 ) {
     let [m, n, _] = down.shape;
-    if d_tx_ks > 1 {
+    let need_red = d_tx_ks > 1
+        || (k4_sg >= 2 && (d_k.turned_out || d_k.scale_out || d_k.epi != 0 || d_k.y_bf16));
+    if need_red {
         let tx_mm = TrellisMetal {
             tx: d_bm,
             splits: d_tx_ks,
             tx_split: true,
             k4_sg,
+            partial_out: true,
             ..d_k.partial(true)
         };
         let tx_red = TrellisMetal {

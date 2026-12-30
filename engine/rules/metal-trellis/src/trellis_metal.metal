@@ -200,6 +200,18 @@ static inline float4 tm_gated_act(float4 gv, float4 uv, uint act, float cap) {
 
 // Deterministic left-to-right 4x-unrolled split-K partial sum.
 static inline float4 tm_sum_p4(device const float *part, ulong stride, ulong off, uint ks) {
+    if (ks == 1u) return *(device const float4 *)(part + off);
+    if (ks == 2u) {
+        float4 a0 = *(device const float4 *)(part + off);
+        float4 a1 = *(device const float4 *)(part + stride + off);
+        return a0 + a1;
+    }
+    if (ks == 3u) {
+        float4 a0 = *(device const float4 *)(part + off);
+        float4 a1 = *(device const float4 *)(part + stride + off);
+        float4 a2 = *(device const float4 *)(part + 2ul * stride + off);
+        return (a0 + a1) + a2;
+    }
     float4 sum = float4(0.0f);
     uint p = 0u;
     for (; p + 4u <= ks; p += 4u) {
@@ -353,8 +365,8 @@ __attribute__((always_inline)) static inline void tm_pmul1xf16_block(
             tm_pmul1xf16_acc<M>(xb, u + 1u, wa, wb, h0, h1, sx);
         }
     } else {
-        constexpr uint BATCH = (K2 == 8u && M == 1u && !INLINE_IN) ? 4u
-                             : (K2 == 8u && M == 2u) ? 2u : 1u;
+        constexpr uint BATCH = (K2 == 8u && M <= 2u) ? 4u
+                             : (K2 == 8u && M <= 4u) ? 2u : 1u;
         for (uint u = 0u; u < 8u; u += BATCH) {
             uint raw[BATCH];
             #pragma unroll
@@ -455,7 +467,7 @@ __attribute__((always_inline)) static inline void tm_dec_block(
 }
 
 // Low-register decode for M in 1..=8.
-template <uint K2, uint BOOK, uint M, bool INLINE_IN = false, bool SPLIT_ONLY = false>
+template <uint K2, uint BOOK, uint M, bool INLINE_IN = false, bool SPLIT_ONLY = false, uint OS_ROWS = 4u>
 static inline void tm_decM_swiz_body(
     device const half4 *xh4, device const uchar *w, device const float *svh,
     device const float *bias, device float *out,
@@ -478,17 +490,19 @@ static inline void tm_decM_swiz_body(
     for (uint r = 0u; r < M; r++) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
     if constexpr (INLINE_IN) {
         threadgroup half4 *xs = (threadgroup half4 *)&os[0][0];
-        constexpr uint CB = (M == 1u) ? 8u : ((M == 2u) ? 4u : ((M <= 4u) ? 2u : 1u));
+        constexpr uint CB = (OS_ROWS == 8u)
+            ? ((M == 1u) ? 16u : ((M == 2u) ? 8u : ((M <= 4u) ? 4u : 2u)))
+            : ((M == 1u) ? 8u : ((M == 2u) ? 4u : ((M <= 4u) ? 2u : 1u)));
         bool turn_in = (turned & 1u) != 0u, x_bf16 = (turned & 256u) != 0u;
         uint sw_off = tm_swiz_off(lane);
         for (uint c0 = 0u; c0 < walk.blocks; c0 += CB) {
             uint nb = min(CB, walk.blocks - c0);
             if (c0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd < nb * M) {
-                uint db = simd / M, r = simd - db * M, col = ((walk.first + c0 + db) << 7u) + (lane << 2u);
+            for (uint s = simd; s < nb * M; s += 8u) {
+                uint db = s / M, r = s - db * M, col = ((walk.first + c0 + db) << 7u) + (lane << 2u);
                 float4 xv = tm_load_x4((device const float *)xh4, ulong(r) * k + col, x_bf16);
                 if (turn_in) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
-                xs[simd * 32u + sw_off] = tm_swiz_half4(xv, lane);
+                xs[s * 32u + sw_off] = tm_swiz_half4(xv, lane);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint db = 0u; db < nb; db++) {
@@ -779,8 +793,9 @@ static inline void tm_pf_store(
 #define TM_DEC_SK(NAME, K, BOOK, M) \
     kernel void NAME(TM_ARGS) { \
         (void)m; (void)bits; (void)book; (void)svh; (void)bias; \
-        threadgroup float os[4][128]; \
-        tm_decM_swiz_body<K, BOOK, M, true, true>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os, nullptr, suh); \
+        constexpr uint OSR = ((M) >= 5u) ? 8u : 4u; \
+        threadgroup float os[OSR][128]; \
+        tm_decM_swiz_body<K, BOOK, M, true, true, OSR>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os, nullptr, suh); \
     }
 #define TM_DEC_NI(NAME, K, BOOK, M) \
     kernel void NAME(TM_ARGS) { \
@@ -796,9 +811,19 @@ static inline void tm_pf_store(
     TM_DEC_NI(tm_##PFX##_##KN##_d2_ni, K2, BOOK, 2u) \
     TM_DEC_NI(tm_##PFX##_##KN##_d3_ni, K2, BOOK, 3u) \
     TM_DEC_NI(tm_##PFX##_##KN##_d4_ni, K2, BOOK, 4u)
+#define TM_DEC_SK_HI(PFX, KN, K2, BOOK) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d5_sk, K2, BOOK, 5u) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d6_sk, K2, BOOK, 6u) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d7_sk, K2, BOOK, 7u) \
+    TM_DEC_SK(tm_##PFX##_##KN##_d8_sk, K2, BOOK, 8u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d5_ni, K2, BOOK, 5u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d6_ni, K2, BOOK, 6u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d7_ni, K2, BOOK, 7u) \
+    TM_DEC_NI(tm_##PFX##_##KN##_d8_ni, K2, BOOK, 8u)
 
 TM_DEC_SK_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
 TM_DEC_SK_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
+TM_DEC_SK_HI(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
 
 #define TM_PF_SH(TM, HI) \
     constexpr uint xs_s = ((HI) && ((TM) == 8u || (TM) == 3u)) ? 72u : TM_XS_STRIDE; \
