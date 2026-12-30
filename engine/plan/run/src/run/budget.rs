@@ -179,3 +179,162 @@ impl Base {
         self.budget
     }
 }
+
+/// Breakdown when staging exceeds the memory cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageReject {
+    pub projected: u64,
+    pub cap: u64,
+    pub delta: u64,
+    pub largest: u64,
+    pub high: [u64; 5],
+    pub kept_ov: u64,
+    pub total: u64,
+    pub live_avail: Option<u64>,
+}
+
+/// Checks staged weight fit, returning rejection details on failure.
+pub(crate) fn stage_fits_res(
+    runner: &dyn super::Run,
+    (net_extra, largest): (u64, u64),
+    (full, kept_overlap): ([u64; 5], u64),
+    ((knob_reserve, held_reserve), live_avail): ((u64, u64), Option<u64>),
+) -> Result<u64, StageReject> {
+    let pending = runner.held().pending_var_bytes();
+    if net_extra == 0 && pending == 0 {
+        return Ok(0);
+    }
+    let base = runner.base();
+    let Some(budget) = base.budget() else {
+        return Ok(0);
+    };
+    let platform = runner.platform();
+    let beside = base
+        .beside
+        .saturating_add(base.stage)
+        .saturating_add(base.host_pool);
+    let [bw, bk, bt, bn, bc, bp] = crate::sizer::plan_parts(runner.plan());
+    let rounded_base = [bw, pending, bk, bt, bn, bc, bp, beside]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+    let base_bytes = runner
+        .held()
+        .total()
+        .saturating_add(pending)
+        .saturating_add(beside)
+        .max(rounded_base)
+        .max(base.planned().saturating_add(pending));
+    // Non-zoned scratch drops before growing, avoiding overlap spikes.
+    let grow = |f: u64, b: u64| {
+        if f > b {
+            f.saturating_mul(2).saturating_sub(b)
+        } else {
+            0
+        }
+    };
+    let sgrow: fn(u64, u64) -> u64 = if runner.plan().zoned() {
+        grow
+    } else {
+        u64::saturating_sub
+    };
+    let [fk, ft, fn_, fc, fp] = full;
+    let unified = platform.integrated || platform.backend == "host";
+    let disjoint = unified && !runner.plan().zoned() && !runner.plan().kept_pool_caps.is_empty();
+    let (gt, gn) = (grow(ft, bt), grow(fn_, bn));
+    let scratch_grow = sgrow(fc, bc).saturating_add(sgrow(fp, bp));
+    let kv_scratch = if fk > bk {
+        let (ov, base_kv) = (kept_overlap.min(fk), fk.saturating_sub(bk));
+        if disjoint {
+            base_kv.saturating_add(ov.max(scratch_grow))
+        } else {
+            base_kv.saturating_add(ov).saturating_add(scratch_grow)
+        }
+    } else {
+        scratch_grow
+    };
+    let need_extra = [net_extra, kv_scratch, gt, gn]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+    let peak = base.reserve.max(knob_reserve);
+    let held = base.reserve_held.max(held_reserve).min(peak);
+    let leased = if base.device_memory {
+        base.reserve_attic.min(peak)
+    } else {
+        0
+    };
+    let memory = if base.device_memory {
+        Memory::Device
+    } else {
+        Memory::Off
+    };
+    let charged = reserve_charge(memory, peak, leased);
+    let (peers, peer_attic) = base.other_pair();
+    let attic_delta = peer_attic.saturating_sub(base.attic_open);
+    let total = if base.device_memory {
+        charged
+            .max(peers)
+            .max(base.live)
+            .saturating_add(attic_delta)
+    } else {
+        charged.max(peers).saturating_add(attic_delta)
+    };
+    let reject = |projected, cap| StageReject {
+        projected,
+        cap,
+        delta: net_extra,
+        largest,
+        high: full,
+        kept_ov: kept_overlap,
+        total,
+        live_avail,
+    };
+    let mem = platform.memory;
+    if unified {
+        // Unified RAM also holds OS, load copies, and drafters.
+        let spare = device_reserve(mem, platform.integrated);
+        let base_cap = if mem > 0 {
+            budget.min(mem.saturating_sub(spare))
+        } else {
+            budget
+        };
+        let mut cap = base_cap.saturating_sub(total);
+        let unheld = peak.saturating_sub(held);
+        if let Some(avail) = live_avail {
+            let held_now = runner.held().total().saturating_add(base.host_pool);
+            let live_spare = spare.min(device_reserve(
+                avail.saturating_add(held_now),
+                platform.integrated,
+            ));
+            let live = avail
+                .saturating_add(held_now)
+                .saturating_sub(live_spare)
+                .saturating_sub(unheld);
+            cap = cap.min(live);
+        }
+        let load_pk = base_bytes.saturating_add(net_extra).saturating_add(largest);
+        let run_pk = base_bytes.saturating_add(need_extra);
+        let projected = if runner.held().weights_loaded() {
+            run_pk
+        } else {
+            load_pk.max(run_pk)
+        };
+        return if projected <= cap {
+            Ok(if live_avail.is_some() {
+                projected.saturating_add(unheld)
+            } else {
+                0
+            })
+        } else {
+            Err(reject(projected, cap))
+        };
+    }
+    let (projected, cap) = (
+        base_bytes.saturating_add(need_extra),
+        budget.saturating_sub(total),
+    );
+    if projected <= cap {
+        Ok(0)
+    } else {
+        Err(reject(projected, cap))
+    }
+}

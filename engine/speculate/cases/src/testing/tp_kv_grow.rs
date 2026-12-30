@@ -786,3 +786,22 @@ fn check_dflash_pair(df_tg: &Graph, (dg0, dg1): (Graph, Graph), (r, s): (&Recipe
     };
     assert_eq!(ranks(open, |ok| *ok, |ok| *ok), (true, true));
 }
+
+/// Disjoint UMA drafter peak avoids double-counting KV overlap and scratch.
+pub fn draft_peak_disjoint() {
+    use tessera_speculate::draft_peak_total;
+    let base = [100, 10, 2, 1, 5, 5];
+    let max = [100, 500, 2, 1, 5, 205];
+    // Disjoint UMA uses max(base_sc + ov, scratch) when scratch dominates.
+    assert_eq!(draft_peak_total(base, max, 150, 0, (false, true)), 813);
+    // Disjoint UMA still reserves full resize overlap when ov dominates.
+    assert_eq!(draft_peak_total(base, max, 300, 0, (false, true)), 913);
+    // Non-disjoint (discrete or shared arena) sums overlap and scratch.
+    assert_eq!(draft_peak_total(base, max, 150, 0, (false, false)), 963);
+    // Zoned plans double growing scratch and sum kept overlap.
+    assert_eq!(draft_peak_total(base, max, 150, 0, (true, false)), 1168);
+    // Non-growing KV ignores kept overlap in every mode.
+    let flat = [100, 10, 2, 1, 5, 205];
+    assert_eq!(draft_peak_total(base, flat, 150, 7, (false, true)), 330);
+    assert_eq!(draft_peak_total(base, flat, 150, 7, (false, false)), 330);
+}

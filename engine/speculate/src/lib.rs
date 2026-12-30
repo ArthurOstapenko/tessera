@@ -26,6 +26,8 @@ pub use batch_dual::LiveDraft;
 #[doc(hidden)]
 pub use batch_dual::round::SlotDraft;
 pub(crate) use tessera_speculate_core::is_lead;
+#[doc(hidden)]
+pub use tessera_speculate_draft::draft_peak_total;
 
 #[doc(hidden)]
 pub use batch_dual::{

@@ -12,6 +12,7 @@ kv_cases! {
         tp_dflash_collective_grow, tp_busy_cap_active, tp_short_then_long,
         tp_mtp_collective_grow, tp_mtp_target_oom, tp_dfly_collective_grow,
         dfly_capped_target_open, dual_open_rejects_tiered, tp_open_asym_err,
+        draft_peak_disjoint,
     ];
     tp_kv_proto => [
         tp_mixed_layout, tp_peer_rollback, tp_rollback_inconsistent, tp_peer_min_shrink,

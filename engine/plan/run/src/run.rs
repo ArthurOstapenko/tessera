@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::{ops::Range, path::PathBuf, sync::Arc, sync::OnceLock};
 use tessera_engine_settings::{Lease, Reads, progress::Progress};
 use tessera_gpukit::Platform;
-mod budget;
+pub(crate) mod budget;
 pub use budget::{device_budget, device_reserve, reserve_charge};
 use tessera_graph::DimName;
 use tessera_lower::{
