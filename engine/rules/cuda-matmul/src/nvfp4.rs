@@ -2,13 +2,14 @@
 
 use tessera_cuda_linear::check_grid;
 use tessera_device::{Backend, MatmulSite, flag, match_matmul, needs};
-use tessera_graph::Order;
+use tessera_graph::{Act, Order, Stage};
 use tessera_linear::Projections;
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, T, Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, T, Term, Tree,
+    load_key,
 };
 
 tessera_lower::rule::register! {
@@ -19,6 +20,8 @@ tessera_lower::rule::register! {
         raw: tessera_cuda_linear::LINEAR_UTIL[0].1,
     }
 }
+
+pub(crate) const NVFP4_COMMON_CUH: &str = include_str!("nvfp4_common.cuh");
 
 tessera_lower::kernel_header!("cuda-matmul", "nvfp4_common.cuh");
 tessera_lower::kernel_header!("cuda-matmul", "nvfp4_core.cuh");
@@ -44,7 +47,7 @@ enum FastMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PackMode {
+pub(crate) enum PackMode {
     Legacy,
     Planar,
     Tiled,
@@ -150,7 +153,9 @@ mod base {
         let scale = if dyn_a4 { Some(0.0f32) } else { static_scale };
         let mma =
             scale.is_some() || (m >= route.mma_rows() && tree.compute_at(at) == Compute::Bf16);
-        let mode = if sm121 && k.is_multiple_of(64) {
+        let sm120_a4pf =
+            !sm121 && crate::nvfp4_large_m::use_tiled_align(target.chip, m, k, scale, site.n);
+        let mode = if (sm121 && k.is_multiple_of(64)) || sm120_a4pf {
             if scale.is_some() {
                 if m <= 16 {
                     FastMode::A4M16
@@ -273,13 +278,204 @@ mod base {
                 tune,
             };
             check_grid(pack.grid())?;
-            return Some(Ok(vec![
-                Draft::new(pack, [site.x_t], words),
-                group.draft(kernel, Read::Draft(0), m),
-            ]));
+            let make_mm = |src: Read| {
+                scale
+                    .filter(|_| mode == FastMode::A4Pf)
+                    .and_then(|s| {
+                        crate::nvfp4_large_m::try_draft(
+                            target.chip,
+                            tree.units,
+                            &group,
+                            src,
+                            m,
+                            n,
+                            k,
+                            flags,
+                            tune.multi() != 0,
+                            s,
+                            site.form,
+                        )
+                    })
+                    .unwrap_or_else(|| group.draft(kernel, src, m))
+            };
+            let mut drafts = vec![
+                Draft::new(pack, [site.x_t], words).choice(0),
+                make_mm(Read::Draft(0)).choice(0),
+            ];
+            if let Some(fused) = crate::nvfp4_fuse::try_fused_pack(
+                tree, at, site.x_t, m, k, pack_mode, words, pack_scale,
+            ) {
+                drafts.push(fused.choice(1));
+                drafts.push(make_mm(Read::Draft(0)).choice(1));
+            }
+            if pack_mode == PackMode::Tiled
+                && widths[1] == 0
+                && mode == FastMode::A4Pf
+                && let Some(out_scale) = pack_scale
+                && let Some(extra) = try_glu_pack_choices(
+                    tree,
+                    at,
+                    site.x_t,
+                    m,
+                    k,
+                    words,
+                    out_scale,
+                    target.chip,
+                    sm121,
+                    tune,
+                    &make_mm,
+                )
+            {
+                drafts.extend(extra);
+            }
+            return Some(Ok(drafts));
         }
         Some(Ok(vec![group.draft(kernel, Read::Node(site.x_t), m)]))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_glu_pack_choices(
+    tree: &Tree,
+    at: T,
+    mul_t: T,
+    m: usize,
+    k_mid: usize,
+    out_words: usize,
+    out_scale: f32,
+    chip: &str,
+    sm121: bool,
+    tune: base::Tune,
+    make_mm: &impl Fn(Read) -> Draft,
+) -> Option<Vec<Draft>> {
+    let is_out = |t: T| tree.outputs.iter().any(|(o, _)| *o == t);
+    if is_out(mul_t) || !tree.readers_of(mul_t).iter().all(|&u| u == at) {
+        return None;
+    }
+    let mul_node = tree.node(mul_t);
+    if mul_node.term != Term::Stage(Stage::Mul) || mul_node.args.len() != 2 {
+        return None;
+    }
+    let [a, b] = [mul_node.args[0], mul_node.args[1]];
+    for (act_t, val_t) in [(a, b), (b, a)] {
+        if is_out(act_t) || !tree.readers_of(act_t).iter().all(|&u| u == mul_t) {
+            continue;
+        }
+        let an = tree.node(act_t);
+        let sigmoid = match an.term {
+            Term::Stage(Stage::Act(Act::Silu)) => false,
+            Term::Stage(Stage::Act(Act::Sigmoid)) => true,
+            _ => continue,
+        };
+        let [gate_t] = an.args.as_slice() else {
+            continue;
+        };
+        let gate_t = *gate_t;
+        if gate_t == val_t
+            || is_out(gate_t)
+            || is_out(val_t)
+            || !tree.readers_of(gate_t).iter().all(|&u| u == act_t)
+            || !tree.readers_of(val_t).iter().all(|&u| u == mul_t)
+        {
+            continue;
+        }
+        let Some(g_site) = match_matmul(tree, gate_t, "nvfp4", 16) else {
+            continue;
+        };
+        let Some(u_site) = match_matmul(tree, val_t, "nvfp4", 16) else {
+            continue;
+        };
+        let h_t = g_site.x_t;
+        if u_site.x_t != h_t
+            || g_site.m != m
+            || u_site.m != m
+            || g_site.n != k_mid
+            || u_site.n != k_mid
+            || g_site.k != u_site.k
+            || !g_site.k.is_multiple_of(64)
+            || g_site.x_bf16 != u_site.x_bf16
+            || tree.compute_at(gate_t) != Compute::Bf16
+            || tree.compute_at(val_t) != Compute::Bf16
+        {
+            continue;
+        }
+        let k_in = g_site.k;
+        let s_g = tree
+            .input_scale(g_site.w_t)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let s_u = tree
+            .input_scale(u_site.w_t)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let m_blk = m.div_ceil(256).checked_mul(2)?;
+        let ns_h = k_in.div_ceil(128);
+        let (h_mode, h_words, h_scale, in_scale) = if let Some(s) = s_g
+            && s_u == Some(s)
+        {
+            let w = m_blk.checked_mul(ns_h)?.checked_mul(2304)?;
+            w.checked_mul(4)?;
+            (PackMode::Tiled, w, Some(s), s)
+        } else if s_g.is_none() && s_u.is_none() && sm121 && tune.a4() == 2 && m >= 65 {
+            let w = m_blk
+                .checked_mul(ns_h)?
+                .checked_mul(2304)?
+                .checked_add(m_blk.checked_mul(128)?)?;
+            w.checked_mul(4)?;
+            (PackMode::DynTiled, w, None, 0.0f32)
+        } else {
+            continue;
+        };
+        let groups_h = m.checked_mul(k_in)? / 16;
+        u32::try_from(groups_h).ok()?;
+        let h_pack = Pack {
+            groups: groups_h,
+            m,
+            k: k_in,
+            words: h_words,
+            scale: h_scale,
+            bf: g_site.x_bf16,
+            mode: h_mode,
+            tune,
+        };
+        check_grid(h_pack.grid())?;
+        let make_glu = || {
+            crate::nvfp4_large_m::try_glu_pack_draft(
+                chip,
+                tree.units,
+                Read::Draft(0),
+                g_site.w_t,
+                u_site.w_t,
+                m,
+                k_mid,
+                k_in,
+                out_words,
+                sigmoid,
+                in_scale,
+                out_scale,
+                g_site.form,
+            )
+        };
+        let glu2 = make_glu()?;
+        let mut out = vec![
+            Draft::new(h_pack, [h_t], h_words).choice(2),
+            glu2.choice(2),
+            make_mm(Read::Draft(1)).choice(2),
+        ];
+        if !is_out(h_t)
+            && tree
+                .readers_of(h_t)
+                .iter()
+                .all(|&u| u == gate_t || u == val_t)
+            && let Some(fused_h) =
+                crate::nvfp4_fuse::try_fused_pack(tree, at, h_t, m, k_in, h_mode, h_words, h_scale)
+            && let Some(glu3) = make_glu()
+        {
+            out.push(fused_h.choice(3));
+            out.push(glu3.choice(3));
+            out.push(make_mm(Read::Draft(1)).choice(3));
+        }
+        return Some(out);
+    }
+    None
 }
 
 fn try_sk(

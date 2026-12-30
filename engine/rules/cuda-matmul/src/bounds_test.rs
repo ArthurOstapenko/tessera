@@ -60,3 +60,48 @@ fn bf16_n256_bounds() {
     assert_eq!(b::pick_sk_for(2048, 256, 8192, 80), 5);
     assert_eq!(b::pick_sk_for(2048, 256, 8192, 128), 8);
 }
+
+#[test]
+fn nvfp4_large_m_bounds() {
+    use crate::nvfp4_large_m as lm;
+    use tessera_device::Backend;
+    assert_eq!(
+        tessera_lower::module::bare_bounds(lm::SRC, Backend::Cuda),
+        0
+    );
+    assert_eq!(
+        tessera_lower::module::bare_bounds(lm::GLU_SRC, Backend::Cuda),
+        0
+    );
+    assert!(lm::use_tiled_align("sm_121a", 128, 6656, Some(0.002), 6656));
+    assert!(lm::use_tiled_align(
+        "sm_120a",
+        2048,
+        6656,
+        Some(0.002),
+        19968
+    ));
+    assert!(!lm::use_tiled_align("sm_121a", 64, 6656, Some(0.002), 6656));
+    assert!(!lm::use_tiled_align("sm_121a", 260, 192, Some(0.002), 267));
+    assert!(!lm::use_tiled_align("sm_120a", 256, 6656, Some(0.002), 256));
+    assert!(!lm::use_tiled_align(
+        "sm_120a",
+        2048,
+        6656,
+        Some(0.002),
+        256
+    ));
+    assert!(!lm::use_tiled_align(
+        "sm_90a",
+        2048,
+        6656,
+        Some(0.002),
+        6656
+    ));
+    assert!(!lm::use_tiled_align("sm_121a", 2048, 6656, None, 6656));
+    assert!(lm::stream_weights(2048, 19968, 48));
+    assert!(lm::stream_weights(915, 19968, 48));
+    assert!(!lm::stream_weights(4096, 19968, 48));
+    assert!(!lm::stream_weights(2048, 6656, 48));
+    assert!(!lm::stream_weights(2048, 19968, 188));
+}
