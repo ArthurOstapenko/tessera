@@ -101,3 +101,58 @@ kernel void rope_tail_copy(
     ulong cs_off = ulong(cos_off + r) * ulong(hp) + ulong(p);
     rt_rotate(out, x, cos_buf, sin_buf, off, cs_off, x_bf16, c_bf16, s_bf16, out_bf16, sign);
 }
+
+// Fuses RMSNorm with trailing partial-RoPE rotation per row.
+kernel void rms_rope_tail(
+    const device uchar *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
+    const device uchar *cos_buf [[buffer(2)]], const device uchar *sin_buf [[buffer(3)]],
+    device uchar *out [[buffer(4)]], constant uint &rows [[buffer(5)]],
+    constant uint &heads [[buffer(6)]], constant uint &nope [[buffer(7)]],
+    constant uint &hp [[buffer(8)]], constant uint &cos_off [[buffer(9)]],
+    constant float &sign [[buffer(10)]], constant float &eps [[buffer(11)]],
+    constant uint &flags [[buffer(12)]],
+    uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint tgsz [[threads_per_threadgroup]]) {
+    uint rh = tg;
+    if (rh >= rows * heads) return;
+    uint nope_half = nope >> 1u, dim_half = nope_half + hp, dim = dim_half << 1u;
+    uint x_bf16 = flags & 1u, w_bf16 = (flags >> 1u) & 1u;
+    uint c_bf16 = (flags >> 2u) & 1u, s_bf16 = (flags >> 3u) & 1u;
+    uint mid_bf16 = (flags >> 4u) & 1u, out_bf16 = (flags >> 5u) & 1u;
+    ulong row_off = ulong(rh) * ulong(dim);
+
+    float ss = 0.0f;
+    for (uint p = tid; p < dim_half; p += tgsz) {
+        float e, o;
+        rt_ld2(x, row_off + ulong(p << 1u), x_bf16, e, o);
+        ss = fma(e, e, fma(o, o, ss));
+    }
+    float tot = simd_sum(ss);
+    threadgroup float sm[4];
+    uint sg = tid >> 5u, lane = tid & 31u;
+    if (lane == 0u) sm[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((sm[0] + sm[1] + sm[2] + sm[3]) / float(dim) + eps);
+
+    uint r = rh / heads;
+    for (uint p = tid; p < dim_half; p += tgsz) {
+        ulong po = ulong(p << 1u);
+        float e, o, we, wo;
+        rt_ld2(x, row_off + po, x_bf16, e, o);
+        rt_ld2(w, po, w_bf16, we, wo);
+        e *= inv * we;
+        o *= inv * wo;
+        if (mid_bf16 != 0u) {
+            e = from_bf16(to_bf16(e));
+            o = from_bf16(to_bf16(o));
+        }
+        if (p < nope_half) {
+            rt_st2(out, row_off + po, out_bf16, e, o);
+        } else {
+            ulong cs_off = ulong(cos_off + r) * ulong(hp) + ulong(p - nope_half);
+            float c = load1(cos_buf, cs_off, c_bf16 != 0u);
+            float s = load1(sin_buf, cs_off, s_bf16 != 0u);
+            rt_st2(out, row_off + po, out_bf16, fma(sign * s, o, e * c), fma(-sign * s, e, o * c));
+        }
+    }
+}

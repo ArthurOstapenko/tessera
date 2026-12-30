@@ -22,7 +22,11 @@ const MAX_AUTO_TILE: usize = 2048;
 const GUESS: f64 = 1.0e-12;
 const SOURCE: &str = include_str!("idx_score_metal.metal");
 
-const fn flat_module(file: &'static str, rule: &'static str, raw: &'static str) -> Module {
+pub(crate) const fn flat_module(
+    file: &'static str,
+    rule: &'static str,
+    raw: &'static str,
+) -> Module {
     Module {
         krate: "metal-ds41",
         file,
@@ -62,7 +66,7 @@ fn k_fmt_code(form: &dyn Stored) -> Option<usize> {
     }
 }
 
-fn resolve_k_form(tree: &Tree, site: &IndexSite) -> &'static dyn Stored {
+pub(crate) fn resolve_k_form(tree: &Tree, site: &IndexSite) -> &'static dyn Stored {
     let raw = if site.cfg.ragged {
         match tree.node(site.k_t).term {
             Term::Op(Op::Append(_)) => kv_read(tree.node(site.k_t).form),

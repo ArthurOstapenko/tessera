@@ -610,9 +610,9 @@ pub struct IndexSite {
     pub id: usize,
     pub kd: usize,
     pub k_kept: &'static dyn Layout,
-    k_sparse: bool,
+    pub k_sparse: bool,
     k_read: Read,
-    dep: Option<Read>,
+    pub dep: Option<Read>,
     pub k_form: &'static dyn Stored,
     pub q_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
@@ -620,7 +620,7 @@ pub struct IndexSite {
     pub bs: usize,
     pub cand_stride: usize,
     pub cand_off: usize,
-    cand_len: usize,
+    pub cand_len: usize,
     pub max_cols: usize,
 }
 

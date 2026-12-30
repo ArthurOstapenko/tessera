@@ -1,5 +1,6 @@
 //! Metal score and top-k select for `Op::SparseIndex`.
 
+use crate::idx_fused_metal;
 use crate::idx_score_metal::{self, ScoreTxStep};
 use tessera_graph::Order;
 use tessera_hca::{IndexSite, ScoreStep, index_site};
@@ -139,6 +140,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: IndexSite = index_site(tree, at)?;
     let out_len = site.total_rows.most() * site.cfg.out_len() as usize;
     let sc_reads = site.score_reads();
+    if let Some((fused, fused_sc)) = idx_fused_metal::plan_fused(tree, &site) {
+        return Some(vec![Draft::new(fused, sc_reads, out_len).scratch(fused_sc)]);
+    }
     let sel = build_select(&site)?;
     let sc_len = (site.total_rows.most() * site.max_cols).max(1);
     let sel_reads = site.select_reads();
@@ -157,7 +161,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn propose_tx(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: IndexSite = index_site(tree, at)?;
-    if !idx_score_metal::fits(&site) {
+    if idx_fused_metal::plan_fused(tree, &site).is_some() || !idx_score_metal::fits(&site) {
         return None;
     }
     let sel = build_select(&site)?;

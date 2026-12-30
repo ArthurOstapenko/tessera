@@ -2,14 +2,15 @@
 
 use tessera_graph::DimName::{HeadDim, Heads, Rows};
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
-    TensorType, View,
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port, Role,
+    Row, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, Plan, Platform, Settings, lower};
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};
+use tessera_trace::{Model, Norm};
 
 fn add(g: &mut Graph, op: Op, args: Vec<NodeId>, shape: Vec<DimExpr>) -> NodeId {
     let id = NodeId(g.nodes.len() as u32);
@@ -278,6 +279,49 @@ fn check_parity_case(
     }
 }
 
+fn rms_rope_graph(nope: u64, rope: u64, inv: bool, sl: Option<u64>) -> Graph {
+    let (dim, half) = (nope + rope, rope / 2);
+    let m = Model::new(vec![Dim::bounded(Rows, 128)]);
+    let pt = |ds: Vec<DimExpr>| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(ds, DType::F32),
+    };
+    let cs_r = match sl {
+        Some(o) => Rows + o,
+        None => Rows.into(),
+    };
+    let [x, c_in, s_in] = m.entry(
+        EntryKind::Forward,
+        [
+            pt(vec![Rows.into(), dim.into()]),
+            pt(vec![cs_r.clone(), half.into()]),
+            pt(vec![cs_r, half.into()]),
+        ],
+    );
+    let w = Norm::of(m.weight(
+        &[PathSeg::Field("w".into())],
+        TensorType::new(vec![dim.into()], DType::F32),
+    ));
+    let (c, s) = match sl {
+        Some(o) => (c_in.slice(0, o, Rows), s_in.slice(0, o, Rows)),
+        None => (c_in, s_in),
+    };
+    let h = x.rms_norm(&w, 1e-6);
+    let pairs = h
+        .slice(1, nope, rope)
+        .reshape(vec![Rows.into(), half.into(), 2u64.into()]);
+    let (ev, od) = (pairs.slice(2, 0u64, 1u64), pairs.slice(2, 1u64, 1u64));
+    let cs_sh = vec![Rows.into(), half.into(), 1u64.into()];
+    let (c, s) = (c.reshape(cs_sh.clone()), s.reshape(cs_sh));
+    let (sc, sn) = (if inv { 1.0 } else { -1.0 }, if inv { -1.0 } else { 1.0 });
+    let re = ev.mul(&c).add(&od.mul(&s).scale(sc));
+    let ro = od.mul(&c).add(&ev.mul(&s).scale(sn));
+    let out = h
+        .slice(1, 0u64, nope)
+        .concat(&re.concat(&ro).reshape(vec![Rows.into(), rope.into()]));
+    m.finish([(Role::Logits, &out)])
+}
+
 /// CPU-only lowering checks for `metal_rope_tail`.
 pub fn check_lowers() {
     let plat = Platform::preset("metal", "applegpu_g15s").unwrap();
@@ -301,6 +345,25 @@ pub fn check_lowers() {
             }
         }
     }
+    let mut off_dev = f32_dev.clone();
+    off_dev.knobs.parse("metal_rope_tail:rms_fuse=0").unwrap();
+    for inv in [false, true] {
+        for sl in [None, Some(3u64)] {
+            let g = rms_rope_graph(448, 64, inv, sl);
+            for dev in [&f32_dev, &bf16_dev] {
+                let p = lower(&g, 0, &[(Rows, 5)], dev).unwrap();
+                let st: Vec<_> = p.steps.iter().map(|s| (s.rule, s.kernel.name())).collect();
+                assert_eq!(p.steps.len(), 1, "inv={inv} sl={sl:?}: {st:?}");
+                assert_eq!(p.steps[0].kernel.name(), "metal_rms_rope_tail", "{st:?}");
+            }
+            let po = lower(&g, 0, &[(Rows, 5)], &off_dev).unwrap();
+            assert!(
+                po.steps
+                    .iter()
+                    .all(|s| s.kernel.name() != "metal_rms_rope_tail")
+            );
+        }
+    }
 }
 
 /// Metal GPU parity checks for `metal_rope_tail`.
@@ -314,6 +377,37 @@ pub fn check_parity(settings: &Settings) {
                         check_parity_case(settings, &mut rng, form, (inv, shared, bf16), rows);
                     }
                 }
+            }
+        }
+    }
+    for inv in [false, true] {
+        for sl in [None, Some(3u64)] {
+            let g = rms_rope_graph(448, 64, inv, sl);
+            let wv: Vec<f32> = (0..512).map(|_| rng.draw() * 0.5 + 1.0).collect();
+            for bf16 in [false, true] {
+                let io = if bf16 { BF16_FORM } else { F32_FORM };
+                let dev = Device::guess(settings).pinned(Pins::all(io).activations(io).outputs(io));
+                let plan = lower(&g, 0, &[(Rows, 5)], &dev).unwrap();
+                assert_eq!(plan.steps[0].kernel.name(), "metal_rms_rope_tail");
+                let wt = Tensor::f32(
+                    vec![512],
+                    if bf16 {
+                        BF16_FORM.roundtrip(&wv)
+                    } else {
+                        wv.clone()
+                    },
+                );
+                let ins = build_inputs(&mut rng, None, (448, 64, sl), 5, bf16);
+                let want = run(&g, std::slice::from_ref(&wt), 0, &ins).unwrap();
+                let mut rt = open(plan, settings).unwrap();
+                rt.load(0, wt.view()).unwrap();
+                let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+                let got = rt.run(&vs).unwrap();
+                let diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+                assert!(
+                    diff < if bf16 { 3e-2 } else { 1e-4 },
+                    "rms_rope bf16={bf16} diff={diff}"
+                );
             }
         }
     }

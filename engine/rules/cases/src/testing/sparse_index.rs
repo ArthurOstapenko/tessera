@@ -48,7 +48,7 @@ pub struct Case {
     bs: u32,
     pub ragged: bool,
     cand: Option<Cand>,
-    kind: Kind,
+    pub(super) kind: Kind,
     bad_slot: bool,
     bad_pos: bool,
     bf16_vals: bool,
