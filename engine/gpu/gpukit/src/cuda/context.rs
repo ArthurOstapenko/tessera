@@ -60,8 +60,7 @@ unsafe impl Sync for Own {}
 impl Context {
     /// Initialize the driver and open a context on one device.
     pub fn new(config: ContextConfig) -> Result<Self, Error> {
-        let driver = driver::driver()?;
-        driver.check(unsafe { (driver.cu_init)(0) }, "cuInit")?;
+        let driver = driver::init()?;
         let (count, ordinal) = (driver.cu_device_get_count, config.device_ordinal);
         driver.visible(count, "cuDeviceGetCount", ordinal, "CUDA")?;
         let device_count = driver.int("cuDeviceGetCount", |n| unsafe { (count)(n) })?;
