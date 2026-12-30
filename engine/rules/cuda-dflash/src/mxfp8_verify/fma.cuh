@@ -54,6 +54,15 @@
 #define MV_FMA_BLK ((24 / MV_FMA_WARPS) < 4 ? (24 / MV_FMA_WARPS) : 4)
 #endif
 #endif
+#ifndef MV_FMA_MBLK
+#if defined(X_BF16) && MV_FMA_M <= 6
+#define MV_FMA_MBLK MV_FMA_BLK
+#elif defined(X_BF16)
+#define MV_FMA_MBLK (20 / MV_FMA_WARPS)
+#else
+#define MV_FMA_MBLK (16 / MV_FMA_WARPS)
+#endif
+#endif
 
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -302,12 +311,12 @@ static __device__ __noinline__ float mv_fma_row_dot_f64(const mma::x_t* __restri
 }
 
 template <u32 M, u32 W>
-TESSERA_FN void mv_fma_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
+TESSERA_FN void mv_fma_row(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
                            const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out,
-                           u32 m, u32 n, u32 k, u32 mode) {
+                           u32 row, u32 m, u32 n, u32 k, u32 mode) {
     (void)m;
     __shared__ float part[M][W];
-    u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     if (row >= n) return;
     u32 chunks = k >> 9u;
     u64 pol = mv_evict_pol();
@@ -384,6 +393,41 @@ TESSERA_FN void mv_fma_run(const mma::x_t* __restrict__ x, const u8* __restrict_
     for (u32 wi = 0u; wi < W; wi++) s += part[r][wi];
     if (!isfinite(s)) s = mv_fma_row_dot_f64(x, w, r, row, k);
     mma::store_y(out, u64(r) * u64(n) + u64(row), mv_epi(s, mode, other, r, row, n));
+}
+template <u32 M, u32 W>
+TESSERA_FN void mv_fma_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
+                           const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out,
+                           u32 m, u32 n, u32 k, u32 mode) {
+    mv_fma_row<M, W>(x, w, other, out, blockIdx.x, m, n, k, mode);
+}
+template <u32 C>
+TESSERA_FN void mv_pick_multi(
+    u32 row0, const u8* w0, const u8* w1, const u8* w2, const u8* w3,
+    mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, mma::y_t* y3,
+    u32 n0, u32 n1, u32 n2, u32 n3, const u8*& w, mma::y_t*& out, u32& row, u32& n) {
+    w = w0; out = y0; row = row0; n = n0;
+    if (row0 >= n0) {
+        u32 r = row0 - n0;
+        if constexpr (C == 2u) { w = w1; out = y1; row = r; n = n1; }
+        else if (r < n1) { w = w1; out = y1; row = r; n = n1; }
+        else if constexpr (C == 3u) { w = w2; out = y2; row = r - n1; n = n2; }
+        else if (r - n1 < n2) { w = w2; out = y2; row = r - n1; n = n2; }
+        else { w = w3; out = y3; row = r - n1 - n2; n = n3; }
+    }
+}
+template <u32 M, u32 W, u32 C>
+TESSERA_FN void mv_fma_multi_run(
+    const mma::x_t* __restrict__ x,
+    const u8* __restrict__ w0, const u8* __restrict__ w1,
+    const u8* __restrict__ w2, const u8* __restrict__ w3,
+    mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1,
+    mma::y_t* __restrict__ y2, mma::y_t* __restrict__ y3,
+    u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k) {
+    const u8* w;
+    mma::y_t* out;
+    u32 row, n;
+    mv_pick_multi<C>(blockIdx.x, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, w, out, row, n);
+    mv_fma_row<M, W>(x, w, nullptr, out, row, m, n, k, 0u);
 }
 #else  // MV_FMA_M == 0
 TESSERA_FN u32 mv_mx_scale(u32 uam, float& inv) {

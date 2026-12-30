@@ -425,13 +425,16 @@ fn verify_parity() {
 
 fn check_cuda_2w_parity(
     (g, ref_g, m, pins, rule, bf16_io, tag): (&Graph, &Graph, u64, Pins, &str, bool, String),
-    ws: &[Tensor; 2],
+    ws: &[Tensor],
     x_f32: &Tensor,
 ) {
     let Some((set, d0)) = cuda_mx8_dev() else {
         return;
     };
-    let dev = d0.pinned(pins).with_compute(Compute::Bf16);
+    let mut dev = d0.pinned(pins).with_compute(Compute::Bf16);
+    if rule == "cuda_mxfp8_verify_multi" {
+        dev.knobs.parse("cuda_mxfp8_verify:fma_max_rows=8").unwrap();
+    }
     let pl = lower(g, 0, &[(Rows, m)], &dev).unwrap();
     assert!(pl.steps.iter().any(|st| st.rule == rule));
     let x = if !bf16_io {
@@ -635,6 +638,54 @@ fn hc_down_inject_parity() {
             let x_f32 = rand_tensor(&mut rng, vec![m as usize, k], 0.5, act);
             let tag = format!("hc {wf} m={m} if={if1} b={bf16_io}");
             check_cuda_2w_parity((&g, &ref_g, m, pins, rule, bf16_io, tag), &ws, &x_f32);
+        }
+    }
+}
+
+#[test]
+fn verify_multi_parity() {
+    let (rule, mut rng) = ("cuda_mxfp8_verify_multi", Noise(0x4D56_4D55));
+    let mk = |ns: &[u64], k: u64, dt: DType| {
+        let md = Model::new(vec![Dim::bounded(Rows, 64)]);
+        let ty = TensorType::new(vec![Rows.into(), k.into()], dt);
+        let [x] = md.entry(Forward, [Port { role: Logits, ty }]);
+        let ys: Vec<_> = (0..ns.len())
+            .map(|i| {
+                let wt = TensorType::new(vec![ns[i].into(), k.into()], dt);
+                let w = md.weight(&[PathSeg::Field(format!("w{i}"))], wt);
+                x.matmul(&Linear::of(w))
+            })
+            .collect();
+        let os: Vec<_> = ys.iter().map(|y| y.add(y).scale(0.5)).collect();
+        let out: Vec<_> = os.iter().map(|o| (Logits, o)).collect();
+        md.finish_many(&out)
+    };
+    for wf in ["mxfp8", "mxfp8p"] {
+        let mx8 = named(wf).unwrap();
+        for (ns, k, m, bf) in [
+            (&[4096u64, 4096, 4096, 4096][..], 4096u64, 6u64, true),
+            (&[2048u64, 1024, 1024][..], 2048, 5, true),
+            (&[1024u64, 1024][..], 2560, 8, false),
+        ] {
+            let dt = [DType::F32, DType::Bf16][usize::from(bf)];
+            let act = [F32_FORM, BF16_FORM][usize::from(bf)];
+            let ps = (0..ns.len()).fold(Pins::all(act), |p, i| p.pin(&format!("w{i}"), mx8));
+            let g = mk(ns, k, dt);
+            let pl = lower(&g, 0, &[(Rows, m)], &preset_dev("sm_121", ps.clone())).unwrap();
+            assert!(pl.steps.iter().any(|s| s.rule == rule));
+            let (e, text) = meta(&pl);
+            let tags = [format!("MV_FMA_M {m}"), format!("MV_MULTI {}", ns.len())];
+            assert!(e == format!("cuda_{wf}_verify_m8_c{}", ns.len()));
+            assert!(has(text, &[&tags[0], &tags[1]]));
+            let p120 = lower(&g, 0, &[(Rows, m)], &preset_dev("sm_120", ps.clone())).unwrap();
+            assert!(p120.steps.iter().all(|s| s.rule != rule));
+            let ws: Vec<_> = ns
+                .iter()
+                .map(|&n| rand_tensor(&mut rng, vec![n as usize, k as usize], 0.25, mx8))
+                .collect();
+            let xf = rand_tensor(&mut rng, vec![m as usize, k as usize], 0.5, act);
+            let rg = mk(ns, k, DType::F32);
+            check_cuda_2w_parity((&g, &rg, m, ps, rule, bf, format!("m {wf} {m}")), &ws, &xf);
         }
     }
 }

@@ -16,6 +16,7 @@ use tessera_lower::{
 };
 
 mod hc_down_inject;
+mod multi;
 mod swiglu;
 
 pub use hc_down_inject::SRC as HC_DI_SRC;
@@ -34,7 +35,7 @@ pub const MAX_K: usize = (u32::MAX as usize) - 512;
 
 tessera_device::device_module!(
     verify_source,
-    verify_source_with = Cuda("mxfp8_verify.kernel", SRC, VERIFY_INC)
+    pub(super) verify_source_with = Cuda("mxfp8_verify.kernel", SRC, VERIFY_INC)
 );
 
 tessera_lower::knob_table! {

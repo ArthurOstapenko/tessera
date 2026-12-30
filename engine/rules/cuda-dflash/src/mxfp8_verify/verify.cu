@@ -757,6 +757,7 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #endif
 #ifndef MV_NO_ENTRIES
 #if MV_FMA_M > 0
+#if !defined(MV_MULTI)
 extern "C" __global__ __launch_bounds__(MV_FMA_THREADS, MV_FMA_BLK) void MV_NAME(verify_m8)(
     const mma::x_t* __restrict__ x, const u8* __restrict__ w,
     const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out,
@@ -764,6 +765,17 @@ extern "C" __global__ __launch_bounds__(MV_FMA_THREADS, MV_FMA_BLK) void MV_NAME
     MV_BODY((mv_fma_run<MV_FMA_M, MV_FMA_WARPS>(x, w, other, out, m, n, k, mode)),
             ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode));
 }
+#elif defined(MV_PLAIN)
+#define MV_FMA_MDEF(NAME, C) extern "C" __global__ __launch_bounds__(MV_FMA_THREADS, MV_FMA_MBLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, const u8* __restrict__ w3, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, mma::y_t* __restrict__ y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k) { MV_BODY((mv_fma_multi_run<MV_FMA_M, MV_FMA_WARPS, C>(x, w0, w1, w2, w3, y0, y1, y2, y3, m, n0, n1, n2, n3, k)), ((void)x, (void)w0, (void)w1, (void)w2, (void)w3, (void)y0, (void)y1, (void)y2, (void)y3, (void)m, (void)n0, (void)n1, (void)n2, (void)n3, (void)k)); }
+#if MV_MULTI == 2
+MV_FMA_MDEF(MV_NAME(verify_m8_c2), 2u)
+#elif MV_MULTI == 3
+MV_FMA_MDEF(MV_NAME(verify_m8_c3), 3u)
+#elif MV_MULTI == 4
+MV_FMA_MDEF(MV_NAME(verify_m8_c4), 4u)
+#endif
+#undef MV_FMA_MDEF
+#endif
 #else
 #if MV_BN32
 #define MV_RUN mv_bn32_run
