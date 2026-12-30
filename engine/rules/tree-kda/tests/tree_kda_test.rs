@@ -11,10 +11,9 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_trace::Model;
 use tessera_tree_kda::RULES;
-const ROOT: u32 = u32::MAX;
-const PA: [u32; 16] = [ROOT, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
+mod common;
+use common::{DP, PA, ROOT, det};
 const CPA: [u32; 16] = [ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
-const DP: [u32; 16] = [0, 1, 2, 3, 1, 2, 2, 3, 1, 2, 3, 2, 3, 4, 3, 4];
 const ACC: [usize; 5] = [0, 8, 11, 12, 13];
 type Ts<'a> = &'a [Tensor];
 fn u(v: Vec<u32>) -> Tensor {
@@ -54,20 +53,12 @@ fn conv_g(seqs: u64, w: u64, dt: DType) -> Graph {
     let st = m.kept(TensorType::new([S, hi, V], F32));
     m.finish([(Logits, &x.conv_tree_rows_raw(&wt, 1, &st, [&sl, &po, &pa]))])
 }
-fn det(n: usize, mut s: u64) -> Vec<f32> {
-    (0..n)
-        .map(|_| {
-            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 0.5
-        })
-        .collect()
-}
 fn kins_w(m: usize, h: usize, d: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
-    let mut dec = det(m * h * d, s + 3);
+    let mut dec = det(m * h * d, s + 3, -0.25, 0.25);
     dec.iter_mut().for_each(|x| *x = -x.abs() - 0.05);
-    let mut r = det(m * h, s + 4);
+    let mut r = det(m * h, s + 4, -0.25, 0.25);
     r.iter_mut().for_each(|x| *x = (*x + 0.5).clamp(0.05, 0.95));
-    let a = |k| Tensor::f32(vec![m, h, d], det(m * h * d, s + k));
+    let a = |k| Tensor::f32(vec![m, h, d], det(m * h * d, s + k, -0.25, 0.25));
     let (b, c) = (Tensor::f32(vec![m, h, d], dec), Tensor::f32(vec![m, h], r));
     [a(0), a(1), a(2), b, c, u(vec![0; m]), u(pos), u(pa)]
 }
@@ -113,8 +104,8 @@ fn tree_kda_and_conv() {
     let ki = kins(16, DP.to_vec(), PA.to_vec(), 100);
     let mut knx = kins(16, vec![5; 16], vec![ROOT; 16], 200);
     let ns: Vec<u32> = (0..16).map(|i| if i == 0 { 0 } else { ROOT }).collect();
-    let ws = [Tensor::f32(vec![32, 4], det(128, 300))];
-    let (x, nx) = (det(512, 301), det(512, 302));
+    let ws = [Tensor::f32(vec![32, 4], det(128, 300, -0.25, 0.25))];
+    let (x, nx) = (det(512, 301, -0.25, 0.25), det(512, 302, -0.25, 0.25));
     let ci = cins(x.clone(), DP.to_vec(), PA.to_vec());
     let mut cnx = cins(nx, vec![5; 16], vec![ROOT; 16]);
     (knx[5], cnx[1]) = (u(ns.clone()), u(ns));
@@ -167,7 +158,7 @@ fn tree_kda_and_conv() {
     let pa40: Vec<_> = (0..40).map(|i| if i == 0 { ROOT } else { d4(i) }).collect();
     let dp40: Vec<u32> = (0..40).map(|i| (i / 4) + (i % 4)).collect();
     let ki40 = kins(40, dp40.clone(), pa40.clone(), 900);
-    let ci40 = cins(det(1280, 901), dp40, pa40);
+    let ci40 = cins(det(1280, 901, -0.25, 0.25), dp40, pa40);
     let (kr40, cr40) = (rk0(&gk, &[], &ki40), rk0(&gc, &ws, &ci40));
     for (s, kn, cn) in &bks {
         let d = Device::guess(s);
@@ -201,8 +192,7 @@ fn tree_kda_and_conv() {
     let bad = |k| Knobs::default().parse(k).is_err();
     assert!(bad("cuda_tree_kda:fast_math=2") && bad("cuda_tree_conv:fast_math=2"));
     let approx = |g: &Graph, o| {
-        let mut g = g.clone();
-        let mut n = Numerics::default();
+        let (mut g, mut n) = (g.clone(), Numerics::default());
         (n.math, n.order) = (Math::Approx, o);
         g.nodes.last_mut().unwrap().numerics = Some(n);
         g
