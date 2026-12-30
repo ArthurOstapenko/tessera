@@ -5,6 +5,8 @@ mod check;
 pub mod cuda;
 pub mod delta;
 pub mod dense;
+pub mod ds41_pool;
+pub mod ds41_route;
 pub mod indexer;
 pub mod int8;
 mod kit;

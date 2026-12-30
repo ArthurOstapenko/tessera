@@ -7,6 +7,7 @@ publish.workspace = true
 description = "CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling"
 
 [dependencies]
+tessera-composites = { workspace = true }
 tessera-cuda-attention = { workspace = true }
 tessera-cuda-ds41-index = { workspace = true }
 tessera-cuda-ds41-route = { workspace = true }

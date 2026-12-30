@@ -359,12 +359,7 @@ pub(crate) fn match_gate_chain(tree: &Tree, sig_id: T, hid_ax: u32) -> Option<(T
     let &[sc_id] = tree.inner(ss_id, &Term::Stage(Stage::Act(Act::SignedSqrt)))? else {
         return None;
     };
-    let (mean_id, scale) = match tree.node(sc_id).term {
-        Term::Stage(Stage::Scale(s)) if !tree.root(sc_id) && s.is_finite() => {
-            (tree.node(sc_id).args[0], s)
-        }
-        _ => (sc_id, 1.0f32),
-    };
+    let (mean_id, scale) = tessera_composites::sqrt_route::peel_scale(tree, sc_id);
     let &[prod_id] = tree.inner(mean_id, &Term::Op(Op::Mean(hid_ax)))? else {
         return None;
     };

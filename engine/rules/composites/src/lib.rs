@@ -3,8 +3,10 @@
 pub mod dflash_bridge;
 pub mod dflash_markov;
 pub mod dflash_shortlist;
+pub mod pool_kv;
 pub mod rope_tail;
 pub mod sinkhorn;
+pub mod sqrt_route;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};
 use tessera_lower::form::Load;

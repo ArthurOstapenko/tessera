@@ -1,19 +1,25 @@
 //! CUDA rules for DeepSeek-V4.1 `Op::PoolKv` and `Op::CacheComp`.
 
 use crate::LOCAL;
-use tessera_cuda_attention::{io_match, kept_stride, page_shift, plain_io};
+use tessera_composites::pool_kv::{match_pool_kv, pool_draft};
+use tessera_cuda_attention::{kept_stride, page_shift, plain_io};
 use tessera_cuda_ds41_index::fmt_code;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, kv_read};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read,
-    Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree, load_key,
 };
 
 const POOL_SRC: &str = include_str!("pool.cu");
 const THREADS: usize = 128;
+const POOL_ENTRIES: [&str; 3] = [
+    "tessera_ds41_pool_fwd",
+    "tessera_ds41_pool_par",
+    "tessera_ds41_pool_serial",
+];
 
 tessera_device::device_module!(ds41_pool_mod = Cuda("ds41_pool.cu", POOL_SRC, LOCAL));
 
@@ -25,217 +31,17 @@ fn pool_source(entry: &'static str) -> Source {
     }
 }
 
-fn pool_entry(k: &Ds41PoolStep) -> &'static str {
-    if !k.ragged {
-        "tessera_ds41_pool_fwd"
-    } else if k.rows.most() > 1 {
-        "tessera_ds41_pool_par"
-    } else {
-        "tessera_ds41_pool_serial"
-    }
-}
-
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "fast_ds41_pool",
-    sizes = [self.seqs, self.rows.most(), self.dim],
-    work = self.rows.most() * self.dim,
-    accepts = p_accepts,
-    emits = p_emits,
-    needs = needs(Backend::Cuda, 0, THREADS),
-    order = Order::PerConfig,
-    source = pool_source(pool_entry(self)),
-    launches = p_launches,
-    commit = p_commit,
-    load = p_load,
-    load_key = load_key((self.seqs, self.rows, self.ratio, self.dim, self.ragged, self.keeping as u8, self.val_bf16, self.norm_bf16, self.out_bf16)),
-    unproven,
-)]
-struct Ds41PoolStep {
-    ragged: bool,
-    keeping: Keeping,
-    seqs: usize,
-    rows: Extent,
-    ratio: usize,
-    dim: usize,
-    eps: f32,
-    val_bf16: bool,
-    norm_bf16: bool,
-    out_bf16: bool,
-}
-
-fn p_accepts(k: &Ds41PoolStep, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 | 1 => io_match(k.val_bf16, form),
-        2 => io_match(k.norm_bf16, form),
-        3 | 4 => k.ragged && form.name() == "u32",
-        5 => k.ragged && form.name() == "f32",
-        _ => false,
-    }
-}
-
-fn p_emits(k: &Ds41PoolStep, form: &dyn Stored) -> bool {
-    io_match(k.out_bf16, form)
-}
-
-fn p_commit(k: &Ds41PoolStep) -> Option<KernelRef> {
-    k.ragged
-        .then(|| k.keeping.twin(|keeping| Ds41PoolStep { keeping, ..*k }))
-        .flatten()
-}
-
-fn p_launches(k: &Ds41PoolStep, step: &Step) -> Vec<Launch> {
-    if !k.ragged {
-        return vec![Launch {
-            args: vec![
-                step.read(0),
-                step.read(1),
-                step.read(2),
-                step.out(),
-                Arg::count(k.seqs),
-                Arg::size(k.rows),
-                Arg::count(k.ratio),
-                Arg::count(k.dim),
-                Arg::value(&k.eps),
-                Arg::count(usize::from(k.val_bf16)),
-                Arg::count(usize::from(k.norm_bf16)),
-                Arg::count(usize::from(k.out_bf16)),
-            ],
-            shape: Shape::grid(((k.seqs * k.rows.most()).max(1), 1), THREADS),
-        }];
-    }
-    let rows_arg = Arg::size(k.keeping.rows(k.rows));
-    let tail = |extra: Option<usize>| {
-        let mut args = vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.read(4),
-            step.read(5),
-            k.keeping.keep(step),
-            step.out(),
-        ];
-        if let Some(flag) = extra {
-            args.push(Arg::count(flag));
-        }
-        args.extend([
-            Arg::count(k.seqs),
-            rows_arg.clone(),
-            Arg::count(k.ratio),
-            Arg::count(k.dim),
-            Arg::value(&k.eps),
-            Arg::count(usize::from(k.val_bf16)),
-            Arg::count(usize::from(k.norm_bf16)),
-            Arg::count(usize::from(k.out_bf16)),
-        ]);
-        args
-    };
-    if k.rows.most() > 1 {
-        vec![
-            Launch {
-                args: tail(Some(0)),
-                shape: Shape::grid((k.rows.most().max(1), 1), THREADS),
-            },
-            Launch {
-                args: tail(Some(1)),
-                shape: Shape::grid((k.seqs.max(1), 1), THREADS),
-            },
-        ]
-    } else {
-        vec![Launch {
-            args: tail(None),
-            shape: Shape::grid((k.seqs.max(1), 1), THREADS),
-        }]
-    }
-}
-
-fn p_load(k: &Ds41PoolStep, _: usize) -> Option<Load> {
-    let bytes = (k.rows.most() * k.dim * 4 * 2) as f64;
-    Some(Load {
-        threads: k.rows.most().max(k.seqs).max(1) * THREADS,
-        group: THREADS,
-        trips: 1.0,
-        trip: Ops::default(),
-        reads: vec![bytes],
-        written: bytes,
-        ..Default::default()
-    })
-}
-
-fn pool_bf16(form: &dyn Stored, msg: &str) -> Result<bool, String> {
-    tessera_device::form_bf16(form).ok_or_else(|| msg.into())
-}
-
 fn check_pool(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let node = tree.node(at);
-    let Term::Op(Op::PoolKv(cfg)) = &node.term else {
-        return None;
-    };
-    let &[kv, gate, norm] = &node.args[..3] else {
-        return None;
-    };
-    let val_bf16 = match pool_bf16(tree.node(kv).form, "ds41 pool kv form must be f32 or bf16") {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    if !io_match(val_bf16, tree.node(gate).form) {
-        return Some(Err("ds41 pool gate form must match kv".into()));
+    match match_pool_kv(tree, at)? {
+        Ok(m) => Some(Ok(vec![pool_draft(
+            m,
+            false,
+            "fast_ds41_pool",
+            ds41_pool_mod(),
+            POOL_ENTRIES,
+        )])),
+        Err(e) => Some(Err(e)),
     }
-    let norm_bf16 = match pool_bf16(
-        tree.node(norm).form,
-        "ds41 pool norm form must be f32 or bf16",
-    ) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    let out_bf16 = match pool_bf16(node.form, "ds41 pool out form must be f32 or bf16") {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    let kvn = tree.node(kv);
-    let mut reads = vec![Read::Node(kv), Read::Node(gate), Read::Node(norm)];
-    let (seqs, rows, dim, out_len, keeping) = match cfg.state {
-        Some(st) => {
-            let &[r, d] = &kvn.shape[..] else {
-                return None;
-            };
-            reads.extend([
-                Read::Node(node.args[3]),
-                Read::Node(node.args[4]),
-                Read::Kept(st),
-            ]);
-            (
-                tree.fixed_kept(st)?[0],
-                kvn.extents[0],
-                d,
-                r * d,
-                tree.keeping(),
-            )
-        }
-        None => {
-            let &[s, c, d] = &kvn.shape[..] else {
-                return None;
-            };
-            if kvn.extents[0].runtime() {
-                return None;
-            }
-            (s, kvn.extents[1], d, s * c * d, Keeping::Stores)
-        }
-    };
-    let step = Ds41PoolStep {
-        ragged: cfg.state.is_some(),
-        keeping,
-        seqs,
-        rows,
-        ratio: cfg.ratio as usize,
-        dim,
-        eps: cfg.eps,
-        val_bf16,
-        norm_bf16,
-        out_bf16,
-    };
-    Some(Ok(vec![Draft::new(step, reads, out_len)]))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
