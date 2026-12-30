@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{cdev, check_gpu, check_other_backends, de, fv, has, lo, no_r, pt, rs, run_plan, wt};
+use common::{cdev, check_gpu, check_other_backends, de, lo, no_r, pt, rs, run_plan, wt};
 use tessera_cuda_dflash::{SHORTLIST_ENTRIES as ALL, SHORTLIST_RULE as RULE};
 use tessera_gpukit::{backend::Backend, platform::Platform};
 use tessera_graph::{Act, DType, Dim, DimName::*, Graph};
@@ -10,6 +10,7 @@ use tessera_interp::{Tensor as IT, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{Compute, Device, Pins, Plan, Shape, Source, knob_faults};
+use tessera_rule_cases::testing::{has_step as has, trellis::fill_f32};
 use tessera_rules as _;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -116,7 +117,7 @@ fn dflash_shortlist_suite() {
     let (dev, rdev) = (|f| cdev("sm_121", pi(f)), |a, f| gd(plat("rocm", a), f));
     let (mut n, mut gpus) = (Noise(73), runs());
     gpus.retain(|s| matches!(s.gpu(), Some(Backend::Cuda | Backend::Rocm)));
-    let mut f = |s: &[usize]| fv(s, 0.4, &mut n);
+    let mut f = |s: &[usize]| fill_f32(s.to_vec(), 0.4, &mut n);
     let raw = f(&[7, 64]);
     let mut b1: Vec<f32> = raw.floats().unwrap().iter().map(|v| v - 5.0).collect();
     let mut c1: Vec<u32> = (0..448).map(|i| ((i * 7 + 3) % 512) as u32).collect();

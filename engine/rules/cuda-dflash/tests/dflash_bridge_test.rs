@@ -2,14 +2,14 @@
 
 mod common;
 
-use common::{
-    cdev, check_other_backends, fv, has, j1, lo as raw_lo, no_r, pins_all, pt, rs, run_plan,
-};
+use common::{cdev, check_other_backends, j1, lo as raw_lo, no_r, pins_all, pt, rs, run_plan};
 use tessera_cuda_dflash::{ENTRIES as ALL, RULE};
-use tessera_graph::{Act, Bf16, DType, Dim, DimName::*, Graph, PathSeg};
+use tessera_graph::{Act, DType, Dim, DimName::*, Graph, PathSeg};
 use tessera_interp::{Tensor as IT, run};
 use tessera_lower::form::{BF16_FORM as BF, F16_FORM as F16, F32_FORM as F3, named};
 use tessera_lower::{self as tl, Backend, Compute, Device, Pins, Platform, Site, Source};
+use tessera_rule_cases::testing::cuda::step_entry;
+use tessera_rule_cases::testing::{has_step as has, live::typed, trellis::fill_f32};
 use tessera_rules as _;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Norm, Role, Tensor, Vector};
@@ -90,7 +90,7 @@ fn case_data() -> [(Vec<IT>, Vec<IT>); 9] {
     let mut cv: Vec<u32> = (0..pn * k).map(|i| (i % v) as u32).collect();
     cv[3] = 77;
     let (cd, pkw, pkh) = (IT::u32(vec![pn * k], cv), &[pn, k, w][..], &[pn, k, h][..]);
-    let mut f = |s: &[usize]| fv(s, 0.5, &mut r);
+    let mut f = |s: &[usize]| fill_f32(s.to_vec(), 0.5, &mut r);
     [
         (vec![f(&[v, w])], vec![f(&[pb, w]), tk_i.clone()]),
         (vec![], vec![f(&[pb, h])]),
@@ -104,14 +104,8 @@ fn case_data() -> [(Vec<IT>, Vec<IT>); 9] {
     ]
 }
 fn map_dt(xs: &[IT], dt: DType) -> Vec<IT> {
-    let f = |t: &IT| match (dt, t.floats()) {
-        (DType::Bf16, Ok(v)) => {
-            let b: Vec<u8> = v
-                .iter()
-                .flat_map(|&x| Bf16::from(x).0.to_le_bytes())
-                .collect();
-            IT::from_bytes(t.shape.to_vec(), dt, &b)
-        }
+    let f = |t: &IT| match t.floats() {
+        Ok(v) => typed(t.shape.to_vec(), dt, v.to_vec()),
         _ => t.clone(),
     };
     xs.iter().map(f).collect()
@@ -198,64 +192,41 @@ fn dflash_bridge_suite() {
     let fp8 = named("fp8_g128").unwrap();
     let fp8_graph = |pn: u64, m_: u64, n: u64, h: u64, v: u64, dt: DType| {
         let m = Model::new(vec![Dim::fixed(Vocab, v), Dim::fixed(Hidden, h)]);
-        let [x, ca] = m.entry(
-            EntryKind::Forward,
-            [pt(&[pn, m_, h], dt), pt(&[pn * n], DType::U32)],
-        );
+        let (px, pc) = (pt(&[pn, m_, h], dt), pt(&[pn * n], DType::U32));
+        let [x, ca] = m.entry(EntryKind::Forward, [px, pc]);
         let y = x.matmul_rows(&rs(&wt(&m, "head", &[v, h], dt).gather(&ca), &[pn, n, h]));
         m.finish([(Role::Logits, &y)])
     };
     let mut r8 = Noise(271828);
-    let (w_fp8, x_fp8) = (fv(&[12, 128], 0.5, &mut r8), fv(&[6, 4, 128], 0.5, &mut r8));
+    let mut f8 = |s: &[usize]| fill_f32(s.to_vec(), 0.5, &mut r8);
+    let (w_fp8, x_fp8) = (f8(&[12, 128]), f8(&[6, 4, 128]));
     let rt_fp8 = IT::f32(w_fp8.shape.to_vec(), fp8.roundtrip(w_fp8.floats().unwrap()));
     let fp8_in = (vec![w_fp8], vec![x_fp8, data[8].1[1].clone()]);
     let want_fp8 = run(&fp8_graph(6, 4, 4, 128, 12, f3), &[rt_fp8], 0, &fp8_in.1).unwrap();
     let wf_fp8 = want_fp8[0].floats().unwrap();
     for (dt, act, rt, ut) in [(f3, F3, 1e-4, 1e-5), (bf, BF, 8e-2, 4e-2)] {
-        let (gf, p_f8) = (
-            fp8_graph(6, 4, 4, 128, 12, dt),
-            pins_all(act, act).pin("head", fp8),
-        );
+        let gf = fp8_graph(6, 4, 4, 128, 12, dt);
+        let p_f8 = pins_all(act, act).pin("head", fp8);
         let pl = lo(&gf, &cdev("sm_120", p_f8.clone()));
         assert_eq!((pl.steps.len(), pl.steps[0].kernel.name()), (1, ge));
         gpu(&gf, &fp8_in, wf_fp8, &p_f8, (ge, dt, rt, ut));
     }
-    let (w_tc, x_tc) = (
-        fv(&[24, 640], 0.5, &mut r8),
-        fv(&[24, 16, 640], 0.5, &mut r8),
-    );
-    let ids_tc = IT::u32(
-        vec![24 * 16],
-        (0..24 * 16)
-            .map(|i| if i == 9 { 99 } else { (i % 24) as u32 })
-            .collect(),
-    );
+    let (w_tc, x_tc) = (f8(&[24, 640]), f8(&[24, 16, 640]));
+    let mut ids: Vec<u32> = (0..24 * 16).map(|i| i % 24).collect();
+    ids[9] = 99;
+    let ids_tc = IT::u32(vec![24 * 16], ids);
     let rt_tc = IT::f32(w_tc.shape.to_vec(), fp8.roundtrip(w_tc.floats().unwrap()));
     let tc_in = (vec![w_tc], vec![x_tc, ids_tc]);
     let want_tc = run(&fp8_graph(24, 16, 16, 640, 24, f3), &[rt_tc], 0, &tc_in.1).unwrap();
     let wf_tc = want_tc[0].floats().unwrap();
     let p_tc = pins_all(BF, BF).pin("head", fp8);
-    let pl_lo = lo(
-        &fp8_graph(15, 16, 16, 640, 24, bf),
-        &cdev("sm_120", p_tc.clone()),
-    );
-    assert!(matches!(
-        pl_lo.steps[0].kernel.source(),
-        Source::Fixed {
-            entry: "cuda_dflash_gather_dot",
-            ..
-        }
-    ));
+    let d_tc = cdev("sm_120", p_tc.clone());
+    let pl_lo = lo(&fp8_graph(15, 16, 16, 640, 24, bf), &d_tc);
+    assert_eq!(step_entry(&pl_lo.steps[0]), "cuda_dflash_gather_dot");
     let gf_tc = fp8_graph(24, 16, 16, 640, 24, bf);
-    let pl_tc = lo(&gf_tc, &cdev("sm_120", p_tc.clone()));
+    let pl_tc = lo(&gf_tc, &d_tc);
     assert_eq!(pl_tc.steps.len(), 1);
-    assert!(matches!(
-        pl_tc.steps[0].kernel.source(),
-        Source::Fixed {
-            entry: "cuda_dflash_gdot_f8tc",
-            ..
-        }
-    ));
+    assert_eq!(step_entry(&pl_tc.steps[0]), "cuda_dflash_gdot_f8tc");
     gpu(&gf_tc, &tc_in, wf_tc, &p_tc, (ge, bf, 1.5e-1, 6e-2));
     let rp = |a, r, o| Pins {
         sites: [(Site::Residual, r)].into(),

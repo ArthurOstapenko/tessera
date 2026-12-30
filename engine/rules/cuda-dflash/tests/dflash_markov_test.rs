@@ -2,15 +2,14 @@
 
 mod common;
 
-use common::{
-    cdev, check_gpu, check_other_backends, fv, has, j1, knobs, lo, no_r, pins_all, pt, rs, wt,
-};
+use common::{cdev, check_gpu, check_other_backends, j1, lo, no_r, pins_all, pt, rs, wt};
 use tessera_cuda_dflash::{MARKOV_ENTRIES as ALL, MARKOV_RULE as RULE};
 use tessera_gpukit::backend::Backend;
 use tessera_graph::{Act, DType, Dim, DimName::*, Graph};
 use tessera_interp::{Tensor as IT, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device};
+use tessera_rule_cases::testing::{cuda::with_knobs, has_step as has, trellis::fill_f32, tuned};
 use tessera_rules as _;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -80,7 +79,7 @@ fn case_graph(idx: usize) -> Graph {
 
 fn case_data() -> [(Vec<IT>, Vec<IT>); 8] {
     let (mut r, p, b, rk, h, v, nr) = (Noise(27182), 2, 4, 16, 32, 64, 6);
-    let mut f = |s: &[usize]| fv(s, 0.5, &mut r);
+    let mut f = |s: &[usize]| fill_f32(s.to_vec(), 0.5, &mut r);
     let bt = IT::u32(vec![p * b], vec![3, 7, 9, 1, 99, 2, 4, 5]);
     let mk_x = |w: usize| {
         let mut x = vec![-2.0f32; p * w];
@@ -95,12 +94,7 @@ fn case_data() -> [(Vec<IT>, Vec<IT>); 8] {
     let mut b3 = vec![-3.0f32; p * 3 * 512];
     (b3[512 + 73], b3[4 * 512 + 211]) = (8.0, 9.0);
     b3[4 * 512..5 * 512].fill(f32::NEG_INFINITY);
-    let e5 = [
-        f(&[p * 3, h]),
-        f(&[p, 1, rk]),
-        f(&[p, 1, rk]),
-        f(&[p, 1, rk]),
-    ];
+    let e5 = [&[p * 3, h][..], &[p, 1, rk], &[p, 1, rk], &[p, 1, rk]].map(&mut f);
     let (tb, g3) = (IT::f32(vec![p, 3, 512], b3), IT::u32(vec![p, 1, nr], gi));
     [
         (vec![f(&[v, rk])], vec![bt]),
@@ -120,14 +114,9 @@ fn dflash_markov_suite() {
     let mut cudas = runs();
     cudas.retain(|s| s.gpu() == Some(Backend::Cuda));
     let w0: [&[usize]; 8] = [&[0], &[1], &[2], &[6], &[7], &[8], &[8], &[9, 5]];
-    let k_s = knobs(&[
-        "dspark_markov:single_max=16384",
-        "dspark_markov:step_fuse=1",
-    ]);
-    let k_p = knobs(&[
-        "dspark_markov:single_max=4096",
-        "dspark_markov:peaks_parts=16",
-    ]);
+    let kn = |ks: &[&str]| with_knobs(Device::default(), "dspark_markov", ks).knobs;
+    let k_s = kn(&["single_max=16384", "step_fuse=1"]);
+    let k_p = kn(&["single_max=4096", "peaks_parts=16"]);
     for (is_bf16, act) in [(true, BF16_FORM), (false, F32_FORM)] {
         let mut dev = cdev("sm_121", pins_all(act, F32_FORM));
         let mut d_sp = dev.clone();
@@ -148,13 +137,8 @@ fn dflash_markov_suite() {
             for cfg in &cudas {
                 let p_act = pins_all(act, F32_FORM);
                 let mut d = Device::guess(cfg).pinned(p_act).with_compute(Compute::Bf16);
-                let ks: &[&_] = if matches!(i, 1 | 2) {
-                    &[&k_s, &k_p]
-                } else {
-                    &[&k_s]
-                };
-                for &kn in ks {
-                    d.knobs = kn.clone();
+                for kn in &[&k_s, &k_p][..1 + usize::from(matches!(i, 1 | 2))] {
+                    d.knobs = (*kn).clone();
                     check_gpu((&g, &d, &ALL), (&wts, &ins, &want[0]), (cfg, tol, true));
                 }
             }
@@ -179,17 +163,14 @@ fn dflash_markov_suite() {
             assert!(w2_form == "bf16" || has(&lo(&g, &d), ALL[9]));
             let (mut rng, mut bv) = (Noise(13579 + pu + ru), vec![-2.0f32; np * 1800]);
             (0..np).for_each(|i| bv[(i * 3 + 1) * 600 + (i * 37 + 19) % 600] = 6.0);
-            let ws = [fv(&[600, rk], 0.2, &mut rng)];
-            let xs = [fv(&[np, rk], 0.2, &mut rng), IT::f32(vec![np, 3, 600], bv)];
+            let ws = [fill_f32(vec![600, rk], 0.2, &mut rng)];
+            let x0 = fill_f32(vec![np, rk], 0.2, &mut rng);
+            let xs = [x0, IT::f32(vec![np, 3, 600], bv)];
             check_gpu((&g, &d, &ALL), (&ws, &xs, &ws[0]), (cfg, None, false));
         }
     }
     let d121 = cdev("sm_121", pins_all(BF16_FORM, F32_FORM));
-    let with_k = |ss: &[&str]| {
-        let mut d = d121.clone();
-        d.knobs = knobs(ss);
-        d
-    };
+    let with_k = |ss: &[&str]| tuned(&d121, ss);
     let (g5, g7) = (case_graph(5), case_graph(7));
     assert!(no_r(&lo(&g5, &with_k(&["dspark_markov:enabled=0"])), RULE));
     let k_lo = with_k(&["dspark_markov:step_parts=16", "dspark_markov:step_fuse=1"]);

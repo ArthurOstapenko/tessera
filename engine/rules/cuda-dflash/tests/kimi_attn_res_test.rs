@@ -1,7 +1,6 @@
 //! Lowering, knob, and CUDA parity tests for `kimi_attn_res_cuda`.
 
 use tessera_cuda_dflash as _;
-use tessera_gpukit::backend::{Backend as Gpu, picked};
 use tessera_graph::{
     DType, Dim, DimExpr, DimName::Rows, EntryKind, Graph, Numerics, Op, PathSeg, Placement, Row,
     Stage, TensorType,
@@ -9,12 +8,13 @@ use tessera_graph::{
 use tessera_graph_passes::own_rows;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Cluster, Device, Pins, Platform, Source, ZoneKind, lower};
+use tessera_lower::{Cluster, Device, Pins, Platform, ZoneKind, lower};
+use tessera_rule_cases::testing::cuda::{step_entry, step_text};
+use tessera_rule_cases::testing::live::{cuda, exec};
+use tessera_rule_cases::testing::{logits, rule_step};
 use tessera_rules as _;
-use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Linear, Model, Norm, Port, Role};
+use tessera_trace::{Linear, Model, Norm, Role};
 
 const RULE: &str = "kimi_attn_res_cuda";
 
@@ -23,30 +23,15 @@ fn kar_graph(prev: u64, width: u64, norm: bool, dt: DType, mix: u8, dyn_w: bool)
     let w1 = TensorType::new(vec![c(width)], dt);
     let wp = TensorType::new(vec![c(1), c(width)], dt);
     let wt = |n: &str, ty| m.weight(&[PathSeg::Field(n.into())], ty);
-    let pt = |ty| Port {
-        role: Role::Logits,
-        ty,
-    };
-    let rty = |k| TensorType::new(vec![Rows.into(), c(k)], dt);
+    let rty = |k| logits(TensorType::new(vec![Rows.into(), c(k)], dt));
+    let (pj, pl, ef) = (rty(prev * width), rty(width), EntryKind::Forward);
     let (mut j, mut l, rn, rp) = if dyn_w {
-        let [j, l, ri, pi] = m.entry(
-            EntryKind::Forward,
-            [
-                pt(rty(prev * width)),
-                pt(rty(width)),
-                pt(w1.clone()),
-                pt(wp),
-            ],
-        );
+        let [j, l, ri, pi] = m.entry(ef, [pj, pl, logits(w1.clone()), logits(wp)]);
         (j, l, Norm::of(ri), Linear::of(pi))
     } else {
-        let [j, l] = m.entry(EntryKind::Forward, [pt(rty(prev * width)), pt(rty(width))]);
-        (
-            j,
-            l,
-            Norm::of(wt("res_norm", w1.clone())),
-            Linear::of(wt("res_proj", wp)),
-        )
+        let [j, l] = m.entry(ef, [pj, pl]);
+        let (rn, rp) = (wt("res_norm", w1.clone()), wt("res_proj", wp));
+        (j, l, Norm::of(rn), Linear::of(rp))
     };
     let on = norm.then(|| Norm::of(wt("out_norm", w1)));
     if mix == 1 {
@@ -90,14 +75,11 @@ fn kar_lower_parity() {
         .clone()
         .zoned(Cluster::mesh(4, ZoneKind::Gpu))
         .ranked(vec![0, 1, 2, 3]);
+    let low = |g: &Graph, rows, d: &Device| lower(g, 0, &[(Rows, rows)], d).unwrap();
     let cnt = |d: &Device| {
-        let s = lower(&gg, 0, &[(Rows, 512)], d).unwrap().steps;
-        (
-            s.iter().any(|x| x.rule == RULE),
-            s.iter()
-                .filter(|x| x.kernel.name() == "gather_rows")
-                .count(),
-        )
+        let s = low(&gg, 512, d).steps;
+        let gathers = s.iter().filter(|x| x.kernel.name() == "gather_rows");
+        (s.iter().any(|x| x.rule == RULE), gathers.count())
     };
     assert_eq!(cnt(&gd), (true, 1));
     gd.knobs.parse("kimi_attn_res_v8:gather_last=0").unwrap();
@@ -108,33 +90,15 @@ fn kar_lower_parity() {
         (true, "kimi_attn_res_norm_cuda", DType::F32, 1),
         (true, "kimi_attn_res_norm_cuda", DType::F32, 2),
     ] {
-        let p = lower(
-            &kar_graph(8, 7168, n, dt, mix, false),
-            0,
-            &[(Rows, 1024)],
-            &dev,
-        )
-        .unwrap();
-        let s = p.steps.iter().find(|s| s.rule == RULE).unwrap();
-        let Source::Fixed { text, entry } = s.kernel.source() else {
-            panic!("fixed")
-        };
-        assert_eq!((s.kernel.name(), entry), (want, "kar_mix_v8"));
-        assert!(format!("{text:?}").contains("KAR_V8_STREAM_LD 1u"));
+        let p = low(&kar_graph(8, 7168, n, dt, mix, false), 1024, &dev);
+        let s = rule_step(&p, RULE, None);
+        assert_eq!((s.kernel.name(), step_entry(s)), (want, "kar_mix_v8"));
+        assert!(step_text(s).contains("KAR_V8_STREAM_LD 1u"));
     }
     let mut ov = dev.clone();
     ov.knobs.parse("kimi_attn_res_v8:stream_ld=0").unwrap();
-    let op = lower(
-        &kar_graph(4, 7168, true, DType::Bf16, 0, false),
-        0,
-        &[(Rows, 512)],
-        &ov,
-    )
-    .unwrap();
-    assert!(matches!(
-        op.steps[0].kernel.source(),
-        Source::Fixed { text, .. } if format!("{text:?}").contains("KAR_V8_STREAM_LD 0u")
-    ));
+    let op = low(&kar_graph(4, 7168, true, DType::Bf16, 0, false), 512, &ov);
+    assert!(step_text(&op.steps[0]).contains("KAR_V8_STREAM_LD 0u"));
     let flag_of = |s: &tessera_lower::Step| {
         s.kernel.launches(s)[0]
             .args
@@ -145,7 +109,7 @@ fn kar_lower_parity() {
     };
     let g_dyn = kar_graph(4, 7168, false, DType::Bf16, 0, true);
     for (rows, want) in [(1u64, "kimi_attn_res_split_score_cuda"), (16, RULE)] {
-        let p = lower(&g_dyn, 0, &[(Rows, rows)], &dev).unwrap();
+        let p = low(&g_dyn, rows, &dev);
         let kar = p.steps.iter().find(|s| s.kernel.name() == want).unwrap();
         assert_eq!(flag_of(kar) & 0x80, 0);
     }
@@ -156,23 +120,12 @@ fn kar_lower_parity() {
     let mtl = Device::default()
         .on(Platform::preset("metal", "applegpu_g15s").unwrap())
         .pinned(pin(BF16_FORM));
-    assert!(
-        lower(&g, 0, &[(Rows, 16)], &mtl)
-            .unwrap()
-            .steps
-            .iter()
-            .all(|s| s.rule != RULE)
-    );
-    let p = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
-    let Source::Fixed { text, .. } = p.steps[0].kernel.source() else {
-        panic!("fixed")
-    };
-    let s = format!("{text:?}");
+    assert!(low(&g, 16, &mtl).steps.iter().all(|s| s.rule != RULE));
+    let s = step_text(&low(&g, 16, &dev).steps[0]);
     assert!(
         s.contains("KAR_WARPS 8") && s.contains("KAR_TRIPS 7") && s.contains("KAR_MIN_GROUPS 3")
     );
-    let cu = runs().into_iter().find(|s| s.gpu() == Some(Gpu::Cuda));
-    let Some(set) = cu.filter(|_| picked() == Some(Gpu::Cuda)) else {
+    let Some(set) = cuda() else {
         return;
     };
     let mut rng = Noise(0x4B31);
@@ -200,7 +153,7 @@ fn kar_lower_parity() {
         let (dt, w_bf) = (if bf { DType::Bf16 } else { DType::F32 }, bf || mix > 0);
         let g = kar_graph(prev, w, norm, dt, mix, false);
         let d = Device::guess(&set).pinned(pin(if w_bf { BF16_FORM } else { F32_FORM }));
-        let p = lower(&g, 0, &[(Rows, rows)], &d).unwrap();
+        let p = low(&g, rows, &d);
         assert!(p.steps.iter().any(|s| s.rule == RULE));
         let (r, pr, wu) = (rows as usize, prev as usize, w as usize);
         let mut ws = vec![
@@ -216,14 +169,7 @@ fn kar_lower_parity() {
         ];
         let rg = kar_graph(prev, w, norm, DType::F32, 0, false);
         let want = run(&rg, &f32s(&ws), 0, &f32s(&ins)).unwrap();
-        let mut rt = open(p, &set).unwrap();
-        for (i, w) in ws.iter().enumerate() {
-            rt.load(i as u32, w.view()).unwrap();
-        }
-        let got = rt.run(&[ins[0].view(), ins[1].view()]).unwrap()[0]
-            .view()
-            .to_f32()
-            .unwrap();
+        let got = exec(p, &ws, &ins, &set)[0].view().to_f32().unwrap();
         let diff = max_abs_diff(&got, want[0].floats().unwrap());
         assert!(got.iter().all(|v| v.is_finite()) && diff <= tol);
     }
