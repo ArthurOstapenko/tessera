@@ -6,7 +6,7 @@ use tessera_graph::DimName::Rows;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_rule_cases::cases;
 use tessera_rule_cases::testing::cuda::{cuda_runner, pack_wt as packed_weight};
 use tessera_rule_cases::testing::dense::{parity, same};
@@ -29,7 +29,9 @@ fn fast_stacked_int8_parity() {
             let (n, k) = if sw { (512, 192) } else { (256, 512) };
             let g = stacked_graph((b, n, k, k, 0, sw, false, !sw, F32));
             let io = if bf16 { BF16_FORM } else { F32_FORM };
-            let dev = Device::guess(&set).pinned(Pins::all(form).activations(io));
+            let dev = Device::guess(&set)
+                .pinned(Pins::all(form).activations(io))
+                .with_compute(Compute::Bf16);
             let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             let rules: Vec<&str> = p.steps.iter().map(|s| s.rule).collect();
             let hit = rules.contains(&"fast_stacked");

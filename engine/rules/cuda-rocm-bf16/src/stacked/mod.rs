@@ -9,7 +9,7 @@ use tessera_device_linear::{LOCAL, one_launch, trip};
 use tessera_graph::{DType, DimExpr, Op, Order, Pairs, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
 };
 
 const STACKED: &str = include_str!("stacked.cu");
@@ -85,6 +85,7 @@ pub(crate) struct RopeTail {
             self.form.name(),
             self.i8g,
             self.i8g64_bn,
+            self.exact_i8,
             self.wide512,
             (self.x_bf16, self.y_bf16, self.o_bf16),
         ),
@@ -113,12 +114,17 @@ pub(crate) struct FastStacked {
     pub o_bf16: bool,
     pub i8g: usize,
     pub i8g64_bn: usize,
+    /// Int8 weights with exact compute: no bf16 tensor-core staging.
+    pub exact_i8: bool,
     pub form: &'static dyn Stored,
 }
 
 impl FastStacked {
     pub(crate) fn tiled_64(&self) -> bool {
-        self.rows >= self.tiled64_min_rows && self.n.is_multiple_of(64) && self.k.is_multiple_of(32)
+        !self.exact_i8
+            && self.rows >= self.tiled64_min_rows
+            && self.n.is_multiple_of(64)
+            && self.k.is_multiple_of(32)
     }
 
     pub(crate) fn wide_64(&self) -> bool {
@@ -135,6 +141,7 @@ impl FastStacked {
 
     fn lanes_16(&self) -> bool {
         self.i8g > 0
+            && !self.exact_i8
             && !self.wide
             && !self.lanes_64()
             && self.rows >= self.lanes16_min_rows
@@ -520,9 +527,9 @@ fn match_rope_concat(tree: &Tree, at: T) -> Option<(T, RopeTail, T, T)> {
 
 pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let outer = tree.node(at);
-    let (node, out_swap, rope_match) =
+    let (mat, out_swap, rope_match) =
         if let Some((mat, tail, rot, pos)) = match_rope_concat(tree, at) {
-            (tree.node(mat), true, Some((tail, rot, pos)))
+            (mat, true, Some((tail, rot, pos)))
         } else {
             match &outer.term {
                 Term::Op(Op::View(View::Permute(p))) if p[..] == [1, 0, 2] => {
@@ -530,12 +537,13 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
                     if tree.root(inner) || tree.node(inner).term != Term::Op(Op::Matmul) {
                         return None;
                     }
-                    (tree.node(inner), true, None)
+                    (inner, true, None)
                 }
-                Term::Op(Op::Matmul) => (outer, false, None),
+                Term::Op(Op::Matmul) => (at, false, None),
                 _ => return None,
             }
         };
+    let node = tree.node(mat);
     let (x, mut w) = (node.args[0], node.args[1]);
     let (&[batches, n, k], &[xb, rows, xk]) =
         (tree.node(w).shape.as_slice(), tree.node(x).shape.as_slice())
@@ -676,6 +684,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         o_bf16,
         i8g,
         i8g64_bn: 0,
+        exact_i8: i8g > 0 && tree.compute_at(mat) != Compute::Bf16,
         form,
     };
     k.wide512 = wide
@@ -686,6 +695,9 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         && (step | block | first).is_multiple_of(16)
         && w.wide512_min_groups()
             .is_some_and(|mg| batches * (n / 512) >= mg);
+    if wide && k.exact_i8 && !k.wide512 {
+        return None;
+    }
     if k.tiled_64() && i8g64_fast {
         k.i8g64_bn = if k.n.is_multiple_of(128) && rows >= tiled128_min_rows {
             128

@@ -6,7 +6,7 @@ use tessera_graph::{DType, Dim, Op, Pairs, Row, Stage, TensorType, View};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Platform, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, lower};
 use tessera_rule_cases::testing::logits;
 use tessera_testkit::graphs::push_node;
 fn cuda_chip(arch: &str, name: &str, units: usize, bw: f64, limits: Limits) -> Platform {
@@ -42,6 +42,7 @@ fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
         o_bf16: false,
         i8g: 0,
         i8g64_bn: 0,
+        exact_i8: false,
         form: BF16_FORM,
     }
 }
@@ -100,7 +101,10 @@ fn stacked_fuses_join_rope() {
     let i8_pins = Pins::all(i8).activations(BF16_FORM);
     for dev in [
         Device::default().on(h100).pinned(Pins::all(BF16_FORM)),
-        Device::default().on(rtx).pinned(i8_pins),
+        Device::default()
+            .on(rtx)
+            .pinned(i8_pins)
+            .with_compute(Compute::Bf16),
     ] {
         for (rows, want) in [
             (1u64, "tessera_stacked_wide"),
@@ -128,6 +132,7 @@ fn sm121_tiled64_thresholds() {
         Device::default()
             .on(p)
             .pinned(Pins::all(f).activations(BF16_FORM))
+            .with_compute(Compute::Bf16)
     };
     let mut g_w = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 64)], [16, 192, 512]);
     let mut g_w64 = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 64)], [64, 192, 512]);
