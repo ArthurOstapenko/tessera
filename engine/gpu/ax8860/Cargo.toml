@@ -11,7 +11,7 @@ default = []
 ax8860 = ["tessera-gpukit/ax8860"]
 
 [dependencies]
-ax_tinyc = { package = "open-ax8860-tinyc", version = "0.3.0" }
+ax_tinyc = { package = "open-ax8860-tinyc", version = "0.7.0" }
 tessera-gpukit = { workspace = true }
 tessera-mem = { workspace = true }
 

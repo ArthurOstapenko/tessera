@@ -1,8 +1,5 @@
 //! Batch tiling and byte-offset planning for AX8860P linear kernels.
 
-/// Hardware CMM alignment required by Neutron v7 DMA engines.
-pub const CMM_ALIGN: usize = 128;
-
 /// One row slice lowered to an `ax-tinyc` batch launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchSlice {
@@ -48,31 +45,4 @@ pub fn split_batches(
         pos += rows;
     }
     Ok(slices)
-}
-
-/// Compute aligned CMM workspace bytes for one W4A8 projection.
-pub fn w4a8_cmm_bytes(batch: usize, k: usize, n: usize, cores: u8) -> Result<usize, String> {
-    let shmem = 6usize << 20;
-    let gsm = if cores > 1 { 0x30 } else { 0 };
-    let x = batch
-        .checked_mul(k)
-        .ok_or_else(|| "x byte overflow".to_string())?;
-    let w = n
-        .checked_mul(k / 2)
-        .ok_or_else(|| "w byte overflow".to_string())?;
-    let y = batch
-        .checked_mul(n)
-        .ok_or_else(|| "y byte overflow".to_string())?;
-    let mut total = shmem
-        .checked_next_multiple_of(CMM_ALIGN)
-        .ok_or_else(|| "CMM alignment overflow".to_string())?;
-    for part in [gsm, x, w, y] {
-        let aligned = part
-            .checked_next_multiple_of(CMM_ALIGN)
-            .ok_or_else(|| "CMM alignment overflow".to_string())?;
-        total = total
-            .checked_add(aligned)
-            .ok_or_else(|| "CMM total overflow".to_string())?;
-    }
-    Ok(total)
 }

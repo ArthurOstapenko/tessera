@@ -1,9 +1,6 @@
-//! Weight packing for AX8860P W4A8, Code2, and LUT4 kernels.
+//! Weight packing for AX8860P W4A8 and Code2 kernels.
 
 use ax_tinyc::compile::CodeTable;
-
-/// Canonical 16-level NF4 centroids on `[-1, 1]`.
-pub const NF4_CENTROIDS: [f32; 16] = tessera_ax8860::transcode::NF4_LEVELS;
 
 /// Packed `W4A8` weight tensor `[outputs, inputs / 2]` and scale.
 #[derive(Clone, Debug)]
@@ -85,38 +82,6 @@ pub fn unpack_w4_s4(packed: &PackedW4) -> Vec<f32> {
         out.push(f32::from(signed) * packed.scale);
     }
     out
-}
-
-/// Quantize `f32` activations into symmetric `i8` with scale.
-pub fn quant_s8(acts: &[f32]) -> Result<(Vec<i8>, f32), String> {
-    let mut amax = 0.0f32;
-    for &x in acts {
-        if !x.is_finite() {
-            return Err("non-finite activation in S8 quant".to_string());
-        }
-        amax = amax.max(x.abs());
-    }
-    let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-    let inv = 1.0 / scale;
-    let mut out = Vec::with_capacity(acts.len());
-    for &x in acts {
-        out.push((x * inv).round().clamp(-127.0, 127.0) as i8);
-    }
-    Ok((out, scale))
-}
-
-/// Quantize weights into 4-bit LUT codes and group scales.
-pub fn quant_lut4(
-    weights: &[f32],
-    levels: &[f32; 16],
-    group_size: usize,
-) -> Result<(Vec<u8>, Vec<f32>), String> {
-    if group_size == 0 {
-        return Err("LUT4 group_size must be positive".to_string());
-    }
-    Ok(tessera_ax8860::transcode::quant_lut4(
-        weights, levels, group_size,
-    ))
 }
 
 /// Build a 256-entry `CodeTable` for 2-bit codes.

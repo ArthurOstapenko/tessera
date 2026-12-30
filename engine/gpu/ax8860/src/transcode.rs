@@ -50,7 +50,11 @@ fn nearest_index(val: f32, levels: &[f32; 16]) -> u8 {
 }
 
 /// Quantize `weights` into packed 4-bit LUT codes and group scales.
-pub fn quant_lut4(weights: &[f32], levels: &[f32; 16], group_size: usize) -> (Vec<u8>, Vec<f32>) {
+pub(crate) fn quant_lut4(
+    weights: &[f32],
+    levels: &[f32; 16],
+    group_size: usize,
+) -> (Vec<u8>, Vec<f32>) {
     let n_groups = weights.len().div_ceil(group_size);
     let mut scales = Vec::with_capacity(n_groups);
     let mut packed = vec![0u8; weights.len().div_ceil(2)];
