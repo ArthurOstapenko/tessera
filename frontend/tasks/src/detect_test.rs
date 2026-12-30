@@ -1,5 +1,5 @@
 use crate::detect::codec::{
-    EmbedCache, ExtraKpts, LetterboxScratch, decode_full, decode_keypoints, default_labels,
+    EmbedCache, ExtraKpts, LetterboxScratch, Lru, decode_full, decode_keypoints, default_labels,
     letterbox_rgb, letterbox_rgb_into, resolve_classes, scale_box,
 };
 use crate::detect::{PixelPool, evict_pixels, return_pixels, take_pixels};
@@ -113,19 +113,19 @@ fn end2end_topk() {
     assert!(rc(&["not_a_class"]).is_err() && rc(&["99, 100"]).is_err());
     let cleaned = crate::detect::codec::clean_labels(&mk(&["b, a", " a ", "c,,b", ""]));
     assert_eq!(cleaned, ["b", "a", "c"]);
-    let (mut cache, mut encoded) = (EmbedCache::new(|| 0), Vec::<String>::new());
+    let (mut c, mut encoded) = (EmbedCache::new(|| 0), Vec::<String>::new());
     let mut enc = |refs: &[&str]| {
         encoded.extend(refs.iter().map(|s| (*s).to_string()));
         Ok(refs.iter().map(|s| vec![s.as_bytes()[0] as f32]).collect())
     };
-    cache
-        .get_or_encode(&mk(&["a", "b", "c"]), &mut enc)
-        .unwrap();
-    let got = cache.get_or_encode(&mk(&["a", "d"]), &mut enc).unwrap();
+    c.get_or_encode(&mk(&["a", "b", "c"]), &mut enc).unwrap();
+    let got = c.get_or_encode(&mk(&["a", "d"]), &mut enc).unwrap();
     assert_eq!(got, vec![vec![b'a' as f32], vec![b'd' as f32]]);
-    cache.get_or_encode(&mk(&["a", "b"]), &mut enc).unwrap();
+    c.get_or_encode(&mk(&["a", "b", "b"]), &mut enc).unwrap();
     assert_eq!(encoded, mk(&["a", "b", "c", "d", "b"]));
-    assert!(cache.get_or_encode(&mk(&["e"]), |_| Ok(vec![])).is_err());
+    assert!(c.get_or_encode(&mk(&["e"]), |_| Ok(vec![])).is_err());
+    let mut lru = Lru::new();
+    (0..300_000).for_each(|i| lru.insert(i.to_string(), ()));
     let p = dec(Some(&[0]), false, None);
     assert_eq!((p.len(), &*p[0].label), (1, "person"));
     let kp = decode_keypoints(a, &[0.5, -0.5, 0.0], 1, 3, &meta);
