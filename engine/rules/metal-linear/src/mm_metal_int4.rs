@@ -1,5 +1,6 @@
 //! Fast Metal 4 NAX kernels for `int4_g32` wide projections.
 
+use crate::cast_bf16::{CastSpec, cast_bf16_draft};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -25,70 +26,19 @@ const BK: usize = 32;
 const BK_B64: usize = 64;
 const STRIDE: usize = 40;
 const SMEM_B64: usize = 8_192;
-const CAST_ELEMS: usize = 128 * 4 * 4;
 const GUESS: f64 = 1.0e-12;
 const EPI_RELU2: u32 = 64;
 const EPI_CLAMPED_RELU2: u32 = 128;
 const EPI_Y_BF16: u32 = 512;
 
 /// Casts F32 activations to packed BF16 for `int4_g32` NAX.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = if self.pad_m > self.m { "mm_int4_cast_pad" } else { "mm_int4_cast_bf16" },
-    sizes = [self.m, self.pad_m, self.k],
-    work = self.pad_m * self.k,
-    guess = GUESS,
-    accepts = form.name() == "f32",
-    emits = tessera_linear::f32_only,
-    needs = Needs { msl_bfloat: true, tensor_ops: true, ..Needs::metal(THREADS, 0) },
-    order = Order::PerConfig,
-    source = Source::metal(
-        SOURCE,
-        if self.pad_m > self.m { "mm_int4_cast_pad" } else { "mm_int4_cast_bf16" },
-    ),
-    launches = cast_launches,
-    load = cast_load,
-    load_key = load_key((self.m, self.pad_m, self.k)),
-    shared,
-)]
-struct MmInt4Cast {
-    m: usize,
-    pad_m: usize,
-    k: usize,
-}
-
-fn cast_groups(c: &MmInt4Cast) -> usize {
-    (c.pad_m * c.k).div_ceil(CAST_ELEMS).max(1)
-}
-
-fn cast_load(c: &MmInt4Cast, _: usize) -> Option<Load> {
-    let valid = c.m * c.k;
-    let total = c.pad_m * c.k;
-    let mut load = Load {
-        threads: cast_groups(c) * THREADS,
-        group: THREADS,
-        trips: 4.0,
-        reads: vec![(4 * valid) as f64],
-        written: (2 * total) as f64,
-        flight: 512.0,
-        ..Load::default()
-    };
-    load.trip.fresh = 1.0;
-    Some(load)
-}
-
-fn cast_launches(c: &MmInt4Cast, step: &Step) -> Vec<Launch> {
-    let valid = Arg::count(c.m * c.k);
-    let args = if c.pad_m > c.m {
-        vec![step.read(0), step.out(), valid, Arg::count(c.pad_m * c.k)]
-    } else {
-        vec![step.read(0), step.out(), valid]
-    };
-    vec![Launch {
-        args,
-        shape: Shape::grid((cast_groups(c), 1), THREADS),
-    }]
-}
+const CAST: &CastSpec = &CastSpec {
+    entries: ["mm_int4_cast_bf16", "mm_int4_cast_pad"],
+    source: SOURCE,
+    passes: 4,
+    fresh: true,
+    dims: false,
+};
 
 /// Pipelined sub-16KB Metal 4 NAX matmul for `int4_g32`.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -259,18 +209,8 @@ pub(crate) fn int4_nax_drafts(
     let mut out = Vec::with_capacity(3);
     let mut mm_reads = reads.to_vec();
     if cast_x {
-        out.push(
-            Draft::new(
-                MmInt4Cast {
-                    m: site.m,
-                    pad_m,
-                    k: site.k,
-                },
-                [reads[0]],
-                (pad_m * site.k).div_ceil(2),
-            )
-            .choice(choice),
-        );
+        let cast = cast_bf16_draft(CAST, [site.m, pad_m, site.k], None, reads[0]);
+        out.push(cast.choice(choice));
         mm_reads[0] = Read::Draft(0);
     }
     let k_idx = out.len();

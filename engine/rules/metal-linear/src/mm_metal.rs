@@ -1,5 +1,6 @@
 //! Native Metal simdgroup_matrix prefill matmul across dense and block forms.
 
+use crate::cast_bf16::{CastSpec, cast_bf16_draft};
 use tessera_graph::{Act, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -310,46 +311,13 @@ const DEQ_THREADS: usize = 256;
 const DEQ_ITERS: usize = 8;
 
 /// Casts F32 activations to zero-padded BF16 rows for static-extent NAX.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "mm_cast_bf16_pad", sizes = [self.m, self.pad_m, self.k], work = self.pad_m * self.k,
-    guess = GUESS, accepts = form.name() == "f32", emits = form.name() == "f32",
-    needs = Needs { msl_bfloat: true, tensor_ops: true, ..Needs::metal(128, 0) },
-    order = Order::PerConfig, source = tessera_lower::Source::metal(TX_SOURCE, "mm_cast_bf16_pad"),
-    launches = cast_pad_launches, load = cast_pad_load,
-    load_key = tessera_lower::load_key((self.m, self.pad_m, self.k)),
-    shared,
-)]
-struct MetalMmCastPad {
-    m: usize,
-    pad_m: usize,
-    k: usize,
-}
-
-fn cast_pad_load(c: &MetalMmCastPad, _: usize) -> Option<Load> {
-    let total = c.pad_m * c.k;
-    Some(Load {
-        threads: total.div_ceil(1024).max(1) * 128,
-        group: 128,
-        trips: 2.0,
-        reads: vec![(4 * c.m * c.k) as f64],
-        written: (2 * total) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
-}
-
-fn cast_pad_launches(c: &MetalMmCastPad, step: &Step) -> Vec<Launch> {
-    let shape = Shape::grid(((c.pad_m * c.k).div_ceil(1024).max(1), 1), 128);
-    let args = vec![
-        step.read(0),
-        step.out(),
-        Arg::count(c.m),
-        Arg::count(c.pad_m),
-        Arg::count(c.k),
-    ];
-    vec![Launch { args, shape }]
-}
+const CAST: &CastSpec = &CastSpec {
+    entries: ["mm_cast_bf16_pad"; 2],
+    source: TX_SOURCE,
+    passes: 2,
+    fresh: false,
+    dims: true,
+};
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -814,8 +782,8 @@ fn base_site(
             let mut mm_idx = 0usize;
             if tx_k.x == TxX::Bf16 {
                 let pad_m = m.next_multiple_of(tx_k.bm);
-                let cast = MetalMmCastPad { m, pad_m, k };
-                drafts.push(Draft::new(cast, [reads[0]], (pad_m * k) / 2).choice(choice));
+                let cast = cast_bf16_draft(CAST, [m, pad_m, k], None, reads[0]);
+                drafts.push(cast.choice(choice));
                 mm_reads[0] = Read::Draft(0);
                 mm_idx = 1;
                 skip_plain = tree.tensor_ops;

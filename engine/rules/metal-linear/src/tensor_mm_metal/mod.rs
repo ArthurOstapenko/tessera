@@ -1,5 +1,6 @@
 //! Metal 4 tensor-op (`matmul2d`) dense BF16 prefill matmul.
 
+use crate::cast_bf16::{CastSpec, cast_bf16_draft};
 use crate::post::Post;
 use crate::tiled_metal::matmul_node;
 use tessera_graph::Order;
@@ -37,9 +38,6 @@ const BLOCK_64X64: (usize, usize, usize) = (64, 64, 64);
 const BLOCK_32X64: (usize, usize, usize) = (32, 64, 64);
 const THREADS_2SG: usize = 64;
 const THREADS_4SG: usize = 128;
-const CAST_THREADS: usize = 128;
-const CAST_PASSES: usize = 8;
-const CAST_GROUP_ELEMS: usize = CAST_THREADS * CAST_PASSES * 4;
 const BAND: usize = 8;
 const MIN_ROWS: usize = 64;
 const MIN_N: usize = 16;
@@ -231,80 +229,17 @@ struct TensorMmMetal {
 }
 
 /// Casts F32 activations to packed BF16 for native BF16×BF16 `matmul2d`.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = if self.pad_m > self.m { "tmm_cast_bf16_pad" } else { "tmm_cast_bf16" },
-    sizes = [self.m, self.pad_m, self.k],
-    work = self.pad_m * self.k,
-    guess = GUESS,
-    accepts = form.name() == "f32",
-    emits = tessera_linear::f32_only,
-    needs = Needs { msl_bfloat: true, tensor_ops: true, ..Needs::metal(CAST_THREADS, 0) },
-    order = Order::PerConfig,
-    source = Source::metal(
-        SOURCE,
-        if self.pad_m > self.m { "tmm_cast_bf16_pad" } else { "tmm_cast_bf16" },
-    ),
-    launches = cast_launches,
-    load = cast_load,
-    load_key = tessera_lower::load_key((self.m, self.pad_m, self.k, self.shares)),
-    shared,
-)]
-struct TmmCastBf16 {
-    m: usize,
-    pad_m: usize,
-    k: usize,
-    shares: usize,
-}
-
-fn cast_groups(c: &TmmCastBf16) -> usize {
-    (c.pad_m * c.k).div_ceil(CAST_GROUP_ELEMS).max(1)
-}
-
-fn cast_load(c: &TmmCastBf16, _: usize) -> Option<Load> {
-    let valid = c.m * c.k;
-    let total = c.pad_m * c.k;
-    let groups = cast_groups(c);
-    let shares = c.shares.max(1);
-    let share = shares as f64;
-    let mut load = Load {
-        threads: (groups * CAST_THREADS).div_ceil(shares),
-        group: CAST_THREADS,
-        trips: CAST_PASSES as f64 / share,
-        reads: vec![(4 * valid) as f64 / share],
-        written: (2 * total) as f64 / share,
-        flight: 512.0,
-        ..Load::default()
-    };
-    load.trip.fresh = 1.0;
-    Some(load)
-}
-
-fn cast_launches(c: &TmmCastBf16, step: &Step) -> Vec<Launch> {
-    let shape = Shape::grid((cast_groups(c), 1), CAST_THREADS);
-    let mut args = vec![step.read(0), step.out(), Arg::count(c.m * c.k)];
-    if c.pad_m > c.m {
-        args.push(Arg::count(c.pad_m * c.k));
-    }
-    vec![Launch { args, shape }]
-}
+const CAST: &CastSpec = &CastSpec {
+    entries: ["tmm_cast_bf16", "tmm_cast_bf16_pad"],
+    source: SOURCE,
+    passes: 8,
+    fresh: true,
+    dims: false,
+};
 
 /// Casts F32 activations to packed BF16.
 pub fn cast_draft(m: usize, k: usize, shares: usize, x: Read) -> Draft {
-    cast_pad_draft(m, m, k, shares, x)
-}
-
-fn cast_pad_draft(m: usize, pad_m: usize, k: usize, shares: usize, x: Read) -> Draft {
-    Draft::new(
-        TmmCastBf16 {
-            m,
-            pad_m,
-            k,
-            shares,
-        },
-        [x],
-        (pad_m * k).div_ceil(2),
-    )
+    cast_bf16_draft(CAST, [m, m, k], Some(shares), x)
 }
 
 /// Quantizes F32 activations to row-scaled int8 for W8A8 INT8 `matmul2d`.
@@ -670,7 +605,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 && (1..16).contains(&(m % BLOCK_32X64.0))
                 && u32::try_from(pad_rows.saturating_mul(k)).is_ok();
             let cast = if use_pad {
-                cast_pad_draft(m, pad_rows, k, shares, x_node)
+                cast_bf16_draft(CAST, [m, pad_rows, k], Some(shares), x_node)
             } else {
                 cast_draft(m, k, shares, x_node)
             };
