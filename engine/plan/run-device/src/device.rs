@@ -79,6 +79,8 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) plans: Lru<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
+    /// Caller's un-rewritten buffer sizes for the active plan.
+    pub(crate) raw_buffers: Vec<usize>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
     pub(crate) graphs: Lru<GraphKey, GraphSet<D::Graph>>,
     /// Drained graphs waiting on stream sync before drop.
@@ -200,6 +202,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             compiled: Kernels::default(),
             plans: Lru::bounded(usize::MAX, prepared_budget(integrated)),
             ptrs: Vec::new(),
+            raw_buffers: Vec::new(),
             graphs: Lru::bounded(max_graphs, max_graph_steps),
             evicted: Vec::new(),
             retired: Vec::new(),

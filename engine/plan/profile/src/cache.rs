@@ -492,6 +492,7 @@ pub struct Prepared<K> {
     pub range_dims: HashMap<(usize, usize), Vec<DimName>>,
     pub bound: Vec<usize>,
     pub ptrs: Vec<u64>,
+    pub raw_buffers: Vec<usize>,
     pub bound_gen: Option<u64>,
     pub beside: u64,
 }

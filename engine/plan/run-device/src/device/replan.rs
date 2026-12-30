@@ -233,6 +233,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             range_dims: std::mem::take(&mut self.range_dims),
             bound,
             ptrs,
+            raw_buffers: std::mem::take(&mut self.raw_buffers),
             bound_gen,
             beside,
         };
@@ -300,6 +301,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.step_marked = cached.step_marked;
         self.attrs = cached.attrs;
         self.range_dims = cached.range_dims;
+        self.raw_buffers = cached.raw_buffers;
         if reuse_bound {
             self.base.held.restore_bound(cached.bound);
             self.ptrs = cached.ptrs;
@@ -309,7 +311,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Finishes switching to a plan whose kernels are already built.
-    fn rebind(&mut self, plan: &Plan, stale: bool) -> Result<(), Error> {
+    fn rebind(&mut self, plan: &Plan, raw_bufs: &[usize], stale: bool) -> Result<(), Error> {
         if self.base.plan.id != plan.id || self.base.plan.buffers != plan.buffers {
             self.base.adopt(plan);
         }
@@ -321,6 +323,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.sync_grid();
         self.ready(plan)?;
+        self.raw_buffers = raw_bufs.to_vec();
         self.dirty = false;
         Ok(())
     }
@@ -357,14 +360,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.poisoned {
             // Require a full context drain before clearing late-failure poison.
             self.ctx.finish()?;
-            self.poisoned = false;
-            self.fence.clear();
+            (self.poisoned, _) = (false, self.fence.clear());
             self.note_pager_sync(true);
         }
         self.fence.check_access(self.ctx)?;
+        let raw_bufs = &plan.buffers;
         let pending = self.dirty || !self.retired.is_empty() || !self.evicted.is_empty();
         let same_active =
-            plan.id != 0 && plan.id == self.base.plan.id && self.base.plan.buffers == plan.buffers;
+            plan.id != 0 && plan.id == self.base.plan.id && self.raw_buffers == *raw_bufs;
         if !pending && same_active {
             return Ok(());
         }
@@ -379,17 +382,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && self.plans.get(&plan.id).is_some_and(|c| {
                 c.bound_gen == Some(self.base.held.generation())
                     && c.beside == self.base.beside
-                    && c.plan.buffers == plan.buffers
+                    && c.raw_buffers == *raw_bufs
             })
         {
             // Stay dirty until cached grid setup succeeds.
             self.dirty = true;
             let cached = self.plans.remove(&plan.id).expect("cached plan present");
-            let prev_bound = self.base.held.bound_indices().to_vec();
-            let prev_ptrs = std::mem::take(&mut self.ptrs);
-            let prev_gen = Some(self.base.held.generation());
-            let prev_beside = self.base.beside;
-            let prev = (prev_bound, prev_ptrs, prev_gen, prev_beside);
+            let prev = (
+                self.base.held.bound_indices().to_vec(),
+                std::mem::take(&mut self.ptrs),
+                Some(self.base.held.generation()),
+                self.base.beside,
+            );
             self.stash_for_cached(cached.plan.id, prev, sum.as_deref_mut())?;
             let stale = self.restore_plan(cached, true);
             if !self.base.plan.kept.is_empty() {
@@ -449,13 +453,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             crate::pause_grid(&mut sum)?;
         }
         let prev_bound = self.base.held.bound_indices().to_vec();
-        let prev_ptrs = self.ptrs.clone();
+        let (prev_ptrs, prev_beside) = (self.ptrs.clone(), self.base.beside);
         let mut prev_gen = (!self.dirty).then_some(self.base.held.generation());
-        let prev_beside = self.base.beside;
-        let had_pager = self.pager.is_some();
+        let (had_pager, had_shelf) = (self.pager.is_some(), self.shelf.is_some());
         let staged =
             super::pager::prepare(&mut self.pager, self.ctx, plan, &self.base, page_reserve)?;
-        let had_shelf = self.shelf.is_some();
         let staged = tessera_run::shelf::prepare(
             &mut self.shelf,
             self.ctx,
@@ -468,8 +470,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let drop_new_pager = |this: &mut Self| {
             if !had_pager {
-                this.pager = None;
-                this.base.beside = prev_beside;
+                (this.pager, this.base.beside) = (None, prev_beside);
             }
             if !had_shelf {
                 this.shelf = None;
@@ -601,6 +602,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && plan.id == self.base.plan.id
             && self.base.plan.buffers == plan.buffers
         {
+            self.raw_buffers = raw_bufs.to_vec();
             return Ok(());
         }
         self.trim_snaps(expanded + extra + reserve(self), avail, sum.as_deref_mut())
@@ -785,7 +787,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && (plan.id == self.base.plan.id || same_kept)
         {
             self.rekey_graphs(self.base.plan.id, plan.id, sum.as_deref_mut())?;
-            return self.rebind(plan, false);
+            return self.rebind(plan, raw_bufs, false);
         }
         let cached = (plan.id != 0)
             .then(|| {
@@ -805,7 +807,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let prev = (prev_bound, prev_ptrs, prev_gen, prev_beside);
             self.stash_for_cached(plan.id, prev, sum.as_deref_mut())?;
             let stale = self.restore_plan(cached, false);
-            return self.rebind(plan, stale);
+            return self.rebind(plan, raw_bufs, stale);
         }
         let compile_start = self.base.profile.is_some().then(Instant::now);
         crate::pause_grid(&mut sum)?;
@@ -862,6 +864,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             Some(arc) => self.base.adopt_shared(arc),
             None => self.base.adopt(plan),
         }
+        self.raw_buffers = raw_bufs.to_vec();
         self.dirty = false;
         tessera_run::Run::note_cold_event(self);
         if let Some(t0) = compile_start {
