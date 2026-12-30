@@ -39,7 +39,8 @@ fn streamk_lowering_and_parity() {
     ] {
         let (act, dt) = act_form(bf16);
         let base = live_dev(&s, pins_mx8(act, act), Compute::Bf16).favoring(K128);
-        let on = pf_knobs(base, &["min_groups_128=1"]);
+        // sm_121 gives wide mid-batch shapes to mx8. Keep them here.
+        let on = pf_knobs(base, &["min_groups_128=1", "wide_min_rows_128=16"]);
         let off = pf_knobs(on.clone(), &["stream_k=0"]);
         let g = mm_graph(n as u64, k as u64, false, dt);
         let (ps, pb) = (low(&g, m as u64, &on), low(&g, m as u64, &off));
