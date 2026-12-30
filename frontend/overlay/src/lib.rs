@@ -4,6 +4,7 @@ mod graph;
 #[cfg(test)]
 mod graph_test;
 mod keys;
+pub mod lokr;
 pub mod merge;
 mod offer;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, register};
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
 
+use lokr::{LokrFactor, LokrTerm, RawLokr, parse_lokr};
 use merge::{LoadedTerm, LowRankData, Side, SliceOp, source_row, transpose_2d};
 use std::collections::HashMap;
 use std::error::Error;
@@ -91,6 +93,13 @@ pub enum EntryKind {
         a: String,
         b: String,
         rank: usize,
+        in_dim: usize,
+        out_dim: usize,
+        scale: f32,
+    },
+    Lokr {
+        w1: LokrFactor,
+        w2: LokrFactor,
         in_dim: usize,
         out_dim: usize,
         scale: f32,
@@ -174,6 +183,7 @@ pub struct SpectralTerm {
 #[derive(Clone, Debug)]
 pub enum Term {
     LowRank(LowRankTerm),
+    Lokr(LokrTerm),
     Spectral(SpectralTerm),
     Diff {
         file: usize,
@@ -451,8 +461,38 @@ fn graph_term(weight: u32, term: &Term) -> Option<(GraphOverlay, [ExtraWeight; 2
                 },
             ],
         )),
-        Term::Diff { .. } | Term::Replace { .. } => None,
+        Term::Lokr(_) | Term::Diff { .. } | Term::Replace { .. } => None,
     }
+}
+
+/// Validates 2D overlay dims against `base_shape` and `op`, returning `out_rows`.
+fn check_2d_dims(
+    stem: &str,
+    target: &str,
+    base_shape: &[usize],
+    in_dim: usize,
+    out_dim: usize,
+    op: SliceOp,
+) -> Result<usize, Failure> {
+    if base_shape.len() != 2 || base_shape[1] != in_dim {
+        return Err(format!(
+            "overlay `{stem}` in_dim {in_dim} mismatches `{target}` {base_shape:?}"
+        )
+        .into());
+    }
+    let out_rows = base_shape[0];
+    let ok = match op {
+        SliceOp::Full => out_dim == out_rows,
+        SliceOp::Third(_) => out_dim == out_rows * 3,
+        SliceOp::SwapHalves => out_dim == out_rows && out_rows.is_multiple_of(2),
+    };
+    if !ok {
+        return Err(format!(
+            "overlay `{stem}` out_dim {out_dim} mismatches `{target}` {base_shape:?}"
+        )
+        .into());
+    }
+    Ok(out_rows)
 }
 
 /// Validates `entry` against `base_shape` and returns one `Term`.
@@ -534,31 +574,30 @@ pub(crate) fn fit_term(
             out_dim,
             scale,
         } => {
-            if base_shape.len() != 2 || base_shape[1] != *in_dim {
-                return Err(format!(
-                    "overlay `{}` in_dim {in_dim} mismatches `{target}` {base_shape:?}",
-                    entry.stem
-                )
-                .into());
-            }
-            let out_rows = base_shape[0];
-            let ok = match op {
-                SliceOp::Full => *out_dim == out_rows,
-                SliceOp::Third(_) => *out_dim == out_rows * 3,
-                SliceOp::SwapHalves => *out_dim == out_rows && out_rows.is_multiple_of(2),
-            };
-            if !ok {
-                return Err(format!(
-                    "overlay `{}` out_dim {out_dim} mismatches `{target}` {base_shape:?}",
-                    entry.stem
-                )
-                .into());
-            }
+            let out_rows = check_2d_dims(&entry.stem, target, base_shape, *in_dim, *out_dim, op)?;
             Ok(Term::LowRank(LowRankTerm {
                 file,
                 a: a.clone(),
                 b: b.clone(),
                 rank: *rank,
+                in_dim: *in_dim,
+                out_rows,
+                scale: *scale,
+                op,
+            }))
+        }
+        EntryKind::Lokr {
+            w1,
+            w2,
+            in_dim,
+            out_dim,
+            scale,
+        } => {
+            let out_rows = check_2d_dims(&entry.stem, target, base_shape, *in_dim, *out_dim, op)?;
+            Ok(Term::Lokr(LokrTerm {
+                file,
+                w1: w1.clone(),
+                w2: w2.clone(),
                 in_dim: *in_dim,
                 out_rows,
                 scale: *scale,
@@ -586,6 +625,7 @@ pub(crate) fn load_terms(
                     op: lr.op,
                 }));
             }
+            Term::Lokr(lk) => out.push(LoadedTerm::Lokr(lk.load(files)?)),
             Term::Spectral(sp) => out.push(LoadedTerm::Spectral {
                 q: files[sp.file].floats(&sp.q)?,
                 rank: sp.rank,
@@ -607,6 +647,12 @@ pub(crate) fn load_terms(
 enum Part {
     Down,
     Up,
+    LokrW1,
+    LokrW1A,
+    LokrW1B,
+    LokrW2,
+    LokrW2A,
+    LokrW2B,
     Alpha,
     Diff,
     SpectralQ,
@@ -618,6 +664,7 @@ enum Part {
 struct RawEntry {
     down: Option<String>,
     up: Option<String>,
+    lokr: RawLokr,
     alpha: Option<String>,
     diff: Option<String>,
     spec_q: Option<String>,
@@ -723,7 +770,7 @@ fn peft_adapter_key(name: &str) -> Option<(&str, Part)> {
 fn parse_suffix(name: &str, mode: Mode) -> Result<(&str, Part), Failure> {
     let unsupported = [
         ".dora_scale",
-        ".lokr_",
+        ".lokr_t2",
         ".hada_",
         ".lora_B.bias",
         ".lora_up.bias",
@@ -741,6 +788,12 @@ fn parse_suffix(name: &str, mode: Mode) -> Result<(&str, Part), Failure> {
         (".lora_up.weight", Part::Up),
         (".lora.down.weight", Part::Down),
         (".lora.up.weight", Part::Up),
+        (".lokr_w1", Part::LokrW1),
+        (".lokr_w1_a", Part::LokrW1A),
+        (".lokr_w1_b", Part::LokrW1B),
+        (".lokr_w2", Part::LokrW2),
+        (".lokr_w2_a", Part::LokrW2A),
+        (".lokr_w2_b", Part::LokrW2B),
         (".alpha", Part::Alpha),
         (".diff", Part::Diff),
         (".Q", Part::SpectralQ),
@@ -750,6 +803,9 @@ fn parse_suffix(name: &str, mode: Mode) -> Result<(&str, Part), Failure> {
         if let Some(stem) = name.strip_suffix(suffix) {
             return Ok((stem, part));
         }
+    }
+    if name.contains(".lokr_") {
+        return Err(format!("unsupported overlay tensor `{name}`").into());
     }
     if let Some(found) = peft_adapter_key(name) {
         return Ok(found);
@@ -795,7 +851,7 @@ fn check_mode(mode: Mode, kind: &EntryKind, stem: &str, scale: f32) -> Result<()
         (Mode::Auto, _)
             | (
                 Mode::Lora,
-                EntryKind::LowRank { .. } | EntryKind::Diff { .. }
+                EntryKind::LowRank { .. } | EntryKind::Lokr { .. } | EntryKind::Diff { .. }
             )
             | (Mode::Spectral, EntryKind::Spectral { .. })
             | (Mode::Diff, EntryKind::Diff { .. })
@@ -823,6 +879,12 @@ fn parse_entries(
         match part {
             Part::Down => e.down = Some(slice.name),
             Part::Up => e.up = Some(slice.name),
+            Part::LokrW1 => e.lokr.w1 = Some(slice.name),
+            Part::LokrW1A => e.lokr.w1_a = Some(slice.name),
+            Part::LokrW1B => e.lokr.w1_b = Some(slice.name),
+            Part::LokrW2 => e.lokr.w2 = Some(slice.name),
+            Part::LokrW2A => e.lokr.w2_a = Some(slice.name),
+            Part::LokrW2B => e.lokr.w2_b = Some(slice.name),
             Part::Alpha => e.alpha = Some(slice.name),
             Part::Diff => e.diff = Some(slice.name),
             Part::SpectralQ => e.spec_q = Some(slice.name),
@@ -839,6 +901,7 @@ fn parse_entries(
         let kinds = usize::from(e.spec_q.is_some())
             + usize::from(e.diff.is_some())
             + usize::from(e.down.is_some() || e.up.is_some())
+            + usize::from(e.lokr.any())
             + usize::from(e.replace.is_some());
         if kinds > 1 {
             return Err(format!("ambiguous overlay tensors for `{stem}`").into());
@@ -908,6 +971,9 @@ fn parse_entries(
                 out_dim: b_sh[0],
                 scale: spec.scale * alpha / denom,
             }
+        } else if e.lokr.any() {
+            has_other = true;
+            parse_lokr(src, &stem, &e.lokr, e.alpha.as_deref(), meta, spec.scale)?
         } else if let Some(rep) = &e.replace {
             let shape = src.shape(rep).ok_or("missing replace shape")?.to_vec();
             has_replace = true;

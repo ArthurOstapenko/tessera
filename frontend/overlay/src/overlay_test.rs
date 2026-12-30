@@ -318,3 +318,43 @@ fn overlay_drops_input_scale() {
     let g = |n: &str| m.input_scale(n);
     assert_eq!([g(a), g(b), g("missing")], [None, Some(0.25), None]);
 }
+
+#[test]
+fn lokr_merge() {
+    let base = tessera_testkit::scratch("lokr_base.safetensors");
+    sf(&base, &[("a.weight", &[4, 4], &[1.0; 16])]);
+    let full = tessera_testkit::scratch("lokr_full.safetensors");
+    sf(
+        &full,
+        &[
+            ("diffusion_model.a.lokr_w1", &[2, 2], &[1.0, 2.0, 0.0, 3.0]),
+            ("diffusion_model.a.lokr_w2", &[2, 2], &[2.0, 0.0, 1.0, 4.0]),
+            ("diffusion_model.a.alpha", &[], &[1e10]),
+        ],
+    );
+    let spec = OverlaySpec::parse_lora(&full.to_string_lossy()).unwrap();
+    let offer = OverlayOffer::open(Box::new(File::open(&base).unwrap()), &[spec]).unwrap();
+    let got = offer.floats("a.weight").unwrap();
+    let want = [
+        3.0, 1.0, 5.0, 1.0, 2.0, 5.0, 3.0, 9.0, 1.0, 1.0, 7.0, 1.0, 1.0, 1.0, 4.0, 13.0,
+    ];
+    assert_eq!(got, want);
+
+    let dec = tessera_testkit::scratch("lokr_dec.safetensors");
+    sf(
+        &dec,
+        &[
+            ("a.lokr_w1", &[2, 2], &[1.0, 0.0, 0.0, 1.0]),
+            ("a.lokr_w2_a", &[2, 1], &[2.0, 4.0]),
+            ("a.lokr_w2_b", &[1, 2], &[1.0, 3.0]),
+            ("a.alpha", &[], &[0.5]),
+        ],
+    );
+    let dspec = OverlaySpec::parse_lora(&dec.to_string_lossy()).unwrap();
+    let doffer = OverlayOffer::open(Box::new(File::open(&base).unwrap()), &[dspec]).unwrap();
+    let dgot = doffer.floats("a.weight").unwrap();
+    let dwant = [
+        2.0, 4.0, 1.0, 1.0, 3.0, 7.0, 1.0, 1.0, 1.0, 1.0, 2.0, 4.0, 1.0, 1.0, 3.0, 7.0,
+    ];
+    assert_eq!(dgot, dwant);
+}

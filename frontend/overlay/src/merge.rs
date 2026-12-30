@@ -31,9 +31,21 @@ pub(crate) struct LowRankData {
     pub op: SliceOp,
 }
 
+/// Decoded LoKR factors for `scale * (w1 ⊗ w2)`.
+pub(crate) struct LokrData {
+    pub w1: Vec<f32>,
+    pub w1_cols: usize,
+    pub w2: Vec<f32>,
+    pub w2_rows: usize,
+    pub w2_cols: usize,
+    pub scale: f32,
+    pub op: SliceOp,
+}
+
 /// Decoded overlay operation ready to merge into one tensor.
 pub(crate) enum LoadedTerm {
     LowRank(LowRankData),
+    Lokr(LokrData),
     Spectral {
         q: Vec<f32>,
         rank: usize,
@@ -148,6 +160,30 @@ fn add_lowrank(
     }
 }
 
+/// Accumulates one LoKR Kronecker term into a strip of rows.
+fn add_lokr(
+    tile: &mut [f32],
+    rows: usize,
+    in_cols: usize,
+    row_base: usize,
+    out_rows: usize,
+    lk: &LokrData,
+) {
+    for i in 0..rows {
+        let sr = source_row(lk.op, row_base + i, out_rows);
+        let w1_row = &lk.w1[(sr / lk.w2_rows) * lk.w1_cols..][..lk.w1_cols];
+        let w2_row = &lk.w2[(sr % lk.w2_rows) * lk.w2_cols..][..lk.w2_cols];
+        let dst = &mut tile[i * in_cols..(i + 1) * in_cols];
+        for (j1, &v1) in w1_row.iter().enumerate() {
+            let s = v1 * lk.scale;
+            let chunk = &mut dst[j1 * lk.w2_cols..(j1 + 1) * lk.w2_cols];
+            for (d, &v2) in chunk.iter_mut().zip(w2_row) {
+                *d += s * v2;
+            }
+        }
+    }
+}
+
 /// Applies local terms to a contiguous strip of rows.
 fn apply_strip(
     tile: &mut [f32],
@@ -160,6 +196,7 @@ fn apply_strip(
     for term in terms {
         match term {
             LoadedTerm::LowRank(lr) => add_lowrank(tile, rows, in_cols, row_base, out_rows, lr),
+            LoadedTerm::Lokr(lk) => add_lokr(tile, rows, in_cols, row_base, out_rows, lk),
             LoadedTerm::Spectral {
                 q,
                 rank,
