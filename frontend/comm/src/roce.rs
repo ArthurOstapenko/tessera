@@ -184,7 +184,7 @@ fn ipv4(gid: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(word))
 }
 
-/// The device's RoCE v2 IPv4 GIDs under `root`, by index.
+/// RoCE v2 IPv4 GIDs by index, PCI netdevs before uppers.
 pub(crate) fn gids(root: &Path, device: &str) -> Result<Vec<(u32, Ipv4Addr)>, Error> {
     let base = root.join(device);
     let names = |dir: PathBuf| -> Result<Vec<String>, Error> {
@@ -202,16 +202,22 @@ pub(crate) fn gids(root: &Path, device: &str) -> Result<Vec<(u32, Ipv4Addr)>, Er
     }
     indexes.sort_unstable();
     let text = |path: PathBuf| fs::read_to_string(path).unwrap_or_default();
-    let mut found = Vec::new();
+    let (mut found, mut uppers) = (Vec::new(), Vec::new());
     for i in indexes {
         let kind = text(port.join(format!("gid_attrs/types/{i}")));
         let ndev = text(port.join(format!("gid_attrs/ndevs/{i}")));
         let Some(addr) = ipv4(&text(port.join(format!("gids/{i}")))) else {
             continue;
         };
-        if kind.trim() == "RoCE v2" && netdevs.contains(&ndev.trim().to_string()) {
+        if kind.trim() != "RoCE v2" {
+            continue;
+        }
+        if netdevs.contains(&ndev.trim().to_string()) {
             found.push((i, addr));
+        } else {
+            uppers.push((i, addr));
         }
     }
+    found.extend(uppers);
     Ok(found)
 }
