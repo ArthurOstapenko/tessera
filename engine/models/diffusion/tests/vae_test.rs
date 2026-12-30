@@ -2,7 +2,7 @@
 
 use tessera_interp::{Tensor, run};
 use tessera_models_diffusion::vae::{
-    Config, TAPS, TOKEN, down_neighbours, encode_program, neighbours, program,
+    Config, STRIP_ELEMS, TAPS, TOKEN, down_neighbours, encode_program, neighbours, program,
 };
 use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
@@ -87,14 +87,18 @@ fn eval_vae(c: &Config, g: &tessera_trace::Graph, ws: &[Tensor], x: Tensor, enc:
 #[test]
 fn rectangular_transpose_equivariance() {
     let (h, w) = (2usize, 3usize);
-    let mk = |g| Config {
+    let mk = |g, strip_elems| Config {
         grid: g,
         widths: vec![32; 4],
         depth: 2,
         bn_eps: 1e-4,
         max_seqs: 1,
+        strip_elems,
     };
-    let (c1, c2) = (mk([h as u64, w as u64]), mk([w as u64, h as u64]));
+    let (c1, c2) = (
+        mk([h as u64, w as u64], STRIP_ELEMS),
+        mk([w as u64, h as u64], 32 * TAPS * 32),
+    );
     let [oh, ow] = c1.sides().last().unwrap().map(|v| v as usize);
     let flip_tok = |src: &[f32]| {
         let mut dst = vec![0.0; src.len()];

@@ -17,6 +17,13 @@ const EPS: f32 = 1e-6;
 pub const TAPS: u64 = 9;
 /// Up blocks the graph builds.
 const LEVELS: usize = 4;
+/// Default im2col scratch elements per conv strip (64 MB BF16).
+pub const STRIP_ELEMS: u64 = 32 * 1024 * 1024;
+
+fn strip_pixels(width: u64, limit: u64) -> u64 {
+    let raw = (limit / (TAPS * width.max(1))).max(1);
+    if raw >= 64 { raw & !63 } else { raw }
+}
 
 pub struct Config {
     /// Transformer tokens `[height, width]`. The latent is twice that.
@@ -28,6 +35,8 @@ pub struct Config {
     /// The batch norm's floor under the variance.
     pub bn_eps: f32,
     pub max_seqs: u64,
+    /// Max im2col elements per 3x3 conv strip.
+    pub strip_elems: u64,
 }
 
 impl Config {
@@ -73,6 +82,7 @@ impl Config {
             depth: layers + 1,
             bn_eps: k.need(&["batch_norm_eps"]),
             max_seqs,
+            strip_elems: STRIP_ELEMS,
         }
     }
 
@@ -315,10 +325,46 @@ impl Affine {
         x.matmul(&self.weight).add_vector(&self.bias)
     }
 
-    /// A 3x3 convolution: gather neighbours, then multiply.
-    pub(crate) fn conv(&self, x: &Tensor, ids: &Tensor, [pixels, width]: [u64; 2]) -> Tensor {
-        let near = x.permute(&[1, 0, 2]).gather(ids).permute(&[2, 0, 1, 3]);
-        self.apply(&near.reshape(shape(&[pixels, TAPS * width])))
+    /// A 3x3 convolution: gather neighbours in bounded strips, then multiply.
+    pub(crate) fn conv(&self, x: &Tensor, ids: &Tensor, dims: [u64; 2]) -> Tensor {
+        self.conv_limit(x, ids, dims, STRIP_ELEMS)
+    }
+
+    fn conv_limit(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        [pixels, width]: [u64; 2],
+        limit: u64,
+    ) -> Tensor {
+        let chunk = strip_pixels(width, limit);
+        let x_t = x.permute(&[1, 0, 2]);
+        if pixels <= chunk {
+            let near = x_t.gather(ids).permute(&[2, 0, 1, 3]);
+            return self.apply(&near.reshape(shape(&[pixels, TAPS * width])));
+        }
+        let mut strips = Vec::new();
+        let mut start = 0;
+        while start < pixels {
+            let len = (pixels - start).min(chunk);
+            let strip_ids = ids.slice(0, start, len);
+            let near = x_t.gather(&strip_ids).permute(&[2, 0, 1, 3]);
+            let out = self.apply(&near.reshape(shape(&[len, TAPS * width])));
+            strips.push(out.permute(&[0, 2, 1]));
+            start += len;
+        }
+        while strips.len() > 1 {
+            let mut next = Vec::with_capacity(strips.len().div_ceil(2));
+            let mut iter = strips.into_iter();
+            while let Some(a) = iter.next() {
+                match iter.next() {
+                    Some(b) => next.push(a.concat(&b)),
+                    None => next.push(a),
+                }
+            }
+            strips = next;
+        }
+        strips.remove(0).permute(&[0, 2, 1])
     }
 }
 
@@ -358,8 +404,13 @@ impl<N> Resnet<N> {
 }
 
 impl Resnet {
-    fn apply(&self, x: &Tensor, ids: &Tensor, dims: [u64; 3]) -> Tensor {
-        self.apply_with(x, ids, dims, GroupNorm::apply)
+    fn apply(&self, x: &Tensor, ids: &Tensor, [pixels, cin, cout]: [u64; 3], limit: u64) -> Tensor {
+        let h = self.norm1.apply(x, [pixels, cin]).act(Act::Silu);
+        let h = self.conv1.conv_limit(&h, ids, [pixels, cin], limit);
+        let h = self.norm2.apply(&h, [pixels, cout]).act(Act::Silu);
+        let h = self.conv2.conv_limit(&h, ids, [pixels, cout], limit);
+        let x = self.shortcut.as_ref().map_or(x.clone(), |s| s.apply(x));
+        x.add(&h)
     }
 }
 
@@ -411,30 +462,34 @@ pub fn forward(m: &Model, c: &Config, d: &Decoder, tokens: &Tensor, ids: &[Tenso
     let (mut size, mut level) = (sides[0], 0);
     let pixels = |s: [u64; 2]| s[0] * s[1];
     let top = c.widths[0];
-    let x = d.conv_in.conv(&x, &ids[0], [pixels(size), LATENT]);
+    let limit = c.strip_elems;
+    let x = d
+        .conv_in
+        .conv_limit(&x, &ids[0], [pixels(size), LATENT], limit);
     let [mut x] = m.composite(Composite::Layer, || {
-        let x = d.mid[0].apply(&x, &ids[0], [pixels(size), top, top]);
+        let x = d.mid[0].apply(&x, &ids[0], [pixels(size), top, top], limit);
         let x = d.attention.apply(m, &x, [pixels(size), top]);
-        [d.mid[1].apply(&x, &ids[0], [pixels(size), top, top])]
+        [d.mid[1].apply(&x, &ids[0], [pixels(size), top, top], limit)]
     });
     let mut cin = top;
     for (up, &cout) in d.ups.iter().zip(&c.widths) {
         [x] = m.composite(Composite::Layer, || {
             for (j, r) in up.resnets.iter().enumerate() {
                 let from = if j == 0 { cin } else { cout };
-                x = r.apply(&x, &ids[level], [pixels(size), from, cout]);
+                x = r.apply(&x, &ids[level], [pixels(size), from, cout], limit);
             }
             if let Some(conv) = &up.upsample {
                 x = upsample(&x, [size[0], size[1], cout]);
                 (size, level) = (size.map(|s| s * 2), level + 1);
-                x = conv.conv(&x, &ids[level], [pixels(size), cout]);
+                x = conv.conv_limit(&x, &ids[level], [pixels(size), cout], limit);
             }
             [x]
         });
         cin = cout;
     }
     let x = d.norm_out.apply(&x, [pixels(size), cin]).act(Act::Silu);
-    d.conv_out.conv(&x, &ids[level], [pixels(size), cin])
+    d.conv_out
+        .conv_limit(&x, &ids[level], [pixels(size), cin], limit)
 }
 
 /// One entry: tokens and neighbour lists in, RGB out.
@@ -471,20 +526,23 @@ fn encode_forward(
     let sides = c.sides();
     let pixels = |s: [u64; 2]| s[0] * s[1];
     let down_widths: Vec<u64> = c.widths.iter().copied().rev().collect();
+    let limit = c.strip_elems;
     let mut level = LEVELS - 1;
     let mut size = sides[level];
-    let mut x = e.conv_in.conv(rgb, &ids[level], [pixels(size), 3]);
+    let mut x = e
+        .conv_in
+        .conv_limit(rgb, &ids[level], [pixels(size), 3], limit);
     let mut cin = down_widths[0];
     for (i, (down, &cout)) in e.downs.iter().zip(&down_widths).enumerate() {
         [x] = m.composite(Composite::Layer, || {
             for (j, r) in down.resnets.iter().enumerate() {
                 let from = if j == 0 { cin } else { cout };
-                x = r.apply(&x, &ids[level], [pixels(size), from, cout]);
+                x = r.apply(&x, &ids[level], [pixels(size), from, cout], limit);
             }
             if let Some(conv) = &down.downsample {
                 level -= 1;
                 size = sides[level];
-                x = conv.conv(&x, &downs[i], [pixels(size), cout]);
+                x = conv.conv_limit(&x, &downs[i], [pixels(size), cout], limit);
             }
             [x]
         });
@@ -492,12 +550,14 @@ fn encode_forward(
     }
     let top = c.widths[0];
     [x] = m.composite(Composite::Layer, || {
-        let x = e.mid[0].apply(&x, &ids[0], [pixels(size), top, top]);
+        let x = e.mid[0].apply(&x, &ids[0], [pixels(size), top, top], limit);
         let x = e.attention.apply(m, &x, [pixels(size), top]);
-        [e.mid[1].apply(&x, &ids[0], [pixels(size), top, top])]
+        [e.mid[1].apply(&x, &ids[0], [pixels(size), top, top], limit)]
     });
     let x = e.norm_out.apply(&x, [pixels(size), top]).act(Act::Silu);
-    let x = e.conv_out.conv(&x, &ids[0], [pixels(size), top]);
+    let x = e
+        .conv_out
+        .conv_limit(&x, &ids[0], [pixels(size), top], limit);
     let x = e.quant.apply(&x).slice(2, 0u64, LATENT);
     patchify(&x, c.grid)
         .add_vector(&e.neg_mean)
