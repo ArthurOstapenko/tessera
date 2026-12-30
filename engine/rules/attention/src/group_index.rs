@@ -660,6 +660,7 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (ragged, context, kept, g_form) = match site.state {
         Some(([_, gk], _)) => {
             let (_, kept, context) = tree.kept_layout(gk)?;
+            crate::group_plan::rows_together(kept, context, ratio).then_some(())?;
             (true, context, kept, tree.group_cache_form(q))
         }
         None => (false, site.context, kept::DENSE, F32_FORM),

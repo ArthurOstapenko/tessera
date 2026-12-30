@@ -7,7 +7,9 @@ use tessera_graph::{
 };
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{COMMIT, Device, PEEK, Pick, Pins, Plan, Settings, View, kept, lower};
+use tessera_lower::{
+    COMMIT, Device, PEEK, Pick, Pins, Plan, Platform, Settings, View, kept, lower,
+};
 use tessera_rules as _;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
@@ -43,11 +45,11 @@ fn tables(run: &mut dyn Run, plan: &Plan) {
     }
 }
 
-fn build_graph() -> Graph {
+fn build_graph(seqs: u64, ratio: u64) -> Graph {
     let [rd, rw, gw] = ["Ratio", "RawW", "GrpW"].map(DimName::named);
     let mut ds = vec![Dim::bounded(Rows, 64), Dim::bounded(Context, 128)];
-    let a = [(Seqs, 1), (Heads, 4), (HeadDim, 32)];
-    let b = [(rd, 4), (rw, 64), (gw, 8)];
+    let a = [(Seqs, seqs), (Heads, 4), (HeadDim, 32)];
+    let b = [(rd, ratio), (rw, 64), (gw, 32 / ratio)];
     ds.extend(a.into_iter().chain(b).map(|(n, v)| Dim::fixed(n, v)));
     let m = Model::new(ds);
     let raw = m.kept(TensorType::new([Seqs, rd, rw], DType::F32));
@@ -57,7 +59,7 @@ fn build_graph() -> Graph {
         layer_norm: false,
         rope_leading: false,
         include_complete_cur: false,
-        ratio: 4,
+        ratio: ratio as u32,
         rope: 16,
         theta: 10_000.0,
         eps: 1e-6,
@@ -100,7 +102,7 @@ fn build_graph() -> Graph {
 
 #[test]
 fn group_tree_parity() {
-    let g = build_graph();
+    let g = build_graph(1, 4);
     let u32t = |v: Vec<u32>| Tensor::u32(vec![v.len()], v);
     let cpu = Settings {
         backend: Pick::Cpu,
@@ -180,6 +182,29 @@ fn group_tree_parity() {
             tables(&mut *run, &p2);
             let w2 = run_kept(&g, &[], &mut st, 0, &dec).unwrap();
             eq(&w2[0], &run.run(&views(&dec)).unwrap()[0], 4);
+        }
+    }
+}
+
+/// Layouts that split a group's rows fail to lower.
+#[test]
+fn group_rows_together() {
+    let cpu = Device::guess(&Settings::default());
+    let on = |b, a| cpu.clone().on(Platform::preset(b, a).unwrap());
+    let devs = [cpu.clone(), on("cuda", "sm_121"), on("metal", "apple9")];
+    let sz = [(Rows, 8), (Seqs, 2), (Context, 128), (PEEK, 1)];
+    let cases = [
+        (4, "interleaved", false),
+        (32, "paged16", false),
+        (32, "paged", true),
+        (32, "ring", true),
+    ];
+    for (ratio, name, lowers) in cases {
+        let g = build_graph(2, ratio);
+        for mut d in devs.clone() {
+            d.kept = kept::named(name).unwrap();
+            let got = [lower(&g, 0, &sz[..3], &d), lower(&g, 1, &sz, &d)].map(|p| p.is_ok());
+            assert_eq!(got, [lowers; 2], "{name} {ratio} on {}", d.platform.name);
         }
     }
 }

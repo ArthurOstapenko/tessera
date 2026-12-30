@@ -2,7 +2,7 @@
 
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use crate::mla_metal::MetalMlaCastQ;
-use tessera_attention::group_plan::{GroupPick, GroupPool, group_drafts};
+use tessera_attention::group_plan::{GroupPick, GroupPool, group_drafts, rows_together};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
@@ -232,6 +232,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if ratio == 0 || !site.dim.is_multiple_of(ratio) {
         return None;
     }
+    rows_together(kept, context, ratio).then_some(())?;
     let max_groups = (site.context / ratio).max(1);
     let mma = site.heads > 0
         && site.heads.is_multiple_of(16)

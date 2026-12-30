@@ -1,7 +1,7 @@
 //! CUDA Tensor-Core compressed group DSA indexer rule.
 
 use tessera_attention::group_plan::{
-    GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts,
+    GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts, rows_together,
 };
 use tessera_cuda_attention::{MLA_COMMON_CUH, io_match, kept_stride, page_shift, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
@@ -327,6 +327,7 @@ pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Opt
     if ratio == 0 || !site.dim.is_multiple_of(ratio) {
         return None;
     }
+    rows_together(kept, raw_ctx, ratio).then_some(())?;
     let max_groups = (site.context / ratio).max(1);
     let mut bf16_flags = 0u8;
     for (i, t) in site.reads.into_iter().enumerate() {

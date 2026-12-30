@@ -59,7 +59,7 @@ pub struct Value {
     pub share: Option<Share>,
     pub dims: u8,
     pub shape: [u32; 4],
-    /// Exact byte span when tighter than `form.bytes(len)`.
+    /// Byte span when it differs from `form.bytes(len)`.
     pub bytes: Option<usize>,
 }
 

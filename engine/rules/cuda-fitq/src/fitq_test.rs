@@ -1,4 +1,4 @@
-//! Live CUDA parity tests for FITQ dense and MoE kernels.
+//! Plan and live CUDA parity tests for FITQ kernels.
 
 use crate::{pick_ob, prep_f32_len};
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
@@ -8,9 +8,10 @@ use tessera_lower::Compute;
 use tessera_lower::form::{Weight, named};
 use tessera_mem::Tensor;
 use tessera_mem::fitq::{
-    FitqCode, HEAD, MatrixMeta, MixMeta, matrix_bytes, pack_mix, sign_bytes, write_header,
+    FitqCode, HEAD, MatrixMeta, MixMeta, matrix_bytes, pack_mix, read_header, sign_bytes,
+    write_header,
 };
-use tessera_rule_cases::testing::trellis::{fill_f32, first_out, live_cuda, low, pinned};
+use tessera_rule_cases::testing::trellis::{fill_f32, first_out, gb10, live_cuda, low, pinned};
 use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{Linear, Linears, Model, Weights, declare};
 
@@ -60,6 +61,52 @@ fn make_matrix(rng: &mut u64, code: FitqCode, [n, k, rot_in, rot_out]: [usize; 4
         *chunk = next().to_le_bytes();
     }
     buf
+}
+
+fn make_mix(seed: &mut u64, codes: [FitqCode; 4], dims: [usize; 4]) -> Vec<u8> {
+    let mats = codes.map(|c| make_matrix(seed, c, dims));
+    let items: Vec<_> = (codes.iter().zip(&mats))
+        .map(|(&c, b)| (c, read_header(b).unwrap().unit, &b[HEAD..]))
+        .collect();
+    let [n, k, rot_in, rot_out] = dims;
+    let meta = MixMeta {
+        experts: 4,
+        n,
+        k,
+        rot_in,
+        rot_out,
+    };
+    pack_mix(meta, &items)
+}
+
+fn moe_graph(m: usize, topk: usize, n: usize, k: usize) -> Graph {
+    let model = Model::new(vec![
+        Dim::bounded(Rows, m as u64),
+        Dim::fixed(TopK, topk as u64),
+        Dim::fixed(Experts, 4),
+        Dim::fixed(Hidden, k as u64),
+        Dim::fixed(Ffn, n as u64),
+    ]);
+    let w: MoeW = declare(&model);
+    let [x, ids] = model.entry(
+        EntryKind::Forward,
+        [
+            Port {
+                role: Role::Logits,
+                ty: TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32),
+            },
+            Port {
+                role: Role::Tokens,
+                ty: TensorType::new(vec![Rows.into(), TopK.into()], DType::U32),
+            },
+        ],
+    );
+    model.finish([(
+        Role::Logits,
+        &x.reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
+            .expand(1, TopK)
+            .matmul_rows(&model.pick(&w.w, &ids)),
+    )])
 }
 
 fn check_parity(
@@ -129,103 +176,36 @@ fn fitq_cuda_parity() {
         );
     }
 
-    for (m, topk, n, k, rot_in, rot_out, ids_vec) in [
-        (
-            2usize,
-            2usize,
-            64usize,
-            64usize,
-            64usize,
-            64usize,
-            vec![0u32, 3, 1, 2],
-        ),
-        (
-            1usize,
-            2usize,
-            128usize,
-            512usize,
-            128usize,
-            128usize,
-            vec![1u32, 3],
-        ),
-        (
-            18usize,
-            2usize,
-            128usize,
-            128usize,
-            128usize,
-            128usize,
-            (0..36u32).map(|i| (i * 3 + 1) % 4).collect(),
-        ),
-    ] {
-        let experts = 4usize;
-        let codes = [FitqCode::T2, FitqCode::T3p5, FitqCode::T4, FitqCode::Plain8];
-        let mats: Vec<Vec<u8>> = codes
-            .iter()
-            .map(|&c| make_matrix(&mut seed, c, [n, k, rot_in, rot_out]))
-            .collect();
-        let items: Vec<_> = codes
-            .iter()
-            .zip(&mats)
-            .map(|(&c, b)| {
-                (
-                    c,
-                    if matches!(c, FitqCode::Plain8) {
-                        1.0
-                    } else {
-                        0.05
-                    },
-                    &b[HEAD..],
-                )
-            })
-            .collect();
-        let mix = pack_mix(
-            MixMeta {
-                experts,
-                n,
-                k,
-                rot_in,
-                rot_out,
-            },
-            &items,
-        );
-        let model = Model::new(vec![
-            Dim::bounded(Rows, m as u64),
-            Dim::fixed(TopK, topk as u64),
-            Dim::fixed(Experts, experts as u64),
-            Dim::fixed(Hidden, k as u64),
-            Dim::fixed(Ffn, n as u64),
-        ]);
-        let w: MoeW = declare(&model);
-        let [x, ids] = model.entry(
-            EntryKind::Forward,
-            [
-                Port {
-                    role: Role::Logits,
-                    ty: TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32),
-                },
-                Port {
-                    role: Role::Tokens,
-                    ty: TensorType::new(vec![Rows.into(), TopK.into()], DType::U32),
-                },
-            ],
-        );
-        let g = model.finish([(
-            Role::Logits,
-            &x.reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
-                .expand(1, TopK)
-                .matmul_rows(&model.pick(&w.w, &ids)),
-        )]);
-        check_parity(
-            &g,
-            m as u64,
-            "fitq_mix",
-            vec![experts, n, k],
-            mix,
-            vec![
-                fill_f32(vec![m, k], 1.0, &mut rng),
-                Tensor::u32(vec![m, topk], ids_vec),
-            ],
-        );
+    let picks: Vec<u32> = (0..36u32).map(|i| (i * 3 + 1) % 4).collect();
+    let mixed = [FitqCode::T2, FitqCode::T3p5, FitqCode::T4, FitqCode::Plain8];
+    for codes in [mixed, [FitqCode::Plain8; 4]] {
+        for (m, topk, dims, ids_vec) in [
+            (2, 2, [64, 64, 64, 64], vec![0u32, 3, 1, 2]),
+            (1, 2, [128, 512, 128, 128], vec![1u32, 3]),
+            (18, 2, [128, 128, 128, 128], picks.clone()),
+        ] {
+            let [n, k, _, _] = dims;
+            check_parity(
+                &moe_graph(m, topk, n, k),
+                m as u64,
+                "fitq_mix",
+                vec![4, n, k],
+                make_mix(&mut seed, codes, dims),
+                vec![
+                    fill_f32(vec![m, k], 1.0, &mut rng),
+                    Tensor::u32(vec![m, topk], ids_vec),
+                ],
+            );
+        }
     }
+}
+
+#[test]
+fn plain8_mix_fits() {
+    let mix = make_mix(&mut 1, [FitqCode::Plain8; 4], [64, 64, 64, 64]);
+    let dev = pinned(&gb10(), Compute::Bf16, "fitq_mix");
+    let plan = low(&moe_graph(2, 2, 64, 64), 2, &dev);
+    let w = plan.weights.iter().find(|l| l.weight == 0).unwrap();
+    assert_eq!(w.slot.form.name(), "fitq_mix");
+    assert!(mix.len() <= w.bytes(), "{} > {}", mix.len(), w.bytes());
 }
