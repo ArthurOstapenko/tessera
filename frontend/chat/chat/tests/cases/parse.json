@@ -635,6 +635,18 @@
     },
     {
       "kind": "parse",
+      "name": "glm53_prose_tag",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "Each call goes between <tool_call> and </tool_call>. The function name comes first.",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "Each call goes between <tool_call> and </tool_call>. The function name comes first."
+      }
+    },
+    {
+      "kind": "parse",
       "name": "glm53_string_schema_args",
       "parser": {
         "format": "glm53"
@@ -719,6 +731,18 @@
             }
           }
         ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "hy4_prose_tag",
+      "parser": {
+        "format": "hy4"
+      },
+      "raw": "HY4 wraps each call in <tool_call:opensource> tags.",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "HY4 wraps each call in <tool_call:opensource> tags."
       }
     },
     {

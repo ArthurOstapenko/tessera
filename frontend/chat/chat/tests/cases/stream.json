@@ -463,7 +463,7 @@
         "</tool_call><tool_call>ping</tool_call>"
       ],
       "want": {
-        "started_at": 1,
+        "started_at": 2,
         "early_args": {
           "by_chunk": 4,
           "min": 3
