@@ -707,10 +707,14 @@ pub(super) fn headed_draft_recipe(
 /// Applies shortlist knob overrides for drafters.
 pub(super) fn apply_draft_overrides(o: &Options, config: &mut tessera_bundle::Overrides) {
     let dk = |name| {
-        o.draft_shapes
-            .get("dspark_shortlist", name)
-            .or_else(|| o.draft_lower.as_ref()?.shape.get("dspark_shortlist", name))
-            .or_else(|| o.knobs().get("dspark_shortlist", name))
+        ["metal_dspark_shortlist", "dspark_shortlist"]
+            .into_iter()
+            .find_map(|k| {
+                o.draft_shapes
+                    .get(k, name)
+                    .or_else(|| o.draft_lower.as_ref()?.shape.get(k, name))
+                    .or_else(|| o.knobs().get(k, name))
+            })
     };
     if let Some(w) = dk("width") {
         config.set("config.json", "dspark_markov_shortlist", (w as u64).into());

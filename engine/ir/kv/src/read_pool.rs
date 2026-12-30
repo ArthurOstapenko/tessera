@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Persistent reader workers (plus caller) saturating NVMe queue depth.
+#[cfg(target_os = "macos")]
+const READ_WORKERS: usize = 63;
+
+/// Persistent reader workers (plus caller) saturating NVMe queue depth.
+#[cfg(not(target_os = "macos"))]
 const READ_WORKERS: usize = 31;
 
 /// Above this span count skip the caller `RWF_NOWAIT` pass.

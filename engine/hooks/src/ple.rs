@@ -652,6 +652,7 @@ impl PleInner {
     fn collect_spans(&mut self) {
         self.multi.clear();
         for table in &mut self.tables {
+            let buffer_scales = format::buffer_scale_spans(table.disk_bytes, table.scale_bytes);
             for s in &table.spans {
                 let direct = table.direct_files[s.file_idx]
                     .as_deref()
@@ -667,7 +668,7 @@ impl PleInner {
                 if s.scale_bytes > 0 && !s.scale_remote {
                     self.multi.push(MultiSpan {
                         file: &*table.files[s.file_idx],
-                        direct,
+                        direct: (!buffer_scales).then_some(direct).flatten(),
                         at: s.scale_at,
                         bytes: s.scale_bytes,
                         // SAFETY: Disjoint slice of `table.scale_buf`.
@@ -936,5 +937,22 @@ impl PleStore {
     pub(crate) fn table_stats(&mut self, table: usize) -> (usize, usize) {
         let t = &self.state.reclaim(self.bg.as_ref()).tables[table];
         (t.files.len(), t.spans.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_direct(&mut self, table: usize, direct: Option<Arc<File>>) {
+        self.state.reclaim(self.bg.as_ref()).tables[table]
+            .direct_files
+            .fill(direct);
+    }
+
+    #[cfg(test)]
+    pub(super) fn multi_span_modes(&mut self) -> Vec<(u64, bool)> {
+        self.state
+            .reclaim(self.bg.as_ref())
+            .multi
+            .iter()
+            .map(|m| (m.at, m.direct.is_some()))
+            .collect()
     }
 }

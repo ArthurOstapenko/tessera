@@ -84,12 +84,17 @@ fn fp8_e8m0_par_parity() {
     let fmt = PleRowFormat::Fp8E8m0Group32;
     let mut cfg = PleConfig::direct(path.clone(), 0, fmt, rows, dim, 4096);
     cfg.tables[0].shards[0] =
-        PleShard::new(path, 0, rows as u64).with_scale_offset((rows * dim) as u64);
+        PleShard::new(path.clone(), 0, rows as u64).with_scale_offset((rows * dim) as u64);
     let est = cfg.host_bytes();
     let mut st = PleStore::open(cfg).unwrap();
     assert_eq!(est, st.host_bytes());
     let toks: Vec<u32> = (0..rows as u32).rev().collect();
+    let dh = tessera_kv::file_at::open_direct(&path, raw.len() as u64, 0);
+    st.set_direct(0, dh.clone());
     let cold = st.fill_tokens(&toks, rows).unwrap();
+    let (sc, sp) = ((rows * dim) as u64, st.multi_span_modes());
+    assert!(dh.is_none() || sp.iter().any(|&(a, _)| a >= sc));
+    assert!(dh.is_none() || sp.iter().all(|&(a, d)| (a < sc) == d));
     let cf = cold.floats().unwrap();
     assert_eq!(cf, st.fill_tokens(&toks, rows).unwrap().floats().unwrap());
     let mut want = vec![0.0f32; dim];
@@ -105,7 +110,8 @@ fn fp8_e8m0_par_parity() {
 }
 #[test]
 fn direct_io_headroom() {
-    use super::format::{ple_disk_bytes, use_direct_io as u};
+    use super::format::{buffer_scale_spans as b, ple_disk_bytes, use_direct_io as u};
+    assert!(!b(256, 0) && b(256, 8) && b(256, 32) && !b(256, 33) && !b(usize::MAX, usize::MAX));
     let (gb, gib) = (1_000_000_000u64, 1u64 << 30);
     assert!(!u(0, None) && !u(gib - 1, None) && u(gib, None));
     assert!(u(2 * gib, Some(7 * gib)) && !u(2 * gib, Some(8 * gib)));

@@ -211,8 +211,17 @@ impl Engine {
             .kv_bulk(tessera_run::KvBulkOp::Download(&mut spans))?
         {
             let held = self.runner.held();
-            for (s, off, dst) in spans {
-                held.download(s, off, dst)?;
+            let backing = held.get(slot).backing();
+            if let Some(all) = backing.mapped() {
+                let base = slot.start();
+                for (_, off, dst) in spans {
+                    let start = base + off;
+                    dst.copy_from_slice(&all[start..start + dst.len()]);
+                }
+            } else {
+                for (s, off, dst) in spans {
+                    held.download(s, off, dst)?;
+                }
             }
         }
         Ok(slot.form.unpack_all(&raw))

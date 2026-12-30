@@ -64,6 +64,7 @@ pub fn file_id(md: &std::fs::Metadata) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 const DIRECT_ALIGN: usize = 4096;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -91,10 +92,30 @@ pub fn advise_random(file: &std::fs::File) {
     }
 }
 
-/// No-op random-access hint on platforms without Linux `posix_fadvise`.
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+/// Disables sequential readahead on macOS for random-access I/O.
+#[cfg(target_os = "macos")]
+pub fn advise_random(file: &std::fs::File) {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+
+    const F_RDAHEAD: c_int = 45;
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    // SAFETY: `file` owns the descriptor during the call.
+    unsafe {
+        let _ = fcntl(file.as_raw_fd(), F_RDAHEAD, 0 as c_int);
+    }
+}
+
+/// No-op random-access hint on unsupported platforms.
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    target_os = "macos"
 )))]
 pub fn advise_random(_file: &std::fs::File) {}
 
@@ -183,10 +204,37 @@ pub fn open_direct(
         .map(std::sync::Arc::new)
 }
 
-/// Returns `None` on platforms without Linux `O_DIRECT` support.
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+/// Opens files of at least `min_bytes` past the cache.
+#[cfg(target_os = "macos")]
+pub fn open_direct(
+    path: &std::path::Path,
+    len: u64,
+    min_bytes: u64,
+) -> Option<std::sync::Arc<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    const F_NOCACHE: std::ffi::c_int = 48;
+    unsafe extern "C" {
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    if len < min_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` owns the descriptor during this call.
+    unsafe {
+        let _ = fcntl(file.as_raw_fd(), F_NOCACHE, 1 as std::ffi::c_int);
+    }
+    advise_random(&file);
+    Some(std::sync::Arc::new(file))
+}
+
+/// Returns `None` on platforms without `O_DIRECT` or `F_NOCACHE`.
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    target_os = "macos"
 )))]
 pub fn open_direct(
     _path: &std::path::Path,
@@ -196,11 +244,13 @@ pub fn open_direct(
     None
 }
 
+#[cfg(not(target_os = "macos"))]
 struct AlignedBuf {
     ptr: *mut u8,
     cap: usize,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl AlignedBuf {
     fn new() -> Self {
         Self {
@@ -235,18 +285,30 @@ impl AlignedBuf {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         self.free();
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 thread_local! {
     static DIRECT_BUF: std::cell::RefCell<AlignedBuf> =
         std::cell::RefCell::new(AlignedBuf::new());
 }
 
+/// Reads an arbitrary span via macOS `F_NOCACHE`.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_direct_at(file: &std::fs::File, at: u64, dst: &mut [u8]) -> std::io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    file.read_exact_at(dst, at)
+}
+
 /// Reads an arbitrary byte span via 4096-aligned `O_DIRECT` I/O.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn read_direct_at(file: &std::fs::File, at: u64, dst: &mut [u8]) -> std::io::Result<()> {
     if dst.is_empty() {
         return Ok(());

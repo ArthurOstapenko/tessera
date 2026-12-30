@@ -43,6 +43,11 @@ pub(super) fn ple_disk_bytes(cfg: &super::PleConfig) -> u64 {
     total
 }
 
+/// Whether split scale spans use OS page cache.
+pub(super) fn buffer_scale_spans(disk_bytes: usize, scale_bytes: usize) -> bool {
+    scale_bytes > 0 && scale_bytes.checked_mul(8).is_some_and(|n| n <= disk_bytes)
+}
+
 /// Returns whether PLE tables exceed host page-cache headroom.
 pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
     if table_bytes < DIRECT_MIN_BYTES {

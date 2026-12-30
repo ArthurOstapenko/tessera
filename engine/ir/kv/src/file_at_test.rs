@@ -66,3 +66,34 @@ fn positional_round_trip() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a scratch file in the OS temp dir"
+)]
+fn direct_reads_round_trip() {
+    use crate::file_at::{advise_random, open_direct, read_direct_at};
+    let path = std::env::temp_dir().join(format!("tessera-file-direct-{}", std::process::id()));
+    let raw: Vec<u8> = (0..12_288usize)
+        .map(|i| ((i * 37 + 13) % 251) as u8)
+        .collect();
+    std::fs::write(&path, &raw).unwrap();
+    let buf_file = std::fs::File::open(&path).unwrap();
+    advise_random(&buf_file);
+    let mut got = [0u8; 256];
+    buf_file.read_exact_at(&mut got, 664).unwrap();
+    assert_eq!(&got[..], &raw[664..664 + 256]);
+    assert!(open_direct(&path, raw.len() as u64, raw.len() as u64 + 1).is_none());
+    if let Some(direct) = open_direct(&path, raw.len() as u64, 0) {
+        read_direct_at(&direct, 0, &mut []).unwrap();
+        for &(off, len) in &[(0usize, 256usize), (664, 256), (3992, 256), (8191, 311)] {
+            let mut dst = vec![0u8; len];
+            read_direct_at(&direct, off as u64, &mut dst).unwrap();
+            assert_eq!(dst, raw[off..off + len]);
+        }
+        let err = read_direct_at(&direct, raw.len() as u64 - 8, &mut got[..16]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+    let _ = std::fs::remove_file(path);
+}

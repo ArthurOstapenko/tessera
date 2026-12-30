@@ -88,7 +88,7 @@ pub(crate) fn bounds_on(
         .unwrap_or(INITIAL_DYNAMIC_KV_ROWS)
         .max(page);
     let min_pages = init_rows.div_ceil(page);
-    let attic = settings.attic.is_some();
+    let attic = device.platform.backend == "cuda" && settings.attic.is_some();
     let discrete_paging = !integrated && settings.weight_streaming;
     if !attic && !discrete_paging && max_pages > min_pages {
         return (Some(min_pages * page), min_pages, max_pages);
