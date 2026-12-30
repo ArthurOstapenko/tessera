@@ -239,15 +239,14 @@ impl PageStore {
     pub fn open_mode(dir: &Path, max_bytes: u64, persist: bool) -> io::Result<Self> {
         crate::file_at::private_dirs(dir)?;
         let mut found: Vec<(SystemTime, PageKey, u64)> = Vec::new();
-        for bucket in fs::read_dir(dir)? {
-            let bucket = bucket?;
-            if !bucket.file_type()?.is_dir() {
-                continue;
-            }
-            for item in fs::read_dir(bucket.path())? {
+        for bucket in crate::file_at::buckets(dir)? {
+            for item in fs::read_dir(bucket)? {
                 let item = item?;
                 let name = item.file_name();
                 let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".kv")) else {
+                    if name.to_str().is_some_and(crate::file_at::is_temp_page) {
+                        let _ = fs::remove_file(item.path());
+                    }
                     continue;
                 };
                 let Some(key) = PageKey::from_hex(stem) else {

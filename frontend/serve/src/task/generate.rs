@@ -683,8 +683,9 @@ pub(super) fn step_serve(
         batch.settle().map_err(|e| e.to_string())?;
     }
     super::priority::drain_jobs(batch, ready, gates);
+    // Paging counts as idle, so other models may take room.
     if Pager::advance(pager, batch, ranked).map_err(|e| e.to_string())? {
-        return Ok(true);
+        return Ok(false);
     }
     if batch.busy()
         && let Some(gates) = gates
@@ -709,6 +710,10 @@ fn serve(
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
     let step = || -> Result<Stopped, String> {
         loop {
+            // A paging seat asks for its next step.
+            if pager.is_some() {
+                seat.asker().nudge();
+            }
             match seat.next() {
                 Turn::Step { admit } => batch.admitting(admit),
                 Turn::Leave => return Ok(Stopped::Left(park(batch)?)),

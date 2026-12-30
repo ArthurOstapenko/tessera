@@ -14,14 +14,14 @@ fn shifted_keys_causal() {
     assert!(shifted_page_keys(seed, &a[..4], 4).is_empty());
 }
 
-/// Saved pages and their folders are private to this user.
+/// Pages and buckets are private. Reopening skips foreign folders.
 #[cfg(unix)]
 #[test]
 #[expect(clippy::disallowed_methods, reason = "scratch dir in OS temp dir")]
 fn saved_pages_private() {
     use crate::store::{PageKey, PageStore};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::Path;
     let root = std::env::temp_dir().join(format!("tessera-kv-store-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -31,6 +31,11 @@ fn saved_pages_private() {
     let first = |p: &Path| fs::read_dir(p).unwrap().next().unwrap().unwrap().path();
     let bucket = first(&root);
     let modes = (mode(&root), mode(&bucket), mode(&first(&bucket)));
+    let lost = root.join("lost+found");
+    fs::DirBuilder::new().mode(0o000).create(&lost).unwrap();
+    let reopened = PageStore::open(&root, 1 << 20).map(|s| s.has(PageKey([7, 9])));
+    fs::remove_dir(&lost).unwrap();
+    assert_eq!(reopened.map_err(|e| e.kind()), Ok(true));
     fs::remove_dir_all(&root).unwrap();
     assert_eq!(modes, (0o700, 0o700, 0o600));
 }

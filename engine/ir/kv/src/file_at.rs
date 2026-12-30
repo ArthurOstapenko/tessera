@@ -135,6 +135,29 @@ pub(crate) fn private_dirs(dir: &std::path::Path) -> std::io::Result<()> {
     builder.recursive(true).create(dir)
 }
 
+/// Page folders in `dir`, named by two hex digits.
+pub(crate) fn buckets(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let hex = name.len() == 2 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit);
+        if hex && entry.file_type()?.is_dir() {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `name` is a page temp file, `<key>.tmp.<pid>`.
+pub(crate) fn is_temp_page(name: &str) -> bool {
+    let Some((key, pid)) = name.split_once(".tmp.") else {
+        return false;
+    };
+    let hex = key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit());
+    hex && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Reads a page-cache-resident span without blocking or waking workers.
 #[cfg(all(
     target_os = "linux",

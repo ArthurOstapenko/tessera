@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys, push_rules, streamed};
+use tessera_bundle_core::arch::{
+    Arch, Ask, Built, Spot, overlaid, parse_keys, push_rules, streamed,
+};
 use tessera_bundle_core::names::{Rule, has_rotated_experts};
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
@@ -67,7 +69,9 @@ fn ple(ask: &Ask, _: &tessera_bundle_core::Weights) -> Result<Option<PleConfig>>
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
-    let offer = open(ask.dir, ask.manifest, &cfg)?;
+    let raw = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let raw = overlaid(raw, ask.overrides.dense_overlay(), ask.manifest)?;
+    let offer: Box<dyn Offer> = Box::new(ErgoOffer::new(raw, &cfg));
     let slices = offer.slices();
     cfg.row_layers = row_layers(&slices, cfg.stack.layers);
     let hf = uses_hf_names(&slices);

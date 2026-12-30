@@ -240,7 +240,7 @@ pub struct Kept {
     pub(crate) runs: Vec<Option<RunId>>,
     /// Retained exact-tail runs pinned to their physical slots.
     pub(crate) exact: Vec<Option<ExactSlot>>,
-    /// Carried YOCO floor from an adopted prefix per slot.
+    /// Carried rewind floor from an adopted prefix per slot.
     pub(crate) carry: Vec<usize>,
     /// Max tokens past a prompt boundary before sliding rings wrap.
     pub(crate) ring_slack: usize,
@@ -488,7 +488,7 @@ impl Kept {
                 if let Ok(adopted) = self.pool.adopt(entry.run, skip, worst) {
                     let slot = self.pool.pages(adopted).ok()?[0];
                     self.bind(slot, adopted, skip);
-                    self.carry[slot as usize] = entry.yoco_floor.min(skip);
+                    self.carry[slot as usize] = entry.floor.max(entry.yoco_floor).min(skip);
                     // Marks may keep the cut tail for its owner.
                     if cut {
                         self.evicted = tail_text(entry.tail).map(|t| (slot, t, entry.steer_ns));
@@ -541,7 +541,7 @@ impl Kept {
                     let entry = self.take_tail(src).expect("matched exact slot");
                     self.free.remove(idx);
                     self.bind(src, adopted, skip);
-                    self.carry[src as usize] = entry.yoco_floor.min(skip);
+                    self.carry[src as usize] = entry.floor.max(entry.yoco_floor).min(skip);
                     return Some(ExactAdopt::new((src, src), skip, restored, entry.snaps));
                 }
                 Err(tessera_kv::Error::NoRoom(_)) => return None,
@@ -966,7 +966,7 @@ impl Kept {
         let floor = if self.rewind_stride > 0 {
             peak.saturating_sub(self.ring_slack)
         } else {
-            usize::MAX
+            0
         };
         let yoco_floor = std::mem::take(&mut self.carry[slot as usize]);
         if let Some(run) = self.retain_slot(slot, rows) {

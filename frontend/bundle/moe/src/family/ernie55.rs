@@ -222,10 +222,7 @@ pub(crate) fn mlp_shared_layers(slices: &[Slice]) -> HashSet<usize> {
 
 const FAMILY: Family<Config> = Family {
     config: parse_config,
-    open: |dir, manifest, cfg| {
-        let inner = tessera_bundle_core::offer(dir, manifest)?;
-        Ok(Box::new(ErnieOffer::with_rope(inner, cfg)))
-    },
+    wrap: |inner, cfg| Box::new(ErnieOffer::with_rope(inner, cfg)),
     rules: |slices| {
         let mlp_shared = mlp_shared_layers(slices);
         Box::new(move |c, rotated| rules_with(c, rotated, &mlp_shared))

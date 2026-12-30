@@ -156,23 +156,26 @@ fn prompt_boundary_adopt() {
 }
 #[test]
 fn periodic_rewind() {
-    let mut k = Kept::new(2, 128).with_slack(6).with_rewind_stride(2);
-    let short: Vec<u32> = (1..=30).collect();
-    let s0 = k.admit_exact_snap(&short, 29).unwrap();
-    k.finish_exact_snaps(s0.slot, (1..=32).collect(), vec![], 32);
-    // Skips tiny template-only rewinds below EXACT_TAIL_SPLIT.
-    assert_eq!(k.admit_exact_snap(&short, 29).unwrap().skip, 0);
-    let long: Vec<u32> = (1..=70).collect();
-    let a = k.admit_exact_snap(&long, 69).unwrap();
-    k.finish_exact_snaps(a.slot, (1..=72).collect(), vec![], 72);
-    // Aligns down to stride 2 within ring slack without snapshots.
-    let h = k.admit_exact_snap(&long, 69).unwrap();
-    assert_eq!((h.slot, h.skip, h.restored), (a.slot, 68, None));
-    // Blocks rewind below the raised YOCO floor.
-    k.finish_exact_snaps(h.slot, long.clone(), vec![], 70);
-    k.set_exact_floor(h.slot, 69);
-    let miss = k.admit_exact_snap(&long, 69).unwrap();
-    assert_eq!((miss.skip, miss.restored), (0, None));
+    let (short, long): (Vec<u32>, Vec<u32>) = ((1..=30).collect(), (1..=70).collect());
+    let mut skips = Vec::new();
+    for k in [Kept::new(3, 128), Kept::paged(3, 128, 24, 16)] {
+        let mut k = k.with_slack(6).with_rewind_stride(2);
+        let s0 = k.admit_exact_snap(&short, 29).unwrap();
+        k.finish_exact_snaps(s0.slot, (1..=32).collect(), vec![], 32);
+        // Skips tiny template-only rewinds below EXACT_TAIL_SPLIT.
+        assert_eq!(k.admit_exact_snap(&short, 29).unwrap().skip, 0);
+        let a = k.admit_exact_snap(&long, 69).unwrap();
+        k.finish_exact_snaps(a.slot, (1..=72).collect(), vec![], 72);
+        // Aligns down to stride 2 within ring slack without snapshots.
+        let h = k.admit_exact_snap(&long, 69).unwrap();
+        assert_eq!((h.slot, h.skip, h.restored), (a.slot, 68, None));
+        // Blocks rewind below the longer run's floor and YOCO floor.
+        k.finish_exact_snaps(h.slot, long.clone(), vec![], 70);
+        skips.push(k.admit_exact_snap(&long[..66], 65).unwrap().skip);
+        k.set_exact_floor(h.slot, 69);
+        assert_eq!(k.admit_exact_snap(&long, 69).unwrap().skip, 0);
+    }
+    assert_eq!(skips, [0, 0]);
     // Stride 0 never rewinds without a snapshot.
     let mut off = Kept::new(2, 128).with_slack(6);
     let o = off.admit_exact_snap(&long, 69).unwrap();

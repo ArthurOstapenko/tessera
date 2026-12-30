@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys, push_routed, streamed};
+use tessera_bundle_core::arch::{
+    Arch, Ask, Built, Spot, overlaid, parse_keys, push_routed, streamed,
+};
 use tessera_bundle_core::family::{Tower, pull_vision, vision_desc, vision_offer};
 use tessera_bundle_core::names::{Rule, rules as json_rules};
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
@@ -81,7 +83,9 @@ fn open(dir: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>> {
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     cfg.multimodal = vision(ask)?.is_some();
-    let offer = open(ask.dir, ask.manifest)?;
+    let raw = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let raw = overlaid(raw, ask.overrides.dense_overlay(), ask.manifest)?;
+    let offer: Box<dyn Offer> = Box::new(Inkling2Offer::new(raw));
     let plain = [program::<Plain>, stepper::<Plain>];
     let [forward, step] = [program::<Coded>, stepper::<Coded>];
     let traces = [plain[0], plain[1], forward, step];

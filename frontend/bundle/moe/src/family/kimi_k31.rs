@@ -6,7 +6,7 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 use tessera_bundle_core::Weights;
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, mlp_shared_layers, streamed};
+use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, mlp_shared_layers, overlaid, streamed};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::Family;
 use tessera_checkpoint::{Offer, RawSpan, Slice, Stored};
@@ -180,16 +180,9 @@ impl Offer for KimiOffer {
     }
 }
 
-fn open_kimi(dir: &Path, manifest: Option<&str>, heads: usize) -> Result<Box<dyn Offer>> {
-    Ok(Box::new(KimiOffer::new(
-        tessera_bundle_core::offer(dir, manifest)?,
-        heads,
-    )))
-}
-
 const FAMILY: Family<Config> = Family {
     config: parse_config,
-    open: |dir, manifest, cfg| open_kimi(dir, manifest, cfg.stack.heads as usize),
+    wrap: |inner, cfg| Box::new(KimiOffer::new(inner, cfg.stack.heads as usize)),
     rules: |slices| {
         let prefix = prefix_of(slices);
         let mlp_shared = mlp_shared_layers(slices, prefix);
@@ -288,7 +281,9 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     let cfg = parse_config(ask.json, ask.sizes)?;
-    let offer = open_kimi(ask.dir, ask.manifest, cfg.stack.heads as usize)?;
+    let raw = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let raw = overlaid(raw, ask.overrides.dense_overlay(), ask.manifest)?;
+    let offer = (FAMILY.wrap)(raw, &cfg);
     let slices = offer.slices();
     let make = (FAMILY.rules)(&slices);
     let traces = if ask_host_embed(ask, &cfg, offer.as_ref(), &slices)?.is_some() {

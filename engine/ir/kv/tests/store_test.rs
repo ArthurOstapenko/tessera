@@ -250,6 +250,7 @@ fn cleans_tmp_files() {
     let target = bucket.join(format!("{hex}.kv"));
     // Directory at target forces rename failure.
     std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(bucket.join(format!("{hex}.tmp.0")), [1u8; 64]).unwrap();
 
     let mut store = PageStore::open_mode(&dir, 4096, false).unwrap();
     assert!(store.save(key, &[1u8; 64]).is_err());

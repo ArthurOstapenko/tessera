@@ -840,6 +840,9 @@ pub struct RankConfig {
     pub clamp_kv: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steering: bool,
+    pub sum_wire: Option<DType>,
+    pub parts: Vec<u32>,
+    pub moe: String,
 }
 
 impl RankConfig {
@@ -852,6 +855,9 @@ impl RankConfig {
             kv_dtype: o.kv_dtype.clone(),
             clamp_kv: o.clamp_kv,
             steering: o.steers(),
+            sum_wire: o.ranks.sum_wire(),
+            parts: o.ranks.parts().to_vec(),
+            moe: format!("{:?}", o.ranks.moe()),
         }
     }
 }
@@ -906,6 +912,18 @@ fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
             "clamp_kv",
             configs.iter().map(|c| c.clamp_kv.to_string()).collect(),
         ),
+        (
+            "sum_wire",
+            configs
+                .iter()
+                .map(|c| c.sum_wire.map_or("auto", DType::name).into())
+                .collect(),
+        ),
+        (
+            "parts",
+            configs.iter().map(|c| format!("{:?}", c.parts)).collect(),
+        ),
+        ("moe", configs.iter().map(|c| c.moe.clone()).collect()),
     ];
     let mut diffs = Vec::new();
     for (name, vals) in rows {
@@ -927,7 +945,7 @@ fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies ranks agree on KV and slot settings before compiling.
+/// Verifies ranks agree on `RankConfig` before compiling.
 pub(crate) fn check_config(
     links: &mut Option<Links>,
     o: &crate::start::Options,

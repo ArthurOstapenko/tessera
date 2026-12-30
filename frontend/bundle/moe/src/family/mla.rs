@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use tessera_bundle_core::arch::{Arch, Ask, Built, Pinned, Spot, parse_keys};
+use tessera_bundle_core::arch::{Arch, Ask, Built, Pinned, Spot, overlaid, parse_keys};
 use tessera_bundle_core::names::{Rule, has_rotated_experts};
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_bundle_core::rope;
@@ -836,7 +836,8 @@ fn open(
         }
         _ => tessera_exlr8::open_with_vocab(dir, manifest, target_vocab)?,
     };
-    let offer = with_tables(offer, &config);
+    let dense = overrides.and_then(Overrides::dense_overlay);
+    let offer = with_tables(overlaid(offer, dense, manifest)?, &config);
     let rotated = has_rotated_experts(&offer.slices());
     let mut rules = rules(&config, rotated);
     if let Some((user, steps, taps)) = step {

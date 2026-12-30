@@ -352,6 +352,9 @@ fn syncs_memory_checks_config() {
         ("kv_cache_tokens", |o| o.kv_cache_tokens = Some(4046848)),
         ("kv_dtype", |o| o.kv_dtype = Some("bf16".into())),
         ("clamp_kv", |o| o.clamp_kv = true),
+        ("sum_wire", |o| o.ranks.flag("--sum-wire", "f32").unwrap()),
+        ("parts", |o| o.ranks.flag("--parts", "1,3").unwrap()),
+        ("moe", |o| o.ranks.flag("--moe", "tp").unwrap()),
     ] {
         let mut o1 = base();
         mutate(&mut o1);

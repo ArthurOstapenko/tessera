@@ -10,7 +10,9 @@ use super::ergo::{ErgoOffer, Swap, plain_elem};
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys, push_rules, streamed};
+use tessera_bundle_core::arch::{
+    Arch, Ask, Built, Spot, overlaid, parse_keys, push_rules, streamed,
+};
 use tessera_bundle_core::names::{Rule, has_rotated_experts};
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_checkpoint::{Offer, Slice};
@@ -93,7 +95,9 @@ fn adjust_padded_ffn(cfg: &mut Config, slices: &[Slice]) {
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     cfg.multimodal |= audio::has_audio(ask.json);
-    let offer = open(ask.dir, ask.manifest)?;
+    let raw = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let raw = overlaid(raw, ask.overrides.dense_overlay(), ask.manifest)?;
+    let offer = wrap_offer(raw);
     let slices = offer.slices();
     adjust_padded_ffn(&mut cfg, &slices);
     let make = |c: &Config, rotated: bool| rules_with(c, rotated, &slices);

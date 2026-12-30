@@ -72,3 +72,21 @@ fn mistral5_mtp_diag() {
     .to_string();
     assert!(err.contains("Mistral 5 MTP") && err.contains("mtp_linear.weight"));
 }
+
+#[test]
+fn moe_steps_overlay() {
+    let json = include_str!("dense_overlay.json");
+    let cases: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+    let mut ov = tessera_bundle_core::Overrides::default();
+    ov.set_dense_overlay("/no-such-overlay".into());
+    let steps = tessera_engine::Steps::Plain;
+    for (name, config) in cases {
+        let dir = tessera_testkit::Scratch::new(&format!("dense-overlay-{name}"));
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        tessera_bundle_core::testing::written(&dir, &[]);
+        let got = tessera_bundle_core::load_named(&dir, [1, 16], &[], steps, &ov, None);
+        let want = format!("{name}: checkpoint format: /no-such-overlay: dense overlay");
+        let err = got.err().expect(&name).to_string();
+        assert!(err.starts_with(&want), "{err}");
+    }
+}

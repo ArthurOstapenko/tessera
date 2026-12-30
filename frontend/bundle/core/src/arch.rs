@@ -397,6 +397,18 @@ pub fn open_streamed<C>(
     streamed(offer, ask, is_step, cfg, stack, make_rules, traces)
 }
 
+/// `offer` under the exlr8 dense overlay at `dense`, when given.
+pub fn overlaid(
+    offer: Box<dyn Offer>,
+    dense: Option<&Path>,
+    manifest: Option<&str>,
+) -> Result<Box<dyn Offer>> {
+    match dense {
+        Some(dir) => Ok(tessera_exlr8::overlay_dense(offer, dir, manifest)?),
+        None => Ok(offer),
+    }
+}
+
 /// `open_streamed` over an offer already open.
 pub fn streamed<C>(
     offer: Box<dyn Offer>,

@@ -25,24 +25,24 @@ fn classed_ports() {
 
 #[test]
 fn ipv4_gids() {
-    let root = tessera_testkit::scratch(&format!("sysfs-{}", std::process::id()));
+    let root = tessera_testkit::Scratch::new("sysfs");
     let put = |path: String, text: &str| {
         let path = root.join("roce0").join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
     put("device/net/eth0/up".into(), "");
-    for (i, low, kind) in [
-        (2, "0a68:00b9", "RoCE v1"),
-        (5, "c0a8:0105", "RoCE v2"),
-        (4, "0a68:00b9", "RoCE v2"),
+    for (i, low, kind, ndev) in [
+        (2, "0a68:00b9", "RoCE v1", "eth0"),
+        (3, "c0a8:0105", "RoCE v2", "bond0"),
+        (4, "0a68:00b9", "RoCE v2", "eth0"),
     ] {
         let gid = format!("0000:0000:0000:0000:0000:ffff:{low}");
         put(format!("ports/1/gids/{i}"), &gid);
         put(format!("ports/1/gid_attrs/types/{i}"), kind);
-        put(format!("ports/1/gid_attrs/ndevs/{i}"), "eth0");
+        put(format!("ports/1/gid_attrs/ndevs/{i}"), ndev);
     }
     let want =
-        [(4u32, [10, 104, 0, 185]), (5, [192, 168, 1, 5])].map(|(i, a)| (i, Ipv4Addr::from(a)));
+        [(4u32, [10, 104, 0, 185]), (3, [192, 168, 1, 5])].map(|(i, a)| (i, Ipv4Addr::from(a)));
     assert_eq!(gids(&root, "roce0").unwrap(), want);
 }
