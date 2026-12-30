@@ -155,6 +155,8 @@ fn live_call() {
     let (session, mic, heard) = dial(&m, config);
     assert_eq!(session["audio"]["output"]["voice"], "default");
     assert_eq!(wait(&heard, "session.started")["session"], session);
+    let guess = |n| close(&post(&format!("{PATH}/sess_{n:06}/close"), &json!({}))).status;
+    assert_eq!((1..9).map(guess).min(), Some(404));
     // The client's text is spoken without the model.
     mic.emit(json!({"type":"session.commentary.append","content":"Hello there."}));
     let ack = wait(&heard, "session.commentary.appended");
