@@ -772,6 +772,10 @@ fn prepare_and_feed(
             return Err(tessera_run::Error::InputShape(at).into());
         }
         let want = extents(g, axes, &planned);
+        // Buckets stop at the bound: larger inputs fail.
+        if t.shape.iter().zip(&want).any(|(h, w)| h > w) {
+            return Err(tessera_run::Error::InputShape(at).into());
+        }
         fed.push(match t.shape == want {
             true => Cow::Borrowed(*t),
             false => Cow::Owned(fitted(t, axes, &want, buckets)?),
