@@ -148,7 +148,7 @@ fn parse_factor(
     })
 }
 
-pub(crate) fn parse_lokr(
+pub(super) fn parse_lokr(
     src: &Source,
     stem: &str,
     raw: &RawLokr,
