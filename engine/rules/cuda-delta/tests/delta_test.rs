@@ -85,15 +85,10 @@ fn cuda_delta_launch_knobs() {
         let d = tuned(&sm121, &[format!("delta:cdl_dec_groups=2,rows={sc}..{sc}")]);
         assert_eq!(src(&g2x, 4, &d).contains("#define CDL_DEC_GROUPS 2\n"), hit);
     }
-    let bf16 = tuned(
-        &sm121.with_compute(Compute::Bf16),
-        &["fast_delta_rows:scalar_wy=0"],
-    );
-    let small = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 48));
-    let small = tuned(
-        &small.with_compute(Compute::Bf16),
-        &["fast_delta_rows:scalar_wy=0"],
-    );
+    let sw = ["fast_delta_rows:scalar_wy=0"];
+    let sw0 = |d: Device| tuned(&d.with_compute(Compute::Bf16), &sw);
+    let bf16 = sw0(sm121.clone());
+    let small = sw0(Device::guess(&Settings::default()).on(cuda_plat("sm_121", 48)));
     assert_eq!(row_entry(&g128, 128, &small), "cuda_delta_128");
     for (sc, hit) in [(32, true), (64, false)] {
         let k = format!("cuda_delta_rows:wy_min_rows=100,rows={sc}..{sc}");

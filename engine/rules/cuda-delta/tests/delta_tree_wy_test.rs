@@ -7,13 +7,14 @@ use tessera_cuda_delta::tree_wy_vd::{
 use tessera_cuda_delta_hh as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
-use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph, Op};
+use tessera_graph::{Bf16, DimName, DimName::HeadDim, DimName::Rows, F16, Graph, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{cuda_plat, step_entry, step_text};
+use tessera_rule_cases::testing::live::bf16_io;
 use tessera_rule_cases::testing::{close, gpu_runs, grid, retyped, to_f32, tuned, visible};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, graphs::ragged_delta};
@@ -46,39 +47,28 @@ fn pack(sh: &[usize], dt: DType, xs: &[f32]) -> (Tensor, Tensor) {
 fn vd_tree_g() -> Graph {
     use tessera_graph::DimName::{Heads, Hidden, KvHeads, Seqs};
     use tessera_graph::{Dim, EntryKind, Port, Role, TensorType};
-    use tessera_trace::Model;
-    let dims = vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Seqs, 2),
-        Dim::fixed(Heads, 4),
-        Dim::fixed(KvHeads, 2),
-        Dim::fixed(HeadDim, 128),
-        Dim::fixed(Hidden, 128),
-    ];
-    let m = Model::new(dims);
-    let tok = |ty: TensorType| Port {
-        role: Role::Tokens,
-        ty,
-    };
-    let q = tok(TensorType::new([Rows, KvHeads, HeadDim], Bf));
-    let k = tok(TensorType::new([Rows, KvHeads, HeadDim], Bf));
-    let v = tok(TensorType::new([Rows, Heads, Hidden], Bf));
-    let dc = tok(TensorType::new([Rows, Heads, HeadDim], Bf));
-    let r = tok(TensorType::new([Rows, Heads], Bf));
-    let id = || Port {
-        role: Role::Slots,
-        ty: TensorType::new([Rows], tessera_graph::DType::U32),
-    };
-    let [q, k, v, dc, r, sl, po, pa] = m.entry(EntryKind::Step, [q, k, v, dc, r, id(), id(), id()]);
+    let (names, sizes) = ([Seqs, Heads, KvHeads, HeadDim, Hidden], [2, 4, 2, 128, 128]);
+    let mut dims = vec![Dim::bounded(Rows, 64)];
+    for (n, v) in names.into_iter().zip(sizes) {
+        dims.push(Dim::fixed(n, v));
+    }
+    let m = tessera_trace::Model::new(dims);
+    let port = |role, ty| Port { role, ty };
+    let qk = || port(Role::Tokens, TensorType::new([Rows, KvHeads, HeadDim], Bf));
+    let v = port(Role::Tokens, TensorType::new([Rows, Heads, Hidden], Bf));
+    let dc = port(Role::Tokens, TensorType::new([Rows, Heads, HeadDim], Bf));
+    let r = port(Role::Tokens, TensorType::new([Rows, Heads], Bf));
+    let id = || port(Role::Slots, TensorType::new([Rows], DType::U32));
+    let [q, k, v, dc, r, sl, po, pa] =
+        m.entry(EntryKind::Step, [qk(), qk(), v, dc, r, id(), id(), id()]);
     let st = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], F32));
-    let o = m.delta_tree_rows(
-        1.0 / 128f32.sqrt(),
-        &st,
-        [&q, &k, &v],
-        [&dc, &r],
-        [&sl, &po, &pa],
-    );
+    let (sc, ids) = (1.0 / 128f32.sqrt(), [&sl, &po, &pa]);
+    let o = m.delta_tree_rows(sc, &st, [&q, &k, &v], [&dc, &r], ids);
     m.finish([(Role::Logits, &o)])
+}
+/// First-step entry of `g` lowered at `sz`.
+fn ent(g: &Graph, sz: &[(DimName, u64)], d: &Device) -> &'static str {
+    step_entry(&lower(g, 0, sz, d).unwrap().steps[0])
 }
 fn batch(dm: [usize; 4], sl: &[u32], po: &[u32], dt: DType, sd: i64) -> (T7, T7) {
     let ([h, kh, dk, dv], n, sp) = (dm, sl.len(), usize::from(sd < 0));
@@ -133,17 +123,11 @@ fn twy_cuda_parity() {
             assert!(p.steps.len() == 1 && step_entry(&p.steps[0]) == TWY_ST);
         }
     }
-    assert!(hit(
-        &q4,
-        128,
-        &tuned(&s1, &["cuda_delta_tree_wy:prep_min_rows=0"]),
-        TWY
-    ));
+    let d_p0 = tuned(&s1, &["cuda_delta_tree_wy:prep_min_rows=0"]);
+    assert!(hit(&q4, 128, &d_p0, TWY));
     let pk128 = lo(&q4, &[(Rows, 128), (PEEK, 1)], &s1).unwrap();
-    assert!(
-        step_entry(&pk128.steps[0]) == TWY
-            && step_entry(&pk128.steps[pk128.commit().start]) == TWY_CM
-    );
+    let e128 = |i: usize| step_entry(&pk128.steps[i]);
+    assert!(e128(0) == TWY && e128(pk128.commit().start) == TWY_CM);
     let pf16 = Pins::all(named("f16").unwrap()).outputs(BF16_FORM);
     let (d16, d_mx) = (d1(pf16.clone()), d1(pin(BF16_FORM, F32_FORM)));
     let (d4, dm) = ([4, 2, 128, 128], [4, 2, 128, 128usize]);
@@ -175,12 +159,8 @@ fn twy_cuda_parity() {
     assert_eq!(step_entry(&pk_vd.steps[0]), TWY_VD);
     assert_eq!(step_entry(&pk_vd.steps[pk_vd.commit().start]), TWY_VD_CM);
     let no_v = |a, kb, c| {
-        !hit(
-            &gvd,
-            16,
-            &dev(a, kb, c, p_bf.clone()).without("fast_delta_rows"),
-            TWY_VD,
-        )
+        let d = dev(a, kb, c, p_bf.clone()).without("fast_delta_rows");
+        !hit(&gvd, 16, &d, TWY_VD)
     };
     assert!(no_v("sm_75", 48, Cbf) && no_v("sm_121", 48, Exact) && no_v("sm_121", 47, Cbf));
     let (q30, g20) = (dg(30, [32, 16, 128, 128], Bf, Bf), GUESS * 0.20);
@@ -198,22 +178,14 @@ fn twy_cuda_parity() {
     assert!(step_entry(&pk.steps[0]) == TWY && step_entry(&pk.steps[cm]) == TWY_CM);
     assert!(iv(0, 0) && iv(cm, 1));
     // Vector-decay defers to fast_delta_rows unless vd_prefer=1.
+    let szs = |r: u64, peek: usize| [(Rows, r), (PEEK, 1)][..1 + peek].to_vec();
     for dev in [&s1, &tuned(&s1, &all)] {
-        for sz in [
-            &[(Rows, 16)][..],
-            &[(Rows, 16), (PEEK, 1)][..],
-            &[(Rows, 48), (PEEK, 1)][..],
-            &[(Rows, 512)][..],
-        ] {
-            let e = step_entry(&lo(&gvd, sz, dev).unwrap().steps[0]);
-            assert_ne!(e, TWY_VD, "unexpected {e} for {sz:?}");
+        for (r, peek) in [(16, 0), (16, 1), (48, 1), (512, 0)] {
+            assert_ne!(ent(&gvd, &szs(r, peek), dev), TWY_VD, "{r} {peek}");
         }
     }
     let vd_on = td(&s1, "cuda_delta_tree_wy:vd_prefer=1");
-    assert_eq!(
-        step_entry(&lo(&gvd, &[(Rows, 16), (PEEK, 1)], &vd_on).unwrap().steps[0]),
-        TWY_VD
-    );
+    assert_eq!(ent(&gvd, &szs(16, 1), &vd_on), TWY_VD);
     // Chip-modeled devices must also defer vector-decay sites by default.
     let gvd_big = vd_g(dg(8, [64, 32, 128, 128], Bf, Bf), None);
     for plat in [
@@ -225,34 +197,20 @@ fn twy_cuda_parity() {
             .with_compute(Cbf)
             .pinned(p_bf.clone());
         for g in [&gvd, &gvd_big] {
-            for sz in [
-                &[(Rows, 4)][..],
-                &[(Rows, 8)][..],
-                &[(Rows, 16)][..],
-                &[(Rows, 16), (PEEK, 1)][..],
-                &[(Rows, 40)][..],
-                &[(Rows, 48), (PEEK, 1)][..],
-                &[(Rows, 63)][..],
-                &[(Rows, 64)][..],
-                &[(Rows, 512)][..],
-            ] {
-                let e = step_entry(&lo(g, sz, &chip_dev).unwrap().steps[0]);
-                assert_ne!(e, TWY_VD, "chip-modeled unexpected {e} for {sz:?}");
+            for r in [4, 8, 16, 40, 63, 64, 512] {
+                assert_ne!(ent(g, &[(Rows, r)], &chip_dev), TWY_VD, "chip {r}");
+            }
+            for r in [16, 48] {
+                assert_ne!(ent(g, &szs(r, 1), &chip_dev), TWY_VD, "chip peek {r}");
             }
         }
         let chip_vd = tuned(&chip_dev, &["cuda_delta_tree_wy:vd_prefer=1"]);
-        assert_eq!(
-            step_entry(&lo(&gvd, &[(Rows, 16), (PEEK, 1)], &chip_vd).unwrap().steps[0]),
-            TWY_VD
-        );
+        assert_eq!(ent(&gvd, &szs(16, 1), &chip_vd), TWY_VD);
         let chip_sw0 = tuned(&chip_dev, &["fast_delta_rows:scalar_wy=0"]);
         let p4k = lo(&q4, &[(Rows, 4096)], &chip_sw0).unwrap();
         assert!(p4k.steps.len() == 1 && step_entry(&p4k.steps[0]) == TWY_ST);
         let chip_only = chip_dev.without("fast_delta_rows");
-        assert_eq!(
-            step_entry(&lo(&gvd, &[(Rows, 16)], &chip_only).unwrap().steps[0]),
-            TWY_VD
-        );
+        assert_eq!(ent(&gvd, &[(Rows, 16)], &chip_only), TWY_VD);
     }
     let d_m = td(&s1, "cuda_delta_tree_wy:min_rows=8");
     let cap = "cuda_delta_tree_wy:max_rows=16,chip=sm_121";
@@ -265,10 +223,8 @@ fn twy_cuda_parity() {
     assert!(ptxt(&s1).contains("TWY_WIDE 1\n") && ptxt(&s0).contains("TWY_WIDE 0\n"));
     assert!(ptxt(&td(&s1, "delta_tree_wy:twy_wide=0")).contains("TWY_WIDE 0\n"));
     let gvwr = vd_g(ragged_delta(1, [1, 1, 128, 128], 128), Some(1.0));
-    let (gvw, d_fb0) = (
-        retyped(gvwr.clone(), F32, Bf),
-        d1(pin(F32_FORM, BF16_FORM)).without("fast_delta_rows"),
-    );
+    let gvw = retyped(gvwr.clone(), F32, Bf);
+    let d_fb0 = d1(pin(F32_FORM, BF16_FORM)).without("fast_delta_rows");
     let wkn = [
         (1, "delta_tree_wy:twy_wide=1"),
         (0, "delta_tree_wy:twy_wide=0"),
@@ -378,37 +334,22 @@ fn twy_cuda_parity() {
         rok(&mut *r, &gr, &mut Store::default(), &xy, tag);
     }
     // One-pass parity across skip, tail, fallback, continuation.
-    let (g_sp, g_spr) = (
-        retyped(ragged_delta(4, d4, 256), Bf, Bf),
-        ragged_delta(4, d4, 256),
-    );
-    for (w_kn, tag) in [
-        ("delta_tree_wy:twy_wide=1", "sp_w1"),
-        ("delta_tree_wy:twy_wide=0", "sp_w0"),
-    ] {
-        let dw = td(&d_bf, w_kn);
+    let g_spr = ragged_delta(4, d4, 256);
+    let g_sp = retyped(g_spr.clone(), Bf, Bf);
+    for (w, w_kn) in wkn {
+        let (dw, t) = (td(&d_bf, w_kn), |s: &str| format!("sp_w{w}_{s}"));
         let p128 = lo(&g_sp, &[(Rows, 128)], &dw).unwrap();
         assert_eq!(step_entry(&p128.steps[0]), TWY_ST);
         let (mut sp_st, mut sp_run) = (Store::default(), open(p128.clone(), &set).unwrap());
         let sl_2s: Vec<u32> = (0..128).map(|r| u32::from(r >= 64)).collect();
         let po_2s: Vec<u32> = (0..128).map(|r| (r % 64) as u32).collect();
-        rok(
-            sp_run.as_mut(),
-            &g_spr,
-            &mut sp_st,
-            &batch(dm, &sl_2s, &po_2s, Bf, 701),
-            &format!("{tag}_2s"),
-        );
+        let b2s = batch(dm, &sl_2s, &po_2s, Bf, 701);
+        rok(sp_run.as_mut(), &g_spr, &mut sp_st, &b2s, &t("2s"));
         let p131 = lo(&g_sp, &[(Rows, 131)], &dw).unwrap();
         assert_eq!(step_entry(&p131.steps[0]), TWY_ST);
         sp_run.replan(&p131).unwrap();
-        rok(
-            sp_run.as_mut(),
-            &g_spr,
-            &mut sp_st,
-            &batch(dm, &vec![0; 131], &seq(131, 64), Bf, 702),
-            &format!("{tag}_131"),
-        );
+        let b131 = batch(dm, &vec![0; 131], &seq(131, 64), Bf, 702);
+        rok(sp_run.as_mut(), &g_spr, &mut sp_st, &b131, &t("131"));
         let mut sl_rag: Vec<u32> = (0..128)
             .map(|r| match r {
                 0..32 => 0,
@@ -425,23 +366,11 @@ fn twy_cuda_parity() {
             .collect();
         (rag.0[3], rag.1[3]) = pack(&[128, 4], Bf, &g_bad);
         sp_run.replan(&p128).unwrap();
-        rok(
-            sp_run.as_mut(),
-            &g_spr,
-            &mut sp_st,
-            &rag,
-            &format!("{tag}_rag"),
-        );
-        sp_run
-            .replan(&lo(&g_sp, &[(Rows, 4)], &dw).unwrap())
-            .unwrap();
-        rok(
-            sp_run.as_mut(),
-            &g_spr,
-            &mut sp_st,
-            &batch(dm, &[0; 4], &seq(4, 500), Bf, 704),
-            &format!("{tag}_cont"),
-        );
+        rok(sp_run.as_mut(), &g_spr, &mut sp_st, &rag, &t("rag"));
+        let p4s = lo(&g_sp, &[(Rows, 4)], &dw).unwrap();
+        let b4s = batch(dm, &[0; 4], &seq(4, 500), Bf, 704);
+        sp_run.replan(&p4s).unwrap();
+        rok(sp_run.as_mut(), &g_spr, &mut sp_st, &b4s, &t("cont"));
     }
     // One-pass formats, partial panels, and two scan windows.
     for (tag, d_u, dt, odt, d4, n) in [
@@ -640,9 +569,7 @@ fn twy_cuda_parity() {
 #[test]
 fn twy_stream_default_prefill() {
     let g = dg(16, [32, 16, 128, 128], Bf, Bf);
-    let pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
+    let pins = bf16_io(Pins::all(BF16_FORM));
     for (arch, units, bw, wide, cols) in [
         ("sm_121", 48, 273e9, 1, 128),
         ("sm_120", 188, 1792e9, 0, 32),
