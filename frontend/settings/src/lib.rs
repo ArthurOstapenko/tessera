@@ -391,7 +391,14 @@ pub fn knobs(knobs: &[(String, String)]) -> Result<(), String> {
 /// Reads `TESSERA_` variables. Bad values panic, empty ones are unset.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 fn parse(knobs: &[(String, String)]) -> Settings {
-    let mut set: Vec<(String, String)> = std::env::vars().filter(|(_, v)| !v.is_empty()).collect();
+    let mut set: Vec<(String, String)> = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        match (name.into_string(), value.into_string()) {
+            (Ok(name), Ok(value)) if !value.is_empty() => set.push((name, value)),
+            (Ok(name), Err(_)) if name.starts_with("TESSERA_") => panic!("{name}: want UTF-8 text"),
+            _ => {}
+        }
+    }
     for (name, value) in knobs {
         let var = knob_var(name);
         set.retain(|(k, _)| *k != var);

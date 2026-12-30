@@ -24,6 +24,12 @@ fn reads_variables() {
         std::env::set_var("TESSERA_MENTAT_SHAPE", "ring");
         std::env::set_var("TESSERA_MENTAT_PORT", "9100");
         std::env::set_var("TESSERA_MENTAT_TIMEOUT", "45");
+        #[cfg(unix)]
+        {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+            std::env::set_var("JUNK", OsStr::from_bytes(b"\xff"));
+            std::env::set_var(OsStr::from_bytes(b"JUNK\xff"), "1");
+        }
     }
     let s = crate::read();
     assert_eq!(crate::router_model().as_deref(), Some("qwen3-0.6b"));
