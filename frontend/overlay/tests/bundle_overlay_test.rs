@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use tessera_bundle::{Bundle, Weights, apply_overlays, prepare_bundle};
-use tessera_bundle_core::testing::St;
+use tessera_bundle_core::testing::{St, bundle_of};
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{F32_FORM, named};
 use tessera_engine::shared::Swiglu;
@@ -10,21 +10,12 @@ use tessera_engine::{
 };
 use tessera_overlay::{OverlayFile, OverlaySpec};
 use tessera_testkit::{Noise, Scratch, cosine_f32, weights};
-use tessera_tokenize::hf::Hf;
 
 fn toy(graph: Graph, held: Vec<Weight>, pins: Pins) -> Bundle {
-    let tok = r#"{"model":{"type":"WordLevel","unk_token":"a","vocab":{"a":0,"b":1}}}"#;
+    let pins = Some(pins);
     Bundle {
-        graph,
-        weights: Weights::Held(held),
-        pins: Some(pins),
-        tokenizer: Hf::from_json(tok.as_bytes()).unwrap(),
-        chat: None,
-        stop: Vec::new(),
-        config: None,
-        ple: None,
-        vision: None,
-        audio: None,
+        pins,
+        ..bundle_of(graph, Weights::Held(held))
     }
 }
 
@@ -36,32 +27,19 @@ fn merges_and_rewrites() {
     cfg.kv_heads = 4;
     cfg.tied = false;
     let graph = stepper::<Norm, Swiglu>(&cfg);
-    let make_f32 = || {
-        weights(&graph, &mut Noise(7))
-            .into_iter()
-            .map(Weight::Floats)
-            .collect::<Vec<_>>()
-    };
     let q_form = named("q8_0").unwrap();
-    let make_q = || {
-        weights(&graph, &mut Noise(7))
-            .into_iter()
-            .map(|t| {
-                let v = t.floats().unwrap();
-                if t.view().shape().len() == 2 {
-                    Weight::Packed(q_form, q_form.pack(v))
-                } else {
-                    Weight::Floats(t)
-                }
-            })
-            .collect::<Vec<_>>()
+    let make = |packed: bool| {
+        let mut out = Vec::new();
+        for t in weights(&graph, &mut Noise(7)) {
+            out.push(match packed && t.view().shape().len() == 2 {
+                true => Weight::Packed(q_form, q_form.pack(t.floats().unwrap())),
+                false => Weight::Floats(t),
+            });
+        }
+        out
     };
-
-    let (mut q, mut a, mut b) = (
-        vec![0.0f32; d * 2],
-        vec![0.0f32; 2 * d],
-        vec![0.0f32; d * 2],
-    );
+    let (make_f32, make_q) = (|| make(false), || make(true));
+    let [mut q, mut a, mut b] = [(); 3].map(|_| vec![0.0f32; 2 * d]);
     (q[0], q[d + 1], a[0], a[d + 1], b[0], b[3]) = (1.0, 1.0, 0.5, -0.25, 2.0, 1.5);
     let ov = tessera_testkit::scratch("bundle_overlay_mixed.safetensors");
     let mut st = St::default();
@@ -88,13 +66,9 @@ fn merges_and_rewrites() {
     let forced_merge = parse(&format!("path={},apply=merge", ov.display()));
     assert!(apply_overlays(mk(make_q(), q_pins.clone()), &[forced_merge]).is_err());
     let rep = tessera_testkit::scratch("bundle_overlay_rep.safetensors");
+    let o_proj = "layers.1.self_attn.o_proj.weight";
     let mut st = St::default();
-    st.f32(
-        "layers.1.self_attn.o_proj.weight",
-        &[d, d],
-        &vec![0.1f32; d * d],
-    )
-    .write(&rep);
+    st.f32(o_proj, &[d, d], &vec![0.1; d * d]).write(&rep);
     let cleared = apply_overlays(
         mk(make_q(), q_pins.clone()),
         &[specs[0].clone(), OverlaySpec::new(&rep, 1.0)],

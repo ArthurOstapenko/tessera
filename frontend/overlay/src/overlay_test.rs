@@ -3,55 +3,31 @@ use crate::{
     OverlaySpec, Side,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tessera_bundle as _;
 use tessera_bundle_core::testing::{ScaledOffer, St, slice};
+use tessera_checkpoint::testing::{bf16_bytes, floats};
 use tessera_checkpoint::{File, Offer, Stored, Torch};
-use tessera_engine::Bf16;
 
-fn f32_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter()
-        .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
-        .collect()
-}
-
-fn save_f32(path: &Path, meta: BTreeMap<String, String>, items: &[(&str, &[usize], &[f32])]) {
+fn sf(path: &Path, items: &[(&str, &[usize], &[f32])]) {
     let mut st = St::default();
-    if !meta.is_empty() {
-        st.meta(json!(meta));
-    }
     for (name, shape, vals) in items {
         st.f32(name, shape, vals);
     }
     st.write(path);
 }
 
-fn sf(path: &Path, items: &[(&str, &[usize], &[f32])]) {
-    save_f32(path, BTreeMap::new(), items);
-}
-
 fn base_file() -> Box<dyn Offer> {
     let path = tessera_testkit::scratch("overlay_base.safetensors");
-    let (ones4, norm, zeros8, bf16_ten) = (
-        f32_bytes(&[1.0; 4]),
-        f32_bytes(&[1.0, 2.0]),
-        f32_bytes(&[0.0; 8]),
-        bf16_bytes(&[1.0; 10]),
-    );
+    let bf16_ten = bf16_bytes(&[1.0; 10]);
     let at = |s: &str| format!("transformer_blocks.0.attn.{s}.weight");
-    let (q, k, v, n) = (at("to_q"), at("to_k"), at("to_v"), at("norm_q"));
     let single = "single_transformer_blocks.0.attn.to_out.weight";
     let mut st = St::default();
-    st.raw(&q, "F32", &[2, 2], &ones4);
-    st.raw(&k, "F32", &[2, 2], &ones4);
-    st.raw(&v, "F32", &[2, 2], &ones4);
-    st.raw(&n, "F32", &[2], &norm);
-    st.raw("norm_out.linear.weight", "F32", &[4, 2], &zeros8);
+    for s in ["to_q", "to_k", "to_v"] {
+        st.f32(&at(s), &[2, 2], &[1.0; 4]);
+    }
+    st.f32(&at("norm_q"), &[2], &[1.0, 2.0]);
+    st.f32("norm_out.linear.weight", &[4, 2], &[0.0; 8]);
     st.raw(single, "BF16", &[5, 2], &bf16_ten);
     st.raw("proj_out.weight", "BF16", &[5, 2], &bf16_ten);
     st.write(&path);
@@ -92,8 +68,7 @@ fn write_spectral_pt(name: &str, key: &str, shape: [u32; 2], q: &[f32], s: f64) 
     pkl.push(b'G');
     pkl.extend(s.to_be_bytes());
     pkl.extend(b"ss.");
-
-    let files = [("data.pkl", pkl), ("data/0", f32_bytes(q))];
+    let files = [("data.pkl", pkl), ("data/0", floats(q))];
     let (mut out, mut dir) = (Vec::new(), Vec::new());
     for (file, body) in &files {
         let at = out.len() as u32;
@@ -131,69 +106,40 @@ fn merges_flux2_loras() {
     assert!(LoraSpec::parse("a.safetensors:NaN").is_err());
 
     let p1 = tessera_testkit::scratch("overlay_lora_bfl.safetensors");
-    let (qkv_a, qkv_b) = (
-        "diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight",
-        "diffusion_model.double_blocks.0.img_attn.qkv.lora_B.weight",
-    );
-    let (qn, fin_a, fin_b) = (
-        "diffusion_model.double_blocks.0.img_attn.norm.query_norm.diff",
-        "diffusion_model.final_layer.adaLN_modulation.1.lora_A.weight",
-        "diffusion_model.final_layer.adaLN_modulation.1.lora_B.weight",
-    );
-    save_f32(
+    let qkv = |s: &str| format!("diffusion_model.double_blocks.0.img_attn.qkv.lora_{s}.weight");
+    let fin = |s: &str| format!("diffusion_model.final_layer.adaLN_modulation.1.lora_{s}.weight");
+    let qn = "diffusion_model.double_blocks.0.img_attn.norm.query_norm.diff";
+    sf(
         &p1,
-        BTreeMap::new(),
         &[
-            (qkv_a, &[1, 2], &[1.0, 2.0]),
-            (qkv_b, &[6, 1], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            (&qkv("A"), &[1, 2], &[1.0, 2.0]),
+            (&qkv("B"), &[6, 1], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
             (qn, &[2], &[0.5, -0.5]),
-            (fin_a, &[1, 2], &[1.0, 1.0]),
-            (fin_b, &[4, 1], &[10.0, 20.0, 30.0, 40.0]),
+            (&fin("A"), &[1, 2], &[1.0, 1.0]),
+            (&fin("B"), &[4, 1], &[10.0, 20.0, 30.0, 40.0]),
         ],
     );
     let p2 = tessera_testkit::scratch("overlay_lora_meta.safetensors");
-    let mut meta = BTreeMap::new();
-    meta.insert(
-        "lora_adapter_metadata".into(),
-        json!({"transformer.lora_alpha": 1.0}).to_string(),
-    );
-    let (qa, qb) = (
-        "transformer.transformer_blocks.0.attn.to_q.lora_A.weight",
-        "transformer.transformer_blocks.0.attn.to_q.lora_B.weight",
-    );
-    let (sd, su, al) = (
-        "lora_unet_single_blocks_0_linear2.lora_down.weight",
-        "lora_unet_single_blocks_0_linear2.lora_up.weight",
-        "lora_unet_single_blocks_0_linear2.alpha",
-    );
-    save_f32(
-        &p2,
-        meta,
-        &[
-            (qa, &[2, 2], &[1.0, 0.0, 0.0, 1.0]),
-            (qb, &[2, 2], &[2.0, 0.0, 0.0, 2.0]),
-            (sd, &[1, 2], &[1.0, 1.0]),
-            (su, &[5, 1], &[2.0; 5]),
-            (al, &[], &[0.5]),
-        ],
-    );
+    let q = |s: &str| format!("transformer.transformer_blocks.0.attn.to_q.lora_{s}.weight");
+    let single = |s: &str| format!("lora_unet_single_blocks_0_linear2.{s}");
+    let alpha = json!({"transformer.lora_alpha": 1.0}).to_string();
+    let mut st = St::default();
+    st.meta(json!({ "lora_adapter_metadata": alpha }));
+    st.f32(&q("A"), &[2, 2], &[1.0, 0.0, 0.0, 1.0]);
+    st.f32(&q("B"), &[2, 2], &[2.0, 0.0, 0.0, 2.0]);
+    st.f32(&single("lora_down.weight"), &[1, 2], &[1.0, 1.0]);
+    st.f32(&single("lora_up.weight"), &[5, 1], &[2.0; 5]);
+    st.f32(&single("alpha"), &[], &[0.5]).write(&p2);
     let specs = [LoraSpec::new(p1, 1.0), LoraSpec::new(p2, 0.5)];
     let merged = LoraOffer::open(base_file(), &specs).unwrap();
-    let fl = |n| merged.floats(n).unwrap();
+    let fl = |n: &str| merged.floats(n).unwrap();
+    let at = |s: &str| format!("transformer_blocks.0.attn.{s}.weight");
     let to_out = "single_transformer_blocks.0.attn.to_out.weight";
-    assert_eq!(
-        fl("transformer_blocks.0.attn.to_q.weight"),
-        [2.5, 3.0, 3.0, 5.5]
-    );
-    assert_eq!(
-        fl("transformer_blocks.0.attn.to_k.weight"),
-        [4.0, 7.0, 5.0, 9.0]
-    );
-    assert_eq!(fl("transformer_blocks.0.attn.norm_q.weight"), [1.5, 1.5]);
-    assert_eq!(
-        fl("norm_out.linear.weight"),
-        [30.0, 30.0, 40.0, 40.0, 10.0, 10.0, 20.0, 20.0]
-    );
+    assert_eq!(fl(&at("to_q")), [2.5, 3.0, 3.0, 5.5]);
+    assert_eq!(fl(&at("to_k")), [4.0, 7.0, 5.0, 9.0]);
+    assert_eq!(fl(&at("norm_q")), [1.5, 1.5]);
+    let norm_out = [30.0, 30.0, 40.0, 40.0, 10.0, 10.0, 20.0, 20.0];
+    assert_eq!(fl("norm_out.linear.weight"), norm_out);
     assert!(merged.filed(to_out).is_none() && merged.filed("proj_out.weight").is_some());
     assert_eq!(merged.packed(to_out).unwrap(), bf16_bytes(&[1.5; 10]));
 
@@ -206,24 +152,17 @@ fn merges_flux2_loras() {
 #[test]
 fn merges_spectral_and_replace() {
     let base_path = tessera_testkit::scratch("overlay_spec_base.safetensors");
-    let (w14, w15) = (
-        "layers.14.attention.wo.weight",
-        "layers.15.attention.wo.weight",
-    );
+    let w14 = "layers.14.attention.wo.weight";
+    let w15 = "layers.15.attention.wo.weight";
     let w = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-    let (w_f32, w_bf16) = (f32_bytes(&w), bf16_bytes(&w));
     let mut st = St::default();
-    st.raw(w14, "F32", &[3, 2], &w_f32);
-    st.raw(w15, "BF16", &[3, 2], &w_bf16);
+    st.f32(w14, &[3, 2], &w);
+    st.raw(w15, "BF16", &[3, 2], &bf16_bytes(&w));
     st.write(&base_path);
     // Scale output row 0 by 4x via spectral Q.
     let pt = write_spectral_pt("overlay_spec_edit", w14, [3, 1], &[1.0, 0.0, 0.0], 4.0);
-    assert_eq!(
-        Torch::open(&pt)
-            .unwrap()
-            .scalar("layers.14.attention.wo.weight.s"),
-        Some(4.0)
-    );
+    let s = Torch::open(&pt).unwrap().scalar(&format!("{w14}.s"));
+    assert_eq!(s, Some(4.0));
     let file = OverlayFile::open(&OverlaySpec::new(&pt, 1.0)).unwrap();
     assert!(matches!(
         file.entries()[0].kind,

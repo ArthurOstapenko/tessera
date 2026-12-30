@@ -4480,7 +4480,6 @@ dependencies = [
  "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-testkit",
- "tessera-tokenize",
 ]
 
 [[package]]
