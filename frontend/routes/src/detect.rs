@@ -18,11 +18,15 @@ tessera_engine::metric!(
     ]
 );
 
-fn query_param(query: &str, key: &str) -> Option<String> {
-    query.split('&').find_map(|pair| {
+fn query_values(query: &str, key: &str) -> impl Iterator<Item = String> {
+    query.split('&').filter_map(move |pair| {
         let (k, v) = pair.split_once('=')?;
         (k == key).then(|| String::from_utf8_lossy(&pct_bytes(v, true)).into_owned())
     })
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query_values(query, key).next()
 }
 
 fn parse_unit(raw: &str, field: &'static str) -> Result<f32, Refusal> {
@@ -54,12 +58,12 @@ fn check_imgsz(n: usize) -> Result<usize, Refusal> {
     }
 }
 
-fn split_csv(raw: &str) -> Option<Vec<String>> {
-    let list: Vec<String> = raw
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+fn split_csv<S: AsRef<str>>(fields: impl IntoIterator<Item = S>) -> Option<Vec<String>> {
+    let mut list = Vec::new();
+    for raw in fields {
+        let names = raw.as_ref().split(',').map(|s| s.trim().to_string());
+        list.extend(names.filter(|s| !s.is_empty()));
+    }
     (!list.is_empty()).then_some(list)
 }
 
@@ -78,18 +82,18 @@ fn set(out: &mut DetectRequest, field: &str, raw: &str) -> Result<(), Refusal> {
         "iou" => out.iou = parse_unit(raw, "iou")?,
         "max_det" => out.max_det = parse_pos(raw, "max_det")?,
         "imgsz" | "image_size" => out.imgsz = Some(check_imgsz(parse_pos(raw, "imgsz")?)?),
-        "classes" => out.classes = split_csv(raw).or(out.classes.take()),
         _ => {}
     }
     Ok(())
 }
 
 fn apply_query(query: &str, out: &mut DetectRequest) -> Result<(), Refusal> {
-    for (field, other) in NUMBERS.into_iter().chain([("classes", "classes")]) {
+    for (field, other) in NUMBERS {
         if let Some(v) = query_param(query, field).or_else(|| query_param(query, other)) {
             set(out, field, &v)?;
         }
     }
+    out.classes = split_csv(query_values(query, "classes"));
     Ok(())
 }
 
@@ -97,16 +101,20 @@ fn parse_multipart(ct: &str, query: &str, body: &[u8]) -> Result<DetectRequest, 
     let parts = multipart_parts(ct, body).map_err(|e| bad(e, "file"))?;
     let mut out = DetectRequest::new(Vec::new());
     apply_query(query, &mut out)?;
+    let mut classes = Vec::new();
     for part in parts {
         if matches!(part.name, "file" | "image") {
             out.image = part.data.to_vec();
             continue;
         }
         let text = String::from_utf8_lossy(part.data);
-        if !text.trim().is_empty() {
+        if part.name == "classes" {
+            classes.push(text);
+        } else if !text.trim().is_empty() {
             set(&mut out, part.name, &text)?;
         }
     }
+    out.classes = split_csv(classes).or(out.classes.take());
     if out.image.is_empty() {
         return Err(bad("missing image in multipart `file` field", "file"));
     }
@@ -145,7 +153,7 @@ fn parse_json(query: &str, body: &[u8]) -> Result<DetectRequest, Refusal> {
     }
     if let Some(v) = obj.get("classes") {
         out.classes = match v {
-            Value::String(s) => split_csv(s),
+            Value::String(s) => split_csv([s]),
             Value::Array(items) => {
                 let mut list = Vec::with_capacity(items.len());
                 for item in items {

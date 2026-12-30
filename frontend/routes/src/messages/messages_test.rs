@@ -5,7 +5,7 @@ use crate::mocks::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Finish, Tokens, ToolChoice};
+use tessera_tasks::api::{Finish, Format, Tokens, ToolChoice};
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<think>","close":"</think>","content":"text"},
@@ -16,13 +16,12 @@ fn tool_parser() -> ResponseParser {
 }
 #[test]
 fn messages_whole_and_errors() {
-    let empty: Slot = Arc::new(OnceLock::new());
-    let (status, body) = json(&empty, "/v1/messages", Some(json!({})));
+    let (status, body) = json(&Arc::new(OnceLock::new()), "/v1/messages", Some(json!({})));
     let err = body["error"]["type"].as_str();
     assert_eq!((status, err), (503, Some("overloaded_error")));
     let mock = Arc::new(MockGenerator::default());
     let slot = loaded(&mock, true);
-    let req = json!({"model": "m", "max_tokens": 2,
+    let req = json!({"model": "m", "max_tokens": 2, "output_config": {"format": {"type": "json_schema", "schema": {}}},
         "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "h"}]}]});
     let (status, res) = json(&slot, "/v1/messages", Some(req.clone()));
@@ -30,6 +29,7 @@ fn messages_whole_and_errors() {
     assert_eq!(head, (200, Some("message"), Some("end_turn")));
     assert_eq!(res["content"][0], json!({"type": "text", "text": "hello"}));
     assert_eq!(res["usage"]["output_tokens"], 2);
+    assert_eq!(mock.took().format, Some(Format::Schema(json!({}))));
     let (_, sse) = stream(&slot, "/v1/messages", req);
     assert!(res["usage"]["input_tokens"] == 11 && sse.contains("\"input_tokens\":11"));
     let msg = |m, max| json!({"model": m, "max_tokens": max, "messages": [{"role": "user", "content": "a"}]});
@@ -93,19 +93,19 @@ fn messages_stream_tool_deltas() {
         "<tool_call>save\n<arg_key>body</arg_key><arg_value>",
         "alpha ",
         "beta",
-        "</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>",
+        "</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call><tool_call>save</tool_call>",
     ]));
     let slot = loaded_with(&mock, true, Some(tags_parser(false)));
-    let body = json!({"model": "m", "max_tokens": 2, "stream": true,
+    let body = json!({"model": "m", "max_tokens": 2, "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
         "tools": [{"name": "save", "input_schema": {"type": "object"}}],
         "messages": [{"role": "user", "content": "go"}]});
-    let (status, sse) = call(&slot, "/v1/messages", Some(body));
-    assert_eq!(status, 200);
+    let (status, sse) = stream(&slot, "/v1/messages", body.clone());
+    let whole = json(&slot, "/v1/messages", Some(body)).1["content"].take();
     let (mut partial, mut deltas, mut started, mut stopped) = (String::new(), 0usize, false, false);
     for v in events(&sse) {
         match v["type"].as_str() {
             Some("content_block_start") if v["content_block"]["type"] == "tool_use" => {
-                assert_eq!(v["content_block"]["name"], "save");
+                assert!(!started && v["content_block"]["name"] == "save", "{sse}");
                 started = true;
             }
             Some("content_block_delta") if v["delta"]["type"] == "input_json_delta" => {
@@ -116,10 +116,10 @@ fn messages_stream_tool_deltas() {
             _ => {}
         }
     }
-    assert!(started && stopped);
+    assert!(status == 200 && started && stopped && whole[1].is_null());
     assert!(deltas >= 3, "expected incremental input_json_delta: {sse}");
     let args: Value = serde_json::from_str(&partial).unwrap();
-    assert_eq!(args, json!({"body": "alpha beta", "ok": true}));
+    assert!(args == json!({"body": "alpha beta", "ok": true}) && whole[0]["input"] == args);
 }
 #[test]
 fn messages_image_blocks() {

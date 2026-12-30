@@ -105,7 +105,7 @@ fn builtin_tool_grammars() {
         r#"deepseek|Some(["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"])|["<｜tool▁call▁begin｜>"]|["```<｜tool▁call▁end｜>", "<｜tool▁call▁end｜>"]|Some("<｜tool▁call▁begin｜>function<｜tool▁sep｜>{name}\n")|obj"#,
         r#"deepseek_v41|Some(["<｜DSML｜ calls>", "</｜DSML｜ calls>"])|["<｜DSML｜ invoke"]|["</｜DSML｜ invoke>"]|Some("\n<｜DSML｜ invoke name=\"{name}\">\n")|t:false:None:true:true"#,
         r#"gemma4|None|["<|tool_call>call:"]|["<tool_call|>"]|None|c:true:[["<|\"|>", "<|\"|>"]]"#,
-        r#"glm53|None|["<tool_call>"]|["</tool_call>"]|None|t:false:None:true:true"#,
+        r#"glm53|None|["<tool_call>"]|["</tool_call>"]|Some("<tool_call>{name}")|t:false:None:true:true"#,
         r#"granite|None|["<|tool_call|>", "<tool_call>"]|[]|None|w:name/arguments"#,
         r#"hy4|Some(["<tool_calls:opensource>", "</tool_calls:opensource>"])|["<tool_call:opensource>"]|["</tool_call:opensource>"]|Some("<tool_call:opensource>{name}")|t:false:None:true:true"#,
         r#"inkling2|None|["<|content_invoke_tool_json|>"]|["<|end_message|>"]|None|w:name/args"#,

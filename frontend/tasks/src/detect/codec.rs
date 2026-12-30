@@ -2,7 +2,7 @@
 
 use crate::api::{BoundingBox, Detection};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -429,64 +429,72 @@ pub(crate) fn check_classes(n: usize) -> Result<(), String> {
     }
 }
 
-/// A map that drops its oldest-used entry at `cap`.
+/// A map that orders its keys by last use.
 pub(crate) struct Lru<K, V> {
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
+    map: HashMap<K, (u64, V)>,
+    order: BTreeMap<u64, K>,
+    tick: u64,
 }
 
 impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     pub(crate) fn new() -> Self {
         Self {
             map: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            tick: 0,
         }
-    }
-
-    fn touch(&mut self, key: &K) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.clone());
     }
 
     /// The value for `key`. The key becomes the newest.
     pub(crate) fn get(&mut self, key: &K) -> Option<&mut V> {
-        if self.map.contains_key(key) {
-            self.touch(key);
-        }
-        self.map.get_mut(key)
+        let (stamp, value) = self.map.get_mut(key)?;
+        self.tick += 1;
+        let old = std::mem::replace(stamp, self.tick);
+        let owned = self.order.remove(&old).expect("stamp is in order");
+        self.order.insert(self.tick, owned);
+        Some(value)
     }
 
     /// The value for `key`, with no change to the order.
     pub(crate) fn peek(&self, key: &K) -> Option<&V> {
-        self.map.get(key)
+        self.map.get(key).map(|(_, value)| value)
     }
 
     /// Drops old entries outside `keep` while `free()` is below `need`.
     pub(crate) fn make_room(&mut self, need: u64, keep: &[K], free: impl Fn() -> u64) {
-        let mut at = 0;
-        while at < self.order.len() && free() < need {
-            if keep.contains(&self.order[at]) {
-                at += 1;
-                continue;
-            }
-            let old = self.order.remove(at).expect("index is in range");
+        if self.order.is_empty() || free() >= need {
+            return;
+        }
+        let keep: HashSet<&K> = keep.iter().collect();
+        let mut from = 0;
+        loop {
+            let next = self.order.range(from..).find(|(_, k)| !keep.contains(k));
+            let Some((&stamp, _)) = next else {
+                return;
+            };
+            let old = self.order.remove(&stamp).expect("stamp is in order");
             self.map.remove(&old);
+            from = stamp + 1;
+            if free() >= need {
+                return;
+            }
         }
     }
 
     /// Drops the oldest entry. Gives its key.
     pub(crate) fn pop_oldest(&mut self) -> Option<K> {
-        let old = self.order.pop_front()?;
+        let (_, old) = self.order.pop_first()?;
         self.map.remove(&old);
         Some(old)
     }
 
     /// Adds `key` as newest.
     pub(crate) fn insert(&mut self, key: K, value: V) {
-        self.touch(&key);
-        self.map.insert(key, value);
+        self.tick += 1;
+        if let Some((old, _)) = self.map.insert(key.clone(), (self.tick, value)) {
+            self.order.remove(&old);
+        }
+        self.order.insert(self.tick, key);
     }
 }
 
@@ -527,8 +535,9 @@ impl EmbedCache {
         mut encode: impl FnMut(&[&str]) -> Result<Vec<Vec<f32>>, String>,
     ) -> Result<Vec<Vec<f32>>, String> {
         let mut missing: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
         for label in labels {
-            if self.lru.get(label).is_none() && !missing.contains(label) {
+            if self.lru.get(label).is_none() && seen.insert(label) {
                 missing.push(label.clone());
             }
         }

@@ -18,6 +18,8 @@ pub(super) enum Opener {
         alt_opens: Vec<String>,
         alt_needles: Vec<String>,
         regex: Box<Regex>,
+        /// `regex` or empty, so searches stop at byte zero.
+        at_zero: Option<Box<Regex>>,
     },
 }
 
@@ -34,6 +36,7 @@ impl Opener {
                 (Vec::new(), Vec::new())
             };
             let regex = Box::new(Regex::new(&pat)?);
+            let at_zero = Regex::new(&format!("(?:{pat})|()")).ok().map(Box::new);
             return Ok(Some(Opener::Pattern {
                 opt_prefix,
                 prefix,
@@ -41,6 +44,7 @@ impl Opener {
                 alt_opens,
                 alt_needles,
                 regex,
+                at_zero,
             }));
         }
         let mut opens = open.map(Strings::list).unwrap_or_default();
@@ -173,10 +177,11 @@ impl Opener {
                 let rest = opens.iter().find_map(|s| block.strip_prefix(s.as_str()))?;
                 Some((BTreeMap::new(), rest))
             }
-            Opener::Pattern { regex, .. } => {
-                let caps = regex.captures(block).ok()??;
+            Opener::Pattern { regex, at_zero, .. } => {
+                let search = at_zero.as_deref().unwrap_or(regex);
+                let caps = search.captures(block).ok()??;
                 let whole = caps.get(0)?;
-                if whole.start() != 0 {
+                if whole.start() != 0 || caps.get(regex.captures_len()).is_some() {
                     return None;
                 }
                 let mut map = BTreeMap::new();

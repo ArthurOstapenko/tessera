@@ -17,7 +17,7 @@
         "<tool_calls:opensource>",
         "</tool_calls:opensource>"
       ],
-      "open_pattern": "<tool_call:opensource>\\s*(?P<name>[^<\\s]+)",
+      "open_pattern": "<tool_call:opensource>(?P<name>[^<\\s]+)(?=\\s*(?:<arg_key:opensource>|</tool_call:opensource>))",
       "call_prefix": "<tool_call:opensource>{name}",
       "close": "</tool_call:opensource>",
       "content": "tags",

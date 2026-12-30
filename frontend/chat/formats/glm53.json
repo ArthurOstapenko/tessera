@@ -13,7 +13,8 @@
       "close": "</think>"
     },
     "tool_calls": {
-      "open_pattern": "<tool_call>\\s*(?P<name>[^<\\s]+)",
+      "open_pattern": "<tool_call>(?P<name>[^<\\s]+)(?=\\s*(?:<arg_key>|</tool_call>))",
+      "call_prefix": "<tool_call>{name}",
       "close": "</tool_call>",
       "content": "tags",
       "content_args": {

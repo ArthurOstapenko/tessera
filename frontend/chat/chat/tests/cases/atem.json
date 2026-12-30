@@ -64,6 +64,19 @@
     },
     {
       "kind": "parse",
+      "name": "atem_literal",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "no_tools": true,
+      "chunks": [
+        " to", "=self", "<|message|>", "R", "<|message|>", "S", "<|eom|>", "<|start|>", "assistant",
+        " to", "=commentary", "<|message|>", "C", "<|message|>", "<|eom|>", "<|start|>", "assistant",
+        " to", "=user", "<|message|>", "A", "<|message|>", "B", "<|eot|>"
+      ],
+      "want": {"reasoning": "R<|message|>S", "commentary": "C<|message|>", "content": "A<|message|>B", "reasoning_tokens": 3}
+    },
+    {
+      "kind": "parse",
       "name": "atem_mismatch",
       "parser": {"format": "muse_glimmer"},
       "splits": "all_and_chars",
