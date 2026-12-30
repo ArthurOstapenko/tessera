@@ -188,6 +188,33 @@ static inline float4 tm_epi_act4(float4 y, uint epi) {
     return y;
 }
 
+// Applies GeGLU, SiLU, or clamped SiLU gated activation.
+static inline float4 tm_gated_act(float4 gv, float4 uv, uint act, float cap) {
+    if (act == 0u) return tm_epi_act4(gv, 4u) * uv;
+    if (act == 2u) {
+        float4 g = min(gv, float4(cap));
+        return (g / (1.0f + exp(-g))) * clamp(uv, float4(-cap), float4(cap));
+    }
+    return (gv / (1.0f + exp(-gv))) * uv;
+}
+
+// Deterministic left-to-right 4x-unrolled split-K partial sum.
+static inline float4 tm_sum_p4(device const float *part, ulong stride, ulong off, uint ks) {
+    float4 sum = float4(0.0f);
+    uint p = 0u;
+    for (; p + 4u <= ks; p += 4u) {
+        float4 a0 = *(device const float4 *)(part + ulong(p) * stride + off);
+        float4 a1 = *(device const float4 *)(part + ulong(p + 1u) * stride + off);
+        float4 a2 = *(device const float4 *)(part + ulong(p + 2u) * stride + off);
+        float4 a3 = *(device const float4 *)(part + ulong(p + 3u) * stride + off);
+        sum = (((sum + a0) + a1) + a2) + a3;
+    }
+    for (; p < ks; p++) {
+        sum += *(device const float4 *)(part + ulong(p) * stride + off);
+    }
+    return sum;
+}
+
 // Hoisted half4 input transform for prefill.
 kernel void tm_turn_in_pf(
     device const float *x [[buffer(0)]], device const float *suh [[buffer(1)]],
@@ -345,13 +372,13 @@ __attribute__((always_inline)) static inline void tm_pmul1xf16_block(
     }
     #pragma unroll
     for (uint r = 0u; r < M; r++) {
-        float off = (sx[r].x + sx[r].y) * 3.984375f;
-        acc0[r] += (h0[r].x + h0[r].y) * 0x1p17f - off;
-        acc1[r] += (h1[r].x + h1[r].y) * 0x1p17f - off;
+        float off = (sx[r].x + sx[r].y) * 0.99609375f;
+        acc0[r] += (h0[r].x + h0[r].y) * 0x1p15f - off;
+        acc1[r] += (h1[r].x + h1[r].y) * 0x1p15f - off;
     }
 }
 
-template <uint K2, uint BOOK, uint M, bool INLINE_IN = false, typename Ptr>
+template <uint K2, uint BOOK, uint M, uint PREFETCH = 0u, bool INLINE_IN = false, typename Ptr = threadgroup const half4 *>
 __attribute__((always_inline)) static inline void tm_dec_block(
     device const uchar *gb, Ptr xb, uint simd, uint lane, TmWordMap wm,
     uint rsh, uint lswap, uint pswap, threadgroup ushort *mul1_lut,
@@ -368,12 +395,29 @@ __attribute__((always_inline)) static inline void tm_dec_block(
     half2 h0[M], h1[M];
     #pragma unroll
     for (uint r = 0u; r < M; r++) { h0[r] = half2(0.0h); h1[r] = half2(0.0h); }
-    if constexpr (tm_is_pair(BOOK) && (K2 == 4u || K2 == 6u) && M <= 2u) {
+    if constexpr (tm_is_pair(BOOK) && K2 == 6u && (PREFETCH != 0u || M <= 2u)) {
+        constexpr uint CHUNK = (PREFETCH == 4u || (PREFETCH == 48u && M >= 3u)) ? 4u : 8u;
+        uint rsh3 = 26u - wm.sh;
+        for (uint u0 = 0u; u0 < 8u; u0 += CHUNK) {
+            uint w0[CHUNK], w1[CHUNK];
+            #pragma unroll
+            for (uint j = 0u; j < CHUNK; j++) {
+                device const uint *t32 = (device const uint *)(gb + ((u0 + j) * 8u + simd) * tb);
+                w0[j] = t32[wm.i0]; w1[j] = t32[wm.i1];
+            }
+            #pragma unroll
+            for (uint j = 0u; j < CHUNK; j++) {
+                uint hi = (w0[j] << wm.sh) | (w1[j] >> rsh), lo = extract_bits(w1[j], rsh3, 6u);
+                half4 wa, wb; tm_decode_pmcgx_hilo<6u, BOOK>(hi, lo, wa, wb);
+                tm_dec_fma<M>(xb, u0 + j, wa, wb, h0, h1);
+            }
+        }
+    } else if constexpr (tm_is_pair(BOOK) && K2 == 4u && M <= 2u) {
         #pragma unroll
         for (uint u = 0u; u < 8u; u++) {
             uint hi, lo; half4 wa, wb;
-            tm_load_pmcgx_hilo<K2>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
-            tm_decode_pmcgx_hilo<K2, BOOK>(hi, lo, wa, wb);
+            tm_load_pmcgx_hilo<4u>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, hi, lo);
+            tm_decode_pmcgx_hilo<4u, BOOK>(hi, lo, wa, wb);
             tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
         }
     } else if constexpr (tm_is_pair(BOOK) && K2 == 4u && M == 3u) {
@@ -448,27 +492,23 @@ static inline void tm_decM_swiz_body(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint db = 0u; db < nb; db++) {
-                tm_dec_block<K2, BOOK, M, true>(gb, xs + db * M * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
+                tm_dec_block<K2, BOOK, M, 0u, true>(gb, xs + db * M * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
                 gb += walk.stride;
             }
         }
     } else {
         for (uint b = 0u; b < walk.blocks; b++) {
-            tm_dec_block<K2, BOOK, M, false>(gb, xh4 + ulong((walk.first + b) * M) * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
+            tm_dec_block<K2, BOOK, M, 0u, false>(gb, xh4 + ulong((walk.first + b) * M) * 32u + rr, simd, lane, wm, rsh, lswap, pswap, mul1_lut, acc0, acc1);
             gb += walk.stride;
         }
     }
 
     #pragma unroll
     for (uint r = 0u; r < M; r++) {
-        acc0[r] += simd_shuffle_xor(acc0[r], ushort(1u));
-        acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
-        acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u));
-        acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
-        acc0[r] *= tm_book_scale<BOOK>();
-        acc1[r] *= tm_book_scale<BOOK>();
+        acc0[r] += simd_shuffle_xor(acc0[r], ushort(1u)); acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
+        acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u)); acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
+        acc0[r] *= tm_book_scale<BOOK>(); acc1[r] *= tm_book_scale<BOOK>();
     }
-
     uint lcol = (simd << 4u) + cc;
     if constexpr (SPLIT_ONLY) {
         (void)svh; (void)bias; (void)turn_out; (void)scale_out;
@@ -489,15 +529,11 @@ static inline void tm_decM_swiz_body(
         if (rr == 0u) {
             device float *pp = out + (ulong(ob) * ks + p) * M * 128u;
             #pragma unroll
-            for (uint r = 0u; r < M; r++) {
-                pp[ulong(r) * 128u + lcol] = acc0[r];
-                pp[ulong(r) * 128u + lcol + 8u] = acc1[r];
-            }
+            for (uint r = 0u; r < M; r++) { pp[ulong(r) * 128u + lcol] = acc0[r]; pp[ulong(r) * 128u + lcol + 8u] = acc1[r]; }
         }
     } else if (!turn_out) {
         if (rr == 0u) {
-            uint c0 = (ob << 7u) + lcol;
-            uint c1 = c0 + 8u;
+            uint c0 = (ob << 7u) + lcol, c1 = c0 + 8u;
             float b0 = (epi & 1u) ? (bias_bf16 ? as_type<float>(uint(((device const ushort *)bias)[c0]) << 16u) : bias[c0]) : 0.0f;
             float b1 = (epi & 1u) ? (bias_bf16 ? as_type<float>(uint(((device const ushort *)bias)[c1]) << 16u) : bias[c1]) : 0.0f;
             #pragma unroll
@@ -505,12 +541,8 @@ static inline void tm_decM_swiz_body(
                 float4 v = tm_epi_act4(float4(acc0[r] + b0, acc1[r] + b1, 0.0f, 0.0f), epi);
                 if (y_bf16) {
                     device ushort *obuf = (device ushort *)out;
-                    obuf[ulong(r) * n + c0] = tm_to_bf16_1(v.x);
-                    obuf[ulong(r) * n + c1] = tm_to_bf16_1(v.y);
-                } else {
-                    out[ulong(r) * n + c0] = v.x;
-                    out[ulong(r) * n + c1] = v.y;
-                }
+                    obuf[ulong(r) * n + c0] = tm_to_bf16_1(v.x); obuf[ulong(r) * n + c1] = tm_to_bf16_1(v.y);
+                } else { out[ulong(r) * n + c0] = v.x; out[ulong(r) * n + c1] = v.y; }
             }
         }
     } else {
@@ -524,11 +556,8 @@ static inline void tm_decM_swiz_body(
             if (r0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
             if (rr == 0u) {
                 #pragma unroll
-                for (uint dr = 0u; dr < OS_R; dr++) {
-                    if (r0 + dr < M) {
-                        os[dr][lcol] = acc0[r0 + dr];
-                        os[dr][lcol + 8u] = acc1[r0 + dr];
-                    }
+                for (uint dr = 0u; dr < OS_R; dr++) if (r0 + dr < M) {
+                    os[dr][lcol] = acc0[r0 + dr]; os[dr][lcol + 8u] = acc1[r0 + dr];
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);

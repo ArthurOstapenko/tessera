@@ -20,7 +20,9 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("trellis_metal.metal"),
     "\n",
-    include_str!("trellis_metal_picked.metal")
+    include_str!("trellis_metal_picked.metal"),
+    "\n",
+    include_str!("trellis_aux.metal")
 );
 pub(crate) const SK_SMEM: usize = 8 * 128 * 2;
 pub(crate) const DEC_SMEM: usize = SK_SMEM + 128 * 4;

@@ -218,6 +218,208 @@ fn knobs_override_dense_schedule() {
 }
 
 #[test]
+fn knobs_tx_deq() {
+    let mut p = mock_platform("metal", "applegpu_g17d", "applegpu_g17d");
+    p.limits.tensor_ops = true;
+    let plan_for = |form: &str, m: usize, n: usize, k: usize, specs: &[&str]| {
+        let g = turned_linear(&TurnedLinear {
+            k: k as u64,
+            n: n as u64,
+            max_rows: m as u64,
+            post: Signs,
+        });
+        let pins = Pins::default().pin("w", named(form).unwrap());
+        let dev = tuned(
+            &Device::guess(&host())
+                .on(p.clone())
+                .favoring(RULE)
+                .pinned(pins),
+            specs,
+        );
+        lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap()
+    };
+    let (k4, k3) = ("trellis_k4_pmul1x_f16", "trellis_k3_pmul1x_f16");
+    let smem = |pl: &Plan, e: &str| {
+        pl.steps
+            .iter()
+            .find(|s| s.rule == RULE && s.kernel.source().entry() == e)
+            .unwrap()
+            .kernel
+            .needs()
+            .group_bytes
+    };
+    let d_off = plan_for(k4, 2048, 2304, 5120, &["trellis_metal:tx_deq_min_rows=0"]);
+    assert_eq!(
+        entries(&d_off, |r| r == RULE),
+        ["tm_turn_in_pf", "tm_densetx128_pmul1xf16_k4"]
+    );
+    assert_eq!(smem(&d_off, "tm_densetx128_pmul1xf16_k4"), 10_240);
+    for (f, m) in [(k4, 2048), (k3, 512)] {
+        let pl = plan_for(f, m, 2304, 5120, &[]);
+        assert_eq!(
+            entries(&pl, |r| r == RULE),
+            ["tm_turn_in_pf", "tm_dequant_f16", "tm_densetx_deq128"]
+        );
+        assert_eq!(
+            (smem(&pl, "tm_dequant_f16"), smem(&pl, "tm_densetx_deq128")),
+            (9_216, 8_192)
+        );
+    }
+    let below = plan_for(k4, 256, 2304, 5120, &[]);
+    assert!(!entries(&below, |r| r == RULE).contains(&"tm_dequant_f16"));
+    let mut g17s = mock_platform("metal", "applegpu_g17s", "applegpu_g17s");
+    g17s.limits.tensor_ops = true;
+    let form4 = named(k4).unwrap();
+    let g_plain = turned_linear(&TurnedLinear {
+        k: 5120,
+        n: 2304,
+        max_rows: 2048,
+        post: Plain,
+    });
+    let dev_g17s = Device::guess(&host())
+        .on(g17s)
+        .favoring(RULE)
+        .pinned(Pins::default().pin("w", form4));
+    assert!(
+        !entries(
+            &lower(&g_plain, 0, &[(Rows, 2048)], &dev_g17s).unwrap(),
+            |r| r == RULE
+        )
+        .contains(&"tm_dequant_f16")
+    );
+    let g_sk = turned_linear(&TurnedLinear {
+        k: 512,
+        n: 256,
+        max_rows: 128,
+        post: Signs,
+    });
+    let dev_tx = Device::guess(&host())
+        .on(p)
+        .favoring(RULE)
+        .pinned(Pins::default().pin("w", form4))
+        .without(form4.suffixed("trellis_turned"))
+        .without(form4.suffixed("trellis_metal"));
+    let pl_sk = lower(
+        &g_sk,
+        0,
+        &[(Rows, 128)],
+        &tuned(
+            &dev_tx,
+            &[
+                "trellis_metal:tx_deq_min_rows=128",
+                "trellis_metal:tx_split_max_rows=256",
+                "trellis_metal:tx_split_goal=320",
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        entries(&pl_sk, |r| r == RULE),
+        [
+            "tm_turn_in_pf",
+            "tm_dequant_f16",
+            "tm_densetx_deq128",
+            "tm_reduce"
+        ]
+    );
+}
+
+#[test]
+fn knobs_dense_a8_pipe() {
+    let mut p = mock_platform("metal", "applegpu_g17d", "applegpu_g17d");
+    p.limits.tensor_ops = true;
+    let g = turned_linear(&TurnedLinear {
+        k: 5120,
+        n: 2304,
+        max_rows: 4096,
+        post: Signs,
+    });
+    let form4 = named("trellis_k4_pmul1x_f16").unwrap();
+    let mut base = Device::guess(&host())
+        .on(p)
+        .favoring(RULE)
+        .pinned(Pins::default().pin("w", form4));
+    base.pins.act_dtypes.dense = tessera_lower::form::ActDtype::Int8;
+    let plan_for =
+        |m: u64, specs: &[&str]| lower(&g, 0, &[(Rows, m)], &tuned(&base, specs)).unwrap();
+    for (m, specs, want) in [
+        (3072u64, &[][..], ["tm_a8_prep", "tm_densetx128_a8tok_k4"]),
+        (70, &[], ["tm_a8_prep", "tm_densetx_a8tok_k4"]),
+        (
+            128,
+            &["trellis_metal:a8_min_rows=128"],
+            ["tm_a8_prep", "tm_densetx128_a8tok_k4"],
+        ),
+    ] {
+        assert_eq!(entries(&plan_for(m, specs), |r| r == RULE), want, "m={m}");
+    }
+    let e40 = entries(&plan_for(40, &["trellis_metal:a8_min_rows=128"]), |r| {
+        r == RULE
+    });
+    assert_eq!(e40[0], "tm_turn_in_pf");
+    assert!(!e40.iter().any(|e| e.contains("a8")), "{e40:?}");
+}
+
+#[test]
+fn knobs_low_m_tx() {
+    let mut g17d = mock_platform("metal", "applegpu_g17d", "applegpu_g17d");
+    g17d.units = 80;
+    g17d.bandwidth = 1228e9;
+    g17d.limits.tensor_ops = true;
+    let mut g17s = mock_platform("metal", "applegpu_g17s", "applegpu_g17s");
+    g17s.units = 40;
+    g17s.bandwidth = 546e9;
+    g17s.limits.tensor_ops = true;
+    let plan_for = |plat: &tessera_lower::Platform,
+                    form: &str,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    specs: &[&str]| {
+        let g = dense_graph_shape(1, k, n);
+        let dev = tuned(
+            &Device::guess(&host())
+                .on(plat.clone())
+                .favoring(RULE)
+                .pinned(Pins::default().pin("w", named(form).unwrap())),
+            specs,
+        );
+        lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap()
+    };
+    let (k4, k6) = ("trellis_k4_pmul1x_f16", "trellis_k6_mul1_f16");
+    assert_eq!(
+        entries(&plan_for(&g17d, k4, 8, 5120, 5120, &[]), |r| r == RULE),
+        ["tm_turn_in_pf", "tm_densetx8_sg_pmul1xf16_k4", "tm_reduce"]
+    );
+    assert_eq!(
+        entries(&plan_for(&g17d, k4, 48, 2304, 5120, &[]), |r| r == RULE),
+        ["tm_turn_in_pf", "tm_densetx48_sg_pmul1xf16_k4", "tm_reduce"]
+    );
+    assert_eq!(
+        entries(
+            &plan_for(&g17d, k4, 8, 5120, 5120, &["trellis_metal:k4_sg=0"]),
+            |r| r == RULE
+        ),
+        ["tm_turn_in_pf", "tm_densetx16_pmul1xf16_k4", "tm_reduce"]
+    );
+    assert_eq!(
+        entries(&plan_for(&g17s, k4, 8, 10240, 5120, &[]), |r| r == RULE),
+        ["tm_pmul1xf16_k4_d8", "tm_reduce"]
+    );
+    for mode in 1..=6 {
+        let spec = format!("trellis_metal:tx_mode={mode}");
+        let es = entries(&plan_for(&g17d, k6, 32, 2304, 5120, &[&spec]), |r| {
+            r == RULE
+        });
+        assert!(
+            es.iter()
+                .any(|e| e.ends_with(&format!("_m{mode}_mul1f16_k6"))),
+            "{es:?}"
+        );
+    }
+}
+
+#[test]
 fn knobs_scoped_rows_chip() {
     let pf32 = ["tm_turn_in_pf", "tm_pmcgx_k3_pf32"];
     // Both dense paths scope by plan Rows (48 vs 24).

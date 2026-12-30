@@ -1,8 +1,14 @@
 //! Dense Metal trellis matmul rule and its helper kernels.
 
-use crate::site::{GluFlags, GluKind, MetalSite, find_glu, find_site, io, turn_in_reads};
+use crate::dense_aux::try_swiglu_sk;
+pub(crate) use crate::dense_aux::{MetalReduce, MetalTurnIn};
+use crate::fast_tx::use_k4_sg;
+use crate::site::{GatedAct, MetalSite, find_gated, find_site, io, turn_in_reads};
 use crate::trellis_metal::{EPI_BIAS, EPI_GELU_TANH, EPI_MUL, GUESS, LACKS, fixed};
-use crate::trellis_tensor::{TX_THREADS, dense_source, dense_tx_bm, tx_in_bytes, tx_rows, tx_smem};
+use crate::trellis_tensor::{
+    TX_THREADS, dense_source, dense_tx_bm, dense_tx_threads, deq_draft, tx_in_bytes, tx_rows,
+    tx_smem, use_tx_deq,
+};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::elem;
@@ -25,15 +31,27 @@ tessera_lower::knob_table! {
     pf_split_goal = 64, knob 1..=4096;
     pf_split_goal = 1536, chip "applegpu_g14s";
     pf_split_min_k = 512, knob 256..=8192;
-    tx_min_rows = 9, knob 9..=65536;
+    tx_min_rows = 9, knob 1..=65536;
+    tx_min_rows = 4, chip "applegpu_g17d";
     tx_tile_goal = 64, knob 1..=512;
+    tx_tile_goal = 32, chip "applegpu_g17d";
     tx_split_goal, knob 1..=1024, dynamic;
     tx_split_max_rows = 32, knob 1..=256;
+    tx_split_max_rows = 64, chip "applegpu_g17d";
     tx_split_min_blocks = 2, knob 1..=16;
     tx_bm128 = 128, knob 0..=4096;
+    tx_deq_min_rows = 0, knob 0..=65536;
+    tx_deq_min_rows = 512, chip "applegpu_g17d";
     a8_scale = 0, knob 0..=1;
+    a8_min_rows = 0, knob 0..=65536;
+    tx_mode = 0, knob 0..=6;
     geglu = 1, knob 0..=1;
     geglu_chain_tgs = 1024, knob 1..=8192;
+    swiglu_chain = 1, knob 0..=1;
+    k4_sg = 0, knob 0..=1;
+    k4_sg = 1, chip "applegpu_g17d";
+    swiglu_gu_fuse = 0, knob 0..=1;
+    swiglu_gu_fuse = 1, chip "applegpu_g17d";
 }
 
 fn trim_splits(ibs: usize, mut s: usize) -> usize {
@@ -52,11 +70,11 @@ fn dense_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
     tune.split_goal(|| crate::g17_goal(tree, 6, base))
 }
 
-fn dense_tx_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
+pub(crate) fn dense_tx_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
     tune.tx_split_goal(|| crate::g17_goal(tree, 4, 1))
 }
 
-fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 {
         return 1;
@@ -89,19 +107,20 @@ fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k: usize) -> 
     1
 }
 
-fn tx_split_k(
+pub(crate) fn tx_split_k_scaled(
     tune: TrellisTune<'_>,
     goal: usize,
     m: usize,
     n: usize,
     k: usize,
     bm: usize,
+    grid_mult: usize,
 ) -> usize {
     let ibs = k / BLOCK;
     if bm == 0 || ibs <= 1 || m > tune.tx_split_max_rows() || k < tune.pf_split_min_k() {
         return 1;
     }
-    let base = (n / BLOCK) * m.div_ceil(bm);
+    let base = (n / BLOCK) * m.div_ceil(bm) * grid_mult.max(1);
     if base == 0 || base >= goal {
         return 1;
     }
@@ -110,6 +129,17 @@ fn tx_split_k(
         .min((ibs / tune.tx_split_min_blocks()).max(1));
     let s = goal.div_ceil(base).clamp(1, cap).min(ibs);
     trim_splits(ibs, s)
+}
+
+pub(crate) fn tx_split_k(
+    tune: TrellisTune<'_>,
+    goal: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    bm: usize,
+) -> usize {
+    tx_split_k_scaled(tune, goal, m, n, k, bm, 1)
 }
 
 fn tile_rows(m: usize, n: usize, mid_rows: usize, pf32_max_rows: usize, tile_goal: usize) -> usize {
@@ -170,7 +200,7 @@ fn split_only_entry(t: &TrellisMetal) -> Option<&'static str> {
     Some(pair[usize::from(!t.inline_in)][m - 1])
 }
 
-fn uses_inline(t: &TrellisMetal) -> bool {
+pub(crate) fn uses_inline(t: &TrellisMetal) -> bool {
     t.shape[0] <= 8
         && t.inline_in
         && DENSE
@@ -259,7 +289,14 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
     if t.tx > 0 {
         return Needs {
             tensor_ops: true,
-            ..Needs::metal(TX_THREADS, tx_smem(t.book, t.bits, t.tx, t.a8))
+            ..Needs::metal(
+                if t.deq {
+                    TX_THREADS
+                } else {
+                    dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode)
+                },
+                tx_smem(t.book, t.bits, t.a8, t.tx, t.deq, t.k4_sg, t.tx_mode),
+            )
         };
     }
     Needs {
@@ -271,6 +308,8 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
 fn dense_name(t: &TrellisMetal) -> &'static str {
     let base = match (t.tx > 0, t.turned_in || t.turned_out) {
         _ if t.tx > 0 && t.a8 != 0 => "trellis_turned_a8",
+        (true, true) if t.deq => "trellis_turned_deq",
+        (true, false) if t.deq => "trellis_metal_deq",
         (true, true) => "trellis_turned_tx",
         (true, false) => "trellis_metal_tx",
         (false, true) => "trellis_turned",
@@ -291,7 +330,15 @@ fn dense_name(t: &TrellisMetal) -> &'static str {
     needs = metal_needs(self),
     order = Order::PerConfig,
     source = if self.tx > 0 {
-        dense_source(self.book, self.bits, self.tx, self.a8)
+        dense_source(
+            self.book,
+            self.bits,
+            self.tx,
+            self.a8,
+            self.deq,
+            self.k4_sg,
+            self.tx_mode,
+        )
     } else {
         fixed(entry(self))
     },
@@ -299,30 +346,33 @@ fn dense_name(t: &TrellisMetal) -> &'static str {
     load = load,
     load_key = dense_load_key(self),
 )]
-struct TrellisMetal {
-    shape: [usize; 3],
-    splits: usize,
-    mid_rows: usize,
-    pf32_max_rows: usize,
-    pf_tile_goal: usize,
-    pf_split_goal: usize,
-    bits: u32,
-    book: u32,
-    turned_in: bool,
-    turned_out: bool,
-    scale_out: bool,
-    half_in: bool,
-    inline_in: bool,
-    rot_out: bool,
-    x_bf16: bool,
-    y_bf16: bool,
-    bias_bf16: bool,
-    tx: usize,
-    tx_split: bool,
+pub(crate) struct TrellisMetal {
+    pub(crate) shape: [usize; 3],
+    pub(crate) splits: usize,
+    pub(crate) mid_rows: usize,
+    pub(crate) pf32_max_rows: usize,
+    pub(crate) pf_tile_goal: usize,
+    pub(crate) pf_split_goal: usize,
+    pub(crate) bits: u32,
+    pub(crate) book: u32,
+    pub(crate) turned_in: bool,
+    pub(crate) turned_out: bool,
+    pub(crate) scale_out: bool,
+    pub(crate) half_in: bool,
+    pub(crate) inline_in: bool,
+    pub(crate) rot_out: bool,
+    pub(crate) x_bf16: bool,
+    pub(crate) y_bf16: bool,
+    pub(crate) bias_bf16: bool,
+    pub(crate) tx: usize,
+    pub(crate) tx_mode: usize,
+    pub(crate) tx_split: bool,
     /// Int8 activation mode of the tensor-op way, 0 when off.
-    a8: u32,
-    epi: u32,
-    form: &'static dyn Stored,
+    pub(crate) a8: u32,
+    pub(crate) deq: bool,
+    pub(crate) k4_sg: bool,
+    pub(crate) epi: u32,
+    pub(crate) form: &'static dyn Stored,
 }
 
 fn dense_accepts(t: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
@@ -330,6 +380,7 @@ fn dense_accepts(t: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
     let bias_at = 2 + usize::from(t.turned_in || t.rot_out) + usize::from(t.scale_out && one);
     let bias = one && (t.epi & (EPI_BIAS | EPI_MUL)) != 0 && input == bias_at;
     match input {
+        1 if t.deq => form.name() == "f32",
         1 => form.name() == t.form.name(),
         _ => form.name() == io((input == 0 && t.x_bf16) || (bias && t.bias_bf16)),
     }
@@ -338,7 +389,14 @@ fn dense_accepts(t: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
 fn dense_load_key(t: &TrellisMetal) -> u64 {
     tessera_lower::load_key((
         t.shape,
-        [t.splits, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal, t.tx],
+        [
+            t.splits,
+            t.mid_rows,
+            t.pf32_max_rows,
+            t.pf_tile_goal,
+            t.tx,
+            t.tx_mode,
+        ],
         [t.bits, t.book, t.epi, t.a8],
         [
             t.turned_in,
@@ -348,6 +406,8 @@ fn dense_load_key(t: &TrellisMetal) -> u64 {
             t.inline_in,
             t.rot_out,
             t.tx_split,
+            t.deq,
+            t.k4_sg,
         ],
         [t.x_bf16, t.y_bf16, t.bias_bf16],
         t.form.name(),
@@ -373,7 +433,11 @@ fn dense_bm(t: &TrellisMetal) -> usize {
 fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let [m, n, k] = t.shape;
     let bm = dense_bm(t);
-    let th = if t.tx > 0 { TX_THREADS } else { THREADS };
+    let th = if t.tx > 0 {
+        dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode)
+    } else {
+        THREADS
+    };
     let down = m.div_ceil(bm);
     let groups = (n / BLOCK) * t.splits * down;
     let x_bytes = if t.tx > 0 {
@@ -383,7 +447,12 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     } else {
         4 * m * k
     };
-    let mut reads = vec![t.form.bytes(n * k) as f64, x_bytes as f64];
+    let w_bytes = if t.deq {
+        2 * n * k
+    } else {
+        t.form.bytes(n * k)
+    };
+    let mut reads = vec![w_bytes as f64, x_bytes as f64];
     if t.turned_in {
         reads.push((4 * k) as f64);
     }
@@ -407,29 +476,41 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         flight: 1024.0,
         ..Load::default()
     };
-    if m > 8 {
-        let flops = 2.0 * (down * bm * n * k) as f64 / (load.threads as f64 * load.trips);
-        if t.tx > 0 {
-            load.trip.tensor_flops = flops;
-            if m <= t.mid_rows && t.tx_split {
-                load.trip.shared = (BLOCK * BLOCK / 2 / th) as f64;
-            }
-        } else {
-            load.trip.bf16_flops = flops;
-            if m <= t.mid_rows && t.tx_split {
-                load.trip.shared = (((th / 32) * bm + BLOCK) * BLOCK / 2 / th) as f64;
-            }
+    let flops = 2.0 * (down * bm * n * k) as f64 / (load.threads as f64 * load.trips);
+    if t.tx > 0 {
+        load.trip.tensor_flops = flops;
+        if t.k4_sg {
+            load.flight = 2048.0;
+        } else if m <= t.mid_rows && t.tx_split && !t.deq {
+            // Legacy unpipelined tile writes and reads 128x128 weights.
+            load.trip.shared = (2 * BLOCK * BLOCK / th) as f64;
         }
+    } else if m > 8 {
+        load.trip.bf16_flops = flops;
+        if m <= t.mid_rows && t.tx_split {
+            load.trip.shared = (((th / 32) * bm + BLOCK) * BLOCK / 2 / th) as f64;
+        }
+    } else {
+        let scale = (t.bits as f64 / 4.0).max(1.5);
+        load.trip.bf16_flops = flops * scale;
     }
     Some(load)
 }
 
 fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
     let [m, n, k] = t.shape;
-    let shape = Shape::grid(
-        ((n / BLOCK) * t.splits, m.div_ceil(dense_bm(t))),
-        if t.tx > 0 { TX_THREADS } else { THREADS },
-    );
+    let shape = if t.deq {
+        Shape::grid((m.div_ceil(128) * (n / BLOCK), t.splits), TX_THREADS)
+    } else {
+        Shape::grid(
+            ((n / BLOCK) * t.splits, m.div_ceil(dense_bm(t))),
+            if t.tx > 0 {
+                dense_tx_threads(t.book, t.bits, t.a8, t.tx_mode)
+            } else {
+                THREADS
+            },
+        )
+    };
     let mut next = 2;
     let mut take = |on| {
         if on {
@@ -461,7 +542,7 @@ fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
 }
 
 impl TrellisMetal {
-    fn new(s: &MetalSite, tune: TrellisTune<'_>, splits: usize) -> Self {
+    pub(crate) fn new(s: &MetalSite, tune: TrellisTune<'_>, splits: usize) -> Self {
         TrellisMetal {
             shape: s.shape,
             splits,
@@ -481,15 +562,18 @@ impl TrellisMetal {
             y_bf16: s.y_bf16,
             bias_bf16: s.bias_bf16,
             tx: 0,
+            tx_mode: tune.tx_mode(),
             tx_split: false,
             a8: 0,
+            deq: false,
+            k4_sg: false,
             epi: s.epi,
             form: s.form,
         }
     }
 
     /// The matmul that reads the output of `turn_in`.
-    fn after_turn(self, half_in: bool) -> Self {
+    pub(crate) fn after_turn(self, half_in: bool) -> Self {
         TrellisMetal {
             turned_in: false,
             half_in,
@@ -499,12 +583,12 @@ impl TrellisMetal {
     }
 
     /// The split-K partial product that `reduce` completes.
-    fn partial(self, half_in: bool) -> Self {
+    pub(crate) fn partial(self, half_in: bool) -> Self {
         self.after_turn(half_in).partial_inline()
     }
 
     /// Split-K partial product keeping inline input transform.
-    fn partial_inline(self) -> Self {
+    pub(crate) fn partial_inline(self) -> Self {
         TrellisMetal {
             turned_out: false,
             scale_out: false,
@@ -515,19 +599,23 @@ impl TrellisMetal {
         }
     }
 
-    fn turn_in(&self, swiz: bool, pad: usize, glu: Option<GluFlags>) -> MetalTurnIn {
+    pub(crate) fn turn_in(
+        &self,
+        swiz: bool,
+        pad: usize,
+        gated: Option<([bool; 2], GatedAct)>,
+    ) -> MetalTurnIn {
         MetalTurnIn {
             shape: [self.shape[0], self.shape[2]],
             turned: self.turned_in,
             swiz,
             pad,
-            x_bf16: glu.map_or(self.x_bf16, |(g, _)| g[0]),
-            up_bf16: glu.map(|(g, _)| g[1]),
-            glu_act: glu.map_or(0, |(_, a)| a),
+            x_bf16: gated.map_or(self.x_bf16, |(g, _)| g[0]),
+            gated: gated.map(|(g, a)| (g[1], a)),
         }
     }
 
-    fn reduce(&self) -> MetalReduce {
+    pub(crate) fn reduce(&self) -> MetalReduce {
         MetalReduce {
             shape: [self.shape[0], self.shape[1]],
             splits: self.splits,
@@ -541,19 +629,27 @@ impl TrellisMetal {
     }
 }
 
+struct TxPlan {
+    bm: usize,
+    splits: usize,
+    goal: usize,
+    deq: bool,
+    k4_sg: bool,
+}
+
 fn build_drafts(
     mut t: TrellisMetal,
-    tx_plan: (usize, usize, usize),
+    tx_plan: TxPlan,
     [x, w]: [T; 2],
     [suh, svh]: [Option<T>; 2],
     bias: Option<T>,
-    glu: Option<([T; 2], [bool; 2], GluKind)>,
+    gated: Option<([T; 2], [bool; 2], GatedAct)>,
 ) -> Vec<Draft> {
     let [m, n, k] = t.shape;
-    let (tx_bm, tx_splits, tx_goal) = tx_plan;
-    t.tx_split = tx_splits > 1;
+    t.tx_split = tx_plan.splits > 1;
     let splits = t.splits;
-    let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, glu.filter(|_| m > t.mid_rows));
+    let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, gated.filter(|_| m > t.mid_rows));
+    let (_, tx_gated_reads, tx_g_flags) = turn_in_reads(x, suh, gated);
     let tail: Vec<Read> = [svh, bias].into_iter().flatten().map(Read::Node).collect();
     let m_reads: Vec<Read> = [Read::Draft(0), Read::Node(w)]
         .into_iter()
@@ -593,37 +689,46 @@ fn build_drafts(
             .map(Read::Node);
         vec![Draft::new(t, reads, m * n)]
     };
-    if t.epi == 0 && !t.y_bf16 && tx_bm > 0 && i32::try_from(tx_bm * k).is_ok() {
+    if t.epi == 0 && !t.y_bf16 && tx_plan.bm > 0 && i32::try_from(tx_plan.bm * k).is_ok() {
         let (tx_in, tx_fl) = if t.a8 != 0 {
             (plain_reads, None)
         } else {
-            (in_reads, g_flags)
+            (tx_gated_reads, tx_g_flags)
         };
-        out.push(tx_rows(t.turn_in(false, tx_bm, tx_fl), tx_in, t.a8));
-        if tx_splits > 1 && t.a8 == 0 {
+        out.push(tx_rows(t.turn_in(false, tx_plan.bm, tx_fl), tx_in, t.a8));
+        let (w_read, mm_idx) = if tx_plan.deq {
+            out.push(deq_draft(n, k, t.bits, t.form, w).choice(1));
+            (Read::Draft(1), 2)
+        } else {
+            (Read::Node(w), 1)
+        };
+        if tx_plan.splits > 1 && t.a8 == 0 {
             let tx_mm = TrellisMetal {
-                tx: tx_bm,
-                splits: tx_splits,
+                tx: tx_plan.bm,
+                deq: tx_plan.deq,
+                k4_sg: tx_plan.k4_sg,
+                splits: tx_plan.splits,
                 ..t.partial(true)
             };
             let tx_red = TrellisMetal {
-                splits: tx_splits,
-                pf_split_goal: tx_goal,
+                splits: tx_plan.splits,
+                pf_split_goal: tx_plan.goal,
                 ..t
             }
             .reduce();
-            let r_reads = std::iter::once(Read::Draft(1)).chain(tail);
-            out.push(
-                Draft::new(tx_mm, [Read::Draft(0), Read::Node(w)], tx_splits * m * n).choice(1),
-            );
+            let r_reads = std::iter::once(Read::Draft(mm_idx)).chain(tail);
+            out.push(Draft::new(tx_mm, [Read::Draft(0), w_read], tx_plan.splits * m * n).choice(1));
             out.push(Draft::new(tx_red, r_reads, m * n).choice(1));
         } else {
             let tx_mm = TrellisMetal {
-                tx: tx_bm,
+                tx: tx_plan.bm,
+                deq: tx_plan.deq,
+                k4_sg: tx_plan.k4_sg,
                 splits: 1,
                 ..t.after_turn(true)
             };
-            out.push(Draft::new(tx_mm, m_reads, m * n).choice(1));
+            let tx_reads: Vec<Read> = [Read::Draft(0), w_read].into_iter().chain(tail).collect();
+            out.push(Draft::new(tx_mm, tx_reads, m * n).choice(1));
         }
     }
     out
@@ -633,16 +738,20 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     if let Some(chained) = try_chain_metal(tree, s) {
         return chained;
     }
+    if let Some(chained) = try_swiglu_sk(tree, s) {
+        return chained;
+    }
     let [m, n, k] = s.shape;
     let tune = TrellisTune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     // The int8 prep reads f32 rows.
     let turned = s.turn[0].is_some() && !s.x_bf16;
-    let on = [
-        usize::from(tree.act_dtypes.dense == tessera_lower::form::ActDtype::Int8),
-        tune.a8_scale(),
-    ];
+    let a8_on = tree.act_dtypes.dense == tessera_lower::form::ActDtype::Int8
+        && (tune.a8_min_rows() == 0 || m >= tune.a8_min_rows());
+    let on = [usize::from(a8_on), tune.a8_scale()];
     let a8 = tessera_metal_trellis_a8::mode(on, [s.bits, s.book], turned, k);
-    let tx_bm = dense_tx_bm(m, n, tune, a8, s.book, s.bits);
+    let tx_deq = use_tx_deq(m, s.book, s.bits, tune, a8);
+    let tx_k4_sg = use_k4_sg(m, s.book, s.bits, tune, a8, tx_deq);
+    let tx_bm = dense_tx_bm(m, n, s.book, s.bits, tune, a8);
     let tx_goal = dense_tx_split_goal(tune, tree);
     let tx_splits = if a8 == 0 {
         tx_split_k(tune, tx_goal, m, n, k, tx_bm)
@@ -653,16 +762,22 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
         a8,
         ..TrellisMetal::new(&s, tune, split_k(tune, tree, m, n, k))
     };
-    let glu = (tune.geglu() != 0)
-        .then(|| find_glu(tree, s.xw[0]))
+    let gated = (tune.geglu() != 0)
+        .then(|| find_gated(tree, s.xw[0]))
         .flatten();
     build_drafts(
         kernel,
-        (tx_bm, tx_splits, tx_goal),
+        TxPlan {
+            bm: tx_bm,
+            splits: tx_splits,
+            goal: tx_goal,
+            deq: tx_deq,
+            k4_sg: tx_k4_sg,
+        },
         s.xw,
         s.turn,
         s.bias,
-        glu,
+        gated,
     )
 }
 
@@ -675,7 +790,7 @@ fn try_chain_metal(tree: &Tree, d: MetalSite) -> Option<Vec<Draft>> {
         return None;
     }
     let (p_node, mul) = if tune.geglu() != 0
-        && let Some(([gate, up], [_, up_bf16], GluKind::GeluTanh)) = find_glu(tree, x)
+        && let Some(([gate, up], [_, up_bf16], GatedAct::GeluTanh)) = find_gated(tree, x)
     {
         (gate, Some((up, up_bf16)))
     } else {
@@ -761,198 +876,3 @@ fn why(tree: &Tree, at: T) -> Option<String> {
 }
 
 tessera_lower::rule!("trellis_metal", propose, why = why, lacks = LACKS);
-
-/// Deterministic split-K reduction, output rotation, and epilogue on Metal.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "trellis_reduce",
-    sizes = [self.shape[0], self.shape[1], self.splits],
-    work = self.shape[0] * self.shape[1] * self.splits,
-    guess = GUESS,
-    accepts = reduce_accepts,
-    emits = form.name() == io(self.y_bf16),
-    needs = Needs::metal(reduce_tile(self.shape[0], self.shape[1], self.goal).1, 0),
-    order = Order::PerConfig,
-    source = fixed("tm_reduce"),
-    launches = reduce_launches,
-    load = reduce_load,
-    load_key = tessera_lower::load_key((
-        self.shape, self.splits, self.goal, self.turned, self.scaled, self.epi, self.y_bf16,
-        self.bias_bf16,
-    )),
-)]
-pub(crate) struct MetalReduce {
-    pub(crate) shape: [usize; 2],
-    pub(crate) splits: usize,
-    pub(crate) goal: usize,
-    pub(crate) turned: bool,
-    pub(crate) scaled: bool,
-    pub(crate) epi: u32,
-    pub(crate) y_bf16: bool,
-    pub(crate) bias_bf16: bool,
-}
-
-fn reduce_tile(m: usize, n: usize, goal: usize) -> (usize, usize) {
-    let down_want = goal.div_ceil((n / BLOCK).max(1)).max(1);
-    let rpt = (m / down_want).clamp(1, 64);
-    (rpt, rpt.min(8) * 32)
-}
-
-fn reduce_accepts(r: &MetalReduce, input: usize, form: &dyn Stored) -> bool {
-    let bias = (r.epi & EPI_BIAS) != 0 && input == 1 + usize::from(r.scaled);
-    form.name() == io(bias && r.bias_bf16)
-}
-
-fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
-    let [m, n] = r.shape;
-    let (rpt, th) = reduce_tile(m, n, r.goal);
-    let mut reads = vec![(4 * r.splits * m * n) as f64];
-    if r.scaled {
-        reads.push((4 * n) as f64);
-    }
-    if (r.epi & EPI_BIAS) != 0 {
-        reads.push((elem(r.bias_bf16) * n) as f64);
-    }
-    Some(Load {
-        threads: (n / BLOCK) * m.div_ceil(rpt) * th,
-        group: th,
-        trips: r.splits as f64,
-        reads,
-        written: (elem(r.y_bf16) * m * n) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
-}
-
-fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
-    let [m, n] = r.shape;
-    let (rpt, threads) = reduce_tile(m, n, r.goal);
-    let svh = if r.scaled { step.read(1) } else { step.read(0) };
-    let bias = if (r.epi & EPI_BIAS) != 0 {
-        step.read(1 + usize::from(r.scaled))
-    } else {
-        step.read(0)
-    };
-    let mask = usize::from(r.turned)
-        | (usize::from(r.scaled) << 1)
-        | ((r.epi as usize) << 2)
-        | (usize::from(r.y_bf16) << 5)
-        | (usize::from(r.bias_bf16) << 6)
-        | (rpt << 8);
-    let mut args = vec![step.read(0), svh, step.out()];
-    args.extend([m, n, r.splits, mask].map(Arg::count));
-    args.push(bias);
-    let shape = Shape::grid((n / BLOCK, m.div_ceil(rpt)), threads);
-    vec![Launch { args, shape }]
-}
-
-/// Hoisted half4 input transform for decode and prefill.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = turn_in_label(self).0,
-    sizes = [self.shape[0], self.shape[1]],
-    work = self.shape[0] * self.shape[1],
-    guess = GUESS,
-    accepts = turn_in_accepts(self, input, form),
-    emits = tessera_linear::f32_only,
-    needs = Needs::metal(turn_in_threads(self.shape[0], self.swiz), 0),
-    order = Order::PerConfig,
-    source = fixed(turn_in_label(self).1),
-    launches = turn_in_launches,
-    load = turn_in_load,
-    shared,
-    load_key = tessera_lower::load_key((
-        self.shape,
-        self.turned,
-        self.swiz,
-        self.pad,
-        self.x_bf16,
-        self.up_bf16,
-        self.glu_act,
-    )),
-)]
-pub(crate) struct MetalTurnIn {
-    pub(crate) shape: [usize; 2],
-    pub(crate) turned: bool,
-    pub(crate) swiz: bool,
-    pub(crate) pad: usize,
-    pub(crate) x_bf16: bool,
-    pub(crate) up_bf16: Option<bool>,
-    pub(crate) glu_act: u8,
-}
-
-fn turn_in_label(t: &MetalTurnIn) -> (&'static str, &'static str) {
-    if t.up_bf16.is_some() {
-        ("trellis_turn_in_geglu", "tm_turn_in_geglu")
-    } else if t.swiz {
-        ("trellis_turn_in_swiz", "tm_turn_in_swiz")
-    } else {
-        ("trellis_turn_in", "tm_turn_in_pf")
-    }
-}
-
-fn turn_in_accepts(t: &MetalTurnIn, input: usize, form: &dyn Stored) -> bool {
-    let bf16 = match (input, t.up_bf16) {
-        (0, _) => t.x_bf16,
-        (1, Some(u)) => u,
-        _ => false,
-    };
-    form.name() == io(bf16)
-}
-
-fn turn_in_threads(m: usize, swiz: bool) -> usize {
-    if swiz {
-        (m * 32).clamp(32, THREADS)
-    } else {
-        THREADS
-    }
-}
-
-fn turn_in_rows(t: &MetalTurnIn) -> usize {
-    t.shape[0].next_multiple_of(t.pad.max(1))
-}
-
-fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
-    let [m, k] = t.shape;
-    let m_out = turn_in_rows(t);
-    let th = turn_in_threads(m, t.swiz);
-    let mut reads = vec![(elem(t.x_bf16) * m * k) as f64];
-    if let Some(u_bf16) = t.up_bf16 {
-        reads.push((elem(u_bf16) * m * k) as f64);
-    }
-    if t.turned {
-        reads.push((4 * k) as f64);
-    }
-    Some(Load {
-        threads: (k / BLOCK) * m_out.div_ceil(8) * th,
-        group: th,
-        trips: 1.0,
-        reads,
-        written: (2 * m_out * k) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
-}
-
-fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
-    let [m, k] = t.shape;
-    let th = turn_in_threads(m, t.swiz);
-    let shape = Shape::grid((k / BLOCK, turn_in_rows(t).div_ceil(8)), th);
-    if let Some(u_bf16) = t.up_bf16 {
-        let suh = if t.turned { step.read(2) } else { step.read(0) };
-        let flags = usize::from(t.turned)
-            | (usize::from(t.pad > 0) << 1)
-            | (usize::from(t.x_bf16) << 2)
-            | (usize::from(u_bf16) << 3)
-            | ((t.glu_act as usize) << 4);
-        let mut args = vec![step.read(0), step.read(1), suh, step.out()];
-        args.extend([m, k, flags].map(Arg::count));
-        return vec![Launch { args, shape }];
-    }
-    let suh = if t.turned { step.read(1) } else { step.read(0) };
-    let flags =
-        usize::from(t.turned) | (usize::from(t.pad > 0) << 1) | (usize::from(t.x_bf16) << 2);
-    let mut args = vec![step.read(0), suh, step.out()];
-    args.extend([m, k, flags].map(Arg::count));
-    vec![Launch { args, shape }]
-}

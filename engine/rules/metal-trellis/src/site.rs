@@ -24,83 +24,126 @@ pub(crate) struct MetalSite {
     pub(crate) bias: Option<T>,
 }
 
-/// Activation kind for fused gated turn-in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GluKind {
+/// Gated activation fused into turn-in or split-K reduce.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum GatedAct {
     GeluTanh,
     Silu,
     Sigmoid,
+    ClampedSilu(f32),
 }
 
-impl GluKind {
-    pub(crate) fn flag(self) -> u8 {
+impl GatedAct {
+    pub(crate) fn code(self) -> u32 {
         match self {
             Self::GeluTanh => 0,
             Self::Silu => 1,
-            Self::Sigmoid => 2,
+            Self::Sigmoid | Self::ClampedSilu(_) => 2,
         }
     }
 
-    fn from_act(act: Act) -> Option<Self> {
-        match act {
-            Act::GeluTanh => Some(Self::GeluTanh),
-            Act::Silu => Some(Self::Silu),
-            Act::Sigmoid => Some(Self::Sigmoid),
-            _ => None,
+    pub(crate) fn cap(self) -> f32 {
+        match self {
+            Self::ClampedSilu(c) => c,
+            _ => 0.0,
         }
+    }
+
+    pub(crate) fn cap_bits(self) -> u32 {
+        self.cap().to_bits()
     }
 }
 
-pub(crate) type GluFlags = ([bool; 2], u8);
+fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
+    if tree.root(at) {
+        return None;
+    }
+    let outer = tree.node(at);
+    let inner_n = *outer.args.first()?;
+    if tree.root(inner_n) {
+        return None;
+    }
+    let (hi, lo) = match (outer.term.clone(), tree.node(inner_n).term.clone()) {
+        (Term::Stage(Stage::Max(lo)), Term::Stage(Stage::Min(hi)))
+        | (Term::Stage(Stage::Min(hi)), Term::Stage(Stage::Max(lo))) => (hi, lo),
+        _ => return None,
+    };
+    if !(hi > 0.0 && hi.is_finite()) || (lo + hi).abs() > 1e-5 {
+        return None;
+    }
+    Some((*tree.node(inner_n).args.first()?, hi))
+}
 
-/// Matches an unshared `Mul(Act(gate), up)` feeding `x`.
-pub(crate) fn find_glu(tree: &Tree, x: T) -> Option<([T; 2], [bool; 2], GluKind)> {
+/// Matches unshared GeGLU, SwiGLU, Sigmoid, or clamped SwiGLU feeding `x`.
+pub(crate) fn find_gated(tree: &Tree, x: T) -> Option<([T; 2], [bool; 2], GatedAct)> {
     let &[a, b] = tree.inner(x, &Term::Stage(Stage::Mul))? else {
         return None;
     };
     let shape = &tree.node(x).shape;
-    for (g_node, up) in [(a, b), (b, a)] {
-        if tree.root(g_node) {
-            continue;
+    let check = |g: T, u: T, act: GatedAct| {
+        if &tree.node(g).shape != shape || &tree.node(u).shape != shape {
+            return None;
         }
-        let Term::Stage(Stage::Act(act)) = tree.node(g_node).term else {
-            continue;
-        };
-        let Some(kind) = GluKind::from_act(act) else {
-            continue;
-        };
-        let &[gate] = &tree.node(g_node).args[..] else {
-            continue;
-        };
-        if &tree.node(gate).shape != shape || &tree.node(up).shape != shape {
-            continue;
+        let g_bf16 = bf16_flag(tree.node(g).form.name())?;
+        let u_bf16 = bf16_flag(tree.node(u).form.name())?;
+        Some(([g, u], [g_bf16, u_bf16], act))
+    };
+    let gelu = Term::Stage(Stage::Act(Act::GeluTanh));
+    let silu = Term::Stage(Stage::Act(Act::Silu));
+    let sigmoid = Term::Stage(Stage::Act(Act::Sigmoid));
+    for (g_node, u_node) in [(a, b), (b, a)] {
+        if let Some(&[gate]) = tree.inner(g_node, &gelu)
+            && let Some(hit) = check(gate, u_node, GatedAct::GeluTanh)
+        {
+            return Some(hit);
         }
-        let g_bf16 = bf16_flag(tree.node(gate).form.name())?;
-        let u_bf16 = bf16_flag(tree.node(up).form.name())?;
-        return Some(([gate, up], [g_bf16, u_bf16], kind));
+        if let Some(&[gate]) = tree.inner(g_node, &sigmoid)
+            && let Some(hit) = check(gate, u_node, GatedAct::Sigmoid)
+        {
+            return Some(hit);
+        }
+        if let Some(&[g_in]) = tree.inner(g_node, &silu) {
+            if !tree.root(g_in)
+                && let Term::Stage(Stage::Min(cap)) = tree.node(g_in).term
+                && cap > 0.0
+                && cap.is_finite()
+                && let Some(&gate) = tree.node(g_in).args.first()
+                && let Some((up, u_cap)) = match_clamp(tree, u_node)
+                && (u_cap - cap).abs() <= 1e-5
+                && let Some(hit) = check(gate, up, GatedAct::ClampedSilu(cap))
+            {
+                return Some(hit);
+            }
+            if let Some(hit) = check(g_in, u_node, GatedAct::Silu) {
+                return Some(hit);
+            }
+        }
     }
     None
 }
 
-/// Input read lists for plain or GLU turn-in.
+pub(crate) type GatedFlags = ([bool; 2], GatedAct);
+pub(crate) type TurnInReads = (Vec<Read>, Vec<Read>, Option<GatedFlags>);
+
+/// Input read lists for plain or gated turn-in.
 pub(crate) fn turn_in_reads(
     x: T,
     suh: Option<T>,
-    glu: Option<([T; 2], [bool; 2], GluKind)>,
-) -> (Vec<Read>, Vec<Read>, Option<GluFlags>) {
+    gated: Option<([T; 2], [bool; 2], GatedAct)>,
+) -> TurnInReads {
     let plain: Vec<Read> = [Some(x), suh]
         .into_iter()
         .flatten()
         .map(Read::Node)
         .collect();
-    match glu {
-        Some(([g, u], fl, kind)) => {
+    match gated {
+        Some(([g, u], fl, act)) => {
             let fused = [Some(g), Some(u), suh]
                 .into_iter()
                 .flatten()
                 .map(Read::Node)
                 .collect();
-            (plain, fused, Some((fl, kind.flag())))
+            (plain, fused, Some((fl, act)))
         }
         None => (plain.clone(), plain, None),
     }

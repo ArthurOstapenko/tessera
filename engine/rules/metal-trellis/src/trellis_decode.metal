@@ -49,10 +49,10 @@ static inline constexpr uint tm_width_bytes(uint book) {
     return book == TM_BOOK_Q7X ? 8u : 16u;
 }
 
-// The accumulator factor: f16 books use `128 * half(0x1EEE)`.
+// The accumulator factor: pmul1x-f16 includes 4x for subnormal decode.
 template <uint BOOK>
 static inline constexpr float tm_book_scale() {
-    return (BOOK == TM_BOOK_PMUL1X_F16 || BOOK == TM_BOOK_MUL1_F16) ? 0.8662109375f : 1.0f;
+    return (BOOK == TM_BOOK_PMUL1X_F16) ? 3.46484375f : (BOOK == TM_BOOK_MUL1_F16) ? 0.8662109375f : 1.0f;
 }
 
 // Rounds four half values (|v| < 448) to E4M3.
@@ -168,10 +168,11 @@ static inline half4 tm_pmul1x_f16_raw2(uint w0, uint w1) {
     return as_type<half4>(tm_pmul1x_f16_sums(w0, w1));
 }
 
-// Exact `(sum - 510) / 128` via half `0x4800 | sum`.
+// Exact `(sum - 510) / 512` via subnormal half sum.
 static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
-    half4 h = as_type<half4>(tm_pmul1x_f16_sums(w0, w1) | 0x48004800u);
-    return h - half4(11.984375h);
+    uint2 w = uint2(w0, w1), a = w * TM_PMUL1X_1, b = w * TM_PMUL1X_2;
+    a -= ((a >> 8u) & 0x00FF00FFu) * 255u; b -= ((b >> 8u) & 0x00FF00FFu) * 255u;
+    return fma(as_type<half4>(a) + as_type<half4>(b).yxwz, half4(32768.0h), half4(-0.99609375h));
 }
 
 // Two pairs as int8 `(S - 510) / 4`, ties to zero.
@@ -290,7 +291,7 @@ static inline void tm_decode_words(
             e0 = hi >> 12u;
             e1 = extract_bits(hi, 6u, 20u);
             e2 = hi & 0xFFFFFu;
-            e3 = ((hi << 6u) & 0xFFFFFu) | ((w1 >> rsh3) & 0x3Fu);
+            e3 = insert_bits(extract_bits(w1, rsh3, 6u), hi, 6u, 14u);
         } else if constexpr (K2 == 4u) {
             uint hi = (sh == 0u) ? w0 : ((w0 << 16u) | (w1 >> 16u));
             e0 = hi >> 12u;
@@ -363,7 +364,7 @@ static inline void tm_load_pmcgx_hilo(
         device const uint *t32 = (device const uint *)tp;
         uint w0 = t32[wm.i0], w1 = t32[wm.i1];
         hi = (w0 << wm.sh) | (w1 >> rsh);
-        lo = w1 << wm.sh;
+        lo = extract_bits(w1, 26u - wm.sh, 6u);
     }
 }
 
@@ -387,7 +388,7 @@ static inline void tm_pmul1x_f16_tile_raw(
             e2 = extract_bits(hi, 4u, 20u); e3 = hi & 0xFFFFFu;
         } else {
             e0 = hi >> 12u; e1 = extract_bits(hi, 6u, 20u);
-            e2 = hi & 0xFFFFFu; e3 = ((hi << 6u) | (lo >> 26u)) & 0xFFFFFu;
+            e2 = hi & 0xFFFFFu; e3 = insert_bits(lo, hi, 6u, 14u);
         }
     } else {
         device const uint *t32 = (device const uint *)tp;
@@ -410,7 +411,7 @@ static inline void tm_decode_pmcgx_hilo(uint hi, uint lo, thread half4 &wa, thre
         wb = tm_decode_pair2<BOOK>(extract_bits(hi, 4u, 20u), hi & 0xFFFFFu);
     } else {
         wa = tm_decode_pair2<BOOK>(hi >> 12u, extract_bits(hi, 6u, 20u));
-        wb = tm_decode_pair2<BOOK>(hi & 0xFFFFFu, ((hi << 6u) | (lo >> 26u)) & 0xFFFFFu);
+        wb = tm_decode_pair2<BOOK>(hi & 0xFFFFFu, insert_bits(lo, hi, 6u, 14u));
     }
 }
 
