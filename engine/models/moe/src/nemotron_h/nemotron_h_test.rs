@@ -10,6 +10,7 @@ use tessera_trace::Role;
 
 #[test]
 fn config_reads_hf() {
+    use BlockKind::{Attention, Mamba, Mlp, Moe};
     let bt: Vec<&str> = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"
         .chars()
         .map(|c| match c {
@@ -21,37 +22,17 @@ fn config_reads_hf() {
     let json = serde_json::json!({
         "model_type": "nemo_speechlm",
         "text_config": {
-            "model_type": "nemotron_h",
-            "vocab_size": 131072,
-            "hidden_size": 2688,
-            "intermediate_size": 1856,
-            "moe_intermediate_size": 1856,
-            "moe_shared_expert_intermediate_size": 3712,
-            "n_shared_experts": 1,
-            "n_routed_experts": 128,
-            "num_experts_per_tok": 6,
-            "n_group": 1,
-            "topk_group": 1,
-            "n_groups": 8,
-            "norm_topk_prob": true,
-            "routed_scaling_factor": 2.5,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "mamba_num_heads": 64,
-            "mamba_head_dim": 64,
-            "ssm_state_size": 128,
-            "conv_kernel": 4,
-            "use_conv_bias": true,
-            "use_bias": false,
-            "attention_bias": false,
-            "mlp_bias": false,
-            "mamba_proj_bias": false,
-            "mamba_hidden_act": "silu",
-            "mlp_hidden_act": "relu2",
-            "moe_latent_size": null,
-            "layer_norm_epsilon": 1e-5,
-            "tie_word_embeddings": false,
+            "model_type": "nemotron_h", "vocab_size": 131072, "hidden_size": 2688,
+            "intermediate_size": 1856, "moe_intermediate_size": 1856,
+            "moe_shared_expert_intermediate_size": 3712, "n_shared_experts": 1,
+            "n_routed_experts": 128, "num_experts_per_tok": 6, "n_group": 1, "topk_group": 1,
+            "n_groups": 8, "norm_topk_prob": true, "routed_scaling_factor": 2.5,
+            "num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128,
+            "mamba_num_heads": 64, "mamba_head_dim": 64, "ssm_state_size": 128,
+            "conv_kernel": 4, "use_conv_bias": true, "use_bias": false,
+            "attention_bias": false, "mlp_bias": false, "mamba_proj_bias": false,
+            "mamba_hidden_act": "silu", "mlp_hidden_act": "relu2", "moe_latent_size": null,
+            "layer_norm_epsilon": 1e-5, "tie_word_embeddings": false,
             "layers_block_type": bt,
         }
     })
@@ -63,38 +44,15 @@ fn config_reads_hf() {
     let want = Config::nemotron3_5_transcribe(1, 1024);
     assert_eq!(got.blocks, want.blocks);
     assert_eq!(got.mamba, want.mamba);
-    assert_eq!(
-        (
-            got.stack.vocab,
-            got.stack.hidden,
-            got.stack.layers,
-            got.stack.ffn
-        ),
-        (
-            want.stack.vocab,
-            want.stack.hidden,
-            want.stack.layers,
-            want.stack.ffn
-        )
-    );
-    assert_eq!(
-        (got.experts, got.top_k, got.shared_ffn, got.route_scale),
-        (want.experts, want.top_k, want.shared_ffn, want.route_scale)
-    );
+    let sizes = |c: &Config| (c.stack.vocab, c.stack.hidden, c.stack.layers, c.stack.ffn);
+    let moe = |c: &Config| (c.experts, c.top_k, c.shared_ffn, c.route_scale);
+    assert_eq!((sizes(&got), moe(&got)), (sizes(&want), moe(&want)));
     let pat = r#"{"model_type":"nemotron_h","vocab_size":64,"hidden_size":32,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"intermediate_size":48,"moe_intermediate_size":32,"moe_shared_expert_intermediate_size":32,"n_routed_experts":4,"num_experts_per_tok":2,"routed_scaling_factor":2.5,"mamba_num_heads":4,"mamba_head_dim":8,"n_groups":2,"ssm_state_size":8,"conv_kernel":4,"hybrid_override_pattern":"M*E-"}"#;
     let off2 = [Offered::parse("config.json", pat).unwrap()];
     let mut k2 = Keys::new(&off2);
     let c2 = Config::read(&mut k2, 4, 16);
     k2.finish().unwrap();
-    assert_eq!(
-        c2.blocks,
-        vec![
-            BlockKind::Mamba,
-            BlockKind::Attention,
-            BlockKind::Moe,
-            BlockKind::Mlp
-        ]
-    );
+    assert_eq!(c2.blocks, [Mamba, Attention, Moe, Mlp]);
 }
 
 #[test]

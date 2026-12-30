@@ -36,18 +36,10 @@ fn hadamard_128() -> Vec<f32> {
 }
 
 fn apply_h128_cpu(x: &[f32], h128: &[f32]) -> Vec<f32> {
-    let blocks = x.len() / 128;
     let mut out = vec![0.0f32; x.len()];
-    for b in 0..blocks {
-        let xb = &x[b * 128..(b + 1) * 128];
-        let ob = &mut out[b * 128..(b + 1) * 128];
-        for j in 0..128 {
-            let mut acc = 0.0f32;
-            for i in 0..128 {
-                acc += xb[i] * h128[i * 128 + j];
-            }
-            ob[j] = acc;
-        }
+    for (k, o) in out.iter_mut().enumerate() {
+        let xb = &x[k / 128 * 128..][..128];
+        *o = (0..128).map(|i| xb[i] * h128[i * 128 + k % 128]).sum();
     }
     out
 }
@@ -85,15 +77,11 @@ fn kfly_l3_exact_taps() {
         .zip(&w_plain)
         .collect();
     // Deterministic Lock-2 s_head in {-1, +1}^256 and
-    let s_head: Vec<f32> = (0..256)
-        .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
-        .collect();
-    let signs_hid: Vec<f32> = (0..256)
-        .map(|i| if i % 5 == 0 { -1.0 } else { 1.0 })
-        .collect();
-    let signs_kv: Vec<f32> = (0..256)
-        .map(|i| if i % 7 == 0 { -1.0 } else { 1.0 })
-        .collect();
+    let every = |m: usize| -> Vec<f32> {
+        let sign = |i: usize| if i.is_multiple_of(m) { -1.0 } else { 1.0 };
+        (0..256).map(sign).collect()
+    };
+    let [s_head, signs_hid, signs_kv] = [3, 5, 7].map(every);
     let h128 = hadamard_128();
     // Experts [0, 2] -> bucket 0, [1,
     let bmap: [usize; 4] = [0, 1, 0, 1];
@@ -128,12 +116,9 @@ fn kfly_l3_exact_taps() {
                 let orig = plain_by_name["head"];
                 let sh = orig.shape.to_vec();
                 let mut v = orig.floats().unwrap().to_vec();
-                // Linear weight stored as [out, in] =
                 assert_eq!(sh[1], 256, "unexpected head shape {sh:?}");
-                for r in 0..sh[0] {
-                    for c in 0..sh[1] {
-                        v[r * sh[1] + c] *= s_head[c];
-                    }
+                for (i, a) in v.iter_mut().enumerate() {
+                    *a *= s_head[i % 256];
                 }
                 Tensor::f32(sh, v)
             }
@@ -153,24 +138,16 @@ fn kfly_l3_exact_taps() {
         };
         w_meld.push(t);
     }
-    let tokens = Tensor::u32(vec![4], vec![3, 17, 29, 41]);
-    let positions = Tensor::u32(vec![4], vec![0, 1, 2, 3]);
-    let slots = Tensor::u32(vec![4], vec![0, 0, 0, 0]);
-    let ins = [tokens, positions, slots];
-    let mut st_plain = Store::default();
-    let out_plain = run_kept(&g_plain, &w_plain, &mut st_plain, 0, &ins).expect("run plain");
-    let mut st_meld = Store::default();
-    let out_meld = run_kept(&g_meld, &w_meld, &mut st_meld, 0, &ins).expect("run meld");
-    // 1) Exact 0.000000 target logit drift!
+    let ins = [vec![3, 17, 29, 41], vec![0, 1, 2, 3], vec![0; 4]].map(|v| Tensor::u32(vec![4], v));
+    let run = |g: &_, w: &[Tensor]| run_kept(g, w, &mut Store::default(), 0, &ins).unwrap();
+    let (out_plain, out_meld) = (run(&g_plain, &w_plain), run(&g_meld, &w_meld));
+    // The melded target logits do not drift.
     let lp = out_plain[1].floats().unwrap();
     let lm = out_meld[1].floats().unwrap();
     assert_eq!(lp.len(), lm.len());
     let max_logit_diff = max_abs_diff(lp, lm);
-    assert!(
-        max_logit_diff < 1e-5,
-        "target logit drift too high: {max_logit_diff}"
-    );
-    // 2) Verify emitted taps match exact Python.
+    assert!(max_logit_diff < 1e-5, "logit drift {max_logit_diff}");
+    // The emitted taps match the formula.
     let tp = out_plain[2].floats().unwrap();
     let tm = out_meld[2].floats().unwrap();
     let mut max_tap_diff = 0.0f32;
@@ -185,28 +162,18 @@ fn kfly_l3_exact_taps() {
         for j in 0..16 {
             max_tap_diff = max_tap_diff.max((rope_p[j] - m_row[256 + j]).abs());
         }
-        // Expected KV latent meld
-        let lat_s: Vec<f32> = lat_p.iter().zip(&signs_kv).map(|(a, b)| a * b).collect();
-        let lh = apply_h128_cpu(&lat_s, &h128);
-        let bk = bmap[r1];
-        for j in 0..256 {
-            let src = if bk == 1 { (j + 128) % 256 } else { j };
-            let exp = lh[src] * sign_tbl[r1 * 256 + j];
-            max_tap_diff = max_tap_diff.max((exp - m_row[j]).abs());
-        }
-        // Expected target_hid meld
-        let hid_s: Vec<f32> = hid_p.iter().zip(&signs_hid).map(|(a, b)| a * b).collect();
-        let xh = apply_h128_cpu(&hid_s, &h128);
-        for j in 0..256 {
-            let src = if bk == 1 { (j + 128) % 256 } else { j };
-            let exp = xh[src] * sign_tbl[r1 * 256 + j];
-            max_tap_diff = max_tap_diff.max((exp - m_row[272 + j]).abs());
+        // KV latent meld at 0, hidden meld at 272.
+        for (plain, signs, at) in [(lat_p, &signs_kv, 0), (hid_p, &signs_hid, 272)] {
+            let signed: Vec<f32> = plain.iter().zip(signs).map(|(a, b)| a * b).collect();
+            let turned = apply_h128_cpu(&signed, &h128);
+            for j in 0..256 {
+                let src = if bmap[r1] == 1 { (j + 128) % 256 } else { j };
+                let exp = turned[src] * sign_tbl[r1 * 256 + j];
+                max_tap_diff = max_tap_diff.max((exp - m_row[at + j]).abs());
+            }
         }
     }
-    assert!(
-        max_tap_diff < 1e-4,
-        "KFly tap mismatch vs analytical formula: {max_tap_diff}"
-    );
+    assert!(max_tap_diff < 1e-4, "KFly tap mismatch {max_tap_diff}");
 }
 
 #[test]

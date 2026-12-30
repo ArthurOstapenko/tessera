@@ -21,10 +21,12 @@ fn live_all_reduces(g: &Graph) -> usize {
         .count()
 }
 
-fn split(g: &Graph, f: &dyn Fn(&str) -> bool) -> usize {
+/// Counts the split weights whose path has `a` and `b`.
+fn split(g: &Graph, a: &str, b: &str) -> usize {
     let mut n = 0;
     for w in &g.weights {
-        if w.ty.placement != Placement::Replicated && f(&PathSeg::dotted(&w.path)) {
+        let p = PathSeg::dotted(&w.path);
+        if w.ty.placement != Placement::Replicated && p.contains(a) && p.contains(b) {
             n += 1;
         }
     }
@@ -48,17 +50,9 @@ fn hy4_tp2_shard_counts() {
     let g = stepper::<RotatedLatent>(&Config::hy4_flash(1, 2048));
     for (name, mode) in [("EP", MoeShard::Ep), ("TP", MoeShard::Tp)] {
         let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
-        assert_eq!(
-            split(&sh.graph, &|p| p.contains("dsa.") && p.contains(".o")),
-            12,
-            "{name}"
-        );
-        assert_eq!(
-            split(&sh.graph, &|p| p.contains("swa.") && p.contains(".o")),
-            30,
-            "{name}"
-        );
-        assert_eq!(split(&sh.graph, &|p| p.contains("dense.")), 3, "{name}");
+        let n = |a, b| split(&sh.graph, a, b);
+        let got = [n("dsa.", ".o"), n("swa.", ".o"), n("dense.", "")];
+        assert_eq!(got, [12, 30, 3], "{name}");
         assert_eq!(live_all_reduces(&sh.graph), 84, "{name}");
     }
 }
@@ -76,12 +70,8 @@ fn hy4_full_tp4_sharding() {
     let g = stepper::<RotatedLatent>(&Config::hy4_full(1, 2048));
     for (name, mode) in [("EP", MoeShard::Ep), ("TP", MoeShard::Tp)] {
         let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, mode).unwrap();
-        assert_eq!(
-            split(&sh.graph, &|p| p.contains("dsa.") && p.contains(".o")),
-            78,
-            "{name}"
-        );
-        assert_eq!(split(&sh.graph, &|p| p.contains("dense.")), 3, "{name}");
+        assert_eq!(split(&sh.graph, "dsa.", ".o"), 78, "{name}");
+        assert_eq!(split(&sh.graph, "dense.", ""), 3, "{name}");
         assert_eq!(live_all_reduces(&sh.graph), 156, "{name}");
     }
     let small = program::<PlainLatent>(&Config::hy4_full_small());
@@ -181,21 +171,17 @@ fn int4_kept_headless() {
     };
     let dev = Device::stored(plat, &Default::default()).unwrap().with(&r);
     let mut cache = Cache::default();
-    let s1 = [
-        (Seqs, 4),
-        (Rows, 1),
-        (Context, 1),
-        (Picks, 1),
-        (Segments, 1),
-    ];
-    let p1 = cache.lower(&sh, 0, &s1, &dev).unwrap();
-    let s32 = [
-        (Seqs, 4),
-        (Rows, 32),
-        (Context, 32),
-        (Picks, 0),
-        (Segments, 1),
-    ];
+    let sizes = |rows: u64, picks: u64| {
+        [
+            (Seqs, 4),
+            (Rows, rows),
+            (Context, rows),
+            (Picks, picks),
+            (Segments, 1),
+        ]
+    };
+    let p1 = cache.lower(&sh, 0, &sizes(1, 1), &dev).unwrap();
+    let s32 = sizes(32, 0);
     let p32 = cache
         .wanting(&sh, 0, Wants::NONE, &s32, &[Context, Segments], &dev)
         .unwrap()

@@ -9,18 +9,14 @@ use tessera_testkit::{Noise, weights};
 fn indexer_rotates_prefix() {
     let mut cfg = Config {
         stack: Stack::sized([4, 8, 1, 1, 4, 4], 1, 6),
-        dense_layers: 1,
         nope: 4,
         rope: 4,
         rope_theta: 10.0,
-        rope_scale: None,
         q_latent: 4,
         latent: 4,
         dense_ffn: 4,
         experts: 2,
         top_k: 1,
-        groups: 1,
-        keep_groups: 1,
         route_scale: 1.0,
         index: Some(Index {
             heads: 1,
@@ -30,10 +26,7 @@ fn indexer_rotates_prefix() {
             rope_interleave: true,
         }),
         eps: 1e-5,
-        multimodal: false,
-        mrope: None,
-        tree_verify: false,
-        looped: None,
+        ..Config::deepseek_small()
     };
     let g = program::<Moe>(&cfg);
     let ropes = |g: &tessera_graph::Graph, want: Pairs| {
@@ -51,7 +44,6 @@ fn indexer_rotates_prefix() {
     assert_eq!(ropes(&g, Pairs::Adjacent), 4);
     cfg.index.as_mut().unwrap().rope_interleave = false;
     assert_eq!(ropes(&program::<Moe>(&cfg), Pairs::Halves), 2);
-
     // Every position shares the same unrotated index key.
     let mut ws = Vec::with_capacity(g.weights.len());
     for w in &g.weights {
@@ -92,109 +84,48 @@ fn indexer_rotates_prefix() {
     let toks = Tensor::u32(vec![1, 6], vec![0, 0, 0, 0, 0, 1]);
     let pos = Tensor::u32(vec![1, 6], vec![0, 1, 2, 3, 4, 5]);
     let out = run(&g, &ws, 0, &[toks, pos]).unwrap();
-    let logits = out[0].floats().unwrap();
     // Position 5 must attend to position 5, not position 0.
-    let pos5_tok1 = logits[5 * 4 + 1];
-    assert!(
-        pos5_tok1 > 0.5,
-        "expected RoPE indexer to pick pos 5, got logit {pos5_tok1}"
-    );
+    let pos5_tok1 = out[0].floats().unwrap()[5 * 4 + 1];
+    assert!(pos5_tok1 > 0.5, "indexer logit {pos5_tok1}");
 }
 
 /// Multimodal MLA splices visual rows in forward and stepper.
 #[test]
 fn multimodal_splices_visual() {
+    use Role::{Positions, Slots, Tokens, Visual, VisualMask};
     let mut cfg = Config::glm53_small();
     let plain = program::<Moe>(&cfg);
     cfg.multimodal = true;
     let fwd = program::<Moe>(&cfg);
     let step = stepper::<Moe>(&cfg);
     let roles: Vec<Role> = step.entries[0].inputs.iter().map(|p| p.role).collect();
-    assert_eq!(
-        roles,
-        [
-            Role::Tokens,
-            Role::Positions,
-            Role::Slots,
-            Role::Visual,
-            Role::VisualMask
-        ]
-    );
+    assert_eq!(roles, [Tokens, Positions, Slots, Visual, VisualMask]);
     let ws = weights(&fwd, &mut Noise(7));
-    let hidden = cfg.stack.hidden as usize;
-    let ctx = 4usize;
-    let pos: Vec<u32> = (0..ctx as u32).collect();
-    let base = run(
-        &plain,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], vec![1, 2, 3, 4]),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-        ],
-    )
-    .unwrap();
-    let zeros = Tensor::f32(vec![1, ctx, hidden], vec![0.0; ctx * hidden]);
-    let ones = Tensor::f32(vec![1, ctx, 1], vec![1.0; ctx]);
-    let same = run(
-        &fwd,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], vec![1, 2, 3, 4]),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-            zeros,
-            ones,
-        ],
-    )
-    .unwrap();
+    let (ctx, hidden) = (4usize, cfg.stack.hidden as usize);
+    let ids = |v: [u32; 4]| Tensor::u32(vec![1, ctx], v.to_vec());
+    let wide = |v: &[f32]| Tensor::f32(vec![1, ctx, v.len() / ctx], v.to_vec());
+    let spliced = |toks: [u32; 4], vis: &[f32], mask: &[f32]| {
+        let ins = [ids(toks), ids([0, 1, 2, 3]), wide(vis), wide(mask)];
+        run(&fwd, &ws, 0, &ins).unwrap()
+    };
+    let base = run(&plain, &ws, 0, &[ids([1, 2, 3, 4]), ids([0, 1, 2, 3])]).unwrap();
+    let same = spliced([1, 2, 3, 4], &vec![0.0; ctx * hidden], &[1.0; 4]);
     assert_eq!(same[0].floats().unwrap(), base[0].floats().unwrap());
-
     let mut vis = vec![0.0f32; ctx * hidden];
     vis[hidden..2 * hidden].fill(1.5);
     let mask = vec![1.0f32, 0.0, 1.0, 1.0];
-    let a = run(
-        &fwd,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], vec![1, 2, 3, 4]),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-            Tensor::f32(vec![1, ctx, hidden], vis.clone()),
-            Tensor::f32(vec![1, ctx, 1], mask.clone()),
-        ],
-    )
-    .unwrap();
-    let b = run(
-        &fwd,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], vec![1, 9, 3, 4]),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-            Tensor::f32(vec![1, ctx, hidden], vis.clone()),
-            Tensor::f32(vec![1, ctx, 1], mask.clone()),
-        ],
-    )
-    .unwrap();
+    let a = spliced([1, 2, 3, 4], &vis, &mask);
+    let b = spliced([1, 9, 3, 4], &vis, &mask);
     assert_eq!(a[0].floats().unwrap(), b[0].floats().unwrap());
     assert_ne!(a[0].floats().unwrap(), base[0].floats().unwrap());
-
-    let mut store = Store::default();
-    let s = run_kept(
-        &step,
-        &ws,
-        &mut store,
-        0,
-        &[
-            Tensor::u32(vec![ctx], vec![1, 2, 3, 4]),
-            Tensor::u32(vec![ctx], pos),
-            Tensor::u32(vec![ctx], vec![0; ctx]),
-            Tensor::f32(vec![ctx, hidden], vis),
-            Tensor::f32(vec![ctx, 1], mask),
-        ],
-    )
-    .unwrap();
+    let ins = [
+        Tensor::u32(vec![ctx], vec![1, 2, 3, 4]),
+        Tensor::u32(vec![ctx], vec![0, 1, 2, 3]),
+        Tensor::u32(vec![ctx], vec![0; ctx]),
+        Tensor::f32(vec![ctx, hidden], vis),
+        Tensor::f32(vec![ctx, 1], mask),
+    ];
+    let s = run_kept(&step, &ws, &mut Store::default(), 0, &ins).unwrap();
     let (fl, sl) = (a[0].floats().unwrap(), s[1].floats().unwrap());
     for (x, y) in fl.iter().zip(sl) {
         assert!((x - y).abs() < 1e-4, "fwd {x} != step {y}");
@@ -208,36 +139,22 @@ fn dfly_shards() {
     use tessera_models_core::keys::{Keys, Offered};
     use tessera_models_moe::hy4::Config as Hy4Config;
     use tessera_models_moe::hy4::dfly::{DflyConfig, shard, stepper};
-
     let target = Hy4Config::hy4_small();
     let empty = [Offered::parse("config.json", "{}").unwrap()];
     let mut keys = Keys::new(&empty);
     assert!(DflyConfig::read(&mut keys, &target, 3).is_none());
-
     let json = r#"{
-        "dfly_num_hidden_layers": 2,
-        "dfly_target_kv_layers": [25, 29],
-        "dfly_mask_token_id": 120009,
-        "dfly_intermediate_size": 64,
-        "dfly_context_local_window": null,
-        "dfly_target_index_topk": 2048
+        "dfly_num_hidden_layers": 2, "dfly_target_kv_layers": [25, 29],
+        "dfly_mask_token_id": 120009, "dfly_intermediate_size": 64,
+        "dfly_context_local_window": null, "dfly_target_index_topk": 2048
     }"#;
     let offered = [Offered::parse("config.json", json).unwrap()];
     let mut keys = Keys::new(&offered);
-    let parsed = DflyConfig::read(&mut keys, &target, 3).expect("dfly config");
-    assert_eq!(parsed.target_kv_layers, vec![25, 29]);
-    assert_eq!(
-        (
-            parsed.layers,
-            parsed.mask_token,
-            parsed.intermediate,
-            parsed.window
-        ),
-        (2, 120_009, 64, 2048)
-    );
-
-    let c = DflyConfig::small();
-    let g = stepper(&c);
+    let p = DflyConfig::read(&mut keys, &target, 3).expect("dfly config");
+    assert_eq!(p.target_kv_layers, vec![25, 29]);
+    let got = (p.layers, p.mask_token, p.intermediate, p.window);
+    assert_eq!(got, (2, 120_009, 64, 2048));
+    let g = stepper(&DflyConfig::small());
     verify(&g).expect("dfly stepper verifies");
     let parts = Parts::even(2);
     let sharded = shard(&g, &parts, &|_, _, _, _| true, false).expect("dfly shards tp=2");
@@ -253,31 +170,20 @@ fn dfly_v21_shards() {
     use tessera_models_moe::hy4::dfly::{
         DflyConfidence, DflyConfig, DflyCorrection, DflyFusion, shard, stepper,
     };
-
     let target = Hy4Config::hy4_small();
     let json = r#"{
-        "dfly_num_hidden_layers": 5,
-        "dfly_target_kv_layers": [25, 29, 33, 37, 41],
-        "dfly_target_index_layer": [25, 29, 33, 37, 41],
-        "dfly_target_index_topk": 2048,
-        "dfly_context_local_window": null,
-        "dfly_mask_token_id": 120009,
-        "dfly_intermediate_size": 9216,
-        "dfly_block_size": 8,
-        "dfly_rms_norm_eps": 1e-5,
-        "dfly_attn_post_proj_norm": true,
-        "dfly_attn_causal": true,
+        "dfly_num_hidden_layers": 5, "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+        "dfly_target_index_layer": [25, 29, 33, 37, 41], "dfly_target_index_topk": 2048,
+        "dfly_context_local_window": null, "dfly_mask_token_id": 120009,
+        "dfly_intermediate_size": 9216, "dfly_block_size": 8, "dfly_rms_norm_eps": 1e-5,
+        "dfly_attn_post_proj_norm": true, "dfly_attn_causal": true,
         "dfly_enable_hidden_correction": false,
         "dfly_hidden_correction_intermediate_size": null,
-        "dfly_enable_logit_correction": true,
-        "dfly_logit_correction_rank": 128,
+        "dfly_enable_logit_correction": true, "dfly_logit_correction_rank": 128,
         "dfly_logit_correction_intermediate_size": 3072,
-        "dfly_logit_correction_num_slots": 7,
-        "dfly_enable_confidence_head": true,
-        "dfly_confidence_head_with_lc": true,
-        "dfly_mtp_fusion": "fuse012",
-        "dfly_use_mtp_fuse012": true,
-        "dfly_sample_from_anchor": true,
+        "dfly_logit_correction_num_slots": 7, "dfly_enable_confidence_head": true,
+        "dfly_confidence_head_with_lc": true, "dfly_mtp_fusion": "fuse012",
+        "dfly_use_mtp_fuse012": true, "dfly_sample_from_anchor": true,
         "dfly_has_own_lm_head": false
     }"#;
     let offered = [Offered::parse("config.json", json).unwrap()];
@@ -299,12 +205,10 @@ fn dfly_v21_shards() {
     assert_eq!(parsed.confidence, Some(DflyConfidence { with_lc: true }));
     assert!(parsed.post_proj_norm);
     assert!(!parsed.has_own_lm_head);
-
     // Requesting more draft tokens than logit_correction_num_slots is rejected.
     let mut over_keys = Keys::new(&offered);
     let _ = DflyConfig::read(&mut over_keys, &target, 8);
     assert!(over_keys.finish().is_err());
-
     let c = DflyConfig::small_v21();
     assert_eq!(c.block_width(), c.draft_k);
     let g = stepper(&c);
@@ -315,14 +219,12 @@ fn dfly_v21_shards() {
         c.draft_k as usize
     );
     assert_eq!(outs.iter().filter(|o| o.role == Role::Taps).count(), 1);
-
     // Block sizes 1 and 2 omit unused fuse012 gates cleanly.
     for k in [1u64, 2, 3] {
         let mut ck = DflyConfig::small_v21();
         ck.draft_k = k;
         verify(&stepper(&ck)).expect("dfly v2.1 stepper verifies at small k");
     }
-
     let parts = Parts::even(2);
     let sharded = shard(&g, &parts, &|_, _, _, _| true, false).expect("dfly v2.1 shards tp=2");
     verify(&sharded.graph).expect("sharded dfly v2.1 verifies");
@@ -400,8 +302,6 @@ fn rotated_moe_gauge_taps() {
         dense_ffn: 128,
         experts: 2,
         top_k: 1,
-        groups: 1,
-        keep_groups: 1,
         route_scale: 1.0,
         eps: 1e-5,
         ..Config::deepseek_small()
@@ -414,7 +314,6 @@ fn rotated_moe_gauge_taps() {
     let sharded = shard_mode(&tap_g, &parts, &|_, _, _, _| true, MoeShard::Tp)
         .expect("gauge tap mla shards tp=2");
     verify(&sharded.graph).expect("sharded gauge tap mla verifies");
-
     let ws = weights(&plain_g, &mut Noise(42));
     let signs_idx = plain_g
         .weights
@@ -422,31 +321,20 @@ fn rotated_moe_gauge_taps() {
         .position(|w| PathSeg::dotted(&w.path) == "moe.0.signs_in")
         .expect("moe.0.signs_in");
     let signs = ws[signs_idx].floats().unwrap();
-    let toks = Tensor::u32(vec![2], vec![3, 7]);
-    let pos = Tensor::u32(vec![2], vec![0, 1]);
-    let slots = Tensor::u32(vec![2], vec![0, 0]);
-    let mut base_store = Store::default();
-    let base_out = run_kept(
-        &plain_g,
-        &ws,
-        &mut base_store,
-        0,
-        &[toks.clone(), pos.clone(), slots.clone()],
-    )
-    .unwrap();
-    let mut tap_store = Store::default();
-    let tap_out = run_kept(&tap_g, &ws, &mut tap_store, 0, &[toks, pos, slots]).unwrap();
+    let ins = [
+        Tensor::u32(vec![2], vec![3, 7]),
+        Tensor::u32(vec![2], vec![0, 1]),
+        Tensor::u32(vec![2], vec![0, 0]),
+    ];
+    let base_out = run_kept(&plain_g, &ws, &mut Store::default(), 0, &ins).unwrap();
+    let tap_out = run_kept(&tap_g, &ws, &mut Store::default(), 0, &ins).unwrap();
     assert_eq!(base_out[1].floats().unwrap(), tap_out[1].floats().unwrap());
     let taps = tap_out[2].floats().unwrap();
     assert_eq!(taps.len(), 2 * 256);
     for row in 0..2 {
         let plain = &taps[row * 256..row * 256 + 128];
         let gauge = &taps[row * 256 + 128..(row + 1) * 256];
-        let mut want: Vec<f32> = plain
-            .iter()
-            .zip(signs.iter())
-            .map(|(&x, &s)| x * s)
-            .collect();
+        let mut want: Vec<f32> = plain.iter().zip(signs).map(|(&x, &s)| x * s).collect();
         let mut len = 1;
         while len < 128 {
             for base in (0..128).step_by(len * 2) {
@@ -460,12 +348,8 @@ fn rotated_moe_gauge_taps() {
         }
         let scale = 1.0 / 128.0f32.sqrt();
         for (i, (&got, &w)) in gauge.iter().zip(want.iter()).enumerate() {
-            let diff = (got - w * scale).abs();
-            assert!(
-                diff < 1e-4,
-                "row {row} col {i}: got {got}, want {}",
-                w * scale
-            );
+            let w = w * scale;
+            assert!((got - w).abs() < 1e-4, "row {row} col {i}: {got} vs {w}");
         }
     }
 }
@@ -475,27 +359,20 @@ fn rotated_moe_gauge_taps() {
 fn glm54_loop_parity() {
     use tessera_graph::{Parts, verify};
     use tessera_graph_passes::{MoeShard, shard_mode};
-
     let cfg = Config::glm54_small();
     let fwd = program::<Moe>(&cfg);
     let step = stepper::<Moe>(&cfg);
     verify(&fwd).expect("glm54_small forward verifies");
     verify(&step).expect("glm54_small stepper verifies");
-
     let ws = weights(&fwd, &mut Noise(19));
     let ctx = 8usize;
     let toks: Vec<u32> = (0..ctx as u32).map(|i| (i * 7 + 3) % 64).collect();
     let pos: Vec<u32> = (0..ctx as u32).collect();
-    let f = run(
-        &fwd,
-        &ws,
-        0,
-        &[
-            Tensor::u32(vec![1, ctx], toks.clone()),
-            Tensor::u32(vec![1, ctx], pos.clone()),
-        ],
-    )
-    .unwrap();
+    let ins = [
+        Tensor::u32(vec![1, ctx], toks.clone()),
+        Tensor::u32(vec![1, ctx], pos.clone()),
+    ];
+    let f = run(&fwd, &ws, 0, &ins).unwrap();
     let mut store = Store::default();
     let mut sl = Vec::new();
     for (lo, hi) in [(0, 6), (6, ctx)] {
@@ -508,7 +385,6 @@ fn glm54_loop_parity() {
     for (i, (&a, &b)) in fl.iter().zip(&sl).enumerate() {
         assert!((a - b).abs() < 1e-4, "idx {i}: fwd {a} != step {b}");
     }
-
     let mut full = Config::glm54(4, 512);
     assert_eq!(full.executed_layers(), 106);
     assert_eq!(tessera_models_moe::mtp::tap_layer(&full), 107);

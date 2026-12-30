@@ -359,12 +359,17 @@ impl Ref {
 }
 
 fn filled(g: &Graph) -> Vec<Tensor> {
-    weights_with(g, &mut Noise(7), |w| {
+    filled_by(g, 7, 0.4)
+}
+
+/// Norm and clip gains near one, others within `gain`.
+fn filled_by(g: &Graph, seed: u64, gain: f32) -> Vec<Tensor> {
+    weights_with(g, &mut Noise(seed), |w| {
         let last = w.path.last().map(|s| format!("{s:?}")).unwrap_or_default();
         if last.contains("norm") || last.contains("clip") {
             (1.0, 0.2)
         } else {
-            (0.0, 0.4)
+            (0.0, gain)
         }
     })
 }
@@ -546,11 +551,8 @@ fn states_join_once() {
     let g = stepper::<Coded>(&Config::mini(1, 4096));
     let device = Device::guess(&host()).on(metal()).pinned(mixed_pins());
     let plan = lower(&g, 0, &[(Seqs, 1), (Rows, 1), (Context, 4096)], &device).unwrap();
-    let joins = plan
-        .steps
-        .iter()
-        .filter(|s| s.kernel.name().starts_with("join"))
-        .count();
+    let join = |s: &&tessera_lower::Step| s.kernel.name().starts_with("join");
+    let joins = plan.steps.iter().filter(join).count();
     assert!(joins < 250 && plan.steps.len() < 3900);
 }
 
@@ -579,14 +581,8 @@ fn virtual_taps() {
     let h = c.stack.hidden as usize;
     assert_eq!(out[tap_i].shape, vec![4, 5 * h]);
     assert!(worst(out[log_i].floats().unwrap(), &want_logits) <= 1e-4);
-    let want_concat: Mat = (0..4)
-        .map(|row| {
-            want_taps
-                .iter()
-                .flat_map(|t| t[row].iter().copied())
-                .collect()
-        })
-        .collect();
+    let concat = |row: usize| want_taps.iter().flat_map(|t| t[row].clone()).collect();
+    let want_concat: Mat = (0..4).map(concat).collect();
     let err = worst(out[tap_i].floats().unwrap(), &want_concat);
     assert!(err <= 1e-4, "virtual taps off by {err}");
 }
@@ -627,11 +623,8 @@ fn dflash_selector() {
     let (cfg_after, ok) = parse(&[2, 6, 10, 16], 60, Some(30.0), Some("after_correction"));
     ok.unwrap();
     assert_eq!(cfg_after.tap_layers(), [3, 7, 11, 17]);
-    assert!(
-        cfg_after.valid_vocab == Some(60)
-            && cfg_after.embed_norm
-            && cfg_after.softcap_after_correction
-    );
+    assert_eq!(cfg_after.valid_vocab, Some(60));
+    assert!(cfg_after.embed_norm && cfg_after.softcap_after_correction);
     let (cfg_before, ok) = parse(&[2, 6, 10, 16], 60, Some(30.0), Some("before_correction"));
     ok.unwrap();
     let (cfg_none, ok) = parse(&[2, 6, 10, 16], 60, None, None);
@@ -649,26 +642,10 @@ fn dflash_selector() {
             .collect()
     };
     assert_eq!(w_shape(&["embed_norm"]), [32]);
-    assert_eq!(
-        w_shape(&["candidate_selector", "predecessor_codebook"]),
-        [60, 8]
-    );
-    assert_eq!(
-        w_shape(&["candidate_selector", "successor_codebook"]),
-        [60, 8]
-    );
-    let ws = weights_with(&g_after, &mut Noise(11), |w| {
-        if w.path
-            .last()
-            .map(|p| format!("{p:?}"))
-            .unwrap_or_default()
-            .contains("norm")
-        {
-            (1.0, 0.2)
-        } else {
-            (0.0, 2.5)
-        }
-    });
+    for book in ["predecessor_codebook", "successor_codebook"] {
+        assert_eq!(w_shape(&["candidate_selector", book]), [60, 8]);
+    }
+    let ws = filled_by(&g_after, 11, 2.5);
     let taps_in: Vec<f32> = (0..2 * 4 * 32)
         .map(|i| ((i % 13) as f32 - 6.0) * 0.2)
         .collect();
@@ -682,22 +659,11 @@ fn dflash_selector() {
         Tensor::u32(vec![6], vec![0; 6]),
     ];
     let run_one = |g: &Graph| run_kept(g, &ws, &mut Store::default(), 0, &feeds).unwrap();
-    let (out_after, out_before, out_none) =
-        (run_one(&g_after), run_one(&g_before), run_one(&g_none));
-    assert_eq!(out_after[2].shape, [3, 60]);
-    assert!(
-        out_before[1]
-            .floats()
-            .unwrap()
-            .iter()
-            .any(|&v| v.abs() > 30.0)
-    );
-    for (&a, &raw) in out_after[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(out_none[1].floats().unwrap())
-    {
+    let [after, before, none] = [&g_after, &g_before, &g_none].map(run_one);
+    assert_eq!(after[2].shape, [3, 60]);
+    let logits = |out: &[Tensor]| out[1].floats().unwrap().to_vec();
+    assert!(logits(&before).iter().any(|&v| v.abs() > 30.0));
+    for (a, raw) in logits(&after).iter().zip(logits(&none)) {
         assert!((a - 30.0 * (raw / 30.0).tanh()).abs() <= 1e-4);
     }
 }
@@ -717,10 +683,8 @@ fn inkling2_splice_runs() {
     let toks = Tensor::u32(vec![3], vec![2, 5, 7]);
     let pos = Tensor::u32(vec![3], vec![0, 1, 2]);
     let slots = Tensor::u32(vec![3], vec![0, 0, 0]);
-    let vis_zero = Tensor::f32(
-        vec![3, text_cfg.stack.hidden as usize],
-        vec![0.0; 3 * text_cfg.stack.hidden as usize],
-    );
+    let hidden = text_cfg.stack.hidden as usize;
+    let vis_zero = Tensor::f32(vec![3, hidden], vec![0.0; 3 * hidden]);
     let mask_all_text = Tensor::f32(vec![3, 1], vec![1.0, 1.0, 1.0]);
     let step = |g, extra: &[Tensor]| {
         let ins = [&[toks.clone(), pos.clone(), slots.clone()][..], extra].concat();
@@ -730,12 +694,9 @@ fn inkling2_splice_runs() {
     let got = step(&mg, &[vis_zero, mask_all_text]);
     let diff = max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap());
     assert!(diff < 1e-6, "multimodal mask=1 parity diff {diff}");
-    let vis_inj = Tensor::f32(
-        vec![3, text_cfg.stack.hidden as usize],
-        (0..3 * text_cfg.stack.hidden as usize)
-            .map(|i| if (16..32).contains(&i) { 0.35 } else { 0.0 })
-            .collect(),
-    );
+    let mut vis_inj = vec![0.0; 3 * hidden];
+    vis_inj[16..32].fill(0.35);
+    let vis_inj = Tensor::f32(vec![3, hidden], vis_inj);
     let mask_inj = Tensor::f32(vec![3, 1], vec![1.0, 0.0, 1.0]);
     let inj_interp = step(&mg, &[vis_inj, mask_inj]);
     assert!(
@@ -754,11 +715,8 @@ fn inkling2_splice_runs() {
 #[test]
 fn tp2_shards_attention() {
     let cfg = Config::small();
-    let (pg, sg, parts) = (
-        program::<Plain>(&cfg),
-        stepper::<Plain>(&cfg),
-        Parts::even(2),
-    );
+    let (pg, sg) = (program::<Plain>(&cfg), stepper::<Plain>(&cfg));
+    let parts = Parts::even(2);
     let sh_pg = shard_mode(&pg, &parts, &|_, _, _, _| true, true).unwrap();
     let sh_sg = shard_mode(&sg, &parts, &|_, _, _, _| true, true).unwrap();
     for (label, sh) in [("program", &sh_pg), ("stepper", &sh_sg)] {
