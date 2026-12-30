@@ -634,7 +634,8 @@ fn read(
         let mut expect = false;
         let mut headers = Vec::with_capacity(parsed.headers.len());
         for header in parsed.headers.iter() {
-            let value = std::str::from_utf8(header.value).map_err(|_| Fail::Status(400))?;
+            // Non-UTF-8 obs-text bytes (RFC 9110) become U+FFFD.
+            let value = String::from_utf8_lossy(header.value);
             let value = value.trim();
             let name = header.name;
             headers.push((name.to_ascii_lowercase(), value.to_string()));

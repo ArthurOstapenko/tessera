@@ -55,9 +55,9 @@ fn server(cors: Option<&str>) -> TcpStream {
 }
 
 /// Sends `request`, then reads until the server closes.
-fn exchange(request: &str) -> String {
+fn exchange(request: impl AsRef<[u8]>) -> String {
     let mut stream = server(None);
-    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(request.as_ref()).unwrap();
     let mut out = String::new();
     stream.read_to_string(&mut out).unwrap();
     out
@@ -108,20 +108,22 @@ fn keep_alive_stream() {
 
 #[test]
 fn refused_requests() {
-    let cases = [
+    let cases: [(&[u8], &str); 6] = [
         (
-            "POST /echo HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n",
             "413",
         ),
         (
-            "POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
             "501",
         ),
         (
-            "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+            b"POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
             "400",
         ),
-        ("NOT A REQUEST\r\n\r\n", "400"),
+        (b"NOT A REQUEST\r\n\r\n", "400"),
+        (b"GET /health HTTP/1.0\r\nX-Name: Jos\xe9\r\n\r\n", "200"),
+        (b"PUT / HTTP/1.1\r\nContent-Length: 2\xa0\r\n\r\n", "400"),
     ];
     for (request, status) in cases {
         let out = exchange(request);
