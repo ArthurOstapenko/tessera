@@ -714,7 +714,7 @@ TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp,
         if (n0 + 128u <= n) cmx_128_loop<true>(sm, src, idx, pair0, pair1, acc);
         else cmx_128_loop<false>(sm, src, idx, pair0, pair1, acc);
     }
-#if !defined(CMX_PLANAR) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && \
+#if !defined(CMX_PLANAR) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && \
     defined(__CUDACC_VER_MAJOR__) && defined(__CUDACC_VER_MINOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 5))
     cmx_128_epilogue<EPI, SPLIT, 1u, false>(sm, ep, acc);
