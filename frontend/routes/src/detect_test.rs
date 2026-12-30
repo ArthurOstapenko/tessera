@@ -21,11 +21,11 @@ fn detect_http() {
     };
     let png = image.png().unwrap();
     // Raw bytes + query params.
-    let raw = handle_detect(&m, Some("image/png"), "conf=0.4&image_size=640", &png).unwrap();
+    let q = "conf=0.4&image_size=640&classes=person&classes=bus";
+    let raw = handle_detect(&m, Some("image/png"), q, &png).unwrap();
     let got: Value = serde_json::from_slice(&raw).unwrap();
-    let size = &got["image"];
-    assert!(size["width"] == 4 && size["height"] == 4);
-    assert_eq!(got["detections"][0]["label"], "person");
+    assert!(got["image"]["width"] == 4 && got["image"]["height"] == 4);
+    let label = got["detections"][0]["label"].clone();
     // JSON data URI payload with classes and null optionals.
     let jbody = serde_json::to_vec(&json!({
         "image": format!("data:image/png;base64,{}", base64(&png)),
@@ -40,11 +40,11 @@ fn detect_http() {
     let part = |head: &str| format!("--B\r\nContent-Disposition: form-data; {head}\r\n\r\n");
     let mut mp = part("name=\"file\"; filename=\"a.png\"").into_bytes();
     mp.extend(&png);
-    mp.extend(format!("\r\n{}0.5\r\n--B--\r\n", part("name=\"conf\"")).as_bytes());
-    let kind = "multipart/form-data; boundary=B";
-    let raw = handle_detect(&m, Some(kind), "", &mp).unwrap();
+    let (c, f) = (part("name=\"classes\""), part("name=\"conf\""));
+    mp.extend(format!("\r\n{c}person\r\n{c}bus\r\n{f}0.5\r\n--B--\r\n").as_bytes());
+    let raw = handle_detect(&m, Some("multipart/form-data; boundary=B"), "", &mp).unwrap();
     let got: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(got["detections"].as_array().unwrap().len(), 1);
+    assert_eq!([&label, &got["detections"][0]["label"]], ["person,bus"; 2]);
     let nbody = format!(
         r#"{{"image":"{}","conf":null,"iou":null,"max_det":null,"imgsz":null,"image_size":640,"classes":null}}"#,
         base64(&png)

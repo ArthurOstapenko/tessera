@@ -3,7 +3,7 @@ use tessera_tasks::Error;
 use tessera_tasks::api::{
     BoundingBox, Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection,
 };
-/// One `person` box over any image it can decode.
+/// One box labelled with the asked classes, else `person`.
 pub(super) struct MockDetect;
 
 impl Detect for MockDetect {
@@ -21,7 +21,10 @@ impl Detect for MockDetect {
             width: img.width,
             height: img.height,
             detections: vec![Detection {
-                label: "person".into(),
+                label: req
+                    .classes
+                    .as_ref()
+                    .map_or("person".into(), |c| c.join(",")),
                 class_id: 0,
                 confidence: req.conf,
                 bbox: BoundingBox {
