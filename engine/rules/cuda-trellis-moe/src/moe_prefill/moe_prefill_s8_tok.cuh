@@ -69,8 +69,7 @@ static __device__ __forceinline__ void fc1_tok_loop_ld(
     u32 btab[2][NT * 256u], float sc[2][2][BM], const u32 rids[BM], u32* wt0, u32* wt1,
     float ag[NT][4], float au[NT][4], u32 g_ek = K2, u32 u_ek = UK2) {
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : (K2 > UK2 ? K2 : UK2);
-    constexpr bool USE_PAIR =
-        ((MAX_K2 > 8u) || (K2 == 0u && BOOK == trellis::BOOK_MUL1_F16)) && (NT >= 8u);
+    constexpr bool USE_PAIR = (NT >= 8u);
     u32 pref[trellis::blk_regs_b<MAX_K2, BOOK>];
     auto ld_g = [&](const u8* p) {
         if constexpr (K2 == 0u) ld_w_rt<MAX_K2>(g_ek, p, tid, g_aln, wpol, pref);
@@ -132,8 +131,7 @@ static __device__ __forceinline__ void fc1_tok_loop(
     u64 wpol = pf_wpol(keep_l2);
 #if PF_USE_TMA
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : (K2 > UK2 ? K2 : UK2);
-    constexpr bool USE_PAIR =
-        ((MAX_K2 > 8u) || (K2 == 0u && BOOK == trellis::BOOK_MUL1_F16)) && (NT >= 8u);
+    constexpr bool USE_PAIR = (NT >= 8u);
     u32 g_bytes = (K2 == 0u) ? (g_ek << 10u) : (64u * trellis::tile_bytes_b<K2, BOOK>);
     u32 u_bytes = (UK2 == 0u) ? (u_ek << 10u) : (64u * trellis::tile_bytes_b<UK2, BOOK>);
     if (g_aln && u_aln && ((u64(g_stride) | u64(u_stride)) & 15ull) == 0ull && nblk > 0u) {

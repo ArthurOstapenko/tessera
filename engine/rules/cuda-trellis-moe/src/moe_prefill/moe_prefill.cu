@@ -772,13 +772,13 @@ static __device__ __forceinline__ void pf_down_body(
 #if PF_S8
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
         (void)wm; (void)wpol;
-        constexpr bool PAIR = ((MAX_K2 > 8u) || (K2 == 0u)) && PF_NT >= 8u && (DUAL || PF_DN1_BLK >= 3);
+        constexpr bool PAIR = (DUAL || (MAX_K2 > 8u) || (K2 == 0u)) && PF_NT >= 8u && (DUAL || PF_DN1_BLK >= 3);
         auto get_pol = [&]() { return pf_wpol(pt.keep_l2); };
         auto ld_w = [&](const u8* p, u32* pr) { pf_ld_s8<K2, BOOK, MAX_K2>(pt.ek, p, tid, aln, pt.keep_l2, get_pol(), pr); };
 #if PF_BM == 128u
         if constexpr (pf_dn_half_b<WW, DUAL>) pf_s8::down_half_loop<K2, BOOK, PF_NT, PF_STRIDE>(base0, stride, dslot, chunks, tid, j, lane, pt.active_ti, get_pol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[1], acc0, ld_w, [](u32* d, const u32* s, u32 t, u32 n) { pf_cp_half(d, s, t, n); }, pt.ek); else
 #endif
-        pf_s8::down_loop<K2, BOOK, DUAL, PF_NT, PF_STRIDE, PAIR, pf_dn_wt_db<WW, DUAL>, pf_dn_b1<WW, DUAL> ? 1u : 2u>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, get_pol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[pf_dn_wt_db<WW, DUAL> ? 1u : 0u], acc0, acc1, ld_w, [](u32* d, const u32* s, u32 t, u32 a) { pf_cp_btab(d, s, t, a); }, pt.ek);
+        pf_s8::down_loop<K2, BOOK, DUAL, PF_NT, PF_STRIDE, PAIR, pf_dn_wt_db<WW, DUAL>, pf_dn_b1<WW, DUAL> ? 1u : 2u, DUAL || (PF_DN1_BLK < 3)>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, get_pol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[pf_dn_wt_db<WW, DUAL> ? 1u : 0u], acc0, acc1, ld_w, [](u32* d, const u32* s, u32 t, u32 a) { pf_cp_btab(d, s, t, a); }, pt.ek);
     } else
 #endif
     if constexpr (K2 != 0u && BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {

@@ -40,6 +40,18 @@ static __device__ __forceinline__ u32 pack4(int v0, int v1, int v2, int v3) {
 // Decodes pair words to int8 A words, two rows.
 template <u32 K2>
 static __device__ __forceinline__ void tile_words(u32 a, u32 b, u32 sh, u32& lo8, u32& hi8) {
+    u32 q[8];
+    if constexpr (K2 == 6u) {
+        u32 hi = trellis::shf_l(b, a, sh), w3;
+        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(w3) : "r"(b), "r"(a), "r"(26u - sh));
+        pair_b1(hi >> 12u, q[0], q[1]);
+        pair_b1((hi >> 6u) & 0xFFFFFu, q[2], q[3]);
+        pair_b1(hi & 0xFFFFFu, q[4], q[5]);
+        pair_b1(w3 & 0xFFFFFu, q[6], q[7]);
+        lo8 = pack4_b1(q[0], q[1], q[2], q[3]);
+        hi8 = pack4_b1(q[4], q[5], q[6], q[7]);
+        return;
+    }
     u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : sh), lo = (K2 == 8u) ? 0u : (b << sh);
     auto st = [&](u32 n) {
     #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -53,7 +65,6 @@ static __device__ __forceinline__ void tile_words(u32 a, u32 b, u32 sh, u32& lo8
         }
         return trellis::word_at<12u>(hi, lo, n);
     };
-    u32 q[8];
     pair_b1(st(0u), q[0], q[1]);
     pair_b1(st(K2), q[2], q[3]);
     pair_b1(st(2u * K2), q[4], q[5]);
