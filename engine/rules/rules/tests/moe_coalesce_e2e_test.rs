@@ -8,7 +8,8 @@ use tessera_interp::{Tensor, run, run_parts};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Cluster, Device, Pins, Site, ZoneKind, lower};
 use tessera_rules as _;
-use tessera_run::{Loopback, testing::host};
+use tessera_run::testing::host;
+use tessera_run_rank::Loopback;
 use tessera_trace::{Linear, Model};
 
 fn node(op: Op, args: &[u32], sh: &[DimExpr], pl: Placement, num: Option<Numerics>) -> Node {

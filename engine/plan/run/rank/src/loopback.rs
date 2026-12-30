@@ -1,13 +1,11 @@
 //! Every rank in one process, crossing through host memory.
 
-use crate::Error;
-use crate::Run;
-use crate::open;
 use tessera_engine_comm::{gathered, gathered_rows, summed};
 use tessera_engine_settings::Settings;
 use tessera_lower::kernels::{AllGather, GatherRows, ReduceScatter};
 use tessera_lower::{Plan, Weight};
 use tessera_mem::{DType, Tensor, View};
+use tessera_run::{Error, Run, open};
 
 /// One runner per rank. Sums run in rank order.
 pub struct Loopback {
@@ -135,7 +133,7 @@ impl Loopback {
                         }
                         spans.push(start..end);
                     }
-                    let wire = crate::rank::wire(first);
+                    let wire = tessera_run::rank::wire(first);
                     let floats = parts.iter().map(|p| p.floats().expect("floats"));
                     let sum = summed(floats, |x| wire.round(x));
                     for (r, rank) in self.ranks.iter_mut().enumerate() {
@@ -150,7 +148,7 @@ impl Loopback {
                     if (0..self.ranks.len()).any(|r| step(r).write.len != len) {
                         return Err(Error::RankOrder);
                     }
-                    let wire = crate::rank::wire(first);
+                    let wire = tessera_run::rank::wire(first);
                     let floats = parts.iter().map(|p| p.floats().expect("floats"));
                     Tensor::f32(vec![first.write.len], summed(floats, |x| wire.round(x)))
                 }

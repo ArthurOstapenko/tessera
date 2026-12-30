@@ -810,7 +810,7 @@ fn flat_gather_parity() {
             if !extra.is_empty() {
                 assert_eq!(cnt(&plans[0], "ds41_mx4_guq_tma"), 1);
             }
-            let mut lb = tessera_run::Loopback::open(&plans, &settings).unwrap();
+            let mut lb = tessera_run_rank::Loopback::open(&plans, &settings).unwrap();
             for (i, w) in [&wg, &wu, &wd, &s0, &s1].into_iter().enumerate() {
                 lb.load_weight(i as u32, w).unwrap();
             }

@@ -19,8 +19,9 @@ use tessera_lower::{
 use tessera_mem::Move;
 use tessera_run::testing::all_reduce;
 use tessera_run::{
-    Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
+    Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Run,
 };
+use tessera_run_rank::Rank;
 #[derive(Debug, Default)]
 pub(crate) struct FixedKernel {
     pub(crate) name: &'static str,

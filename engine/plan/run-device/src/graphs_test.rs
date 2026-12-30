@@ -14,7 +14,8 @@ use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::{Cache, Device as LowerDevice, Draft, Knobs, Plan, Slot, Step, T, Tree, Wants};
 use tessera_mem::{DType, Tensor};
-use tessera_run::{Error as RunError, Rank, Run, SharedSum, testing::host};
+use tessera_run::{Error as RunError, Run, testing::host};
+use tessera_run_rank::{Rank, SharedSum};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
@@ -228,7 +229,7 @@ fn rank_oom_evicts() {
     let (_guard, ctx) = lock_ctx();
     ctx.state().fixed_stats = Some((40, 2048, 4));
     let (mock_sum, log, job) = MockSum::new(ctx, true, true);
-    let mut grids = tessera_run::SharedSum::share::<2>(Box::new(mock_sum)).into_iter();
+    let mut grids = SharedSum::share::<2>(Box::new(mock_sum)).into_iter();
     let mut make = |p: Plan| rank_on(p, None, Some(grids.next().unwrap())).0;
     let plan = ranked_plan(256);
     let steps = plan.steps.len();
@@ -440,12 +441,9 @@ fn ranked_dev_state_snaps() {
 
 #[test]
 fn rank_io_kv_pause() {
-    use crate::device::Runner;
-    use crate::device::io_stage::MIN_STAGE_BYTES;
-    use crate::device::replay_test::{kn_plan, lanes_ctx};
+    use crate::device::{io_stage::MIN_STAGE_BYTES, replay_test::kn_plan};
     use tessera_gpukit::device::Device;
-    use tessera_mem::DType;
-    use tessera_run::{KvBulkOp, KvShiftOp, SharedSum, Sum};
+    use tessera_run::{KvBulkOp, KvShiftOp, Sum};
 
     let (_guard, ctx) = lanes_ctx();
     let n = MIN_STAGE_BYTES / 4;

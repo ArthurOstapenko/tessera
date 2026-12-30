@@ -1,6 +1,5 @@
 //! `Run` trait implementation forwarding through `Rank`.
 use super::{Inner, Rank, carried, gathered, gathered_rows, grid_mut, summed, summed_slice, wire};
-use crate::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
 use std::{ops::Range, sync::Arc, time::Instant};
 use tessera_engine_comm::Transport;
 use tessera_gpukit::Platform;
@@ -10,6 +9,7 @@ use tessera_lower::{
     kernels::{AllGather, GatherRows, ReduceScatter},
 };
 use tessera_mem::{DType, Move, Tensor};
+use tessera_run::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
 const VOTE_HEAD: [u8; 6] = [0xFE, 0x54, 0x53, 0x56, 0x4F, 0x54];
 pub(super) fn vote_frame(tag: u8) -> [u8; 7] {
     let [a, b, c, d, e, f] = VOTE_HEAD;
@@ -212,15 +212,15 @@ impl<T: Transport> Run for Rank<T> {
     fn require_replan_vote(&mut self) {
         self.vote_replan = true;
     }
-    fwd_run!(mut gather(plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) -> ());
-    fwd_run!(pause build(jobs: Vec<crate::kernels::Pending>) -> Result<(), Error>);
+    fwd_run!(mut gather(plan: &Plan, jobs: &mut Vec<tessera_run::kernels::Pending>) -> ());
+    fwd_run!(pause build(jobs: Vec<tessera_run::kernels::Pending>) -> Result<(), Error>);
     fwd_run!(pause stage_weights(plan: &Plan) -> Result<(), Error>);
     fwd_run!(pause drop_extra_weights(base: &Plan) -> Result<(), Error>);
     fn upload_weight(&mut self, w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error> {
         match &mut self.runner {
             Inner::Device(dev) => dev.upload_weight_with(w, s, b, grid_mut(&mut self.grid)),
             Inner::Plain(r) => {
-                if crate::held::is_var_weight(s.form.name())
+                if tessera_run::held::is_var_weight(s.form.name())
                     && let Some(g) = grid_mut(&mut self.grid)
                 {
                     g.pause()?;
@@ -242,7 +242,7 @@ impl<T: Transport> Run for Rank<T> {
                 dev.upload_held_weight_with(w, p, s, n, b, grid_mut(&mut self.grid))
             }
             Inner::Plain(r) => {
-                if (p.is_none() && crate::held::is_var_weight(s.form.name()))
+                if (p.is_none() && tessera_run::held::is_var_weight(s.form.name()))
                     && let Some(g) = grid_mut(&mut self.grid)
                 {
                     g.pause()?;
@@ -269,7 +269,7 @@ impl<T: Transport> Run for Rank<T> {
         &mut self,
         slot: tessera_lower::Slot,
         vocab: usize,
-        rows: &[crate::SampleRow],
+        rows: &[tessera_run::SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
         let non_cap = grid_mut(&mut self.grid).is_some_and(|g| !g.capturable());
         self.pause_if(non_cap)?;
@@ -281,7 +281,7 @@ impl<T: Transport> Run for Rank<T> {
         &mut self,
         slot: tessera_lower::Slot,
         vocab: usize,
-        rows: &[crate::SampleRow],
+        rows: &[tessera_run::SampleRow],
         dst: u64,
         param_slot: (usize, usize),
     ) -> Result<bool, Error> {
@@ -296,8 +296,8 @@ impl<T: Transport> Run for Rank<T> {
         &mut self,
         slot: tessera_lower::Slot,
         vocab: usize,
-        rows: &[crate::VerifyRow],
-    ) -> Result<Option<Vec<crate::Drawn>>, Error> {
+        rows: &[tessera_run::VerifyRow],
+    ) -> Result<Option<Vec<tessera_run::Drawn>>, Error> {
         let non_cap = grid_mut(&mut self.grid).is_some_and(|g| !g.capturable());
         self.pause_if(non_cap)?;
         let res = self.runner.run_mut().verify_rows(slot, vocab, rows);
@@ -345,7 +345,7 @@ impl<T: Transport> Run for Rank<T> {
             Inner::Plain(r) => r.read_many(slots),
         }
     }
-    fn kv_bulk(&mut self, op: crate::KvBulkOp<'_, '_>) -> Result<bool, Error> {
+    fn kv_bulk(&mut self, op: tessera_run::KvBulkOp<'_, '_>) -> Result<bool, Error> {
         match &mut self.runner {
             Inner::Device(dev) => dev.kv_bulk_with(op, grid_mut(&mut self.grid)),
             Inner::Plain(r) => r.kv_bulk(op),
@@ -354,7 +354,7 @@ impl<T: Transport> Run for Rank<T> {
     fn trim_caches(&mut self) -> Result<(), Error> {
         match &mut self.runner {
             Inner::Device(dev) => {
-                dev.trim_caches_with(grid_mut(&mut self.grid), crate::CacheTrim::Full)
+                dev.trim_caches_with(grid_mut(&mut self.grid), tessera_run::CacheTrim::Full)
             }
             Inner::Plain(r) => r.trim_caches(),
         }
@@ -385,8 +385,8 @@ impl<T: Transport> Run for Rank<T> {
         &mut self,
         plans: usize,
         steps: usize,
-    ) -> Result<crate::CacheTrim, Error> {
-        use crate::CacheTrim;
+    ) -> Result<tessera_run::CacheTrim, Error> {
+        use tessera_run::CacheTrim;
         if self.any_integrated == Some(false) {
             return Ok(CacheTrim::None);
         }
@@ -549,9 +549,9 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run_mut().launching(how)
     }
     fwd_run!(mut knobs(knobs: &tessera_lower::Knobs, chip: &str) -> ());
-    fwd_run!(mut persist(grid: Box<dyn crate::Grid>) -> Result<(), Error>);
+    fwd_run!(mut persist(grid: Box<dyn tessera_run::Grid>) -> Result<(), Error>);
     fwd_run!(mut profiling(on: bool) -> ());
-    fwd_run!(mut take_profile() -> Option<crate::Profile>);
+    fwd_run!(mut take_profile() -> Option<tessera_run::Profile>);
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         if self.runner.run().plan().steps[step].kernel.crosses() {
             let start = Instant::now();
@@ -573,9 +573,9 @@ impl<T: Transport> Run for Rank<T> {
         }
         self.submit(steps).map(|_| None)
     }
-    fwd_run!(mut refresh() -> Result<Vec<crate::Reload>, Error>);
+    fwd_run!(mut refresh() -> Result<Vec<tessera_run::Reload>, Error>);
     fwd_run!(ref dump() -> Result<Vec<std::path::PathBuf>, Error>);
-    fwd_run!(pause marks(step: usize) -> Result<Option<crate::Marks>, Error>);
+    fwd_run!(pause marks(step: usize) -> Result<Option<tessera_run::Marks>, Error>);
     fwd_run!(ref step_attrs(step: usize) -> Option<tessera_gpukit::device::KernelAttrs>);
     fwd_run!(ref device() -> String);
     fwd_run!(ref compiled() -> (usize, usize));
@@ -585,7 +585,7 @@ impl<T: Transport> Run for Rank<T> {
 
 fn finish_sync<O>(
     queued: &mut bool,
-    grid: Option<&mut (dyn crate::Sum + 'static)>,
+    grid: Option<&mut (dyn tessera_run::Sum + 'static)>,
     res: Result<Option<O>, Error>,
 ) -> Result<Option<O>, Error> {
     match res {

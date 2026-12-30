@@ -16,6 +16,7 @@ tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-speculate-core = { workspace = true }
 tessera-speculate-tree = { workspace = true }
 

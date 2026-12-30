@@ -23,6 +23,7 @@ tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
 wat = "1"

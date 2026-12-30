@@ -19,6 +19,7 @@ tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

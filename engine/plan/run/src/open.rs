@@ -40,14 +40,14 @@ registry! {
 }
 
 /// The linked openers in the order they are tried.
-pub(crate) fn sorted() -> Vec<&'static Entry<Ordered, Opener>> {
+pub fn sorted() -> Vec<&'static Entry<Ordered, Opener>> {
     let mut openers: Vec<_> = OPENERS.iter().collect();
     openers.sort_by_key(|o| o.mode.0);
     openers
 }
 
 /// Fails at the host when a picked GPU is unlinked.
-pub(crate) fn admit(opener: &Entry<Ordered, Opener>, settings: &Settings) -> Result<(), Error> {
+pub fn admit(opener: &Entry<Ordered, Opener>, settings: &Settings) -> Result<(), Error> {
     match settings.gpu() {
         Some(backend) if opener.mode.0 == HOST && !OPENERS.iter().any(|o| o.gpu) => {
             Err(Error::Unlinked(backend))

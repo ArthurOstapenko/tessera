@@ -10,7 +10,8 @@ use tessera_lower::{
     lower,
 };
 use tessera_models::ergo::{Config, stepper, stepper_rotated_host_embed};
-use tessera_run::{Loopback, open};
+use tessera_run::open;
+use tessera_run_rank::Loopback;
 
 fn crossing_sig(plan: &Plan) -> Vec<(&'static str, Vec<u32>)> {
     plan.steps

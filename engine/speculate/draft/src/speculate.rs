@@ -15,8 +15,9 @@ use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-pub(crate) use tessera_run::SharedSum;
-use tessera_run::{Run, SharedTransport, Sum, TapStageOp, open};
+use tessera_run::{Run, Sum, TapStageOp, open};
+pub(crate) use tessera_run_rank::SharedSum;
+use tessera_run_rank::SharedTransport;
 use tessera_speculate_core::dflash_beam::{
     BeamCfg, BeamState, attach_beam_outputs, has_cached_chain_entry, has_cached_entry,
 };

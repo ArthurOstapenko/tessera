@@ -379,7 +379,7 @@ fn tp4_screen_weight_parity() {
             p
         })
         .collect();
-    let lb = || tessera_run::Loopback::open(&ps, &Default::default()).unwrap();
+    let lb = || tessera_run_rank::Loopback::open(&ps, &Default::default()).unwrap();
     let (mut la, mut lb) = (lb(), lb());
     la.load_weight(0, &Weight::Packed(f, pk.clone())).unwrap();
     for (r, plan) in ps.iter().enumerate() {

@@ -10,12 +10,10 @@ use tessera_lower::{
     Home, KernelRef, Op, Plan, Selected, Slot, Val, Value, assign, schedule, schedule_waves,
 };
 use tessera_mem::DType;
-use tessera_run::testing::{
-    Pair, Scripted, all_reduce, disordered, host, op as base_op, pair, value,
-};
-use tessera_run::{
-    Base, Drawn, Error as RunError, Loopback, Rank, RankRun, Run, SampleRow, Sum, VerifyRow,
-};
+use tessera_run::testing::{all_reduce, disordered, host, op as base_op, value};
+use tessera_run::{Base, Drawn, Error as RunError, RankRun, Run, SampleRow, Sum, VerifyRow};
+use tessera_run_rank::testing::{Pair, Scripted, pair};
+use tessera_run_rank::{Loopback, Rank};
 
 /// `ops` in order on rank `rank`, writing the last value.
 fn ranked(rank: u32, ranks: u32, inputs: u32, values: Vec<Value>, ops: Vec<Op>) -> Plan {

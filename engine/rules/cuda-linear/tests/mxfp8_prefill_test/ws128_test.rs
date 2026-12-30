@@ -368,7 +368,7 @@ fn ws128_flatr_parity() {
             .map(|&(_, n)| rand_tensor(&mut rng, vec![n as usize, k], 0.25, mxp))
             .collect();
         let run_lb = |ps: Vec<Plan>| {
-            let mut lb = tessera_run::Loopback::open(&ps, &s).unwrap();
+            let mut lb = tessera_run_rank::Loopback::open(&ps, &s).unwrap();
             for (i, w) in ws.iter().enumerate() {
                 lb.load(i as u32, w.view()).unwrap();
             }

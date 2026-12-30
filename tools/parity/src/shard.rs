@@ -9,7 +9,7 @@ use tessera_graph_passes::{MoeShard, Sharded, own_rows, shard, shard_mode, shard
 use tessera_interp::{Tensor, run, run_parts, run_ranks};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cluster, Device, Link, Pins, Platform, Settings, View, Weight, lower};
-use tessera_run::Loopback;
+use tessera_run_rank::Loopback;
 use tessera_testkit::{Noise, fill, max_abs_diff, weights, weights_with};
 use tessera_trace::DimName::{Context, Hidden, Rows, Seqs, Vocab};
 use tessera_trace::{DimName, TensorType};

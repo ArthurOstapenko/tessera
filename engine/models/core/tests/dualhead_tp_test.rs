@@ -273,7 +273,7 @@ fn shard_topk_dualhead_tp4() {
         let ps: Vec<_> = (0..rks)
             .map(|r| lower(gr, 0, &[(Rows, 1)], &hd.clone().as_rank(r as u32)).unwrap())
             .collect();
-        let mut lb = tessera_run::Loopback::open(&ps, &Default::default()).unwrap();
+        let mut lb = tessera_run_rank::Loopback::open(&ps, &Default::default()).unwrap();
         lb.load(0, wt.view()).unwrap();
         lb.run(&[xt.view()]).unwrap()[0].indices().unwrap().to_vec()
     };

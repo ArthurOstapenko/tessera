@@ -12,6 +12,8 @@
 <tr><td><a href="profile">profile/</a></td><td>tessera-profile</td><td>Kernel timing, ptxas checks, kernel and graph caches, kernel overrides, fusion checks</td></tr>
 <tr><td><a href="registry">registry/</a></td><td>tessera-kernel-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
 <tr><td><a href="run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
+<tr><td colspan="3"><a href="run"><b>run/</b></a></td></tr>
+<tr><td>&emsp;<a href="run/rank">rank/</a></td><td>tessera-run-rank</td><td>Runs one rank of a plan, or all ranks in one process</td></tr>
 <tr><td><a href="run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>
 <tr><td><a href="sim">sim/</a></td><td>tessera-sim</td><td>Analytic models of GPUs: what a launch should cost</td></tr>
 <tr><td><a href="steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>

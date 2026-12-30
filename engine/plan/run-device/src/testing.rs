@@ -4,7 +4,8 @@ use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
-use tessera_run::{Error, Rank, Run, Transport, gpu};
+use tessera_run::{Error, Run, Transport, gpu};
+use tessera_run_rank::Rank;
 
 pub use tessera_run::testing::{host, lockstep};
 

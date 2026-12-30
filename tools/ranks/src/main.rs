@@ -20,7 +20,8 @@ use tessera_interp::Tensor;
 use tessera_lower::{Cluster, Device, Knobs, Pick, ZoneKind, lower};
 use tessera_models::preset;
 use tessera_p2p_ce::sums::{self, Sum};
-use tessera_run::{Rank, Run, sum_wire};
+use tessera_run::{Run, sum_wire};
+use tessera_run_rank::Rank;
 
 const USAGE: &str = "tessera-ranks --rank N (--addrs HOST:PORT,... | --shm PATH --ranks N)
   [--model NAME] [--fixture DIR] [--listen ADDR] [--backend host|cpu|cuda|rocm|metal] [--parts 3,1]

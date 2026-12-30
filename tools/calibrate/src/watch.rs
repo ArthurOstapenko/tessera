@@ -24,7 +24,8 @@ use tessera_lower::{
     Cluster, Device, Launching, Pins, Plan, Recipe, Settings, Source, Step, Tensor, View, Weight,
     Wires, ZoneKind, lower,
 };
-use tessera_run::{Outcome, Rank, Reload, Run, open};
+use tessera_run::{Outcome, Reload, Run, open};
+use tessera_run_rank::Rank;
 use tessera_serve::start::Options;
 use tessera_testkit::graphs::{attention, gqa_attend_rows, linear, mla_attend_rows, moe_routed};
 use tessera_testkit::{Noise, weights};

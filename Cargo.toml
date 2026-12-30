@@ -12,6 +12,7 @@ members = [
     "engine/ir/*",
     "engine/models/*",
     "engine/plan/*",
+    "engine/plan/run/rank",
     "engine/registry",
     "engine/rules/*",
     "engine/settings",
@@ -192,6 +193,7 @@ tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
 tessera-resident = { path = "engine/rules/resident" }
 tessera-run-device = { path = "engine/plan/run-device" }
+tessera-run-rank = { path = "engine/plan/run/rank" }
 tessera-script = { path = "frontend/script" }
 tessera-serve = { path = "frontend/serve" }
 tessera-speech = { path = "frontend/speech" }

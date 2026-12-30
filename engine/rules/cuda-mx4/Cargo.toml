@@ -20,5 +20,6 @@ tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }

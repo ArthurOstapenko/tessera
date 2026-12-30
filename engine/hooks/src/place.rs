@@ -8,7 +8,8 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
     Cluster, Compute, Device, Knobs, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,
 };
-use tessera_run::{Rank, Run, Sum, sum_wire};
+use tessera_run::{Run, Sum, sum_wire};
+use tessera_run_rank::Rank;
 
 tessera_lower::knob_table! {
     kernel "shard" as ShardKnobs;

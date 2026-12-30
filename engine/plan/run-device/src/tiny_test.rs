@@ -12,7 +12,7 @@ use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KernelRef, Launching, Plan, Resident, Slot, Step};
 use tessera_mem::DType;
 pub use tessera_run::testing::{kept_info, loaded};
-use tessera_run::{Error as RunError, Rank, Run, Sum, marks};
+use tessera_run::{Error as RunError, Run, Sum, marks};
 
 #[derive(Clone, Copy)]
 struct HandOp(u64, u64, u64, usize, bool);
@@ -671,7 +671,7 @@ pub fn rank_on(
     p: Plan,
     k: Option<PathBuf>,
     g: Option<Box<dyn Sum>>,
-) -> (Rank<CountTransport>, Arc<Mutex<usize>>) {
+) -> (tessera_run_rank::Rank<CountTransport>, Arc<Mutex<usize>>) {
     let ex = Arc::new(Mutex::new(0));
     let mut rk = crate::testing::rank::<TinyDevice, _>(p, &settings(k), CountTransport(ex.clone()))
         .unwrap()

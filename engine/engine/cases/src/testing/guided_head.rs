@@ -15,8 +15,8 @@ use tessera_interp::{Tensor as IT, run as eval_graph};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Cluster, Device, Pins, Settings, Wants, ZoneKind, lower_upto};
 use tessera_models::ds41;
-use tessera_run::Loopback;
 use tessera_run_device::testing::runs;
+use tessera_run_rank::Loopback;
 use tessera_testkit::Noise;
 use tessera_trace::{Linear, Model, Weights, mask_port, pick};
 

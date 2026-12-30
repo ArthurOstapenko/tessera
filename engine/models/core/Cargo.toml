@@ -20,4 +20,5 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-testkit = { workspace = true }

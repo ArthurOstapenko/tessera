@@ -2,9 +2,7 @@ use super::{
     ACTIVE, CheckConfig, CheckReport, Collected, check_file, start, target_platform,
     verify_collected,
 };
-use crate::Run;
-use crate::testing::Scripted;
-use tessera_engine_settings::{Backend, Pick, Settings};
+use tessera_engine_settings::Settings;
 use tessera_lower::Plan;
 use tessera_testkit::Scratch;
 
@@ -39,17 +37,6 @@ fn isolates_sessions() {
         assert!(!runner.device().contains("offline check"));
     });
     other.join().unwrap();
-
-    let ranked_plan = Plan {
-        ranks: 2,
-        ..Plan::default()
-    };
-    let gpu_settings = Settings {
-        backend: Pick::Gpu(Backend::Cuda),
-        ..Settings::default()
-    };
-    let ranked = crate::Rank::open(ranked_plan, &gpu_settings, Scripted::quiet(2)).unwrap();
-    assert!(ranked.device().contains("offline check"));
 
     let cfg = offline();
     let empty_plan = s1.finish(&cfg).unwrap();

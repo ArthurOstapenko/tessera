@@ -12,7 +12,6 @@ mod held_var;
 pub mod host_layout;
 #[cfg(test)]
 mod host_layout_test;
-mod loopback;
 pub mod open;
 pub mod rank;
 pub mod run;
@@ -32,11 +31,8 @@ pub mod zoned;
 pub use batch::{PlanSpec, wanting_batch};
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
-pub use loopback::Loopback;
 pub use overrides::{set_flattener, text as kernel_text};
-pub use rank::{
-    AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
-};
+pub use rank::{AddNorm, GatherOp, HcPostSum, RankRun, SliceOp, Sum, sum_wire};
 pub use tessera_jit::ops::{dot_f32, mix_f32};
 pub use tessera_profile::{cache, fuse, kernels, marks, overrides};
 

@@ -11,8 +11,10 @@ use tessera_gpukit::Platform;
 use tessera_lower::Plan;
 use tessera_mem::DType;
 use tessera_run::open::{GPU, Opened, Opener};
-use tessera_run::testing::{Scripted, disordered, pair};
-use tessera_run::{Base, CacheTrim, Error as RunError, Rank, RankRun, Run, SharedSum, Sum};
+use tessera_run::testing::disordered;
+use tessera_run::{Base, CacheTrim, Error as RunError, RankRun, Run, Sum};
+use tessera_run_rank::testing::{Scripted, pair};
+use tessera_run_rank::{Rank, SharedSum};
 
 const PRESSURED: u8 = 1;
 const PARTIAL: u8 = 16;
@@ -312,7 +314,7 @@ fn agree_replan_normalizes_oom() {
 }
 
 #[test]
-fn reserve_stage_and_attic() {
+fn reserve_stage_attic() {
     use tessera_engine_settings::Memory::{Bytes, Device};
     let (mib, gib) = (1u64 << 20, 1u64 << 30);
     let mut host = Platform::host(tessera_gpukit::Limits::host(1));
