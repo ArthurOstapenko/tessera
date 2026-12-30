@@ -29,6 +29,14 @@ pub(crate) fn pool_trip() -> Ops {
     }
 }
 
+/// Whether one slot's `ratio` aligned kept rows sit together.
+pub fn rows_together(kept: &dyn Layout, ctx: usize, ratio: usize) -> bool {
+    let run = kept.run(ctx);
+    // A ring breaks only at multiples of `ctx`.
+    let ring = kept.name() == "ring" && ctx.is_multiple_of(ratio);
+    ratio <= 1 || run >= ctx || run.is_multiple_of(ratio) || ring
+}
+
 /// Pooling geometry: per-slot raw state into the group cache.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupPool {
