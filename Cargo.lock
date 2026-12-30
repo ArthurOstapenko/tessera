@@ -4250,10 +4250,15 @@ dependencies = [
  "tessera-composites",
  "tessera-graph",
  "tessera-hca",
+ "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
  "tessera-rule-cases",
+ "tessera-rules",
+ "tessera-run",
  "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]

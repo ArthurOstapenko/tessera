@@ -115,18 +115,36 @@ pub fn is_markov_root(tree: &Tree, at: T) -> bool {
     )
 }
 
+/// Backend options for DSpark Markov graph matching.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MatchOpts {
+    /// Allows F32 activations with BF16 weights.
+    pub allow_mixed_f32: bool,
+    /// Peels an axis-0 start-0 slice on `w2`.
+    pub peel_w2_slice0: bool,
+}
+
 /// Matches any DSpark Markov or confidence head subgraph.
 pub fn match_markov(tree: &Tree, at: T, max_steps: usize) -> Option<Matched> {
+    match_markov_with(tree, at, max_steps, MatchOpts::default())
+}
+
+/// Matches a Markov or confidence subgraph with options.
+pub fn match_markov_with(tree: &Tree, at: T, max_steps: usize, opts: MatchOpts) -> Option<Matched> {
     match &tree.node(at).term {
         Term::Op(Op::View(View::Slice { axis: 1, .. })) => {
             match_anchor(tree, at).map(Matched::Anchor)
         }
-        Term::Op(Op::View(View::Concat)) => match_argmax_pair(tree, at).map(Matched::Argmax),
-        Term::Op(Op::Select(Select::TopK { .. })) => match_argmax(tree, at).map(Matched::Argmax),
+        Term::Op(Op::View(View::Concat)) => match_argmax_pair(tree, at, opts).map(Matched::Argmax),
+        Term::Op(Op::Select(Select::TopK { .. })) => {
+            match_argmax(tree, at, opts).map(Matched::Argmax)
+        }
         Term::Op(Op::Cast(DType::U32)) => match_winner(tree, at)
             .map(Matched::Winner)
             .or_else(|| match_pack(tree, at, max_steps).map(Matched::Pack)),
-        Term::Stage(Stage::Act(Act::Sigmoid)) => match_conf(tree, at, max_steps).map(Matched::Conf),
+        Term::Stage(Stage::Act(Act::Sigmoid)) => {
+            match_conf(tree, at, max_steps, opts).map(Matched::Conf)
+        }
         _ => None,
     }
 }
@@ -228,7 +246,13 @@ fn match_anchor(tree: &Tree, at: T) -> Option<AnchorMatch> {
 }
 
 /// Matches `base + emb @ w2` for fused Markov step peaks.
-fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepAdd> {
+fn match_step_add(
+    tree: &Tree,
+    x: T,
+    picks: usize,
+    width: usize,
+    opts: MatchOpts,
+) -> Option<StepAdd> {
     if picks == 0 || width < 512 {
         return None;
     }
@@ -248,19 +272,28 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
             continue;
         }
         let mm = tree.node(mm_t);
-        let [emb, w2] = mm.args[..] else {
+        let [emb, w2_raw] = mm.args[..] else {
             continue;
+        };
+        let w2 = if opts.peel_w2_slice0
+            && !tree.root(w2_raw)
+            && let Term::Op(Op::View(View::Slice { axis: 0, start, .. })) = &tree.node(w2_raw).term
+            && tree.eval(start) == Some(0)
+        {
+            tree.node(w2_raw).args[0]
+        } else {
+            w2_raw
         };
         let w2_int4 = tree.node(w2).form.name() == "int4_g32";
         if !(w2_int4 || tree.node(w2).form.name() == "bf16")
-            || tree.node(w2).shape.len() != 2
-            || tree.node(w2).shape[0] != width
+            || tree.node(w2_raw).shape.len() != 2
+            || tree.node(w2_raw).shape[0] != width
             || !all_fixed(tree, emb)
             || !all_fixed(tree, w2)
         {
             continue;
         }
-        let rank = tree.node(w2).shape[1];
+        let rank = tree.node(w2_raw).shape[1];
         if rank == 0
             || !rank.is_multiple_of(if w2_int4 { 32 } else { 8 })
             || tree.node(emb).shape != [picks, rank]
@@ -270,7 +303,7 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
         let Some(emb_bf16) = form_bf16(tree.node(emb).form) else {
             continue;
         };
-        if !emb_bf16 {
+        if !opts.allow_mixed_f32 && !emb_bf16 {
             continue;
         }
         let Some(dot_bf16) = form_bf16(mm.form) else {
@@ -360,7 +393,7 @@ fn unpad_val(tree: &Tree, t: T, idx_f: T) -> (T, Option<(T, f32)>) {
 }
 
 /// Matches `shard_topk_from` pre-`AllGather` `[val, global_idx_f]` pair.
-fn match_argmax_pair(tree: &Tree, at: T) -> Option<ArgmaxMatch> {
+fn match_argmax_pair(tree: &Tree, at: T, opts: MatchOpts) -> Option<ArgmaxMatch> {
     let n = tree.node(at);
     if n.term != Term::Op(Op::View(View::Concat))
         || n.args.len() != 2
@@ -442,7 +475,7 @@ fn match_argmax_pair(tree: &Tree, at: T) -> Option<ArgmaxMatch> {
         && x_users.contains(&idx_t);
     let flags = pack_flags(&[form_bf16(tree.node(x).form)?, out_bf16]);
     let step_add = x_sole
-        .then(|| match_step_add(tree, x, rows, width))
+        .then(|| match_step_add(tree, x, rows, width, opts))
         .flatten();
     Some(ArgmaxMatch {
         x,
@@ -459,7 +492,7 @@ fn match_argmax_pair(tree: &Tree, at: T) -> Option<ArgmaxMatch> {
 }
 
 /// Matches BF16 `TopK(1)` or Markov `base + emb @ w2` argmax.
-fn match_argmax(tree: &Tree, at: T) -> Option<ArgmaxMatch> {
+fn match_argmax(tree: &Tree, at: T, opts: MatchOpts) -> Option<ArgmaxMatch> {
     if !all_fixed(tree, at) {
         return None;
     }
@@ -480,7 +513,7 @@ fn match_argmax(tree: &Tree, at: T) -> Option<ArgmaxMatch> {
     let x_bf16 = form_bf16(tree.node(x).form)?;
     let x_sole = !tree.outputs.iter().any(|(o, _)| *o == x) && tree.users(x) == [at];
     let step_add = x_sole
-        .then(|| match_step_add(tree, x, rows, width))
+        .then(|| match_step_add(tree, x, rows, width, opts))
         .flatten();
     if !x_bf16 && step_add.is_none() {
         return None;
@@ -778,7 +811,7 @@ fn collect_emb_leaves(
 }
 
 /// Matches confidence head with or without concatenated Markov embeddings.
-fn match_conf(tree: &Tree, at: T, max_steps: usize) -> Option<ConfMatch> {
+fn match_conf(tree: &Tree, at: T, max_steps: usize, opts: MatchOpts) -> Option<ConfMatch> {
     let n = tree.node(at);
     if n.term != Term::Stage(Stage::Act(Act::Sigmoid)) || !all_fixed(tree, at) {
         return None;
@@ -889,7 +922,8 @@ fn match_conf(tree: &Tree, at: T, max_steps: usize) -> Option<ConfMatch> {
     };
     let draft_bf16 = form_bf16(tree.node(draft).form)?;
     let feat_bf16 = form_bf16(tree.node(feat_t).form)?;
-    if proj_bf16 && !feat_bf16 && (!draft_bf16 || (rank > 0 && !emb_bf16)) {
+    if !opts.allow_mixed_f32 && proj_bf16 && !feat_bf16 && (!draft_bf16 || (rank > 0 && !emb_bf16))
+    {
         return None;
     }
     let flags = pack_flags(&[

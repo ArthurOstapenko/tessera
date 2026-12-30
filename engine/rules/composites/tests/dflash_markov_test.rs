@@ -1,6 +1,8 @@
 //! Backend-agnostic graph matcher and guard tests for `dflash_markov`.
 
-use tessera_composites::dflash_markov::{Matched, is_markov_root, match_markov};
+use tessera_composites::dflash_markov::{
+    MatchOpts, Matched, is_markov_root, match_markov, match_markov_with,
+};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName::*, Graph, PathSeg, TensorType};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Compute, Pins, T, Tree, kept::Dense};
@@ -202,4 +204,49 @@ fn markov_matcher_guards() {
         [Matched::Pack(p)] if (p.picks, p.steps) == (2, 3)
     ));
     assert!(find_matches(&pack, Compute::Bf16, 2).is_empty());
+
+    // Opt-in options allow mixed F32 activations and sliced `w2`.
+    let mixed_pins = Pins::all(BF16_FORM).activations(F32_FORM).outputs(F32_FORM);
+    let scan = |g: &Graph, opts: MatchOpts| {
+        let mut tree = Tree::new(g, 0, &[], &mixed_pins, &Dense).unwrap();
+        tree.compute = Compute::Bf16;
+        (0..tree.len())
+            .filter_map(|i| {
+                let at = T(i as u32);
+                is_markov_root(&tree, at)
+                    .then(|| match_markov_with(&tree, at, 16, opts))
+                    .flatten()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(scan(&conf, MatchOpts::default()).is_empty());
+    let mixed = MatchOpts {
+        allow_mixed_f32: true,
+        peel_w2_slice0: false,
+    };
+    assert!(matches!(scan(&conf, mixed).as_slice(), [Matched::Conf(_)]));
+
+    let sliced_step = {
+        let b = GuardBuilder::new(vec![]);
+        let [emb, base] = b.model.entry(
+            ef,
+            [
+                GuardBuilder::input(&[2, 16], f),
+                GuardBuilder::input(&[2, 513], f),
+            ],
+        );
+        let w2 = Linear::of(b.param("w2", &[640, 16]).slice(0, 0u64, 513u64));
+        b.model
+            .finish([(Role::Tokens, &base.add(&emb.matmul(&w2)).top_k(1u64))])
+    };
+    assert!(scan(&sliced_step, MatchOpts::default()).is_empty());
+    assert!(scan(&sliced_step, mixed).is_empty());
+    let metal_opts = MatchOpts {
+        allow_mixed_f32: true,
+        peel_w2_slice0: true,
+    };
+    assert!(matches!(
+        scan(&sliced_step, metal_opts).as_slice(),
+        [Matched::Argmax(a)] if a.step_add.is_some()
+    ));
 }
