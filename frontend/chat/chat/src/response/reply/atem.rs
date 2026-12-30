@@ -10,7 +10,9 @@ pub(in crate::response) const ANCHOR: &str = "<|start|>assistant";
 const MESSAGE: &str = "<|message|>";
 const EOM: &str = "<|eom|>";
 const EOT: &str = "<|eot|>";
-const MARKS: &[&str] = &[MESSAGE, EOM, EOT, "<|end_of_text|>"];
+const EOS: &str = "<|end_of_text|>";
+const ENDS: &[&str] = &[EOM, EOT, EOS];
+const MARKS: &[&str] = &[MESSAGE, EOM, EOT, EOS];
 
 pub(super) enum Frame {
     Header { first: bool, text: String },
@@ -62,6 +64,14 @@ impl Frame {
             Self::Skip => {}
         }
     }
+
+    /// In a text message, `<|message|>` is quoted text.
+    fn marks(&self) -> &'static [&'static str] {
+        match self {
+            Self::Reasoning | Self::Commentary | Self::User => ENDS,
+            Self::Header { .. } | Self::Tool { .. } | Self::Skip => MARKS,
+        }
+    }
 }
 
 impl ResponseStream<'_> {
@@ -75,11 +85,12 @@ impl ResponseStream<'_> {
 
     pub(super) fn drain_atem(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) {
         while !self.buf.is_empty() && self.mode != Mode::Closed {
-            let next = MARKS
+            let marks = self.atem.marks();
+            let next = marks
                 .iter()
                 .filter_map(|m| Some((self.buf.find(m)?, *m)))
                 .min();
-            let n = next.map_or_else(|| self.buf.len() - tail_hold(&self.buf, MARKS), |(i, _)| i);
+            let n = next.map_or_else(|| self.buf.len() - tail_hold(&self.buf, marks), |(i, _)| i);
             self.atem.append(&self.buf[..n], out);
             self.drain_buf(n, matches!(self.atem, Frame::Reasoning));
             let Some((_, mark)) = next else { break };
