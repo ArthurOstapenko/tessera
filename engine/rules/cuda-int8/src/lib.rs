@@ -65,7 +65,7 @@ tessera_lower::knob_table! {
     small_narrow_n, knob 0..=8192, unset;
     small_splits = 0, knob 0..=16;
     small_wave_ctas = 96, knob 0..=2048;
-    small_wave_ctas = 144, chip "sm_121";
+    small_wave_ctas = 48, rows 1..=64, chip "sm_121";
     small_wave_ctas = 160, chip "sm_120";
     small_wave_ctas = 256, rows 2..=32, chip "sm_120";
     whole_wave_ctas = 0, knob 0..=2048;
@@ -506,6 +506,7 @@ fn pick_small_splits(
     sm_cs: usize,
     mt: usize,
     small_blk: usize,
+    units: usize,
     tune: Tune,
 ) -> usize {
     let chunks = k.div_ceil(if sm_cs == 2 { 2 * STAGE } else { STAGE });
@@ -521,13 +522,16 @@ fn pick_small_splits(
         return 1;
     }
     if small_blk < tune.small_blk() {
-        wave = wave * small_blk / tune.small_blk();
+        wave = wave.min(small_blk * units);
     }
     // Tall grids that load whole stages want other splits.
     if sm_cs == 0 && tune.whole_wave_ctas() > 0 {
         wave = tune.whole_wave_ctas();
     }
     let base = n.div_ceil(warps * 16) * m.div_ceil(mt);
+    if wave == units && (sm_cs == 1 || (base > wave / 2 && base < units)) {
+        wave = 2 * units;
+    }
     let ks = (wave / base).clamp(1, tune.small_max_splits().min(chunks));
     // More splits must shorten the longest one.
     chunks.div_ceil(chunks.div_ceil(ks))
@@ -798,15 +802,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             return None;
         }
         let sm_mt48 = mode == Mode::Small
-            && !a8
+            && (!a8 || (sm121 && site.n <= 512))
             && tune.small_mt48().unwrap_or(usize::from(sm120 || sm121)) != 0;
         let mt = small_mt(site.m, sm_mt48);
         // Two halves of f16 x need registers and shared memory.
-        let x_fits = a8 || mt == 16 || (mt < 64 && tune.small_blk() == 1);
+        let narrow_hi = sm121 && (65..=128).contains(&site.m) && site.n <= 512;
+        let x_fits = (a8 && !narrow_hi) || mt == 16 || (mt < 64 && tune.small_blk() == 1);
         let sm_cs = pick_small_cs(site.k, group, mode, x_fits, tune);
         let narrow_n = tune.small_narrow_n().unwrap_or(match site.m {
             5..=8 if sm121 && sm_cs == 2 => 3072,
-            ..=32 if sm121 => 512,
+            ..=128 if sm121 => 512,
             ..=128 if sm120 => 640,
             _ => 0,
         });
@@ -841,9 +846,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let ahead = ahead_fits && mode == Mode::Tall;
         let ks = match mode {
-            Mode::Small => {
-                pick_small_splits([site.m, site.n, site.k], warps, sm_cs, mt, small_blk, tune)
-            }
+            Mode::Small => pick_small_splits(
+                [site.m, site.n, site.k],
+                warps,
+                sm_cs,
+                mt,
+                small_blk,
+                tree.units,
+                tune,
+            ),
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall if ahead => pick_ahead_splits([site.m, site.n, site.k], tree.units, tune),
             Mode::Tall => 1,
