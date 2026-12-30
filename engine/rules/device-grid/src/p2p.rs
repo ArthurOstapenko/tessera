@@ -28,8 +28,7 @@ use fused::{FUSED_MAX_WIDTH, P2pKnobs};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
     VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched, intel_sched,
-    intel_source, lean_sched, lean_sum_on, p2p_fast_on, p2p_fast_sync_on, resident_payload,
-    resident_ranges, resolve_knobs, source,
+    intel_source, lean_sched, resident_payload, resident_ranges, resolve_knobs, source, wire_code,
 };
 pub use schedule::Schedule;
 pub(crate) use schedule::pick;
@@ -38,16 +37,7 @@ const ENTRY: &str = "tessera_p2p_sum";
 const MOVE_ENTRY: &str = "tessera_p2p_move_fwd";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";
 const GATHER_ROWS_ENTRY: &str = "tessera_p2p_gather_rows";
-const GATHER_ROWS_BF16_ENTRY: &str = "tessera_p2p_gather_rows_bf16";
-const GATHER_ROWS_FP16_ENTRY: &str = "tessera_p2p_gather_rows_fp16";
-const GATHER_ROWS_FP8_ENTRY: &str = "tessera_p2p_gather_rows_fp8";
-const BF16_ENTRY: &str = "tessera_p2p_sum_bf16";
-const FP16_ENTRY: &str = "tessera_p2p_sum_fp16";
-const FP8_ENTRY: &str = "tessera_p2p_sum_fp8";
 const RS_ENTRY: &str = "tessera_p2p_rs";
-const RS_BF16_ENTRY: &str = "tessera_p2p_rs_bf16";
-const RS_FP16_ENTRY: &str = "tessera_p2p_rs_fp16";
-const RS_FP8_ENTRY: &str = "tessera_p2p_rs_fp8";
 
 /// Maximum ranks in one P2P group.
 const MAX_RANKS: usize = 8;
@@ -86,6 +76,12 @@ const CNT_STRIDE: usize = MAX_RANKS + 2;
 const MAX_THREADS: u32 = 256;
 /// Bit flag in `sched` selecting BF16 input and output buffers.
 const SCHED_IO_BF16: u32 = 8;
+
+/// Sets the BF16 io bit in `sched` for BF16 buffers.
+pub(crate) const fn io_sched(sched: u32, bf16: bool) -> u32 {
+    if bf16 { sched | SCHED_IO_BF16 } else { sched }
+}
+
 /// Payload bytes where `Auto` leaves fan-out, then picks scatter.
 pub(crate) const CROSS: [usize; 2] = [CROSSOVER, SCATTER_CROSSOVER];
 
@@ -152,23 +148,15 @@ pub(crate) fn spin_limit(intel: bool, ticks: f64, spins: u64) -> u64 {
 /// GPU all-reduce over IPC or mapped host memory.
 pub struct P2p<D: Device> {
     ctx: D,
-    kernel: D::Kernel,
+    /// Per-wire kernels, indexed by `wire_code`.
+    sum_kernels: [D::Kernel; 4],
     move_fwd: D::Kernel,
     gather_kernel: D::Kernel,
     gather_bf16_kernel: Option<D::Kernel>,
     gather_fp8_kernel: Option<D::Kernel>,
-    gather_rows_kernel: D::Kernel,
-    gather_rows_bf16_kernel: D::Kernel,
-    gather_rows_fp16_kernel: D::Kernel,
-    gather_rows_fp8_kernel: D::Kernel,
-    bf16_kernel: D::Kernel,
-    fp16_kernel: D::Kernel,
-    fp8_kernel: D::Kernel,
+    gather_rows_kernels: [D::Kernel; 4],
     fp4_sum_kernel: Option<D::Kernel>,
-    rs_kernel: D::Kernel,
-    rs_bf16_kernel: D::Kernel,
-    rs_fp16_kernel: D::Kernel,
-    rs_fp8_kernel: D::Kernel,
+    rs_kernels: [D::Kernel; 4],
     /// Fused all-reduce consumers, absent when the backend lacks one.
     sum_norm_kernel: Option<D::Kernel>,
     sum_norm_bf16_kernel: Option<D::Kernel>,
@@ -303,18 +291,32 @@ where
             });
             (base, fp4, &[])
         };
-        let compile = |entry| {
+        let compile = |entry: &str| {
             if flags.is_empty() {
                 ctx.compile(&text, entry)
             } else {
                 ctx.compile_with(&text, entry, flags)
             }
         };
-        let compile_wide = |entry| match fp4_text.as_deref() {
+        let compile_wide = |entry: &str| match fp4_text.as_deref() {
             Some(src) => ctx.compile(src, entry),
             None => compile(entry),
         };
-        let kernel = compile(ENTRY)?;
+        // `wire_code` order. Wide quads take fp8 from the fp4 source.
+        let quad = |base: &str, wide: bool| -> Result<[<D as Device>::Kernel; 4], Error> {
+            let fp8 = format!("{base}_fp8");
+            Ok([
+                compile(base)?,
+                compile(&format!("{base}_bf16"))?,
+                compile(&format!("{base}_fp16"))?,
+                if wide {
+                    compile_wide(&fp8)?
+                } else {
+                    compile(&fp8)?
+                },
+            ])
+        };
+        let sum_kernels = quad(ENTRY, false)?;
         let move_fwd = compile(MOVE_ENTRY)?;
         let gather_kernel = compile(GATHER_ENTRY)?;
         let (gather_bf16_kernel, gather_fp8_kernel) = if D::BACKEND != Gpu::Intel {
@@ -325,23 +327,12 @@ where
         } else {
             (None, None)
         };
-        let gather_rows_kernel = compile(GATHER_ROWS_ENTRY)?;
-        let gather_rows_bf16_kernel = compile(GATHER_ROWS_BF16_ENTRY)?;
-        let gather_rows_fp16_kernel = compile(GATHER_ROWS_FP16_ENTRY)?;
-        let gather_rows_fp8_kernel = compile_wide(GATHER_ROWS_FP8_ENTRY)?;
-        let bf16_kernel = compile(BF16_ENTRY)?;
-        let fp16_kernel = compile(FP16_ENTRY)?;
-        let fp8_kernel = compile(FP8_ENTRY)?;
+        let gather_rows_kernels = quad(GATHER_ROWS_ENTRY, true)?;
         let fp4_sum_kernel = fp4_text
             .as_deref()
-            .map(|src| ctx.compile(src, FP8_ENTRY))
+            .map(|src| ctx.compile(src, &format!("{ENTRY}_fp8")))
             .transpose()?;
-        let rs_kernel = compile(RS_ENTRY)?;
-        let rs_bf16_kernel = compile(RS_BF16_ENTRY)?;
-        let rs_fp16_kernel = compile(RS_FP16_ENTRY)?;
-        let rs_fp8_kernel = compile_wide(RS_FP8_ENTRY)?;
-        // Fused consumers are Intel-only and best effort.
-
+        let rs_kernels = quad(RS_ENTRY, true)?;
         // A compile failure leaves the unfused path in place.
         let (sum_norm_kernel, sum_norm_bf16_kernel, hc_post_kernel, hc_post_bf16_kernel) =
             if D::BACKEND == Gpu::Intel {
@@ -391,23 +382,14 @@ where
 
         Ok(P2p {
             ctx: ctx.clone(),
-            kernel,
+            sum_kernels,
             move_fwd,
             gather_kernel,
             gather_bf16_kernel,
             gather_fp8_kernel,
-            gather_rows_kernel,
-            gather_rows_bf16_kernel,
-            gather_rows_fp16_kernel,
-            gather_rows_fp8_kernel,
-            bf16_kernel,
-            fp16_kernel,
-            fp8_kernel,
+            gather_rows_kernels,
             fp4_sum_kernel,
-            rs_kernel,
-            rs_bf16_kernel,
-            rs_fp16_kernel,
-            rs_fp8_kernel,
+            rs_kernels,
             sum_norm_kernel,
             sum_norm_bf16_kernel,
             hc_post_kernel,
@@ -435,9 +417,9 @@ where
             last: [0; 2],
             seen_paths: 0,
             broken: false,
-            lean_sum: !shm && resolved.lean_sum && lean_sum_on(),
-            p2p_fast: !shm && resolved.p2p_fast && p2p_fast_on(),
-            p2p_fast_sync: !shm && resolved.p2p_fast_sync && p2p_fast_sync_on(),
+            lean_sum: !shm && resolved.lean_sum,
+            p2p_fast: !shm && resolved.p2p_fast,
+            p2p_fast_sync: !shm && resolved.p2p_fast_sync,
             p2p_ce,
             sm_i8,
             gather_wire: resolved.gather_wire,
@@ -457,15 +439,20 @@ where
         Ok(u64::from_ne_bytes(raw))
     }
 
+    /// Plans one launch. `collect` picks the collect grid.
     fn prepare(
         &mut self,
-        bytes: usize,
-        scatter_bytes: usize,
-        from: u64,
-        to: u64,
-        large_grid: Option<u32>,
+        (bytes, scatter_bytes): (usize, usize),
+        (from, to): (u64, u64),
+        collect: bool,
+        bf16: bool,
     ) -> Result<(u32, u32, KernelArgs), Error> {
-        let (sched, grid) = self.plan_launch(bytes, scatter_bytes, large_grid)?;
+        let hint = if collect {
+            self.collect_grid
+        } else {
+            self.large_grid
+        };
+        let (sched, grid) = self.plan_launch(bytes, scatter_bytes, Some(hint))?;
         let mut args = KernelArgs::new();
         args.device_ptr(self.areas.device_ptr())
             .device_ptr(self.counters.device_ptr())
@@ -473,7 +460,7 @@ where
             .device_ptr(self.seq.device_ptr())
             .u64(from)
             .u64(to);
-        Ok((sched, grid, args))
+        Ok((io_sched(sched, bf16), grid, args))
     }
 
     /// Picks `(sched, grid)` for one payload.
@@ -537,11 +524,7 @@ where
         let elem_bytes = if bf16 { 2 } else { 4 };
         let wbytes = wire_bytes(elems, wire);
         let total_bytes = u64::from(n) * elem_bytes as u64;
-        let grid_hint = if self.ranks >= 3 && self.ranks != 4 && wbytes >= COLLECT_GRID_BYTES {
-            self.collect_grid
-        } else {
-            self.large_grid
-        };
+        let collect = self.ranks >= 3 && self.ranks != 4 && wbytes >= COLLECT_GRID_BYTES;
         let src = crate::stage_forward_overlap(
             &self.ctx,
             &self.move_fwd,
@@ -549,18 +532,13 @@ where
             (from, to, total_bytes),
         )?;
         let (sched, grid, mut args) =
-            self.prepare(elems * elem_bytes, wbytes, src, to, Some(grid_hint))?;
-        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
+            self.prepare((elems * elem_bytes, wbytes), (src, to), collect, bf16)?;
         args.u32(n);
-        fused::report_path(&mut self.seen_paths, self.rank, sched, bf16, wire, grid, n);
-        let kernel = match wire {
-            DType::Bf16 => &self.bf16_kernel,
-            DType::F16 => &self.fp16_kernel,
-            DType::Fp8 => match &self.fp4_sum_kernel {
-                Some(k) if (sched & 7) == 3 && elems.is_multiple_of(16) => k,
-                _ => &self.fp8_kernel,
-            },
-            _ => &self.kernel,
+        let kind = fused::sched_kind(sched);
+        fused::report_path(&mut self.seen_paths, self.rank, kind, bf16, wire, grid, n);
+        let kernel = match &self.fp4_sum_kernel {
+            Some(k) if wire == DType::Fp8 && (sched & 7) == 3 && elems.is_multiple_of(16) => k,
+            _ => &self.sum_kernels[wire_code(wire)],
         };
         self.finish_launch(kernel, sched, grid, args)
     }
@@ -582,21 +560,10 @@ where
             && u64::from(len) * u64::from(self.ranks) == u64::from(total);
         let elem_bytes = if bf16 { 2 } else { 4 };
         let bytes = if even { len as usize } else { total as usize } * elem_bytes;
-        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
-            self.collect_grid
-        } else {
-            self.large_grid
-        };
-        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
-        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
+        let collect = bytes >= COLLECT_GRID_BYTES;
+        let (sched, grid, mut args) = self.prepare((bytes, bytes), (from, to), collect, bf16)?;
         args.u32(start).u32(len).u32(total);
-        let kernel = match wire {
-            DType::Bf16 => &self.rs_bf16_kernel,
-            DType::F16 => &self.rs_fp16_kernel,
-            DType::Fp8 => &self.rs_fp8_kernel,
-            _ => &self.rs_kernel,
-        };
-        self.finish_launch(kernel, sched, grid, args)
+        self.finish_launch(&self.rs_kernels[wire_code(wire)], sched, grid, args)
     }
 
     fn launch_gather_rows(
@@ -612,20 +579,10 @@ where
             return Ok(());
         }
         let (start, part, limit) = slice;
-        let grid_hint = if bytes >= COLLECT_GRID_BYTES {
-            self.collect_grid
-        } else {
-            self.large_grid
-        };
-        let (sched, grid, mut args) = self.prepare(bytes, bytes, from, to, Some(grid_hint))?;
-        let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
+        let collect = bytes >= COLLECT_GRID_BYTES;
+        let (sched, grid, mut args) = self.prepare((bytes, bytes), (from, to), collect, bf16)?;
         args.u32(start).u32(part).u32(limit);
-        let kernel = match wire {
-            DType::Bf16 => &self.gather_rows_bf16_kernel,
-            DType::F16 => &self.gather_rows_fp16_kernel,
-            DType::Fp8 => &self.gather_rows_fp8_kernel,
-            _ => &self.gather_rows_kernel,
-        };
+        let kernel = &self.gather_rows_kernels[wire_code(wire)];
         self.finish_launch(kernel, sched, grid, args)
     }
 
@@ -661,6 +618,21 @@ where
         fused::launch_gather(self, from, to, (part, total, rows, my_off), wire, bf16)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
+    }
+
+    /// Even-width gather: every rank sends `part` over `rows`.
+    fn gather_even(
+        &mut self,
+        (from, to): (u64, u64),
+        (part, total, rows): (usize, usize, usize),
+        bf16: bool,
+    ) -> Result<bool, tessera_run::Error> {
+        if rows == 0 || !part.is_multiple_of(rows) || part * self.ranks as usize != total {
+            return Ok(false);
+        }
+        let my_off = self.rank as usize * (part / rows);
+        let wire = if bf16 { DType::Bf16 } else { DType::F32 };
+        self.gather_typed(from, to, (part, total, rows, my_off), wire, bf16)
     }
 
     fn check_alive(&self) -> Result<(), tessera_run::Error> {
@@ -773,11 +745,7 @@ where
         total: usize,
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
-        if rows == 0 || !part.is_multiple_of(rows) || part * self.ranks as usize != total {
-            return Ok(false);
-        }
-        let my_off = self.rank as usize * (part / rows);
-        self.gather_typed(from, to, (part, total, rows, my_off), DType::F32, false)
+        self.gather_even((from, to), (part, total, rows), false)
     }
 
     fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
@@ -811,11 +779,7 @@ where
         total: usize,
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
-        if rows == 0 || !part.is_multiple_of(rows) || part * self.ranks as usize != total {
-            return Ok(false);
-        }
-        let my_off = self.rank as usize * (part / rows);
-        self.gather_typed(from, to, (part, total, rows, my_off), DType::Bf16, true)
+        self.gather_even((from, to), (part, total, rows), true)
     }
 
     fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {

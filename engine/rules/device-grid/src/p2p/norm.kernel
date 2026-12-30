@@ -1,37 +1,5 @@
 // Intel Xe2 one-shot push allreduce fused with its consumer.
 
-// Two consumers ship here, both under `P2P_INTEL`.
-
-// `tessera_p2p_sum_norm`: residual add and RMS norm.
-
-// `tessera_p2p_hc_post`: hyper-connection post-mix sites.
-
-// Both follow the `one_shot` protocol over the ring slots.
-
-// Nothing materialises the all-reduce result.
-
-// `spin_ge` bounds the peer wait with a backoff.
-
-// Numerics must hold exactly, see the spec below.
-
-// 1. Summands round to the wire before their push.
-
-//    The `r == me` summand re-rounds the same way here.
-
-// 2. The sum is rank-ordered fp32, never reordered.
-
-// 3. The sum rounds once to the io form.
-
-//    The materialising `sum_mask` store rounded it the same way.
-
-//    The fold drops a materialisation, not a rounding.
-
-// 4. The residual add and norm run in fp32.
-
-//    `eps` arrives as raw bits.
-
-// 5. One final rounding to the output form.
-
 #ifdef P2P_INTEL
 
 // Widest work-group the fused kernels can be launched with.
@@ -75,8 +43,6 @@ static inline float norm_wg_sum(float v, __local float* red, uint nt) {
     return res;
 }
 
-// Rank-ordered fp32 sum of one vec4 column.
-
 // Rounds to the io form, then adds any residual.
 static inline float4 norm_col(
     __global const ulong* areas, ulong seq, uint me, uint nr,
@@ -104,14 +70,6 @@ static inline void norm_store(
     store_io4(out, row_base4 + j, y, out_al, io_bf16);
     if (save != 0ull) store_io4(save, row_base4 + j, v, save_al, io_bf16);
 }
-
-// Residual add and weighted RMS norm over the peer sum.
-
-// Short rows cache the summed columns in registers.
-
-// Short rows read the peers once for both passes.
-
-// Wide rows re-read the peers for the output pass.
 
 // The second pass spans at most one chunk of payload.
 static inline void sum_norm_body(
@@ -171,10 +129,6 @@ static inline void sum_norm_body(
     }
 }
 
-// Hyper-connection post-mix over the peer sum.
-
-// out[o,t,i] = hyper[o,t,i] + inj[o,t] * sum_peers(y)[o,i]
-
 // Matches `hyper.add(&y.mul(&inj))`, one rounding at the store.
 static inline void hc_post_body(
     __global const ulong* areas, ulong seq, uint me, uint nr,
@@ -232,8 +186,6 @@ static inline void hc_post_body(
         }
     }
 }
-
-// Push, gate, tail flags, then the peer wait.
 
 // False means a peer fault or a spin timeout.
 static inline bool fused_push(

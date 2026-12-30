@@ -94,14 +94,6 @@ P2P_FN bool spin_peers(
     return true;
 }
 
-// Lean drops the WAR ack poll and post-sum system fence.
-
-// Generation g-1 observed every peer tail, stored after g-2 acks.
-
-// Acks are monotone, so the ack poll never spins.
-
-// Initial acks cover the first two generations.
-
 #ifdef P2P_INTEL
 // Fused single-read push to three peers for aligned BF16.
 static inline void write_slice_all(

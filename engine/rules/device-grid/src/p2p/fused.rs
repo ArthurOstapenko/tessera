@@ -2,7 +2,7 @@
 
 use super::{
     AddNorm, COLLECT_GRID_BYTES, DType, Device, Error, HcPostSum, KernelArgs, Launch, MAX_BYTES,
-    P2p, SCHED_IO_BF16, SLOT_BYTES, Schedule, pick, resolved_grids, wire_bytes,
+    P2p, SLOT_BYTES, Schedule, io_sched, pick, resolved_grids, wire_bytes,
 };
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
@@ -94,14 +94,8 @@ where
 {
     let (part, total, rows, my_off) = shape;
     let part_bytes = wire_bytes(part as usize, wire);
-    let total_bytes = wire_bytes(total as usize, wire);
-    let grid_hint = if total_bytes >= COLLECT_GRID_BYTES {
-        p.collect_grid
-    } else {
-        p.large_grid
-    };
-    let (sched, grid, mut args) = p.prepare(part_bytes, part_bytes, from, to, Some(grid_hint))?;
-    let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
+    let collect = wire_bytes(total as usize, wire) >= COLLECT_GRID_BYTES;
+    let (sched, grid, mut args) = p.prepare((part_bytes, part_bytes), (from, to), collect, bf16)?;
     args.u32(part).u32(total).u32(rows).u32(my_off);
     let kernel = match wire {
         DType::Fp8 => p.gather_fp8_kernel.as_ref().unwrap_or(&p.gather_kernel),
@@ -181,50 +175,6 @@ pub(crate) const SCHED_FAST_OS: u32 = 64;
 /// Bit flag in `sched` selecting fast one-shot sync.
 pub(crate) const SCHED_FAST_SYNC: u32 = 128;
 
-/// Env kill switch for the lean one-shot fence diet.
-pub(crate) const DISABLE_LEAN_SUM_ENV: &str = "TESSERA_DISABLE_P2P_LEAN_FENCE";
-
-/// Env kill switch for the fast one-shot kernel path.
-pub(crate) const DISABLE_P2P_FAST_ENV: &str = "TESSERA_DISABLE_P2P_FAST";
-
-/// Env kill switch for fast one-shot sync.
-pub(crate) const DISABLE_P2P_FAST_SYNC_ENV: &str = "TESSERA_DISABLE_P2P_FAST_SYNC";
-
-/// Whether the kill switch leaves the lean one-shot diet on.
-pub(crate) fn lean_sum_from(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    )
-}
-
-/// Reads the lean one-shot kill switch at P2P context startup.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "runtime kill switch for the lean one-shot A/B"
-)]
-pub(crate) fn lean_sum_on() -> bool {
-    lean_sum_from(std::env::var(DISABLE_LEAN_SUM_ENV).ok().as_deref())
-}
-
-/// Reads the fast one-shot kill switch at P2P context startup.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "runtime kill switch for fast one-shot A/B"
-)]
-pub(crate) fn p2p_fast_on() -> bool {
-    lean_sum_from(std::env::var(DISABLE_P2P_FAST_ENV).ok().as_deref())
-}
-
-/// Reads the fast-sync kill switch at P2P context startup.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "runtime kill switch for fast-sync A/B"
-)]
-pub(crate) fn p2p_fast_sync_on() -> bool {
-    lean_sum_from(std::env::var(DISABLE_P2P_FAST_SYNC_ENV).ok().as_deref())
-}
-
 /// Adds the lean bit to a single-CTA one-shot `sched` word.
 pub(crate) const fn lean_sched(sched: u32, grid: u32, on: bool) -> u32 {
     if on && grid == 1 && sched & 7 == 4 {
@@ -255,8 +205,6 @@ pub(crate) const fn fast_sync_sched(sched: u32, grid: u32, ranks: u32, on: bool)
 
 /// Widest row the fused-norm path serves.
 pub(crate) const FUSED_MAX_WIDTH: usize = 3072;
-
-// Twice the one-shot cap covers every one-shot wire form.
 
 /// Payload prefix made resident per peer slot at import.
 pub(crate) const fn resident_payload(one_shot_max: usize) -> usize {
@@ -431,12 +379,6 @@ pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     })
 }
 
-// Both parities cover each slot a peer writes.
-
-// The tail flag page follows each payload.
-
-// The ack block closes the area.
-
 /// Touched byte ranges in one peer area, with lengths.
 pub(crate) fn touched_ranges(nr: u32, bytes: usize) -> Vec<(usize, usize)> {
     let payload = bytes.min(MAX_BYTES);
@@ -453,12 +395,6 @@ pub(crate) fn touched_ranges(nr: u32, bytes: usize) -> Vec<(usize, usize)> {
     out.push((ack_offset(nr), 4096));
     out
 }
-
-// `zeContextMakeMemoryResident` rejects unaligned starts and sizes.
-
-// Each range grows to the pages it spans.
-
-// Ranges sharing a page merge into one.
 
 /// `touched_ranges` widened to `page` multiples, then coalesced.
 pub(crate) fn resident_ranges(nr: u32, bytes: usize, page: usize) -> Vec<(usize, usize)> {
@@ -552,12 +488,23 @@ impl<D: Device> Drop for Peers<D> {
     }
 }
 
-/// Fused consumer ids for `report_fused`.
-pub(super) const FUSED_ADD_NORM: u64 = 1;
-pub(super) const FUSED_HC_POST: u64 = 2;
+/// Fused consumer report kinds, after the five sum schedules.
+pub(super) const FUSED_ADD_NORM: u64 = 5;
+pub(super) const FUSED_HC_POST: u64 = 6;
+
+/// Report kind names: sum schedules, then fused consumers.
+const PATH_NAMES: [&str; 7] = [
+    "fanout",
+    "rounds",
+    "butterfly",
+    "scatter",
+    "one_shot",
+    "one_shot+sum_add_norm",
+    "one_shot+hc_post",
+];
 
 /// Wire id: 0 f32, 1 bf16, 2 f16, 3 fp8.
-fn wire_code(wire: DType) -> usize {
+pub(crate) fn wire_code(wire: DType) -> usize {
     match wire {
         DType::Bf16 => 1,
         DType::F16 => 2,
@@ -568,14 +515,11 @@ fn wire_code(wire: DType) -> usize {
 
 const WIRE_NAMES: [&str; 4] = ["f32", "bf16", "f16", "fp8"];
 
-/// Human name for the sum schedule in `sched`.
-fn path_name(sched: u32) -> &'static str {
+/// Report kind of the sum schedule in `sched`.
+pub(super) fn sched_kind(sched: u32) -> u64 {
     match sched & 7 {
-        4 => "one_shot",
-        3 => "scatter",
-        2 => "butterfly",
-        1 => "rounds",
-        _ => "fanout",
+        kind @ 1..=4 => u64::from(kind),
+        _ => 0,
     }
 }
 
@@ -595,69 +539,25 @@ fn seen_once(seen: &mut u64, code: u64) -> bool {
     true
 }
 
-/// Reports each sum path once per rank.
+/// Reports each sum path of report `kind` once per rank.
 pub(super) fn report_path(
     seen: &mut u64,
     rank: u32,
-    sched: u32,
-    bf16: bool,
+    kind: u64,
+    io_bf16: bool,
     wire: DType,
     grid: u32,
     n: u32,
 ) -> bool {
-    let kind = match sched & 7 {
-        1..=4 => u64::from(sched & 7),
-        _ => 0,
-    };
-    let code = (kind << 3) | (u64::from(bf16) << 2) | (wire_code(wire) as u64);
-    if !seen_once(seen, code) {
-        return false;
-    }
-    let io = if bf16 { "bf16" } else { "f32" };
-    eprintln!(
-        "rank {}: all_reduce p2p_{} {} (wire {}, grid {}, elems {})",
-        rank,
-        io,
-        path_name(sched),
-        wire_name(wire),
-        grid,
-        n
-    );
-    true
-}
-
-/// Reports each fused consumer path once per rank.
-pub(super) fn report_fused(
-    seen: &mut u64,
-    rank: u32,
-    fused: u64,
-    io_bf16: bool,
-    wire: DType,
-    n: u32,
-) -> bool {
-    let kind = if fused == FUSED_HC_POST { 6 } else { 5 };
     let code = (kind << 3) | (u64::from(io_bf16) << 2) | (wire_code(wire) as u64);
     if !seen_once(seen, code) {
         return false;
     }
     let io = if io_bf16 { "bf16" } else { "f32" };
-    let name = if fused == FUSED_HC_POST {
-        "hc_post"
-    } else {
-        "sum_add_norm"
-    };
-    eprintln!(
-        "rank {}: all_reduce p2p_{} one_shot+{name} (wire {}, grid 1, elems {n})",
-        rank,
-        io,
-        wire_name(wire)
-    );
+    let (path, wire) = (PATH_NAMES[kind as usize], wire_name(wire));
+    eprintln!("rank {rank}: all_reduce p2p_{io} {path} (wire {wire}, grid {grid}, elems {n})");
     true
 }
-
-// The wire form picks the entry.
-
-// The io form rides the `SCHED_IO_BF16` sched bit instead.
 
 /// The fused consumer kernel compiled for `wire`, when present.
 pub(crate) fn fused_by_wire<'a, T>(
@@ -671,18 +571,6 @@ pub(crate) fn fused_by_wire<'a, T>(
         _ => None,
     }
 }
-
-// The one-shot push writes whole vec4 columns per row.
-
-// Tail elements land as plain `f32` past the vec4 grid.
-
-// `hc_post_body` reads peers scalar-wise for odd widths.
-
-// Whole vec4 columns are where the two layouts agree.
-
-// Other hidden widths decline, keeping the unfused post-mix.
-
-// `check_hc_post` in the planner gates on the same test.
 
 /// Whether the fused `hc_post` consumer can execute `a`.
 pub(crate) fn hc_post_fusable(a: &HcPostSum) -> bool {
@@ -732,26 +620,22 @@ where
     if sched & 7 != 4 || grid != 1 {
         return Ok(false);
     }
-    let sched = if io_bf16 {
-        sched | SCHED_IO_BF16
-    } else {
-        sched
-    };
     let mut args = KernelArgs::new();
     args.device_ptr(p.areas.device_ptr())
         .device_ptr(p.counters.device_ptr())
         .device_ptr(p.fault.device_ptr())
         .device_ptr(p.seq.device_ptr());
     push_args(&mut args);
-    report_fused(
+    report_path(
         &mut p.seen_paths,
         p.rank,
         fused_id,
         io_bf16,
         wire,
+        1,
         len as u32,
     );
-    p.finish_launch(&kernel, sched, 1, args)?;
+    p.finish_launch(&kernel, io_sched(sched, io_bf16), 1, args)?;
     Ok(true)
 }
 

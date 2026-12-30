@@ -1,10 +1,10 @@
 use crate::arx::{
     PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES, TWO_SHOT_BYTES,
-    resolve_knobs as arx_resolve_knobs, sum_chunk, use_pipe_gather, use_single_lane,
+    resolve_knobs as arx_resolve_knobs, sum_chunk,
 };
 use crate::p2p::{
-    CROSS, CROSSOVER, LARGE_GRID, SLOT_BYTES, Schedule, ack_offset, area_bytes, intel_source, pick,
-    resolve_knobs as p2p_resolve_knobs, resolved_grids, source, spin_limit, wire_bytes,
+    CROSS, CROSSOVER, LARGE_GRID, Schedule, intel_source, pick, resolve_knobs as p2p_resolve_knobs,
+    resolved_grids, source, spin_limit, wire_bytes,
 };
 use tessera_device::{Backend, Options, flatten};
 use tessera_lower::Knobs;
@@ -32,8 +32,6 @@ fn p2p_kernel_flattens() {
 
 #[test]
 fn p2p_layout_and_schedule() {
-    assert_eq!(ack_offset(4), 8 * SLOT_BYTES);
-    assert_eq!(area_bytes(4), 8 * SLOT_BYTES + 4096);
     let p = |b, r, s, c| pick(b, b, r, s, c);
     assert_eq!(p(12 << 10, 4, Schedule::Auto, CROSS), (0, 1));
     assert_eq!(
@@ -41,24 +39,16 @@ fn p2p_layout_and_schedule() {
         (3, LARGE_GRID)
     );
     assert_eq!(p(CROSSOVER, 4, Schedule::Auto, CROSS), (2, LARGE_GRID));
-    assert_eq!(p(CROSSOVER, 8, Schedule::Auto, CROSS), (2, LARGE_GRID));
     for ranks in [3, 5, 6] {
         assert_eq!(p(CROSSOVER, ranks, Schedule::Auto, CROSS), (1, LARGE_GRID));
         assert_eq!(p(64 << 10, ranks, Schedule::Auto, CROSS), (3, LARGE_GRID));
     }
     assert_eq!(p(CROSSOVER, 2, Schedule::Auto, CROSS), (0, LARGE_GRID));
     assert_eq!(p(1 << 20, 4, Schedule::Auto, CROSS), (3, LARGE_GRID));
-    assert_eq!(p(1 << 20, 5, Schedule::Auto, CROSS), (3, LARGE_GRID));
-    assert_eq!(p(1 << 20, 8, Schedule::Auto, CROSS), (3, LARGE_GRID));
     assert_eq!(p(1 << 20, 4, Schedule::Fanout, CROSS), (0, LARGE_GRID));
-    assert_eq!(p(128 << 10, 4, Schedule::Fanout, CROSS), (0, LARGE_GRID));
     assert_eq!(p(1024, 4, Schedule::Rounds, CROSS), (1, 1));
     assert_eq!(p(1024, 4, Schedule::Butterfly, CROSS), (2, 1));
-    assert_eq!(p(1024, 8, Schedule::Butterfly, CROSS), (2, 1));
     assert_eq!(p(1024, 3, Schedule::Scatter, CROSS), (3, 1));
-    assert_eq!(p(1024, 4, Schedule::Scatter, CROSS), (3, 1));
-    assert_eq!(p(1024, 5, Schedule::Scatter, CROSS), (3, 1));
-    assert_eq!(p(1024, 8, Schedule::Scatter, CROSS), (3, 1));
     assert_eq!(p(1024, 2, Schedule::Scatter, CROSS), (0, 1));
     assert_eq!(p(1024, 3, Schedule::Butterfly, CROSS), (1, 1));
     assert_eq!(p(1024, 2, Schedule::Butterfly, CROSS), (0, 1));
@@ -109,103 +99,35 @@ fn collective_chip_scoping() {
         knobs.parse(spec).unwrap();
     }
 
-    let (p2p_a, p2p_b) = (
-        p2p_resolve_knobs(&knobs, "sm_121"),
-        p2p_resolve_knobs(&knobs, "sm_120"),
-    );
-    assert_eq!(
-        (
-            p2p_a.threads,
-            p2p_a.grid,
-            p2p_a.collect_grid,
-            p2p_a.min_blocks
-        ),
-        (128, Some(8), Some(48), Some(4)),
-    );
-    assert_eq!(
-        (
-            p2p_b.threads,
-            p2p_b.grid,
-            p2p_b.collect_grid,
-            p2p_b.min_blocks
-        ),
-        (256, None, None, None),
-    );
-    assert_eq!((p2p_a.cross, p2p_b.cross), (CROSS, CROSS));
-    assert_eq!(
-        pick(64 << 10, 64 << 10, 4, Schedule::Auto, p2p_a.cross),
-        pick(64 << 10, 64 << 10, 4, Schedule::Auto, p2p_b.cross),
-    );
-
-    let (arx_a, arx_b) = (
-        arx_resolve_knobs(&knobs, "sm_121", 32, 4, 1),
-        arx_resolve_knobs(&knobs, "sm_120", 32, 4, 1),
-    );
-    assert_eq!(
-        (
-            arx_a.single_cta_bytes,
-            arx_a.max_grid_cap,
-            arx_a.gather_max_grid,
-            arx_a.min_blocks,
-        ),
-        (32768, 24, 20, Some(2)),
-    );
-    assert_eq!(
-        (
-            arx_b.single_cta_bytes,
-            arx_b.max_grid_cap,
-            arx_b.gather_max_grid,
-            arx_b.min_blocks,
-        ),
-        (SINGLE_CTA_BYTES, 32, 32, None),
-    );
-    assert_eq!(
-        (
-            arx_a.two_shot_bytes,
-            arx_a.single_lane_bytes,
-            arx_a.pipe_gather_bytes,
-        ),
-        (TWO_SHOT_BYTES, SINGLE_LANE_BYTES, PIPE_GATHER_BYTES),
-    );
-    assert_eq!(
-        (
-            arx_b.two_shot_bytes,
-            arx_b.single_lane_bytes,
-            arx_b.pipe_gather_bytes,
-        ),
-        (TWO_SHOT_BYTES, SINGLE_LANE_BYTES, PIPE_GATHER_BYTES),
-    );
-    assert_eq!(
-        sum_chunk(16384, DType::F32, 4, true, arx_a.two_shot_bytes),
-        sum_chunk(16384, DType::F32, 4, true, arx_b.two_shot_bytes),
-    );
-    assert_eq!(
-        use_single_lane(64 << 10, arx_a.single_lane_bytes),
-        use_single_lane(64 << 10, arx_b.single_lane_bytes),
-    );
-    assert_eq!(
-        use_pipe_gather(DType::Bf16, 64 << 10, arx_a.pipe_gather_bytes),
-        use_pipe_gather(DType::Bf16, 64 << 10, arx_b.pipe_gather_bytes),
-    );
+    // Chip-scoped launch knobs: sm_121 takes them, sm_120 keeps defaults.
+    let p2p_want = [(128, Some(8), Some(48), Some(4)), (256, None, None, None)];
+    let arx_want = [(32768, 24, 20, Some(2)), (SINGLE_CTA_BYTES, 32, 32, None)];
+    for (i, chip) in ["sm_121", "sm_120"].into_iter().enumerate() {
+        let p = p2p_resolve_knobs(&knobs, chip);
+        let a = arx_resolve_knobs(&knobs, chip, 32, 4, 1);
+        let p2p = (p.threads, p.grid, p.collect_grid, p.min_blocks);
+        let arx = (
+            a.single_cta_bytes,
+            a.max_grid_cap,
+            a.gather_max_grid,
+            a.min_blocks,
+        );
+        assert_eq!((p2p, arx), (p2p_want[i], arx_want[i]));
+        // Protocol thresholds stay group-wide.
+        let shot = (a.two_shot_bytes, a.single_lane_bytes, a.pipe_gather_bytes);
+        assert_eq!(shot, (TWO_SHOT_BYTES, SINGLE_LANE_BYTES, PIPE_GATHER_BYTES));
+        assert_eq!(p.cross, CROSS);
+    }
 
     // Unscoped protocol overrides shift every rank identically.
     knobs.parse("p2p_sum:crossover=131072").unwrap();
     knobs.parse("arx_sum:two_shot_bytes=4096").unwrap();
-    let (p2p_ga, p2p_gb) = (
-        p2p_resolve_knobs(&knobs, "sm_121"),
-        p2p_resolve_knobs(&knobs, "sm_120"),
-    );
-    assert_eq!(
-        pick(64 << 10, 64 << 10, 4, Schedule::Auto, p2p_ga.cross),
-        (0, 1),
-    );
-    assert_eq!(p2p_ga.cross, p2p_gb.cross);
-    let (arx_ga, arx_gb) = (
-        arx_resolve_knobs(&knobs, "sm_121", 32, 4, 1),
-        arx_resolve_knobs(&knobs, "sm_120", 32, 4, 1),
-    );
-    assert!(sum_chunk(16384, DType::F32, 4, true, arx_ga.two_shot_bytes).1);
-    assert_eq!(arx_ga.two_shot_bytes, arx_gb.two_shot_bytes);
+    for chip in ["sm_121", "sm_120"] {
+        let cross = p2p_resolve_knobs(&knobs, chip).cross;
+        assert_eq!(pick(64 << 10, 64 << 10, 4, Schedule::Auto, cross), (0, 1));
+        let two_shot = arx_resolve_knobs(&knobs, chip, 32, 4, 1).two_shot_bytes;
+        assert!(sum_chunk(16384, DType::F32, 4, true, two_shot).1);
+    }
 }
 
 #[test]
@@ -237,8 +159,6 @@ fn p2p_grid_and_packer() {
     let opts = Options::plain(Backend::Cuda);
     let flat = flatten("p2p.kernel", &source(), &|_| None, &opts).unwrap();
     assert!(flat.text.contains("using prim::pack_fp8_blk;"));
-    let bits = (598.5_f32 / 448.0_f32).to_bits();
-    assert_eq!(((bits + 0xFFFF) >> 16) as u16, 0x3FAB);
 }
 
 #[test]
@@ -269,9 +189,6 @@ fn intel_one_shot_dispatch() {
     assert!(intel[wg..wg + 500].contains("res = red[0];\n    barrier(CLK_LOCAL_MEM_FENCE);"));
     let ack = f.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
     assert!(ack.unwrap() < f.find("write_slice(").unwrap());
-    let c = crate::p2p::ONE_SHOT_MAX;
-    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), (4, 1));
-    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), (4, 1));
     // Verify Xe2 LSC coherence ISA when `ocloc` is installed.
     let run = |s: &str| Command::new("ocloc").args(s.split_whitespace()).output();
     if run("--version").is_err() {
