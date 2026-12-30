@@ -34,7 +34,7 @@ pub struct Seq {
     fed: usize,
     /// Prompt tokens already cached when this sequence was admitted.
     start_pos: usize,
-    /// Prompt length in tokens, before any generated tokens.
+    /// Prompt length in tokens, plus tokens forced at admission.
     prompt_len: usize,
     /// End of the prompt or of history replayed after pauses.
     refeed: usize,
@@ -107,7 +107,8 @@ impl Seq {
 
     /// Whether this sequence still needs prompt logprob scoring.
     pub(crate) fn scoring_prompt(&self) -> bool {
-        self.request.prompt_logprobs.is_some() && self.fed < self.prompt_len && self.made == 0
+        let forced = self.prompt_len - self.request.tokens.len();
+        self.request.prompt_logprobs.is_some() && self.fed < self.prompt_len && self.made == forced
     }
 
     /// Counts `n` tokens fed. `target` gives the token after them.
