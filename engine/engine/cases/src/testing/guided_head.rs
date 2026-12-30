@@ -421,3 +421,254 @@ pub fn yoco_dspark_parity() {
     let bad_t = read_taps(&mut t_bad, &rows_all[13..]);
     assert!(max_diff(&bad_t[..3 * tap_w], &ref_t[3 * tap_w..6 * tap_w]) > 0.0);
 }
+
+/// Verifies `yoco_tail` across non-YOCO and YOCO model families.
+pub fn yoco_model_guard() {
+    use tessera_engine_hooks::yoco_tail_split;
+    use tessera_lower::{yoco_tail, yoco_tap_back};
+    use tessera_models::qwen35::Mixing::{Full, Linear as LinMix};
+    use tessera_models::shared::{PlainExperts, Swiglu};
+    use tessera_models::{decoder, ernie55, gemma4, glm53f, hy4, mistral5, qwen4_exp, qwen35};
+    use tessera_trace::Norm;
+
+    let mut q4 = qwen4_exp::Config::dense_tiny();
+    (q4.stack.max_seqs, q4.stack.max_context, q4.stack.layers) = (1, 64, 4);
+    q4.layers = vec![LinMix, LinMix, LinMix, Full];
+    let q4_plain = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(&q4);
+    q4.qsa = Some(qwen4_exp::Index {
+        heads: 2,
+        head_dim: 8,
+        budget: 16,
+        compress: 4,
+    });
+    let q4_qsa = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(&q4);
+    assert!(
+        q4_qsa
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::Qsa(q) if q.block_cache.is_some()))
+    );
+    let mut g4_no_share = gemma4::small();
+    g4_no_share.first_shared = g4_no_share.stack.layers;
+    let non_yoco: [(&str, Graph); 11] = [
+        (
+            "llama",
+            decoder::stepper::<Norm, Swiglu>(&decoder::Config::toy(1, 32)),
+        ),
+        (
+            "qwen2",
+            decoder::stepper::<(), Swiglu>(&decoder::Config::qwen2_small()),
+        ),
+        (
+            "qwen3",
+            decoder::stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small()),
+        ),
+        ("qwen35", qwen35::stepper(&qwen35::small())),
+        ("qwen4_plain", q4_plain),
+        ("qwen4_qsa", q4_qsa),
+        (
+            "mistral5",
+            mistral5::stepper::<mistral5::Moe>(&mistral5::Config::mistral5_small()),
+        ),
+        (
+            "glm53",
+            glm53f::stepper::<PlainExperts>(&glm53f::Config::glm53f_small()),
+        ),
+        (
+            "hy4_full",
+            hy4::stepper::<hy4::PlainLatent>(&hy4::Config::hy4_full_small()),
+        ),
+        (
+            "hy4_flash",
+            hy4::stepper::<hy4::PlainLatent>(&hy4::Config::hy4_flash(1, 32)),
+        ),
+        (
+            "ernie55",
+            ernie55::stepper::<ernie55::Moe>(&ernie55::Config::ernie55_small()),
+        ),
+    ];
+    for (name, g) in non_yoco {
+        assert_eq!((yoco_tail(&g, 0), yoco_tap_back(&g, 0)), (0, 0), "{name}");
+    }
+    let g4_ns = gemma4::stepper::<Linear>(&g4_no_share);
+    assert_eq!((yoco_tail(&g4_ns, 0), yoco_tap_back(&g4_ns, 0)), (0, 0));
+
+    let ds_g = ds41::stepper::<ds41::Moe>(&ds41::Config::ds41_small());
+    assert_eq!((yoco_tail(&ds_g, 0), yoco_tap_back(&ds_g, 0)), (7, 0));
+
+    for (k_eq_v, per_layer) in [(false, 128), (true, 0)] {
+        let mut c = gemma4::small();
+        (c.k_eq_v, c.per_layer) = (k_eq_v, per_layer);
+        let g = gemma4::stepper::<Linear>(&c);
+        assert_eq!((yoco_tail(&g, 0), yoco_tap_back(&g, 0)), (1, 0));
+    }
+
+    // Verify Wants::EARLY prunes Range-B layers on Gemma 4 and DS41.
+    let dev = Device::guess(&host_settings());
+    let g4 = gemma4::stepper::<Linear>(&gemma4::small());
+    let sz4 = [(Seqs, 2), (Context, 128), (Rows, 8)];
+    let tok4 = Wants::role(&g4, 0, Role::Tokens);
+    let full4 = lower_upto(&g4, 0, tok4, &sz4, &[], &dev).unwrap();
+    let none4 = lower_upto(&g4, 0, Wants::NONE, &sz4, &[], &dev).unwrap();
+    let early4 = lower_upto(&g4, 0, Wants::EARLY, &sz4, &[], &dev).unwrap();
+    assert!(early4.steps.len() < full4.steps.len());
+    assert_eq!(early4.steps.len(), none4.steps.len());
+    for w in &early4.weights {
+        let nm = PathSeg::dotted(&g4.weights[w.weight as usize].path);
+        assert!(
+            !nm.starts_with("layers.2.")
+                && !nm.starts_with("layers.3.")
+                && !nm.starts_with("attention.2.")
+                && !nm.starts_with("attention.3."),
+            "Range-B weight leaked into Wants::EARLY: {nm}"
+        );
+    }
+    let sz_ds = [(Seqs, 2), (Context, 16), (Rows, 8)];
+    let full_ds = lower_upto(&ds_g, 0, Wants::NONE, &sz_ds, &[], &dev).unwrap();
+    let early_ds = lower_upto(&ds_g, 0, Wants::EARLY, &sz_ds, &[], &dev).unwrap();
+    assert!(early_ds.steps.len() < full_ds.steps.len());
+
+    // 8K with 2K chunks: 3*2048 + 2047 early Range-A + 1-row Range-B.
+    assert_eq!(yoco_tail_split(8192, 0, 0, (2048, 1, 0)), 0);
+    assert_eq!(yoco_tail_split(8192, 0, 2048, (2048, 1, 0)), 0);
+    assert_eq!(yoco_tail_split(8192, 0, 4096, (2048, 1, 0)), 0);
+    assert_eq!(yoco_tail_split(8192, 0, 6144, (2048, 1, 0)), 1);
+}
+
+/// Checks 0-ULP parity for Gemma 4 pure and bounded-KV YOCO.
+pub fn gemma4_yoco_parity() {
+    use tessera_engine::testing::{batch_events, collect_ids, gen_ids, kept_k, open_engine, req};
+    use tessera_engine::{Batch, BoundedKvConfig, BoundedKvMode, Fair};
+    use tessera_models::gemma4;
+    use tessera_testkit::weights;
+
+    let settings = host_settings();
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let tiny_g4 = || {
+        let mut c = gemma4::small();
+        (c.stack.hidden, c.stack.head_dim, c.stack.ffn) = (16, 8, 32);
+        (c.full_head_dim, c.full_turned, c.per_layer) = (16, 4, 8);
+        c
+    };
+    let mut cfg = tiny_g4();
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (2, 384);
+    let g = gemma4::stepper::<Linear>(&cfg);
+    let ws = weights(&g, &mut Noise(4401));
+    let bws = float_weights(&g, 4401);
+    let rows_all: Vec<_> = (0..20u32)
+        .map(|i| row(0, (i * 11 + 5) % cfg.stack.vocab as u32, i))
+        .collect();
+    let mut e_ref = open_engine(&g, &ws, 384, &Recipe::default(), &settings);
+    let mut e_early = open_engine(&g, &ws, 384, &Recipe::default(), &settings);
+    assert_eq!((e_early.yoco_tail(), e_early.yoco_tap_back()), (1, 0));
+    e_ref.fill(&rows_all[..15]).unwrap();
+    e_early.fill_early(&rows_all[..15]).unwrap();
+    let (lr, _) = e_ref.last_logits(&rows_all[15..16]).unwrap();
+    let (le, _) = e_early.last_logits(&rows_all[15..16]).unwrap();
+    assert_eq!(max_diff(&lr, &le), 0.0);
+    for i in 16..20 {
+        let (dr, _) = e_ref.last_logits(&rows_all[i..i + 1]).unwrap();
+        let (de, _) = e_early.last_logits(&rows_all[i..i + 1]).unwrap();
+        assert_eq!(max_diff(&dr, &de), 0.0);
+    }
+
+    // Batch prefill skip + prefix reuse keeps slot_floor at zero.
+    let p1: Vec<u32> = (0..14).map(|i| (i * 7 + 3) % 64).collect();
+    let p2 = [&p1[..10], &[21, 22, 23, 24]].concat();
+    let mut base = open_engine(&g, &ws, 384, &Recipe::default(), &settings);
+    let want1 = gen_ids(&mut base, req(&p1, 5));
+    let want2 = gen_ids(&mut base, req(&p2, 5));
+    let mut eng = open_engine(&g, &ws, 384, &Recipe::default(), &settings);
+    let mut b = Batch::new(&mut eng, Box::new(Fair));
+    b.budget(4);
+    b.reuse();
+    assert_eq!(collect_ids(&batch_events(&mut b, &p1, 5)), want1);
+    let ev2 = batch_events(&mut b, &p2, 5);
+    assert_eq!(collect_ids(&ev2), want2);
+    assert!(kept_k(&ev2).is_some_and(|k| k >= 10), "ev2={ev2:?}");
+
+    // Bounded-KV YOCO 0-ULP parity across Merge and Streaming compactions.
+    let rows_long: Vec<_> = (0..330u32)
+        .map(|i| row(0, (i * 13 + 7) % cfg.stack.vocab as u32, i))
+        .collect();
+    for mode in [BoundedKvMode::Merge, BoundedKvMode::Streaming] {
+        let bcfg = BoundedKvConfig {
+            mode,
+            sinks: 64,
+            pinned: 0,
+            merged: 64,
+            window: 64,
+            slack: 64,
+            ..BoundedKvConfig::default()
+        };
+        let open_b = || {
+            let mut e =
+                Engine::open_bounded(g.clone(), 384, &Recipe::default(), &settings, bcfg).unwrap();
+            e.load(&bws).unwrap();
+            e
+        };
+        let (mut b_ref, mut b_early) = (open_b(), open_b());
+        assert!(b_early.bounded_plan().is_some());
+        assert_eq!(b_early.yoco_tail(), 1);
+        b_ref.fill(&rows_long[..325]).unwrap();
+        b_early.fill_early(&rows_long[..325]).unwrap();
+        let (lr, _) = b_ref.last_logits(&rows_long[325..326]).unwrap();
+        let (le, _) = b_early.last_logits(&rows_long[325..326]).unwrap();
+        assert_eq!(max_diff(&lr, &le), 0.0, "mode={mode:?}");
+        assert_eq!(b_ref.bounded_stats(0).unwrap().compactions, 2);
+        assert_eq!(b_early.bounded_stats(0).unwrap().compactions, 2);
+        for i in 326..330 {
+            let (dr, _) = b_ref.last_logits(&rows_long[i..i + 1]).unwrap();
+            let (de, _) = b_early.last_logits(&rows_long[i..i + 1]).unwrap();
+            assert_eq!(max_diff(&dr, &de), 0.0, "decode {i} mode={mode:?}");
+        }
+        let p_long: Vec<u32> = rows_long[..326].iter().map(|r| r.token).collect();
+        let want_b = gen_ids(&mut open_b(), req(&p_long, 4));
+        let mut b_eng = open_b();
+        let mut batch = Batch::new(&mut b_eng, Box::new(Fair));
+        batch.budget(64);
+        assert_eq!(collect_ids(&batch_events(&mut batch, &p_long, 4)), want_b);
+    }
+
+    // Hybrid SWA+Global bounded YOCO (`yoco_tail == 7`) passes 0-ULP.
+    let mut hyb = tiny_g4();
+    (hyb.stack.layers, hyb.first_shared, hyb.per_layer) = (6, 3, 0);
+    (hyb.stack.max_seqs, hyb.stack.max_context) = (1, 384);
+    let hg = gemma4::stepper::<Linear>(&hyb);
+    let hws = float_weights(&hg, 4409);
+    let bcfg = BoundedKvConfig {
+        mode: BoundedKvMode::Merge,
+        sinks: 64,
+        pinned: 0,
+        merged: 64,
+        window: 64,
+        slack: 64,
+        ..BoundedKvConfig::default()
+    };
+    let open_h = || {
+        let mut e =
+            Engine::open_bounded(hg.clone(), 384, &Recipe::default(), &settings, bcfg).unwrap();
+        e.load(&hws).unwrap();
+        e
+    };
+    let (mut h_ref, mut h_early) = (open_h(), open_h());
+    assert!(h_early.bounded_plan().is_some());
+    assert_eq!(h_early.yoco_tail(), 7);
+    h_ref.fill(&rows_long[..319]).unwrap();
+    h_early.fill_early(&rows_long[..319]).unwrap();
+    let (hr, _) = h_ref.last_logits(&rows_long[319..326]).unwrap();
+    let (he, _) = h_early.last_logits(&rows_long[319..326]).unwrap();
+    assert_eq!(max_diff(&hr, &he), 0.0);
+
+    // DS41 has no global Mask::Causal layers: bounded plan stays inactive.
+    let mut dsc = ds41::Config::ds41_small();
+    dsc.stack.max_context = 256;
+    let dsg = ds41::stepper::<ds41::Moe>(&dsc);
+    let dse = Engine::open_bounded(dsg, 256, &Recipe::default(), &settings, bcfg).unwrap();
+    assert!(dse.bounded_plan().is_none() && dse.yoco_tail() == 7);
+}

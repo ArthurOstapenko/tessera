@@ -191,11 +191,7 @@ pub trait SoloDraft {
 
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     fn yoco_tail(&self, target: &dyn Hooks, _prompt_len: usize, need_taps: bool) -> usize {
-        if need_taps || target.bounded_chunk_cap(0).is_some() {
-            0
-        } else {
-            target.yoco_tail()
-        }
+        if need_taps { 0 } else { target.yoco_tail() }
     }
 
     /// Takes one prefill chunk and its taps.
@@ -533,8 +529,8 @@ fn run_solo_inner<D: SoloDraft>(
                 }
                 pos += len;
                 if let Some(k) = drafter.kept() {
-                    if early {
-                        k.raise_floor(pos + raw_tail.saturating_sub(1));
+                    if early && raw_tail > 1 {
+                        k.raise_floor(pos + raw_tail - 1);
                     } else {
                         k.save(target, pos, n)?;
                     }

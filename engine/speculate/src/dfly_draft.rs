@@ -130,11 +130,26 @@ impl SoloDraft for DflySolo<'_> {
     type State = DflyState;
 
     fn needs_chunk_taps(&self, pos: usize, len: usize, prompt_len: usize) -> bool {
-        if self.draft_off {
+        if self.draft_off || prompt_len > self.max_ctx || pos + len + self.d.block() > self.max_ctx
+        {
             return false;
         }
         self.ring_window
             .is_none_or(|w| pos + len > prompt_len.saturating_sub(w))
+    }
+
+    fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
+        let tail = target.yoco_tail();
+        if tail == 0 {
+            return 0;
+        }
+        if !need_taps || self.draft_off || prompt_len > self.max_ctx {
+            return tail;
+        }
+        let Some(w) = self.ring_window else {
+            return 0;
+        };
+        tail.max(w.min(prompt_len).saturating_add(target.yoco_tap_back()))
     }
 
     fn solo_pool(&mut self) -> Option<(&mut dyn PagedPool, &mut Option<SoloPool>, &mut usize)> {

@@ -794,7 +794,7 @@ impl Hooks for Engine {
     }
 
     fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
-        if self.yoco_tail == 0 || self.bounded.is_some() {
+        if self.yoco_tail == 0 {
             return self.fill_local(rows);
         }
         self.fill_early_local_impl(rows)

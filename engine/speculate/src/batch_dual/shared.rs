@@ -576,3 +576,57 @@ impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
         self.warm_ple_rows(finished, true);
     }
 }
+
+impl<'a, D: super::round::RoundDraft<'a>> super::round::Round<'a, D> {
+    /// Runs tap-free prefill if every slice skips taps.
+    pub fn fill_if_no_taps(
+        &mut self,
+        rows: &[Row],
+        packed: &[super::round::Packed<D::Pre>],
+        floors: impl FnOnce(&mut D) -> &mut [usize],
+    ) -> Result<bool, Error> {
+        if packed
+            .iter()
+            .any(|s| D::taps_at(self, &s.seq, s.pos0 + s.len))
+        {
+            return Ok(false);
+        }
+        let early = self.core.target.yoco_tail() > 0
+            && packed.iter().all(|s| {
+                let need = D::yoco_tail(self, &s.seq);
+                need > 0 && s.seq.request.tokens.len().saturating_sub(s.pos0 + s.len) >= need
+            });
+        fill_yoco_prefill(
+            self.core.target,
+            rows,
+            packed,
+            Some(floors(&mut self.draft)),
+            early,
+        )?;
+        Ok(true)
+    }
+}
+
+/// Fills a tap-free prefill batch, using `Wants::EARLY` when `early`.
+pub(crate) fn fill_yoco_prefill<P>(
+    target: &mut dyn Hooks,
+    rows: &[Row],
+    packed: &[super::round::Packed<P>],
+    slot_floor: Option<&mut [usize]>,
+    early: bool,
+) -> Result<(), Error> {
+    if early {
+        let tail = target.yoco_tail();
+        if tail > 1
+            && let Some(floors) = slot_floor
+        {
+            for s in packed {
+                let f = &mut floors[s.seq.slot as usize];
+                *f = (*f).max(s.pos0 + s.len + tail - 1);
+            }
+        }
+        target.fill_early_local(rows)
+    } else {
+        target.fill_local(rows)
+    }
+}

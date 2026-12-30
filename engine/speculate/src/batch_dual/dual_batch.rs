@@ -1,5 +1,4 @@
 //! Batched multi-slot DFlash drafting inside dual-drafter `BatchMtp`.
-
 use super::round::{Slot, SlotDraft};
 use super::{
     ChunkTaps, DualPeer, alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks,
@@ -19,7 +18,6 @@ use tessera_speculate_core::follow::{
     agree_dual_round, agree_slot_drafts, agree_sums_u32s, sync_adopt,
 };
 use tessera_speculate_draft::{MtpJob, TapJob, flush_mtp};
-
 /// Per-sequence DFlash + MTP state during multi-slot dual decoding.
 pub(crate) struct BatchDfSeq {
     pub(crate) selector: DualSelector,
@@ -108,18 +106,15 @@ fn batch_want_mtp(
         false => mtp_rate > df_rate * gain,
     }
 }
-
 fn is_sampled_final(seq: &PrefillSeq) -> bool {
     !seq.request.fast_greedy() && seq.request.tokens.len() - seq.pos == 1
 }
-
 fn host_d_taps(buf: &TapsBuf, rows: usize, d_w: usize, total: usize) -> Option<Vec<f32>> {
     match buf {
         TapsBuf::Host(v) => Some(take_cols(v, rows, total, 0, d_w)),
         TapsBuf::Device { .. } => None,
     }
 }
-
 fn dual_d_taps<'a>(
     buf: &'a TapsBuf,
     host_buf: Option<&'a [f32]>,
@@ -163,7 +158,6 @@ impl ChunkTaps<DualDfJob> for DualTaps<'_> {
             gumbel: None,
         }
     }
-
     fn launched(&mut self, chunk: &[DualDfJob]) -> Result<(), Error> {
         let ((d_w, m_w), Some(staged)) = (self.widths, &mut self.staged) else {
             return Ok(());
@@ -183,7 +177,6 @@ impl ChunkTaps<DualDfJob> for DualTaps<'_> {
         }
         Ok(())
     }
-
     fn sync_min(&mut self, code: usize) -> Result<usize, Error> {
         if self.target.rank().is_some() {
             self.target.sync_min(code)
@@ -191,12 +184,10 @@ impl ChunkTaps<DualDfJob> for DualTaps<'_> {
             Ok(code)
         }
     }
-
     fn sync<U>(&mut self, res: Result<U, Error>) -> Result<U, Error> {
         sync_adopt(self.target, res)
     }
 }
-
 impl BatchMtp<'_> {
     pub(crate) fn initial_df_base(&self, rem: usize) -> usize {
         let Some(peer) = &self.draft.dual else {
@@ -210,7 +201,6 @@ impl BatchMtp<'_> {
             peer.dflash.sliding_window(),
         )
     }
-
     fn drop_dual_rem(
         &mut self,
         slot: u32,
@@ -228,11 +218,19 @@ impl BatchMtp<'_> {
             return self.dual_prefill_sampled_finals();
         }
         let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let tail = self.core.target.yoco_tail();
+        let yoco_tail = usize::from(tail == 1 || self.core.kept.is_none()) * tail;
+        let (period, draft_off) = (self.core.target.state_period(), self.core.draft_off);
+        let yoco_pad = yoco_tail + usize::from(yoco_tail > 0) * period.saturating_sub(1);
         let (rows, packed) = loop {
             let (rows, mut packed) = pack_prefill(
                 &mut self.prefilling,
                 chunk,
-                |_| 0,
+                |s| {
+                    let y = usize::from(draft_off || s.request.max_tokens <= 1) * yoco_pad;
+                    let n = s.request.tokens.len();
+                    tessera_engine_hooks::yoco_tail_split(n, s.start_pos, s.pos, (chunk, y, 0))
+                },
                 |s| {
                     (
                         s.slot,
@@ -287,6 +285,28 @@ impl BatchMtp<'_> {
                 }
             }
         };
+        let need_taps = packed.iter().any(|s| {
+            s.pos0 + s.len == s.seq.request.tokens.len()
+                || (!draft_off && s.seq.request.max_tokens > 1)
+        });
+        if !need_taps {
+            let early = yoco_tail > 0
+                && packed.iter().all(|s| {
+                    s.seq.request.tokens.len().saturating_sub(s.pos0 + s.len) >= yoco_tail
+                });
+            let filled = super::fill_yoco_prefill(self.core.target, &rows, &packed, None, early);
+            if let Err(e) = sync_adopt(self.core.target, filled) {
+                for s in packed {
+                    self.drop_prefill_slot(s.seq.slot);
+                }
+                return Err(e);
+            }
+            for mut s in packed {
+                s.seq.pos = s.pos0 + s.len;
+                self.prefilling.push_back(s.seq);
+            }
+            return Ok(());
+        }
         let launched =
             run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len());
         let (ids, raw_taps) = match sync_adopt(self.core.target, launched) {
@@ -306,7 +326,10 @@ impl BatchMtp<'_> {
         while let Some(mut s) = iter.next() {
             let n = s.seq.request.tokens.len();
             let end = s.pos0 + s.len;
-            if end < n {
+            if end < n && (draft_off || s.seq.request.max_tokens <= 1) {
+                s.seq.pos = end;
+                self.prefilling.push_back(s.seq);
+            } else if end < n {
                 let shifted = &s.seq.request.tokens[s.pos0 + 1..end + 1];
                 let mtp = self.run_mtp_prefill_chunk(
                     s.seq.slot,
@@ -356,7 +379,7 @@ impl BatchMtp<'_> {
                     self.drop_dual_rem(s.seq.slot, iter);
                     return Err(e);
                 }
-                if s.len > 1 {
+                if s.len > 1 && !draft_off && s.seq.request.max_tokens > 1 {
                     let shifted = &s.seq.request.tokens[s.pos0 + 1..n];
                     let mtp = self.run_mtp_prefill_chunk(
                         s.seq.slot,
@@ -503,7 +526,7 @@ impl BatchMtp<'_> {
         let (act, drop_before) = (&mut s.seq, pre.drop_before);
         act.suffix = crate::suffix::SuffixState::new(self.core.suffix, &act.history);
         let n = act.start;
-        let avail = act.room(self.core.max_ctx);
+        let avail = usize::from(!self.core.draft_off) * act.room(self.core.max_ctx);
         let peer = self.draft.peer();
         let (block, draft_ctx) = (peer.block, peer.draft_ctx);
         let (mut selector, mut rates) = (peer.selector.fresh(), peer.adaptive.new_slot());
@@ -625,7 +648,7 @@ impl BatchMtp<'_> {
                 finished[i] = true;
                 continue;
             }
-            let avail = seq.room(self.core.max_ctx);
+            let avail = usize::from(!self.core.draft_off) * seq.room(self.core.max_ctx);
             let df = mtp.mode.df_mut();
             if seq.start - df.d_base + block > draft_ctx {
                 df.d_base = old_start;
@@ -846,7 +869,6 @@ impl BatchMtp<'_> {
         self.active[idx].d.mtp_valid = ms as usize + toks.len();
         Ok(())
     }
-
     fn run_dual_mtp_jobs(
         &mut self,
         jobs: &[DualDfJob],
@@ -872,7 +894,6 @@ impl BatchMtp<'_> {
         })?;
         Ok(())
     }
-
     pub(crate) fn run_dual_df_jobs(
         &mut self,
         jobs: &[DualDfJob],
@@ -900,7 +921,6 @@ impl BatchMtp<'_> {
         self.assign_dual_df_drafts(jobs, raw, finished);
         Ok(())
     }
-
     fn assign_dual_df_drafts(
         &mut self,
         jobs: &[DualDfJob],

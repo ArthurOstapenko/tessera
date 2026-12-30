@@ -266,8 +266,15 @@ impl Engine {
 
     /// Appends only global kept state via `Wants::EARLY`.
     pub fn fill_early(&mut self, rows: &[Row]) -> Result<(), Error> {
-        if self.bounded.is_some() || self.yoco_tail == 0 {
+        if self.yoco_tail == 0 {
             return self.fill(rows);
+        }
+        if self.bounded.is_some() {
+            return self.bounded_chunks(rows, |e, cur, end| {
+                e.run(&rows[cur..end], &[], Head::Full(None), Wants::EARLY)?;
+                e.report();
+                Ok(())
+            });
         }
         self.run(rows, &[], Head::Full(None), Wants::EARLY)?;
         self.report();
@@ -277,7 +284,12 @@ impl Engine {
     pub(crate) fn fill_early_local_impl(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.require_synced()?;
         self.check_rows(rows)?;
-        self.run_local(rows, &[], Head::Full(None), Wants::EARLY, false)?;
+        self.bounded_local_begin(rows, false)?;
+        if let Err(err) = self.run_local(rows, &[], Head::Full(None), Wants::EARLY, false) {
+            self.clear_bounded_frame();
+            return Err(err);
+        }
+        self.bounded_local_end(rows, false);
         self.report();
         Ok(())
     }
@@ -468,6 +480,28 @@ impl Engine {
         Ok(())
     }
 
+    fn bounded_chunks(
+        &mut self,
+        rows: &[Row],
+        mut step: impl FnMut(&mut Self, usize, usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.check_rows(rows)?;
+        let mut cur = 0;
+        while cur < rows.len() {
+            let b = self.bounded.as_mut().ok_or(Error::Rows)?;
+            let end = b.prepare_chunk(self.runner.as_mut(), rows, cur, self.ring_chunk)?;
+            if let Err(err) = step(self, cur, end) {
+                self.clear_bounded_frame();
+                return Err(err);
+            }
+            if let Some(b) = &mut self.bounded {
+                b.commit_chunk(&rows[cur..end]);
+            }
+            cur = end;
+        }
+        Ok(())
+    }
+
     /// Runs `rows`, chunking when bounded KV is active.
     pub(crate) fn bounded_picks<T: Clone>(
         &mut self,
@@ -483,29 +517,18 @@ impl Engine {
         if picks.iter().any(|&p| p as usize >= rows.len()) {
             return Err(Error::Rows);
         }
-        let (mut out, mut cur) = (vec![default; picks.len()], 0);
-        while cur < rows.len() {
-            let b = self.bounded.as_mut().ok_or(Error::Rows)?;
-            let end = b.prepare_chunk(self.runner.as_mut(), rows, cur, self.ring_chunk)?;
+        let mut out = vec![default; picks.len()];
+        self.bounded_chunks(rows, |e, cur, end| {
             let (local, idx) = chunk_picks(picks, cur, end);
-            let res = if local.is_empty() {
-                self.fill_chunk(&rows[cur..end])
-            } else {
-                pick(self, &rows[cur..end], &local, Some(&idx)).map(|vals| {
-                    for (&k, val) in idx.iter().zip(vals) {
-                        out[k] = val;
-                    }
-                })
-            };
-            if let Err(err) = res {
-                self.clear_bounded_frame();
-                return Err(err);
+            if local.is_empty() {
+                return e.fill_chunk(&rows[cur..end]);
             }
-            if let Some(b) = &mut self.bounded {
-                b.commit_chunk(&rows[cur..end]);
+            let vals = pick(e, &rows[cur..end], &local, Some(&idx))?;
+            for (&k, val) in idx.iter().zip(vals) {
+                out[k] = val;
             }
-            cur = end;
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 }

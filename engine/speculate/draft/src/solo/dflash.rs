@@ -540,7 +540,7 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
         let tail = target.yoco_tail();
-        if tail == 0 || target.bounded_chunk_cap(0).is_some() {
+        if tail == 0 {
             return 0;
         }
         if !need_taps || self.draft_off {

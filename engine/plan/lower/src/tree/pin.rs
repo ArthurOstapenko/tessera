@@ -1,5 +1,4 @@
 //! Output role pinning and f32 top-k score preservation.
-
 use crate::form::{F32_FORM, Load};
 use crate::tree::{Node as TreeNode, T, Term, Tree, map_stage, own};
 use crate::{Error, Pins, Site, Unsupported};
@@ -9,7 +8,6 @@ use tessera_graph::{
     Stage, Takes, View,
 };
 use tessera_steps::Extent;
-
 /// The pinned form for a float node or stage.
 pub(super) fn pinned_form(
     pins: &Pins,
@@ -50,7 +48,6 @@ pub(super) fn pinned_form(
     site.and_then(|s| pins.site_form(s))
         .unwrap_or(pins.activations)
 }
-
 /// Checks that `sh`'s trailing axis meets `f`'s block alignment.
 pub(super) fn check_align(node: usize, sh: &[usize], f: &'static dyn Load) -> Result<(), Error> {
     if !sh.last().is_none_or(|k| k.is_multiple_of(f.align())) {
@@ -59,12 +56,10 @@ pub(super) fn check_align(node: usize, sh: &[usize], f: &'static dyn Load) -> Re
     }
     Ok(())
 }
-
 /// Whether `s` emits a stage node at `ranks`.
 pub(super) fn emits_stage(s: &Stage, ranks: usize) -> bool {
     !matches!(s, Stage::OwnRows) && (ranks > 1 || s.facts().lower != Lower::Crossing)
 }
-
 /// Output storage form for `role` under `p`.
 fn role_form(role: Role, p: &Pins) -> &'static dyn Load {
     if role == Role::Logits {
@@ -73,7 +68,6 @@ fn role_form(role: Role, p: &Pins) -> &'static dyn Load {
         p.outputs
     }
 }
-
 /// Logit scaling and softcap row stages.
 fn logit_post(r: &Row) -> bool {
     !r.0.is_empty()
@@ -81,7 +75,6 @@ fn logit_post(r: &Row) -> bool {
             .iter()
             .all(|s| matches!(s, Stage::Scale(_) | Stage::Act(Act::Tanh)))
 }
-
 /// `logit_post` chain on `Matmul` feeding `TopK`.
 fn head_post(g: &Graph, id: usize) -> bool {
     let topk = g.nodes.iter().any(|n| {
@@ -100,7 +93,6 @@ fn head_post(g: &Graph, id: usize) -> bool {
     }
     any && g.nodes[cur].op == Op::Matmul
 }
-
 /// Scoped pins for graph node `id`, cached by label.
 pub(super) fn pins_for<'s, 'l>(
     id: usize,
@@ -161,18 +153,15 @@ pub(super) fn output_roles<'l>(
     }
     (roles, clash, post_f32)
 }
-
 /// Copy-only row stage that preserves exact element values.
 fn copy_stage(s: &Stage) -> bool {
     matches!(s, Stage::OwnRows | Stage::GatherRows | Stage::AllGather)
 }
-
 /// Operand node id for a single-operand stage at `j`.
 fn stage_rhs(node: &Node, stages: &[Stage], j: usize) -> Option<NodeId> {
     let idx = 1 + stages[..j].iter().map(Stage::operands).sum::<usize>();
     node.args.get(idx).copied()
 }
-
 /// Whether `rn` ends with a last-axis `View::Expand` multiply.
 fn is_exp_mul(g: &Graph, rn: &Node, ranks: usize) -> bool {
     let Op::Row(r) = &rn.op else { return false };
@@ -188,7 +177,6 @@ fn is_exp_mul(g: &Graph, rn: &Node, ranks: usize) -> bool {
     let (first, blocked) = scan_row(g, rn, &r.0[..j], ranks, true);
     stage_rhs(rn, &r.0, j).is_some_and(exp) && (first.is_some() || !blocked)
 }
-
 /// Scans `stages` backwards for trailing mask or bias stages.
 fn scan_row(
     g: &Graph,
@@ -224,7 +212,6 @@ fn scan_row(
     }
     (first_f32, blocked)
 }
-
 /// Starting stage index per node kept in f32 for `Select::TopK`.
 pub(super) fn masked_topk_f32(g: &Graph, live: &[bool], ranks: usize) -> Vec<Option<usize>> {
     let n = g.nodes.len();
@@ -312,7 +299,6 @@ pub(super) fn masked_topk_f32(g: &Graph, live: &[bool], ranks: usize) -> Vec<Opt
     }
     keep
 }
-
 /// Desired output form, honoring per-output pins past f32 overrides.
 pub(super) fn output_form(
     tree: &Tree,
@@ -344,7 +330,6 @@ pub(super) fn output_form(
     check_align(o, &tree.node(t).shape, form)?;
     Ok(form)
 }
-
 /// Resolves per-kept storage forms across all graph entries.
 pub(super) fn kept_forms<'a>(
     g: &Graph,
@@ -386,7 +371,6 @@ pub(super) fn kept_forms<'a>(
     }
     forms
 }
-
 /// Resolves quantized kept cache form for `int4` or `nvfp4`.
 pub(super) fn kept_quant(
     plan: &super::mla::MlaInt4Plan,
@@ -412,7 +396,6 @@ pub(super) fn kept_quant(
         }
     }
 }
-
 /// Whether `op` carries float elements unchanged without arithmetic.
 fn exact_carry(op: &Op) -> bool {
     match op {
@@ -421,7 +404,6 @@ fn exact_carry(op: &Op) -> bool {
         _ => false,
     }
 }
-
 /// Args whose exact values `n` carries: views carry all.
 fn carried(n: &Node) -> &[NodeId] {
     match n.op {
@@ -429,7 +411,6 @@ fn carried(n: &Node) -> &[NodeId] {
         _ => &n.args[..n.args.len().min(1)],
     }
 }
-
 /// Float nodes carrying integer round-trips that must stay f32.
 pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
     let len = g.nodes.len();
@@ -485,7 +466,6 @@ pub(super) fn exact_f32(g: &Graph) -> Vec<bool> {
     }
     out
 }
-
 /// Nodes owned by `entry`, for append-only entries without outputs.
 pub(super) fn entry_owned(g: &Graph, entry: usize) -> Vec<bool> {
     let mut owned = vec![false; g.nodes.len()];
@@ -497,7 +477,6 @@ pub(super) fn entry_owned(g: &Graph, entry: usize) -> Vec<bool> {
     }
     owned
 }
-
 /// Enforces block alignment, falling back to F32 on misaligned splits.
 pub(super) fn fit_align(
     mut form: &'static dyn Load,
@@ -513,7 +492,6 @@ pub(super) fn fit_align(
     check_align(node, shape, form)?;
     Ok(form)
 }
-
 /// Updates stage `(shape, extents)` across a crossing stage.
 fn advance_stage(
     stage: &Stage,
@@ -545,7 +523,6 @@ fn advance_stage(
     }
     Ok(())
 }
-
 /// Lowers a graph `Op::Row` node into per-stage tree nodes.
 #[allow(clippy::too_many_arguments, reason = "row lowering context")]
 pub(super) fn lower_row(
@@ -671,7 +648,6 @@ pub(super) fn lower_row(
     }
     Ok(cur)
 }
-
 /// Aligns row-stage operands to current axis-0 ownership.
 #[allow(clippy::too_many_arguments, reason = "stage operand alignment state")]
 fn align_owned_op(
@@ -709,7 +685,6 @@ fn align_owned_op(
     }
     Some(ta)
 }
-
 /// Sliding-window span for a pure bounded-window append, if any.
 fn ring_append_window(g: &Graph, op: &Op) -> Option<usize> {
     let Op::Append(index) = *op else { return None };
@@ -724,17 +699,49 @@ fn ring_append_window(g: &Graph, op: &Op) -> Option<usize> {
     }
     Some(max_back? + 1)
 }
-
+fn mutates_kept(op: &Op) -> bool {
+    op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some())
+}
+fn append_root(g: &Graph, mut id: NodeId) -> Option<usize> {
+    loop {
+        let i = id.0 as usize;
+        match g.nodes[i].op {
+            Op::Append(_) => return Some(i),
+            Op::View(_) => id = *g.nodes[i].args.first()?,
+            _ => return None,
+        }
+    }
+}
+fn shared_kv_tail(g: &Graph, full: &[bool], early: &[bool]) -> bool {
+    let mut seen = vec![false; g.nodes.len()];
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !full[i] {
+            continue;
+        }
+        let Op::Attend(a) = &n.op else { continue };
+        if !a.ragged || a.tree {
+            continue;
+        }
+        let kv = [append_root(g, n.args[1]), append_root(g, n.args[2])];
+        if !early[i] && kv.into_iter().flatten().any(|app| seen[app]) {
+            return true;
+        }
+        for app in kv.into_iter().flatten() {
+            seen[app] = true;
+        }
+    }
+    false
+}
 /// Kept-mutating nodes in `full` that are not pure sliding-ring appends.
 pub(super) fn early_keeps(g: &Graph, full: &[bool]) -> Vec<usize> {
     (0..g.nodes.len())
         .filter(|&i| {
-            full[i] && g.nodes[i].op.keeps() && ring_append_window(g, &g.nodes[i].op).is_none()
+            full[i]
+                && mutates_kept(&g.nodes[i].op)
+                && ring_append_window(g, &g.nodes[i].op).is_none()
         })
         .collect()
 }
-
-/// Full and early-keep dependency masks for `entry`.
 fn yoco_masks(g: &Graph, entry: usize) -> Option<(Vec<bool>, Vec<bool>)> {
     let e = g.entries.get(entry)?;
     let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
@@ -746,12 +753,10 @@ fn yoco_masks(g: &Graph, entry: usize) -> Option<(Vec<bool>, Vec<bool>)> {
     let roots = early_keeps(g, &full);
     (!roots.is_empty()).then(|| (full, g.reachable(roots)))
 }
-
-/// Sum of omitted sliding-ring lead tokens inside `scope`.
 fn yoco_ring_span(g: &Graph, scope: &[bool], early: &[bool]) -> Option<(usize, bool)> {
     let (mut span, mut omitted) = (0usize, false);
     for i in 0..g.nodes.len() {
-        if !scope[i] || early[i] || !g.nodes[i].op.keeps() {
+        if !scope[i] || early[i] || !mutates_kept(&g.nodes[i].op) {
             continue;
         }
         let w = ring_append_window(g, &g.nodes[i].op)?;
@@ -760,7 +765,6 @@ fn yoco_ring_span(g: &Graph, scope: &[bool], early: &[bool]) -> Option<(usize, b
     }
     Some((span, omitted))
 }
-
 /// Full-depth tail tokens required before `Wants::EARLY` is exact.
 pub fn yoco_tail(g: &Graph, entry: usize) -> usize {
     let Some((full, early)) = yoco_masks(g, entry) else {
@@ -768,10 +772,10 @@ pub fn yoco_tail(g: &Graph, entry: usize) -> usize {
     };
     match yoco_ring_span(g, &full, &early) {
         Some((span, true)) => span.saturating_add(1),
+        Some((0, false)) if shared_kv_tail(g, &full, &early) => 1,
         _ => 0,
     }
 }
-
 /// Full-depth lead rows before `Role::Taps` after `Wants::EARLY`.
 pub fn yoco_tap_back(g: &Graph, entry: usize) -> usize {
     let Some((full, early)) = yoco_masks(g, entry) else {
@@ -803,7 +807,6 @@ fn is_moe_mix(tree: &Tree, mut t: T) -> bool {
         }
     }
 }
-
 impl Tree<'_> {
     /// Roots inside a cover at `t`. `None` if one leaks.
     pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
@@ -814,7 +817,6 @@ impl Tree<'_> {
                 .collect(),
         )
     }
-
     /// Roots inside a cover with `(used, total)` shares.
     pub(crate) fn absorbs_shares(
         &self,
@@ -882,7 +884,6 @@ fn axis0_expand(tree: &Tree<'_>, mut t: T) -> bool {
     }
     false
 }
-
 /// Builds the sliced term and args for `slice_axis0`.
 pub(super) fn slice_term(
     tree: &mut Tree<'_>,
@@ -924,7 +925,6 @@ pub(super) fn slice_term(
         _ => (own::slice_view(0, first, count), vec![slot]),
     }
 }
-
 /// Builds CSR consumer lists over live nodes.
 pub(super) fn build_users(
     nodes: &[super::Node],
@@ -956,7 +956,6 @@ pub(super) fn build_users(
     }
     (off, dst)
 }
-
 /// Resolves view forms across coalesced `AllGather` boundaries.
 pub(super) fn gather_view_form(
     tree: &Tree<'_>,

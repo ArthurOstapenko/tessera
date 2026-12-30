@@ -663,3 +663,8 @@ fn pad_cut_mtp_parity() {
     assert_eq!(on, off);
     assert_eq!(on_steps, off_steps + 1, "off={off_steps} on={on_steps}");
 }
+
+#[test]
+fn yoco_spec_parity() {
+    tessera_speculate_cases::testing::mtp_reuse::yoco_spec_parity();
+}

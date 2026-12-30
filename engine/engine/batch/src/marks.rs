@@ -139,20 +139,24 @@ impl<H: Host> Batch<'_, H> {
         self.engine.bounded_frame_rows(rows)
     }
 
-    /// Whether `rows` can skip trailing sliding-window layers via `Wants::EARLY`.
+    /// Whether `rows` can skip trailing layers via `Wants::EARLY`.
     pub(super) fn can_yoco_early(&self, rows: &[Row], owners: &[(usize, bool)]) -> bool {
         let tail = self.engine.yoco_tail();
-        if tail == 0 || self.engine.bounded_plan().is_some() {
+        if tail == 0 {
             return false;
         }
+        let band = (tail > 1 && self.exact_reuse())
+            .then(|| self.engine.bounded_plan().map(|p| p.config.fixed()))
+            .flatten();
         owners.iter().all(|&(at, _)| {
             let seq = &self.active[at];
             let n = rows.iter().filter(|r| r.slot == seq.slot).count();
             let end = seq.fed + n;
             let hits = |bs: &[usize]| bs.iter().any(|&b| b >= end && b < end + tail);
             seq.pending().saturating_sub(n) >= tail
-                && !hits(&seq.marks)
-                && !hits(&self.coalesce_cuts[seq.slot as usize])
+                && !band.is_some_and(|b| b >= end && b < end + tail)
+                && (tail == 1 || !hits(&seq.marks))
+                && (tail == 1 || !hits(&self.coalesce_cuts[seq.slot as usize]))
         })
     }
 
@@ -163,11 +167,13 @@ impl<H: Host> Batch<'_, H> {
         owners: &[(usize, bool)],
     ) -> Result<(), Error> {
         let tail = self.engine.yoco_tail();
-        for &(at, _) in owners {
-            let seq = &self.active[at];
-            let n = rows.iter().filter(|r| r.slot == seq.slot).count();
-            let f = &mut self.slot_floor[seq.slot as usize];
-            *f = (*f).max(seq.fed + n + tail.saturating_sub(1));
+        if tail > 1 {
+            for &(at, _) in owners {
+                let seq = &self.active[at];
+                let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+                let f = &mut self.slot_floor[seq.slot as usize];
+                *f = (*f).max(seq.fed + n + tail - 1);
+            }
         }
         self.engine.fill_early(rows)
     }

@@ -199,6 +199,22 @@ struct MtpState {
 impl SoloDraft for MtpSolo<'_> {
     type State = MtpState;
 
+    fn needs_chunk_taps(&self, _pos: usize, _len: usize, prompt_len: usize) -> bool {
+        !self.draft_off && prompt_len <= self.max_ctx
+    }
+
+    fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
+        let tail = target.yoco_tail();
+        if tail == 0 {
+            return 0;
+        }
+        if !need_taps || self.draft_off || prompt_len > self.max_ctx {
+            tail
+        } else {
+            0
+        }
+    }
+
     fn split_spec(
         &self,
         st: &MtpState,
@@ -386,6 +402,32 @@ impl DualSolo<'_> {
 
 impl SoloDraft for DualSolo<'_> {
     type State = DualState;
+
+    fn needs_chunk_taps(&self, pos: usize, len: usize, prompt_len: usize) -> bool {
+        if prompt_len <= self.m_max_ctx {
+            return true;
+        }
+        pos + len > self.drop_before
+            && prompt_len.saturating_sub(self.drop_before) + self.block <= self.d_ctx
+    }
+
+    fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
+        let tail = target.yoco_tail();
+        if tail == 0 {
+            return 0;
+        }
+        if !need_taps {
+            return tail;
+        }
+        if prompt_len <= self.m_max_ctx {
+            return 0;
+        }
+        let keep = prompt_len.saturating_sub(self.drop_before);
+        if keep + self.block > self.d_ctx {
+            return tail;
+        }
+        tail.max(keep.saturating_add(target.yoco_tap_back()))
+    }
 
     fn set_max_ctx(&mut self, max_ctx: usize) {
         self.max_ctx = self.max_ctx.min(max_ctx);

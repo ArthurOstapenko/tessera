@@ -55,6 +55,7 @@ pub struct DflyJob {
 pub struct Dfly<'a> {
     pub(crate) drafter: &'a mut DflyDrafter,
     snaps: SlotSnaps,
+    slot_floor: Vec<usize>,
     pub(crate) fed: Vec<usize>,
     valid_from: Vec<usize>,
     pub(crate) peak: Vec<usize>,
@@ -86,6 +87,9 @@ impl Dfly<'_> {
     }
 
     fn save_snap(r: &mut BatchDfly<'_>, slot: u32, (end, n): (usize, usize)) -> Res<()> {
+        if end < r.draft.slot_floor[slot as usize] {
+            return Ok(());
+        }
         let on = r.exact_reuse();
         let res = r.draft.snaps.save(on, r.core.target, slot, (end, n));
         sync_adopt(r.core.target, res)
@@ -122,6 +126,21 @@ impl Dfly<'_> {
         }
     }
 
+    fn yoco_tail_for(r: &BatchDfly<'_>, s: &Prefill<i32>) -> usize {
+        let tail = r.core.target.yoco_tail();
+        if tail == 0 {
+            return 0;
+        }
+        let n = s.request.tokens.len();
+        if r.core.draft_off || s.request.max_tokens <= 1 || n > r.core.max_ctx {
+            return tail;
+        }
+        let Some(keep) = Self::keep_window(r) else {
+            return 0;
+        };
+        tail.max(keep.min(n).saturating_add(r.core.target.yoco_tap_back()))
+    }
+
     fn ingests(r: &BatchDfly<'_>, s: &Prefill<i32>, end: usize) -> bool {
         let n = s.request.tokens.len();
         !r.core.draft_off
@@ -134,6 +153,7 @@ impl Dfly<'_> {
     fn free_slot(r: &mut BatchDfly<'_>, slot: u32, mut history: Vec<u32>) {
         let (len, fed) = (history.len(), r.draft.fed[slot as usize]);
         assert!(fed <= len, "drafter fed {fed} rows past history {len}");
+        let floor = std::mem::take(&mut r.draft.slot_floor[slot as usize]);
         let valid_from = r.draft.valid_from[slot as usize];
         let need_from = Self::keep_window(r).map_or(0, |keep| len.saturating_sub(keep));
         let ring_ok = fed == len && valid_from <= need_from;
@@ -142,7 +162,7 @@ impl Dfly<'_> {
         let keep = match r.exact_reuse() {
             true if ring_ok => len,
             true => 0,
-            false if valid_from == 0 => fed,
+            false if valid_from == 0 && floor == 0 => fed,
             false => 0,
         };
         history.truncate(keep);
@@ -151,6 +171,9 @@ impl Dfly<'_> {
         let exact = r.exact_reuse().then_some((snaps, 0, written));
         let history = if r.reuse { history } else { Vec::new() };
         r.core.retire(slot, history, exact);
+        if let Some(kept) = r.core.kept.as_mut() {
+            kept.set_exact_floor(slot, floor);
+        }
     }
 
     pub(crate) fn try_slot_pages(
@@ -314,6 +337,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let draft = Self {
             drafter,
             snaps: SlotSnaps::new(slots),
+            slot_floor: vec![0; slots],
             fed: vec![0; slots],
             valid_from: vec![0; slots],
             peak: vec![0; slots],
@@ -339,6 +363,10 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         usize::from(r.exact_reuse()) * exact_tail_split(r.core.target)
     }
 
+    fn yoco_tail(r: &BatchDfly<'a>, s: &Prefill<i32>) -> usize {
+        Self::yoco_tail_for(r, s)
+    }
+
     fn grow(r: &mut BatchDfly<'a>, rows: &[Row]) -> Res<()> {
         dual_ensure_pages(&mut r.core, r.draft.drafter, rows)
     }
@@ -352,11 +380,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         rows: &[Row],
         packed: &[Packed<i32>],
     ) -> Res<Option<Launched>> {
-        let need_taps = packed
-            .iter()
-            .any(|s| Self::taps_at(r, &s.seq, s.pos0 + s.len));
-        if !need_taps {
-            r.core.target.fill_local(rows)?;
+        if r.fill_if_no_taps(rows, packed, |d| &mut d.slot_floor)? {
             return Ok(None);
         }
         let finals = packed
@@ -488,6 +512,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     }
 
     fn drop_slot(r: &mut BatchDfly<'a>, slot: u32) {
+        r.draft.slot_floor[slot as usize] = 0;
         r.draft.fed[slot as usize] = 0;
         r.draft.valid_from[slot as usize] = 0;
         r.draft.peak[slot as usize] = 0;
@@ -531,6 +556,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             }
             return Err(err);
         }
+        r.draft.slot_floor[item.slot as usize] = 0;
         r.draft.fed[item.slot as usize] = skip;
         r.draft.valid_from[item.slot as usize] = if skip == 0 {
             0
