@@ -28,7 +28,7 @@ fn save_overlay_or_toml() {
 
     // `.toml` stays a recipe, and needs nothing from the server.
     save.output = Some(toml.clone());
-    save.base = Some("name = \"t\"\n\n[weights]\nhf = \"a/b\"\n".into());
+    std::fs::write(&toml, "name = \"t\"\n\n[weights]\nhf = \"a/b\"\n").unwrap();
     save_recipe(&body, &save, &*Mock::of(8)).unwrap();
     let text = std::fs::read_to_string(&toml).unwrap();
     assert!(
