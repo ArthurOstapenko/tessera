@@ -12,11 +12,6 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Norm, Port};
 
-fn mk(sh: &[usize], rng: &mut Noise) -> Tensor {
-    let n = sh.iter().product();
-    Tensor::f32(sh.to_vec(), (0..n).map(|_| rng.draw() * 2.0).collect())
-}
-
 fn pos3(r: usize, s: usize) -> [Tensor; 3] {
     let u = |f: fn(usize, usize) -> usize| {
         Tensor::u32(vec![1, r], (0..r).map(|i| f(i, s) as u32).collect())
@@ -81,8 +76,10 @@ fn axes_rope_parity() {
         let (rows, hd) = (13usize, ax.iter().sum::<u64>() as usize);
         let g = graph(rows as u64, h, ax, norm, right, share);
         let mut rng = Noise(42 + hd as u64 + u64::from(share));
-        let (x, [p0, p1, p2]) = (mk(&[1, rows, h as usize * hd], &mut rng), pos3(rows, hd));
-        let ws: Vec<_> = norm.then(|| mk(&[hd], &mut rng)).into_iter().collect();
+        let x = rng.scaled(&[1, rows, h as usize * hd], false, 2.0);
+        let [p0, p1, p2] = pos3(rows, hd);
+        let w = norm.then(|| rng.scaled(&[hd], false, 2.0));
+        let ws: Vec<_> = w.into_iter().collect();
         let ins = [x, p0, p1, p2];
         let want = run(&g, &ws, 0, &ins).unwrap();
         let form = if bf16 { BF16_FORM } else { F32_FORM };
@@ -115,7 +112,7 @@ fn axes_rope_parity() {
 fn axes_rope_dynamic() {
     let (ax, h, hd) = ([16u64, 56, 56], 4u64, 128usize);
     let (g, mut rng) = (graph(32, h, ax, true, false, false), Noise(99));
-    let w = mk(&[hd], &mut rng);
+    let w = rng.scaled(&[hd], false, 2.0);
     let mut cache = Cache::default();
     for s in runs() {
         let dev = Device::guess(&s).pinned(Pins::all(F32_FORM).activations(BF16_FORM));
@@ -134,7 +131,7 @@ fn axes_rope_dynamic() {
         for rows in [7usize, 19] {
             let (n, [p0, p1, p2], [q0, q1, q2]) =
                 (rows * h as usize * hd, pos3(rows, rows), pos3(32, rows));
-            let x = mk(&[1, rows, h as usize * hd], &mut rng);
+            let x = rng.scaled(&[1, rows, h as usize * hd], false, 2.0);
             let want = run(&g, std::slice::from_ref(&w), 0, &[x.clone(), p0, p1, p2]).unwrap();
             let mut xp = x.floats().unwrap().to_vec();
             xp.resize(32 * h as usize * hd, 0.0);

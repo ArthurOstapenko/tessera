@@ -55,6 +55,11 @@ impl Mode {
     }
 }
 
+fn port(role: Role, dims: Vec<DimExpr>, dtype: DType) -> Port {
+    let ty = TensorType::new(dims, dtype);
+    Port { role, ty }
+}
+
 fn zc_norm(
     x: &tessera_trace::Tensor,
     gain: tessera_trace::Tensor,
@@ -97,24 +102,13 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
         true => DimExpr::from(HeadDim) * 2u64,
         false => DimExpr::from(HeadDim),
     };
-    let q_tok = Port {
-        role: Role::Tokens,
-        ty: TensorType::new(vec![Rows.into(), Heads.into(), q_dim_expr], DType::F32),
-    };
-    let tok = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-    };
-    let id = |role| Port {
-        role,
-        ty: TensorType::new([Rows], DType::U32),
-    };
+    let floats = |dims| port(Role::Tokens, dims, DType::F32);
+    let q_tok = floats(vec![Rows.into(), Heads.into(), q_dim_expr]);
+    let tok = floats(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
+    let id = |role| port(role, vec![Rows.into()], DType::U32);
     let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (keys, vals) = (m.kept(kept.clone()), m.kept(kept));
-    let w_port = Port {
-        role: Role::Tokens,
-        ty: TensorType::new([HeadDim], DType::F32),
-    };
+    let w_port = floats(vec![HeadDim.into()]);
     let mut ports = vec![q_tok, tok.clone(), tok];
     let w_n = mode.weights();
     for _ in 0..w_n {
@@ -123,10 +117,8 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
     ports.push(id(Role::Slots));
     ports.push(id(Role::Positions));
     if matches!(mode, Mode::QkvMropePartial { .. }) {
-        ports.push(Port {
-            role: Role::Positions,
-            ty: TensorType::new(vec![Rows.into(), DimExpr::from(3u64)], DType::U32),
-        });
+        let dims = vec![Rows.into(), 3u64.into()];
+        ports.push(port(Role::Positions, dims, DType::U32));
     }
     let ins = m.entry_many(EntryKind::Step, &ports);
     let (q_in, k_in, v_in) = (ins[0].clone(), ins[1].clone(), ins[2].clone());
@@ -259,7 +251,6 @@ fn verify_case(
             )
         })
         .collect();
-    let (q_elems, elems) = (q_heads * q_dim, heads * dim);
     for settings in runs() {
         for &(x_f, kv_f, tol) in forms {
             let mut store = Store::default();
@@ -267,18 +258,9 @@ fn verify_case(
             for (slots, pos) in batches {
                 let n = slots.len();
                 let mut inputs = vec![
-                    Tensor::f32(
-                        vec![n, q_heads, q_dim],
-                        (0..n * q_elems).map(|_| draws.draw()).collect(),
-                    ),
-                    Tensor::f32(
-                        vec![n, heads, dim],
-                        (0..n * elems).map(|_| draws.draw()).collect(),
-                    ),
-                    Tensor::f32(
-                        vec![n, heads, dim],
-                        (0..n * elems).map(|_| draws.draw()).collect(),
-                    ),
+                    draws.tensor(vec![n, q_heads, q_dim]),
+                    draws.tensor(vec![n, heads, dim]),
+                    draws.tensor(vec![n, heads, dim]),
                 ];
                 inputs.extend(weights.iter().cloned());
                 inputs.push(Tensor::u32(vec![n], slots.clone()));
@@ -330,14 +312,8 @@ fn kv_norm_scatter_matches() {
         (Some(12), Mode::L2Clip, "l2_clip_scatter"),
         (Some(12), Mode::BareRms, "rms_scatter"),
     ] {
-        verify_case(
-            ([4, 4, 64], win, win.is_some()),
-            mode,
-            expect,
-            &bs,
-            fs,
-            &mut draws,
-        );
+        let spec = ([4, 4, 64], win, win.is_some());
+        verify_case(spec, mode, expect, &bs, fs, &mut draws);
     }
     let n = "kv_norm_scatter";
     let mut d = Device::default().favoring(n);
@@ -364,14 +340,8 @@ fn kv_rope_scatter_matches() {
         (8, Some(12), Qkv(Some(Adj)), "qkv_rope_scatter"),
         (8, None, Qkv(Some(Hlv)), "qkv_rope_scatter"),
     ] {
-        verify_case(
-            ([qh, 2, 128], win, false),
-            mode,
-            expect,
-            &bs,
-            fs,
-            &mut draws,
-        );
+        let spec = ([qh, 2, 128], win, false);
+        verify_case(spec, mode, expect, &bs, fs, &mut draws);
     }
 }
 
@@ -438,50 +408,20 @@ fn kv_partial_rope_matches() {
         (BF16_FORM, BF16_FORM, 2e-2),
         (BF16_FORM, FP8_FORM, 2e-1),
     ];
+    let qzp = |rotary, strided_q| Qzp { rotary, strided_q };
+    let (rotary, sections) = (64, [11, 11, 10]);
+    let qmr = Qmr { rotary, sections };
     for (qh, dim, mode, expect) in [
         (4, 256, Zp { rotary: 64 }, "rms_rope_scatter"),
-        (
-            8,
-            256,
-            Qzp {
-                rotary: 64,
-                strided_q: true,
-            },
-            "qkv_rope_scatter",
-        ),
-        (
-            4,
-            256,
-            Qzp {
-                rotary: 256,
-                strided_q: false,
-            },
-            "qkv_rope_scatter",
-        ),
-        (
-            8,
-            256,
-            Qmr {
-                rotary: 64,
-                sections: [11, 11, 10],
-            },
-            "qkv_rope_scatter",
-        ),
+        (8, 256, qzp(64, true), "qkv_rope_scatter"),
+        (4, 256, qzp(256, false), "qkv_rope_scatter"),
+        (8, 256, qmr, "qkv_rope_scatter"),
     ] {
-        verify_case(
-            ([qh, 2, dim], None, false),
-            mode,
-            expect,
-            &bs,
-            fs,
-            &mut draws,
-        );
+        let spec = ([qh, 2, dim], None, false);
+        verify_case(spec, mode, expect, &bs, fs, &mut draws);
     }
     // Verify default lowering picks qkv_rope_scatter on CUDA and ROCm int4/nvfp4.
-    let mode = Qmr {
-        rotary: 64,
-        sections: [11, 11, 10],
-    };
+    let mode = qmr;
     let g = scatter_graph(16, 2, 256, None, mode);
     let (cuda, rocm) = (sm_120(), gpu("rocm", "gfx1151", 40, 256e9));
     for (p, kv, want_f) in [
@@ -574,28 +514,17 @@ fn qsa_indexer_graph() -> Graph {
         vec![DimExpr::from(Seqs), Context.into(), 128u64.into()],
         DType::F32,
     ));
-    let tp = |d: Vec<DimExpr>| Port {
-        role: Role::Tokens,
-        ty: TensorType::new(d, DType::F32),
-    };
+    let tp = |d: Vec<DimExpr>| port(Role::Tokens, d, DType::F32);
+    let id = |role, d: Vec<DimExpr>| port(role, d, DType::U32);
     let ins = m.entry_many(
         EntryKind::Step,
         &[
             tp(vec![Rows.into(), 640u64.into()]),
             tp(vec![128u64.into()]),
             tp(vec![128u64.into()]),
-            Port {
-                role: Role::Slots,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new(vec![Rows.into(), 3u64.into()], DType::U32),
-            },
+            id(Role::Slots, vec![Rows.into()]),
+            id(Role::Positions, vec![Rows.into()]),
+            id(Role::Positions, vec![Rows.into(), 3u64.into()]),
         ],
     );
     let (qk, q_w, k_w, slots, pos, mrope) = (&ins[0], &ins[1], &ins[2], &ins[3], &ins[4], &ins[5]);
@@ -701,14 +630,8 @@ fn kv_d512_matches() {
         let p = lower(&g, 0, &[(Context, 32), (Rows, 4)], &d).unwrap();
         let st = p.steps.iter().find(|s| s.kernel.name() == expect).unwrap();
         assert!(st.kernel.entry().contains("_c4"), "{}", st.kernel.entry());
-        verify_case(
-            ([8, 2, 512], None, false),
-            mode,
-            expect,
-            &bs,
-            &[(f3, rkv, tol)],
-            &mut draws,
-        );
+        let spec = ([8, 2, 512], None, false);
+        verify_case(spec, mode, expect, &bs, &[(f3, rkv, tol)], &mut draws);
     };
     run(Mode::TurnedRms(64), bf, rp, f3, 1e-4);
     run(Mode::WeightedRms(Some(Pairs::Halves)), fp, rp, bf, 2e-2);

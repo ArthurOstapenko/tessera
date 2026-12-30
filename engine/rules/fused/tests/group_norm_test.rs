@@ -21,7 +21,8 @@ fn port(dims: Vec<DimExpr>) -> Port {
     }
 }
 
-fn gn_graph(s: u64, p: u64, g: u64, per: u64, silu: bool, dyn_seq: bool) -> Graph {
+fn gn_graph(sizes: [usize; 4], silu: bool, dyn_seq: bool) -> Graph {
+    let [s, p, g, per] = sizes.map(|v| v as u64);
     let w = g * per;
     let d = if dyn_seq {
         Dim::bounded(Seqs, s)
@@ -104,14 +105,7 @@ fn group_norm_parity() {
     ];
     for (seqs, pixels, groups, per, silu, bias, form) in cases {
         let w = groups * per;
-        let g = gn_graph(
-            seqs as u64,
-            pixels as u64,
-            groups as u64,
-            per as u64,
-            silu,
-            false,
-        );
+        let g = gn_graph([seqs, pixels, groups, per], silu, false);
         let inputs = make_inputs(seqs, pixels, w, bias, form, &mut rng);
         let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
@@ -136,7 +130,7 @@ fn group_norm_parity() {
 fn group_norm_large_mean() {
     let (pixels, groups, per) = (512usize, 32usize, 8usize);
     let w = groups * per;
-    let g = gn_graph(1, pixels as u64, groups as u64, per as u64, false, false);
+    let g = gn_graph([1, pixels, groups, per], false, false);
     let inputs = make_inputs(1, pixels, w, 1000.0, F32_FORM, &mut Noise(2026));
     let [xf, wf, bf] = inputs.each_ref().map(|t| t.floats().unwrap());
     let mut want = vec![0.0f32; xf.len()];
@@ -172,14 +166,7 @@ fn group_norm_large_mean() {
 fn group_norm_dynamic_seqs() {
     let (max_s, live_s, pixels, groups, per) = (4usize, 2usize, 64usize, 8usize, 4usize);
     let w = groups * per;
-    let g = gn_graph(
-        max_s as u64,
-        pixels as u64,
-        groups as u64,
-        per as u64,
-        true,
-        true,
-    );
+    let g = gn_graph([max_s, pixels, groups, per], true, true);
     let inputs = make_inputs(live_s, pixels, w, 0.0, F32_FORM, &mut Noise(1234));
     let want = run(&g, &[], 0, &inputs).unwrap().remove(0);
     for s in runs() {
