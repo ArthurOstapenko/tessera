@@ -50,7 +50,7 @@ fn embed_stem(slices: &[Slice]) -> &'static str {
 
 const FAMILY: Family<Config> = Family {
     config: parse_config,
-    open: |dir, manifest, _| tessera_bundle_core::offer(dir, manifest),
+    wrap: |inner, _| inner,
     rules: |slices| {
         let embed = embed_stem(slices);
         let shared = shared_mlp_sublayers(slices);

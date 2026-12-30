@@ -764,10 +764,7 @@ pub fn offer_for(
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
     let base = tessera_exlr8::open_with_vocab(dir, manifest, overrides.target_vocab())?;
-    match overrides.dense_overlay() {
-        Some(overlay) => Ok(tessera_exlr8::overlay_dense(base, overlay, manifest)?),
-        None => Ok(base),
-    }
+    arch::overlaid(base, overrides.dense_overlay(), manifest)
 }
 
 /// Reads a model directory: `slots` sequences of `context` rows.

@@ -149,13 +149,13 @@ pub fn from_opened<C>(
 /// Weight rules for a config, plain or rotated.
 pub type RulesFor<C> = Box<dyn Fn(&C, bool) -> Vec<Rule>>;
 
-/// Opens a family's offer: folder, manifest, config.
-pub type OpenFor<C> = fn(&Path, Option<&str>, &C) -> Result<Box<dyn Offer>>;
+/// Puts a family's own reader over an opened offer.
+pub type WrapFor<C> = fn(Box<dyn Offer>, &C) -> Box<dyn Offer>;
 
 /// How one streamed family reads, opens and traces its model.
 pub struct Family<C> {
     pub config: fn(&str, [u64; 2]) -> Result<C>,
-    pub open: OpenFor<C>,
+    pub wrap: WrapFor<C>,
     /// Weight rules from the offered slices.
     pub rules: fn(&[Slice]) -> RulesFor<C>,
     pub stack: fn(&mut C) -> &mut Stack,
@@ -169,11 +169,9 @@ impl<C: Clone + Send + Sync + 'static> Family<C> {
     /// The step or forward graph with streamed weights.
     pub fn build(&self, ask: &Ask, is_step: bool) -> Result<Built> {
         let cfg = (self.config)(ask.json, ask.sizes)?;
-        let offer = (self.open)(ask.dir, ask.manifest, &cfg)?;
-        let offer = match ask.overrides.dense_overlay() {
-            Some(overlay) => tessera_exlr8::overlay_dense(offer, overlay, ask.manifest)?,
-            None => offer,
-        };
+        let raw = crate::offer(ask.dir, ask.manifest)?;
+        let raw = arch::overlaid(raw, ask.overrides.dense_overlay(), ask.manifest)?;
+        let offer = (self.wrap)(raw, &cfg);
         let make = (self.rules)(&offer.slices());
         arch::streamed(offer, ask, is_step, cfg, self.stack, make, self.traces)
     }
@@ -182,12 +180,12 @@ impl<C: Clone + Send + Sync + 'static> Family<C> {
     pub fn part(&self, cut: &Cut) -> Result<Part> {
         let cfg = (self.config)(cut.json, cut.sized(self.part_context))?;
         let layers = (self.stack)(&mut cfg.clone()).layers;
-        let probe = (self.open)(&cut.dir, cut.manifest, &cfg)?;
+        let probe = (self.wrap)(crate::offer(&cut.dir, cut.manifest)?, &cfg);
         let make = (self.rules)(&probe.slices());
-        let (open, held) = (self.open, cfg.clone());
+        let (wrap, held) = (self.wrap, cfg.clone());
         let steps = [self.traces[1], self.traces[3]];
         from_opened(cut, cfg, layers, make, steps, move |dir, manifest| {
-            open(dir, manifest, &held)
+            Ok(wrap(crate::offer(dir, manifest)?, &held))
         })
     }
 }
