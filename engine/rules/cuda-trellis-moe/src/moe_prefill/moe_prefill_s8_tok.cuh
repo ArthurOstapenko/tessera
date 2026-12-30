@@ -71,13 +71,21 @@ static __device__ __forceinline__ void fc1_tok_loop_ld(
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : (K2 > UK2 ? K2 : UK2);
     constexpr bool USE_PAIR = (NT >= 8u);
     u32 pref[trellis::blk_regs_b<MAX_K2, BOOK>];
+    auto get_pol = [&]() {
+#if PF_USE_TMA
+        return wpol;
+#else
+        (void)wpol;
+        return pf_wpol(keep_l2);
+#endif
+    };
     auto ld_g = [&](const u8* p) {
-        if constexpr (K2 == 0u) ld_w_rt<MAX_K2>(g_ek, p, tid, g_aln, wpol, pref);
-        else pf_ld_w<K2, BOOK>(p, tid, g_aln, keep_l2, wpol, pref);
+        if constexpr (K2 == 0u) ld_w_rt<MAX_K2>(g_ek, p, tid, g_aln, get_pol(), pref);
+        else pf_ld_w<K2, BOOK>(p, tid, g_aln, keep_l2, get_pol(), pref);
     };
     auto ld_u = [&](const u8* p) {
-        if constexpr (UK2 == 0u) ld_w_rt<MAX_K2>(u_ek, p, tid, u_aln, wpol, pref);
-        else pf_ld_w<UK2, BOOK>(p, tid, u_aln, keep_l2, wpol, pref);
+        if constexpr (UK2 == 0u) ld_w_rt<MAX_K2>(u_ek, p, tid, u_aln, get_pol(), pref);
+        else pf_ld_w<UK2, BOOK>(p, tid, u_aln, keep_l2, get_pol(), pref);
     };
     auto st_g = [&](u32* wt) {
         if constexpr (K2 == 0u) st_w_rt<MAX_K2>(g_ek, pref, tid, wt);
@@ -128,8 +136,8 @@ static __device__ __forceinline__ void fc1_tok_loop(
     u32 nblk, u32 tid, u32 j, u32 lane, u32 nr, u32 active_ti, bool keep_l2, u32 wm_pk, u32 wmu_pk,
     u64* mbar, u32 btab[2][NT * 256u], float sc[2][2][BM], const u32 rids[BM], u32* wt0, u32* wt1,
     float ag[NT][4], float au[NT][4], u32 g_ek = K2, u32 u_ek = UK2) {
-    u64 wpol = pf_wpol(keep_l2);
 #if PF_USE_TMA
+    u64 wpol = pf_wpol(keep_l2);
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : (K2 > UK2 ? K2 : UK2);
     constexpr bool USE_PAIR = (NT >= 8u);
     u32 g_bytes = (K2 == 0u) ? (g_ek << 10u) : (64u * trellis::tile_bytes_b<K2, BOOK>);
@@ -159,6 +167,7 @@ static __device__ __forceinline__ void fc1_tok_loop(
     }
 #else
     (void)mbar;
+    u64 wpol = 0ull;
 #endif
     fc1_tok_loop_ld<K2, UK2, BOOK, NT, BM>(
         g_base, u_base, g_stride, u_stride, g_aln, u_aln, x_tok, sc_base, gsu_row, usu_row, tokens,
