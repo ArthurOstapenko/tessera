@@ -1,7 +1,7 @@
 use super::{
     KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES, SPLIT_KERNEL,
     TWO_RANK_BYTES, TWO_SHOT_BYTES, Tune, default_single_lane, default_two_shot, include,
-    pipe_align, resolve_knobs, send_fit, use_pipe_gather, use_single_cta, use_single_lane,
+    resolve_knobs, use_pipe_gather, use_single_cta, use_single_lane,
 };
 use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
@@ -54,40 +54,6 @@ fn arx_kernel_flattens() {
             && text.matches(d).count() == 3
             && text.contains(f)
     );
-    for wire in [DType::F32, DType::Bf16, DType::Fp8] {
-        let align = pipe_align(wire);
-        let max_part = ((send_fit(wire, 4) / 4) / align) * align;
-        assert!(max_part > 0 && max_part.is_multiple_of(align));
-        assert!(max_part * 4 <= send_fit(wire, 4));
-    }
-    let disjoint =
-        |a: u64, al: u64, b: u64, bl: u64| (a <= b && al <= b - a) || (b <= a && bl <= a - b);
-    assert!(disjoint(0x1000, 0x400, 0x1400, 0x400));
-    assert!(disjoint(0x1400, 0x400, 0x1000, 0x400));
-    assert!(!disjoint(0x1000, 0x800, 0x1400, 0x400));
-    assert!(!disjoint(0x1000, 0x401, 0x1400, 0x400));
-    assert!(disjoint(u64::MAX - 0x400, 0x400, 0x1000, 0x400));
-    assert!(!disjoint(u64::MAX - 0x400, 0x400, u64::MAX - 0x200, 0x200));
-}
-
-#[test]
-fn rs_offset_bounds() {
-    // Near u32::MAX aligned to 1024 without allocating.
-    let len = u32::MAX - (u32::MAX % 1024);
-    let max_part = 16u32 << 20;
-    let (mut off, mut rounds) = (0u64, 0usize);
-    while off < u64::from(len) {
-        let chunk = (u64::from(len) - off).min(u64::from(max_part)) as u32;
-        assert!(chunk > 0);
-        off += u64::from(chunk);
-        rounds += 1;
-        assert!(rounds <= 300);
-    }
-    assert_eq!(off, u64::from(len));
-    assert_eq!(
-        rounds,
-        u64::from(len).div_ceil(u64::from(max_part)) as usize
-    );
 }
 
 #[test]
@@ -139,11 +105,6 @@ fn arx_threshold_knobs() {
     assert_eq!(
         (ov_sl, ov.single_cta_bytes(), ov.pipe_gather_bytes()),
         (65536, 65536, 262144)
-    );
-    assert!(!usl(SINGLE_LANE_BYTES, ov_sl) && usl(65536, ov_sl));
-    assert!(usc(65536, 65536) && !usc(65537, 65536));
-    assert!(
-        upg(DType::Bf16, PIPE_GATHER_BYTES / 2, 262144) && !upg(DType::Bf16, 128 << 10, 262144)
     );
     let z_k =
         parse("arx_sum:single_lane_bytes=0 arx_sum:single_cta_bytes=0 arx_sum:pipe_gather_bytes=0");

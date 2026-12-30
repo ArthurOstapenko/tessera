@@ -8,7 +8,6 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_p2p_ce::grid::forward_overlap;
 use tessera_registry::progress::{Progress, Unit};
 use tessera_resident::{Error, backend, persistent};
 use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
@@ -16,7 +15,8 @@ use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 mod chunk;
 use chunk::{
     LANES_RING_BIT, LANES_SINGLE_BIT, MAX_RANKS, THREADS, fp4_bytes, fp4_elems, fp4_send_fit,
-    pipe_align, pipe_step, send_fit, slot, sum_chunk_fit, use_single_cta, wire_bytes, wire_elems,
+    one_shot_elems, pipe_align, pipe_step, send_fit, slot, sum_chunk_fit, use_single_cta,
+    wire_bytes, wire_elems,
 };
 pub(crate) use chunk::{
     MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, TWO_RANK_BYTES, default_single_lane,
@@ -26,7 +26,8 @@ pub(crate) use chunk::{
 pub(crate) use chunk::{SINGLE_LANE_BYTES, TWO_SHOT_BYTES};
 mod split;
 use split::{
-    Fp4Kernels, NormKernels, SplitKernels, balanced_part, compile_tail, compile_wired, kernel_count,
+    AgShape, Fp4Kernels, NormKernels, SplitKernels, ag_shape, balanced_part, compile_pair,
+    compile_tail, kernel_count,
 };
 
 const KERNEL: &str = include_str!("arx.cu");
@@ -130,21 +131,15 @@ pub struct Arx<D: Device> {
     ctx: D,
     link: ArxLink,
     mem: ArxMem,
-    one: [D::Kernel; 3],
-    one_bf16: [D::Kernel; 3],
+    /// Kernels indexed `[bf16 io][slot(wire)]`, or `[bf16 io]`.
+    one: [[D::Kernel; 3]; 2],
     norm: NormKernels<D>,
-    two: [D::Kernel; 3],
-    two_bf16: [D::Kernel; 3],
-    rs: [D::Kernel; 3],
-    rs_bf16: [D::Kernel; 3],
-    gr: [D::Kernel; 3],
-    gr_bf16: [D::Kernel; 3],
-    gr1: [D::Kernel; 3],
-    gr1_bf16: [D::Kernel; 3],
-    allgather: D::Kernel,
-    allgather_bf16: D::Kernel,
-    allgather_uneven: D::Kernel,
-    allgather_uneven_bf16: D::Kernel,
+    two: [[D::Kernel; 3]; 2],
+    rs: [[D::Kernel; 3]; 2],
+    gr: [[D::Kernel; 3]; 2],
+    gr1: [[D::Kernel; 3]; 2],
+    allgather: [D::Kernel; 2],
+    allgather_uneven: [D::Kernel; 2],
     move_fwd: D::Kernel,
     split: Option<SplitKernels<D>>,
     fp4: Option<Fp4Kernels<D>>,
@@ -216,25 +211,14 @@ where
             Unit::Items,
             Some(kernel_count(resolved.split_phase, fp4_ops)),
         );
-        let wired = |b: &str| compile_wired(ctx, &text, b, &step);
-        let one = wired("one")?;
-        let one_bf16 = wired("one_bf16io")?;
+        let pair = |b: &str| compile_pair(ctx, &text, b, &step);
+        let one = pair("one")?;
         let norm = NormKernels::compile(ctx, &text, &step)?;
-        let two = wired("two")?;
-        let two_bf16 = wired("two_bf16io")?;
-        let rs = wired("rs")?;
-        let rs_bf16 = wired("rs_bf16io")?;
-        let gr = wired("gr")?;
-        let gr_bf16 = wired("gr_bf16io")?;
-        let gr1 = wired("gr1")?;
-        let gr1_bf16 = wired("gr1_bf16io")?;
-        let [
-            allgather,
-            allgather_bf16,
-            allgather_uneven,
-            allgather_uneven_bf16,
-            move_fwd,
-        ] = compile_tail(ctx, &text, &step)?;
+        let two = pair("two")?;
+        let rs = pair("rs")?;
+        let gr = pair("gr")?;
+        let gr1 = pair("gr1")?;
+        let [ag, ag_bf16, uneven, uneven_bf16, move_fwd] = compile_tail(ctx, &text, &step)?;
         let (split, split_text) = if resolved.split_phase {
             let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &include, &options)?.text;
             if !prefix.is_empty() {
@@ -272,20 +256,13 @@ where
             link,
             mem,
             one,
-            one_bf16,
             norm,
             two,
-            two_bf16,
             rs,
-            rs_bf16,
             gr,
-            gr_bf16,
             gr1,
-            gr1_bf16,
-            allgather,
-            allgather_bf16,
-            allgather_uneven,
-            allgather_uneven_bf16,
+            allgather: [ag, ag_bf16],
+            allgather_uneven: [uneven, uneven_bf16],
             move_fwd,
             split,
             fp4,
@@ -336,6 +313,29 @@ where
         blocks.clamp(1, cap)
     }
 
+    /// Grid for a gather that moves `elems` vector-wide elements.
+    fn gather_grid(&self, elems: usize, bf16: bool, cap: u32) -> u32 {
+        let vec_w = if bf16 { 8 } else { 4 };
+        self.grid(elems.div_ceil((THREADS * vec_w) as usize) as u32, cap)
+    }
+
+    /// The `lanes` argument, with the single-lane bit when `single`.
+    fn lane_word(&self, single: bool) -> u32 {
+        self.mem.lanes | if single { LANES_SINGLE_BIT } else { 0 }
+    }
+
+    fn launch_on(
+        &self,
+        kernel: &<D as Device>::Kernel,
+        grid: u32,
+        args: &mut KernelArgs,
+    ) -> Result<(), Error> {
+        self.ctx.programmatic(self.pdl);
+        Ok(self
+            .ctx
+            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, args)?)
+    }
+
     pub(super) fn launch_sum_dispatch(
         &mut self,
         op: SplitSum,
@@ -347,12 +347,7 @@ where
         args.u64(op.from).u64(op.to).u32(n);
         let wbytes = wire_bytes(op.wire, op.len);
         let single = !self.direct_stage && !two && use_single_lane(wbytes, self.single_lane_bytes);
-        let lanes = if single {
-            self.mem.lanes | LANES_SINGLE_BIT
-        } else {
-            self.mem.lanes
-        };
-        self.finish_args_with(&mut args, lanes);
+        self.finish_args_with(&mut args, self.lane_word(single));
         let units = (self.ctx.platform().units as u32).max(1);
         let cap = if wait_only {
             self.max_grid_cap.min(units)
@@ -364,37 +359,19 @@ where
         } else {
             self.grid(n.div_ceil(pipe_step(op.wire)), cap)
         };
-        let kernel = match (wait_only, two, op.bf16) {
-            (false, true, _)
+        let (io, w) = (usize::from(op.bf16), slot(op.wire));
+        let kernel = match (wait_only, two) {
+            (false, true)
                 if op.wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.two.is_some()) =>
             {
-                &self.fp4.as_ref().expect("fp4").two.as_ref().expect("two")[usize::from(op.bf16)]
+                &self.fp4.as_ref().expect("fp4").two.as_ref().expect("two")[io]
             }
-            (false, true, true) => &self.two_bf16[slot(op.wire)],
-            (false, true, false) => &self.two[slot(op.wire)],
-            (false, false, true) => &self.one_bf16[slot(op.wire)],
-            (false, false, false) => &self.one[slot(op.wire)],
-            (true, false, true) => {
-                &self.split.as_ref().expect("split enabled").one_wait_bf16[slot(op.wire)]
-            }
-            (true, false, false) => {
-                &self.split.as_ref().expect("split enabled").one_wait[slot(op.wire)]
-            }
-            (true, true, _) => return Err(Error::Plan("two-shot split wait unsupported".into())),
+            (false, true) => &self.two[io][w],
+            (false, false) => &self.one[io][w],
+            (true, false) => &self.split.as_ref().expect("split enabled").one_wait[io][w],
+            (true, true) => return Err(Error::Plan("two-shot split wait unsupported".into())),
         };
-        self.ctx.programmatic(self.pdl);
-        Ok(self
-            .ctx
-            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?)
-    }
-
-    fn launch_move_fwd(&mut self, src: u64, dst: u64, bytes: u64) -> Result<(), Error> {
-        let mut args = KernelArgs::new();
-        args.u64(src).u64(dst).u64(bytes);
-        self.ctx.programmatic(self.pdl);
-        Ok(self
-            .ctx
-            .launch(&self.move_fwd, (1, 1, 1), (THREADS, 1, 1), 0, &mut args)?)
+        self.launch_on(kernel, grid, &mut args)
     }
 
     fn launch_sum(
@@ -414,12 +391,12 @@ where
             .checked_mul(elem_bytes)
             .ok_or_else(|| Error::Plan("arx sum byte size overflow".into()))?;
         let first = sum_chunk_fit(len, wire, ranks, two_shot, self.two_shot_bytes, fp4_mode);
-        let src_base = if first.0 < len && forward_overlap(from, to, total_bytes as u64) {
-            self.launch_move_fwd(from, to, total_bytes as u64)?;
-            to
-        } else {
-            from
-        };
+        let src_base = crate::stage_forward_overlap(
+            &self.ctx,
+            &self.move_fwd,
+            (THREADS, self.pdl, first.0 < len),
+            (from, to, total_bytes as u64),
+        )?;
         let mut off = 0usize;
         while off < len {
             let (step, use_two) = if off == 0 {
@@ -478,31 +455,15 @@ where
             let t = to + (r0 * cols * elem_bytes) as u64;
             let bytes = r_cnt * width * elem_bytes;
             let single = use_single_lane(bytes, self.single_lane_bytes);
-            let lanes = if single {
-                self.mem.lanes | LANES_SINGLE_BIT
-            } else {
-                self.mem.lanes
-            };
             let mut args = self.base_args();
             args.u64(f).u64(t).u32(r_cnt as u32).u32(width as u32);
-            self.finish_args_with(&mut args, lanes);
-            let vec_w = if bf16 { 8 } else { 4 };
+            self.finish_args_with(&mut args, self.lane_word(single));
             let grid = if use_single_cta(bytes, self.single_cta_bytes) {
                 1
             } else {
-                self.grid(
-                    (r_cnt * cols).div_ceil((THREADS * vec_w) as usize) as u32,
-                    self.gather_max_grid,
-                )
+                self.gather_grid(r_cnt * cols, bf16, self.gather_max_grid)
             };
-            let kernel = if bf16 {
-                &self.allgather_bf16
-            } else {
-                &self.allgather
-            };
-            self.ctx.programmatic(self.pdl);
-            self.ctx
-                .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+            self.launch_on(&self.allgather[usize::from(bf16)], grid, &mut args)?;
             r0 += r_cnt;
         }
         Ok(true)
@@ -520,45 +481,27 @@ where
             bf16,
         } = op;
         let ranks = self.mem.ranks as usize;
-        let me = self.mem.rank as usize;
-        if self.broken
-            || rows == 0
-            || widths.len() != ranks
-            || !(2..=MAX_RANKS).contains(&ranks)
-            || widths.iter().any(|&w| w == 0 || u32::try_from(w).is_err())
-        {
-            return Ok(false);
-        }
-        let my_width = widths[me];
-        let Some(cols) = widths.iter().try_fold(0usize, |a, &w| a.checked_add(w)) else {
+        let shape = ag_shape(!self.broken, (self.mem.rank as usize, ranks), op);
+        let Some(AgShape {
+            my_width,
+            cols,
+            max_width,
+            cap_rows: step_rows,
+        }) = shape
+        else {
             return Ok(false);
         };
-        if my_width.checked_mul(rows) != Some(part) || cols.checked_mul(rows) != Some(total) {
-            return Ok(false);
-        }
         if widths.iter().all(|&w| w == my_width) {
             return self.launch_gather(from, to, part, total, rows, bf16);
         }
-        let max_width = *widths.iter().max().unwrap_or(&0);
         let elem_bytes = if bf16 { 2 } else { 4 };
-        if max_width
-            .checked_mul(elem_bytes)
-            .is_none_or(|b| b > ArxLink::SLOT_BYTES)
-        {
-            return Ok(false);
-        }
-        let step_rows = (ArxLink::SLOT_BYTES / elem_bytes / max_width).max(1);
         let mut packed = [0u64; 4];
         for (r, &w) in widths.iter().enumerate() {
             packed[r / 2] |= (w as u64) << ((r % 2) * 32);
         }
         let ring_bit = if self.mem.mesh { 0 } else { LANES_RING_BIT };
-        let (vec_w, mut rem) = (if bf16 { 8 } else { 4 }, rows);
-        let kernel = if bf16 {
-            &self.allgather_uneven_bf16
-        } else {
-            &self.allgather_uneven
-        };
+        let mut rem = rows;
+        let kernel = &self.allgather_uneven[usize::from(bf16)];
         while rem > 0 {
             let r_cnt = rem.min(step_rows);
             let r0 = rem - r_cnt;
@@ -567,24 +510,18 @@ where
             let max_bytes = r_cnt * max_width * elem_bytes;
             // Ring uneven gathers pad sends beyond peer tail.
             let single = self.mem.mesh && use_single_lane(max_bytes, self.single_lane_bytes);
-            let lanes = self.mem.lanes | ring_bit | if single { LANES_SINGLE_BIT } else { 0 };
             let mut args = self.base_args();
             args.u64(f).u64(t).u32(r_cnt as u32);
             for p in packed {
                 args.u64(p);
             }
-            self.finish_args_with(&mut args, lanes);
+            self.finish_args_with(&mut args, self.lane_word(single) | ring_bit);
             let grid = if use_single_cta(max_bytes, self.single_cta_bytes) {
                 1
             } else {
-                self.grid(
-                    (r_cnt * cols).div_ceil((THREADS * vec_w) as usize) as u32,
-                    self.gather_max_grid,
-                )
+                self.gather_grid(r_cnt * cols, bf16, self.gather_max_grid)
             };
-            self.ctx.programmatic(self.pdl);
-            self.ctx
-                .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+            self.launch_on(kernel, grid, &mut args)?;
             rem = r0;
         }
         Ok(true)
@@ -628,16 +565,13 @@ where
         self.finish_args_with(&mut args, self.mem.lanes);
         let elems = (len.min(step) * ranks) as u32;
         let grid = self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap);
+        let io = usize::from(local_bf16);
         let kernel = if fp4 {
-            &self.fp4.as_ref().expect("fp4").rs.as_ref().expect("rs")[usize::from(local_bf16)]
-        } else if local_bf16 {
-            &self.rs_bf16[slot(wire)]
+            &self.fp4.as_ref().expect("fp4").rs.as_ref().expect("rs")[io]
         } else {
-            &self.rs[slot(wire)]
+            &self.rs[io][slot(wire)]
         };
-        self.ctx.programmatic(self.pdl);
-        self.ctx
-            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        self.launch_on(kernel, grid, &mut args)?;
         Ok(true)
     }
 
@@ -671,8 +605,7 @@ where
                 let cap = (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align;
                 balanced_part(part, cap, part_align)
             }
-            (false, _, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
-            (false, _, _) => wire_elems(wire, ArxLink::SLOT_BYTES),
+            (false, _, _) => one_shot_elems(wire),
         };
         let elem_bytes = if local_bf16 { 2usize } else { 4usize };
         let mut off = 0usize;
@@ -683,7 +616,7 @@ where
                 && n.is_multiple_of(part_align)
                 && use_pipe_gather(wire, n * ranks, self.pipe_gather_bytes);
             if !use_pipe && fp4 {
-                n = n.min(wire_elems(DType::Fp8, ArxLink::SLOT_BYTES - 4096));
+                n = n.min(one_shot_elems(DType::Fp8));
             }
             let use_fp4 = fp4 && use_pipe;
             let wbytes = if use_fp4 {
@@ -692,33 +625,25 @@ where
                 wire_bytes(wire, n)
             };
             let single = !use_pipe && use_single_lane(wbytes, self.single_lane_bytes);
-            let lanes = if single {
-                self.mem.lanes | LANES_SINGLE_BIT
-            } else {
-                self.mem.lanes
-            };
             let mut args = self.base_args();
             args.u64(from + off_bytes)
                 .u64(to + off_bytes)
                 .u32(part_stride)
                 .u32(n as u32);
-            self.finish_args_with(&mut args, lanes);
+            self.finish_args_with(&mut args, self.lane_word(single));
             let elems = (n * ranks) as u32;
             let grid = match (use_pipe, use_single_cta(wbytes, self.single_cta_bytes)) {
                 (true, _) => self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap),
                 (false, true) => 1,
                 (false, false) => self.grid(elems.div_ceil(pipe_step(wire)), self.gather_max_grid),
             };
-            let kernel = match (use_pipe, use_fp4, local_bf16) {
-                (true, true, _) => &self.fp4.as_ref().expect("fp4").gr[usize::from(local_bf16)],
-                (true, false, true) => &self.gr_bf16[slot(wire)],
-                (true, false, false) => &self.gr[slot(wire)],
-                (false, _, true) => &self.gr1_bf16[slot(wire)],
-                (false, _, false) => &self.gr1[slot(wire)],
+            let io = usize::from(local_bf16);
+            let kernel = match (use_pipe, use_fp4) {
+                (true, true) => &self.fp4.as_ref().expect("fp4").gr[io],
+                (true, false) => &self.gr[io][slot(wire)],
+                (false, _) => &self.gr1[io][slot(wire)],
             };
-            self.ctx.programmatic(self.pdl);
-            self.ctx
-                .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+            self.launch_on(kernel, grid, &mut args)?;
             off += n;
         }
         Ok(true)
@@ -728,6 +653,26 @@ where
         self.carries(wire)
             .then_some(())
             .ok_or(tessera_run::Error::Wire(wire))
+    }
+
+    fn sum_typed(
+        &mut self,
+        from: u64,
+        to: u64,
+        len: usize,
+        wire: DType,
+        bf16: bool,
+    ) -> Result<(), tessera_run::Error> {
+        self.check_wire(wire)?;
+        if self.broken {
+            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
+                "an earlier arx sum failed".into(),
+            ))));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        arx_err(self.launch_sum(from, to, len, wire, bf16))
     }
 }
 
@@ -782,16 +727,7 @@ where
         len: usize,
         wire: DType,
     ) -> Result<(), tessera_run::Error> {
-        self.check_wire(wire)?;
-        if self.broken {
-            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
-                "an earlier arx sum failed".into(),
-            ))));
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        arx_err(self.launch_sum(from, to, len, wire, false))
+        self.sum_typed(from, to, len, wire, false)
     }
 
     fn sum_bf16(
@@ -801,16 +737,7 @@ where
         len: usize,
         wire: DType,
     ) -> Result<bool, tessera_run::Error> {
-        self.check_wire(wire)?;
-        if self.broken {
-            return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
-                "an earlier arx sum failed".into(),
-            ))));
-        }
-        if len == 0 {
-            return Ok(true);
-        }
-        arx_err(self.launch_sum(from, to, len, wire, true))?;
+        self.sum_typed(from, to, len, wire, true)?;
         Ok(true)
     }
 

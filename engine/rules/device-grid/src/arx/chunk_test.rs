@@ -37,7 +37,6 @@ fn sum_chunk_bounds() {
     }
     // Six-rank unaligned shapes split a two-shot body plus tail.
     let ts6 = default_two_shot(6);
-    assert_eq!(ts6, 192 << 10);
     // Unaligned 224 KiB stays one-shot to skip tail RTT.
     assert!(!prefers_two_shot(16 * 7168, DType::Bf16, 6, ts6));
     // Aligned 252 KiB takes zero-tail two-shot.

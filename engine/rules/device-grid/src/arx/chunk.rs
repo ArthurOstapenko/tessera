@@ -86,6 +86,14 @@ pub(super) fn wire_elems(wire: DType, bytes: usize) -> usize {
     }
 }
 
+/// Floats one one-shot slot holds on `wire`.
+pub(super) fn one_shot_elems(wire: DType) -> usize {
+    match wire {
+        DType::Fp8 => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
+        _ => wire_elems(wire, ArxLink::SLOT_BYTES),
+    }
+}
+
 /// Floats that fit one send buffer and `ranks` slots.
 pub(super) fn send_fit(wire: DType, ranks: usize) -> usize {
     wire_elems(wire, ArxLink::SEND_BYTES).min(wire_elems(wire, ArxLink::SLOT_BYTES) * ranks)
@@ -122,10 +130,7 @@ pub(crate) fn prefers_two_shot(
         DType::Fp8 => ranks * 1024,
         _ => ranks * 8,
     };
-    let one_max = match wire {
-        DType::Fp8 => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
-        _ => wire_elems(wire, ArxLink::SLOT_BYTES),
-    };
+    let one_max = one_shot_elems(wire);
     let body = (rem / align) * align;
     if body == 0 {
         return false;
@@ -165,10 +170,7 @@ pub(crate) fn sum_chunk_fit(
         DType::Fp8 => ranks * 1024,
         _ => ranks * 8,
     };
-    let one_max = match wire {
-        DType::Fp8 => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
-        _ => wire_elems(wire, ArxLink::SLOT_BYTES),
-    };
+    let one_max = one_shot_elems(wire);
     if !two_shot {
         return (rem.min(one_max), false);
     }

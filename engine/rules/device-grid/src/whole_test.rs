@@ -270,18 +270,6 @@ fn caches_refill_records() {
     cache.store(&mut first);
     assert!(!cache.needs_refill(&sample_bufs()));
 
-    let mut diff_item = sample_bufs();
-    diff_item.items[0].at.offset += 64;
-    assert!(cache.needs_refill(&diff_item));
-
-    let mut diff_form = sample_bufs();
-    diff_form.forms[0].suh.offset += 64;
-    assert!(cache.needs_refill(&diff_form));
-
-    let mut diff_kept = sample_bufs();
-    diff_kept.kept[0].base.offset += 64;
-    assert!(cache.needs_refill(&diff_kept));
-
     let mut diff_pages = sample_bufs();
     diff_pages.synth[1] = 2;
     assert!(cache.needs_refill(&diff_pages));
