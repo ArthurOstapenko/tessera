@@ -137,12 +137,12 @@ static __device__ __forceinline__ void fc1_tok_loop(
     u64* mbar, u32 btab[2][NT * 256u], float sc[2][2][BM], const u32 rids[BM], u32* wt0, u32* wt1,
     float ag[NT][4], float au[NT][4], u32 g_ek = K2, u32 u_ek = UK2) {
 #if PF_USE_TMA
-    u64 wpol = pf_wpol(keep_l2);
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : (K2 > UK2 ? K2 : UK2);
     constexpr bool USE_PAIR = (NT >= 8u);
     u32 g_bytes = (K2 == 0u) ? (g_ek << 10u) : (64u * trellis::tile_bytes_b<K2, BOOK>);
     u32 u_bytes = (UK2 == 0u) ? (u_ek << 10u) : (64u * trellis::tile_bytes_b<UK2, BOOK>);
     if (g_aln && u_aln && ((u64(g_stride) | u64(u_stride)) & 15ull) == 0ull && nblk > 0u) {
+        auto get_pol = [&]() { return pf_wpol(keep_l2); };
         auto stage = [&](u32 slot, u32 blk) {
             cp_btab_tok<NT, BM>(
                 btab[slot], sc[slot][0], sc[slot][1], x_tok, sc_base, gsu_row, usu_row, rids,
@@ -150,11 +150,11 @@ static __device__ __forceinline__ void fc1_tok_loop(
         };
         stage(0u, 0u);
         tma_pipe pipe;
-        pipe.start(wt0, wt1, mbar, wpol, tid == 0u, g_base, g_bytes, u_base, u_bytes);
+        pipe.start(wt0, wt1, mbar, get_pol, tid == 0u, g_base, g_bytes, u_base, u_bytes);
         matmul::cp_wait0();
         prim::block_sync();
         tma_pair_loop(
-            pipe, g_base, u_base, g_stride, u_stride, g_bytes, u_bytes, nblk, tid == 0u, stage,
+            pipe, get_pol, g_base, u_base, g_stride, u_stride, g_bytes, u_bytes, nblk, tid == 0u, stage,
             [&](const u32* w, u32 cur) {
                 blk_mma_smem<K2, BOOK, NT, USE_PAIR, 256u, 8u>(
                     w, btab[cur], sc[cur][0], j, lane, active_ti, wm_pk, ag, g_ek);
@@ -165,6 +165,7 @@ static __device__ __forceinline__ void fc1_tok_loop(
             });
         return;
     }
+    u64 wpol = pf_wpol(keep_l2);
 #else
     (void)mbar;
     u64 wpol = 0ull;

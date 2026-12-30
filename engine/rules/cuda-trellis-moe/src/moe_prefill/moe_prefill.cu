@@ -755,7 +755,7 @@ static __device__ __forceinline__ void pf_down_body(
     u32 TB = (K2 == 0u) ? (pt.ek << 4u) : trellis::tile_bytes_b<K2, BOOK>;
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, chunks = ffn >> 7u;
     const u32* dslot = reinterpret_cast<const u32*>(down_pre_f) + u64(pt.t) * chunks * PF_STRIDE;
-    bool in_side = (trellis::word(down_w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
+    bool in_side = pt.in_side; (void)down_w;
     u64 stride = (in_side ? u64(n >> 1u) : 64ull) * u64(TB);
     u64 ob_step = (in_side ? 64ull : u64(ffn >> 1u)) * u64(TB);
     const u8* base0 = pt.mat + u64(pt.ob0) * ob_step;
@@ -776,7 +776,7 @@ static __device__ __forceinline__ void pf_down_body(
         auto get_pol = [&]() { return pf_wpol(pt.keep_l2); };
         auto ld_w = [&](const u8* p, u32* pr) { pf_ld_s8<K2, BOOK, MAX_K2>(pt.ek, p, tid, aln, pt.keep_l2, get_pol(), pr); };
 #if PF_BM == 128u
-        if constexpr (pf_dn_half_b<WW, DUAL>) pf_s8::down_half_loop<K2, BOOK, PF_NT, PF_STRIDE>(base0, stride, dslot, chunks, tid, j, lane, pt.active_ti, get_pol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[1], acc0, ld_w, [](u32* d, const u32* s, u32 t, u32 n) { pf_cp_half(d, s, t, n); }, pt.ek); else
+        if constexpr (pf_dn_half_b<WW, DUAL>) pf_s8::down_half_loop<K2, BOOK, PF_NT, PF_STRIDE>(pt, n, ffn, TB, dslot, chunks, tid, j, lane, get_pol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[1], acc0, ld_w, [](u32* d, const u32* s, u32 t, u32 n) { pf_cp_half(d, s, t, n); }); else
 #endif
         pf_s8::down_loop<K2, BOOK, DUAL, PF_NT, PF_STRIDE, PAIR, pf_dn_wt_db<WW, DUAL>, pf_dn_b1<WW, DUAL> ? 1u : 2u, DUAL || (PF_DN1_BLK < 3)>(base0, stride, ob_step, dslot, chunks, two, tid, j, lane, pt.active_ti, get_pol, PF_TMA_MBAR_P(sm), sm.k.btab, sm.k.wtiles[0], sm.k.wtiles[pf_dn_wt_db<WW, DUAL> ? 1u : 0u], acc0, acc1, ld_w, [](u32* d, const u32* s, u32 t, u32 a) { pf_cp_btab(d, s, t, a); }, pt.ek);
     } else

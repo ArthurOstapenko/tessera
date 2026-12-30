@@ -785,26 +785,27 @@ static __device__ __forceinline__ void fc1_loop(
     if (((reinterpret_cast<u64>(g_base) | reinterpret_cast<u64>(u_base) |
           u64(g_stride) | u64(u_stride)) & 15ull) == 0ull) {
         tma_pipe pipe;
-        pipe.start(wt0, wt1, mbar, wpol, tid == 0u, g_base, g_bytes, u_base, u_bytes);
+        pipe.start(wt0, wt1, mbar, [&]() { return wpol; }, tid == 0u, g_base, g_bytes, u_base, u_bytes);
         matmul::cp_wait0();
         prim::block_sync();
         for (u32 blk = 0u; blk < nblk; blk++) {
+            u32 ph = blk & 1u;
             bool more = blk + 1u < nblk;
             cp_btab(btab[1], xslot + (u64(blk) * 2ull + 1ull) * STRIDE, tid, active_ti);
-            blk_mma_smem<K2, BOOK, NT, USE_PAIR>(pipe.wait(0u), btab[0], j, lane, active_ti, wm_pk, ag, g_ek);
+            blk_mma_smem<K2, BOOK, NT, USE_PAIR>(pipe.wait(0u, ph), btab[0], j, lane, active_ti, wm_pk, ag, g_ek);
             matmul::cp_wait0();
             prim::block_sync();
             if (more) {
                 g_base += g_stride;
-                pipe.refill(0u, tid == 0u, g_base, g_bytes);
+                if (tid == 0u) pipe.refill(0u, g_base, g_bytes, wpol);
                 cp_btab(btab[0], xslot + u64(blk + 1u) * 2ull * STRIDE, tid, active_ti);
             }
-            blk_mma_smem<UK2, BOOK, NT, USE_PAIR>(pipe.wait(1u), btab[1], j, lane, active_ti, wmu_pk, au, u_ek);
+            blk_mma_smem<UK2, BOOK, NT, USE_PAIR>(pipe.wait(1u, ph), btab[1], j, lane, active_ti, wmu_pk, au, u_ek);
             if (more) {
                 matmul::cp_wait0();
                 prim::block_sync();
                 u_base += u_stride;
-                pipe.refill(1u, tid == 0u, u_base, u_bytes);
+                if (tid == 0u) pipe.refill(1u, u_base, u_bytes, wpol);
             }
         }
         prim::block_sync();
@@ -933,7 +934,7 @@ static __device__ __forceinline__ void down_loop(
             } else {
                 tma_pipe pipe;
                 const u8* s1 = two ? (base0 + ob_step) : (chunks > 1u ? (base0 + stride) : nullptr);
-                pipe.start(wt0, wt1, mbar, get_pol(), tid == 0u, base0, w_bytes, s1, w_bytes);
+                pipe.start(wt0, wt1, mbar, get_pol, tid == 0u, base0, w_bytes, s1, w_bytes);
                 matmul::cp_wait0();
                 prim::block_sync();
                 auto stage_nxt = [&](u32 nxt, u32 idx) {
@@ -942,13 +943,13 @@ static __device__ __forceinline__ void down_loop(
                 auto mma0 = [&](const u32* w, u32 cur) { run_mma(w, cur, acc0); };
                 if (two) {
                     tma_pair_loop(
-                        pipe, base0, base0 + ob_step, stride, stride, w_bytes, w_bytes, chunks,
-                        tid == 0u, stage_nxt, mma0,
+                        pipe, get_pol, base0, base0 + ob_step, stride, stride, w_bytes, w_bytes,
+                        chunks, tid == 0u, stage_nxt, mma0,
                         [&](const u32* w, u32 cur) { run_mma(w, cur, acc1); });
                 } else {
                     tma_single_loop(
-                        pipe, base0, stride, w_bytes, chunks, true, tid == 0u, stage_nxt, mma0,
-                        []() { prim::block_sync(); });
+                        pipe, get_pol, base0, stride, w_bytes, chunks, true, tid == 0u,
+                        stage_nxt, mma0, []() { prim::block_sync(); });
                 }
             }
             return;

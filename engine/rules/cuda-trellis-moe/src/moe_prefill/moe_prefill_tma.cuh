@@ -39,43 +39,44 @@ struct tma_pipe {
     u32* wt0;
     u32* wt1;
     u64* mbar;
-    u64 pol;
-    u32 ph;
+    template <class GetPol>
     __device__ __forceinline__ void start(
-        u32* w0, u32* w1, u64* mb, u64 p, bool lead,
+        u32* w0, u32* w1, u64* mb, GetPol get_pol, bool lead,
         const u8* s0, u32 b0, const u8* s1, u32 b1) {
-        wt0 = w0; wt1 = w1; mbar = mb; pol = p; ph = 0u;
+        wt0 = w0; wt1 = w1; mbar = mb;
         if (lead) {
+            u64 p = get_pol();
             tma_init2(mb);
             tma_issue(w0, s0, b0, &mb[0], p);
             if (s1) tma_issue(w1, s1, b1, &mb[1], p);
         }
     }
-    __device__ __forceinline__ u32* wait(u32 slot) {
-        mbar_wait(mbar + slot, (ph >> slot) & 1u);
-        ph ^= (1u << slot);
+    __device__ __forceinline__ u32* wait(u32 slot, u32 phase) const {
+        mbar_wait(mbar + slot, phase);
         return slot ? wt1 : wt0;
     }
-    __device__ __forceinline__ void refill(u32 slot, bool lead, const u8* src, u32 bytes) {
-        if (lead) tma_issue(slot ? wt1 : wt0, src, bytes, mbar + slot, pol);
+    __device__ __forceinline__ void refill(u32 slot, const u8* src, u32 bytes, u64 p) const {
+        tma_issue(slot ? wt1 : wt0, src, bytes, mbar + slot, p);
     }
-    __device__ __forceinline__ void finish(bool lead) {
+    __device__ __forceinline__ void finish(bool lead) const {
         if (lead) tma_inval2(mbar);
     }
 };
-template <class StageNext, class RunMma, class EndSync>
+template <class GetPol, class StageNext, class RunMma, class EndSync>
 static __device__ __forceinline__ void tma_single_loop(
-    tma_pipe& pipe, const u8* base, u64 stride, u32 bytes, u32 n, bool active, bool lead,
-    StageNext stage_next, RunMma run_mma, EndSync end_sync) {
+    const tma_pipe& pipe, GetPol get_pol, const u8* base, u64 stride, u32 bytes, u32 n,
+    bool active, bool lead, StageNext stage_next, RunMma run_mma, EndSync end_sync) {
     for (u32 c = 0u; c < n; c++) {
         u32 cur = c & 1u, nxt = cur ^ 1u;
         bool more = c + 1u < n;
         if (more) stage_next(nxt, c + 1u);
-        if (active) run_mma(pipe.wait(cur), cur);
+        if (active) run_mma(pipe.wait(cur, (c >> 1u) & 1u), cur);
         if (more) {
             matmul::cp_wait0();
             prim::block_sync();
-            if (c + 2u < n) pipe.refill(cur, active && lead, base + u64(c + 2u) * stride, bytes);
+            if (c + 2u < n && active && lead) {
+                pipe.refill(cur, base + u64(c + 2u) * stride, bytes, get_pol());
+            }
         }
     }
     end_sync();
@@ -112,24 +113,25 @@ static __device__ __forceinline__ void tma_single_b1_loop(
     prim::block_sync();
     if (threadIdx.x == 0u) tma_inval2(mbar);
 }
-template <class StageNext, class Run0, class Run1>
+template <class GetPol, class StageNext, class Run0, class Run1>
 static __device__ __forceinline__ void tma_pair_loop(
-    tma_pipe& pipe, const u8* base0, const u8* base1, u64 stride0, u64 stride1,
-    u32 bytes0, u32 bytes1, u32 n, bool lead, StageNext stage_next, Run0 run0, Run1 run1) {
+    const tma_pipe& pipe, GetPol get_pol, const u8* base0, const u8* base1,
+    u64 stride0, u64 stride1, u32 bytes0, u32 bytes1, u32 n, bool lead,
+    StageNext stage_next, Run0 run0, Run1 run1) {
     for (u32 c = 0u; c < n; c++) {
         u32 cur = c & 1u, nxt = cur ^ 1u;
         bool more = c + 1u < n;
         if (more) stage_next(nxt, c + 1u);
-        run0(pipe.wait(0u), cur);
+        run0(pipe.wait(0u, cur), cur);
         if (more) {
             prim::block_sync();
-            pipe.refill(0u, lead, base0 + u64(c + 1u) * stride0, bytes0);
+            if (lead) pipe.refill(0u, base0 + u64(c + 1u) * stride0, bytes0, get_pol());
         }
-        run1(pipe.wait(1u), cur);
+        run1(pipe.wait(1u, cur), cur);
         if (more) {
             matmul::cp_wait0();
             prim::block_sync();
-            pipe.refill(1u, lead, base1 + u64(c + 1u) * stride1, bytes1);
+            if (lead) pipe.refill(1u, base1 + u64(c + 1u) * stride1, bytes1, get_pol());
         }
     }
     prim::block_sync();

@@ -310,7 +310,7 @@ template <u32 K2, u32 BOOK> static __device__ __forceinline__ void pf_ld_w(const
     else trellis::blk_load_b<K2, BOOK, true>(base, tid, aligned, pref);
 }
 struct pf_fc1_tile { u32 c, t, b, raw, g_ek, u_ek; u16 nr; u8 active_ti; bool keep_l2; const u8 *g_mat, *u_mat; const u32* xslot; };
-struct pf_down_tile { u32 ob0, t, b, raw, nr, active_ti, ek, num_t; bool has1, keep_l2, off, in_grid; const u8* mat; const u32* rids; };
+struct pf_down_tile { u32 ob0, t, b, raw, nr, active_ti, ek, num_t; bool has1, keep_l2, off, in_grid, in_side; const u8* mat; const u32* rids; };
 
 template <u32 K2, u32 BOOK, u32 MAX_K2>
 static __device__ __forceinline__ void pf_ld_s8(
@@ -597,6 +597,7 @@ template <bool DUAL> static __device__ __forceinline__ bool pf_down_start(
     (void)first; pt.raw = pt.b; pt.active_ti = (pt.nr + 7u) >> 3u; pt.keep_l2 = (pt.t + 1u < num_t && td[3] == pt.b);
     if (dk2 != 0u && threadIdx.x == 0u && pt.ob0 == 0u && (pt.t == 0u || td[-3] != pt.b)) trellis::note_hit(down_w, pt.b);
     pt.mat = pf_mat(down_w, n, ffn, dk2, dbook, pt.b, pt.ek);
+    pt.in_side = (trellis::word(down_w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     return true;
 }
 

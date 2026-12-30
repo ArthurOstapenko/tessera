@@ -28,7 +28,7 @@ static __device__ __forceinline__ void pf_cp_btab_512(u32* dst, const u32* src, 
 template <u32 K2, u32 BOOK, bool IS_DOWN>
 static __device__ __forceinline__ void pf_wg2_legacy_loop(
     u32 (&btab)[2][PF_STRIDE], const u32* xslot, u32* wt0, u32* wt1, const u8* mat,
-    const u8* base, u64 stride, u32 nblk, bool keep_l2, u64 wpol, u32 active_ti,
+    const u8* base, u64 stride, u32 nblk, bool keep_l2, u32 active_ti,
     u32 wg, u32 tid, u32 wtid, u32 j, u32 lane, bool active_wg, u64* mbar, float acc[PF_NT][4],
     u32 ek = K2) {
     auto cp_b = [&](u32 slot, u32 blk) {
@@ -42,8 +42,7 @@ static __device__ __forceinline__ void pf_wg2_legacy_loop(
     bool aln = (reinterpret_cast<u64>(mat) & 15ull) == 0ull;
     constexpr u32 MAX_K2 = (K2 == 0u) ? (trellis::runtime_words / 256u) : K2;
 #if PF_S8
-    constexpr bool S8_PAIR = (MAX_K2 > 8u) || (K2 == 0u);
-    wpol = pf_wpol(keep_l2);
+    constexpr bool S8_PAIR = IS_DOWN || (MAX_K2 > 8u) || (K2 == 0u);
     u32 wm_pk = 0u;
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
         if constexpr (K2 == 0u) wm_pk = pf_s8::pack_wm_rt<BOOK, MAX_K2>(ek, lane);
@@ -53,15 +52,16 @@ static __device__ __forceinline__ void pf_wg2_legacy_loop(
     if constexpr (IS_DOWN && trellis::book_scale<BOOK>() != 1.0f) {
         u32 w_bytes = (K2 == 0u) ? (ek << 10u) : (64u * trellis::tile_bytes_b<K2, BOOK>);
         if (aln && ((reinterpret_cast<u64>(base) | stride) & 15ull) == 0ull && nblk > 0u) {
+            auto get_pol = [&]() { return pf_wpol(keep_l2); };
             cp_b(0u, 0u);
             pf_s8::tma_pipe pipe;
             pipe.start(
-                wt0, wt1, mbar, wpol, active_wg && wtid == 0u,
+                wt0, wt1, mbar, get_pol, active_wg && wtid == 0u,
                 base, w_bytes, nblk > 1u ? (base + stride) : nullptr, w_bytes);
             matmul::cp_wait0();
             prim::block_sync();
             pf_s8::tma_single_loop(
-                pipe, base, stride, w_bytes, nblk, active_wg, wtid == 0u, cp_b,
+                pipe, get_pol, base, stride, w_bytes, nblk, active_wg, wtid == 0u, cp_b,
                 [&](const u32* w, u32 cur) {
                     pf_s8::blk_mma_smem<K2, BOOK, PF_NT, S8_PAIR>(
                         w, btab[cur], j, lane, active_ti, wm_pk, acc, ek);
@@ -73,6 +73,7 @@ static __device__ __forceinline__ void pf_wg2_legacy_loop(
 #endif
 #endif
     (void)mbar;
+    u64 wpol = pf_wpol(keep_l2);
     trellis::word_map wm = {};
     if constexpr (K2 != 0u) wm = trellis::book_map_b<K2, BOOK, !PF_S8>(lane);
     u32 pref[trellis::blk_regs_b<MAX_K2, BOOK>];
@@ -225,7 +226,7 @@ static __device__ __forceinline__ void pf_wg2_dispatch(
     } else {
         pf_wg2_legacy_loop<K2, BOOK, IS_DOWN>(
             btab, xslot, wt0, wt1, mat, base, stride, nblk,
-            keep_l2, pf_wpol(keep_l2), active_ti, wg, tid, wtid, j, lane, active_wg, mbar, acc, ek);
+            keep_l2, active_ti, wg, tid, wtid, j, lane, active_wg, mbar, acc, ek);
     }
 }
 
@@ -280,13 +281,13 @@ static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
     const float* sc_base = reinterpret_cast<const float*>(xt + u64(nblk) * tokens * 32ull);
     const u16* gsu_row = reinterpret_cast<const u16*>(gate_su) + u64(pt.raw) * nblk;
     const u16* usu_row = reinterpret_cast<const u16*>(up_su) + u64(pt.raw) * nblk;
-    u64 wpol = pf_wpol(pt.keep_l2);
-    constexpr bool USE_PAIR = (MAX_K2 > 8u) || (K2 != UK2) || (K2 == 0u);
+    constexpr bool USE_PAIR = true;
 #if PF_USE_TMA
     bool tma_ok = (K2 == 0u)
         ? (((reinterpret_cast<u64>(pt.g_mat) | reinterpret_cast<u64>(pt.u_mat)) & 15ull) == 0ull)
         : (aln && (u64(stride) & 15ull) == 0ull);
     if (tma_ok && nblk > 0u) {
+        auto get_pol = [&]() { return pf_wpol(pt.keep_l2); };
         auto w_bytes = [&]() -> u32 { return (K2 == 0u) ? (ek << 10u) : (64u * TB); };
         auto stage = [&](u32 slot, u32 blk) {
             pf_s8::cp_btab_tok<PF_NT, PF_BM, 64u>(
@@ -296,7 +297,7 @@ static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
         stage(0u, 0u);
         pf_s8::tma_pipe pipe;
         pipe.start(
-            sm.k.wtiles[wg][0], sm.k.wtiles[wg][1], sm.k.mbar[wg], wpol, wtid == 0u,
+            sm.k.wtiles[wg][0], sm.k.wtiles[wg][1], sm.k.mbar[wg], get_pol, wtid == 0u,
             base, w_bytes(), nblk > 1u ? (base + stride) : nullptr, w_bytes());
         matmul::cp_wait0();
         prim::block_sync();
@@ -304,7 +305,7 @@ static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
             u32 cur = blk & 1u, nxt = cur ^ 1u;
             bool more = blk + 1u < nblk;
             if (more) stage(nxt, blk + 1u);
-            const u32* w_cur = pipe.wait(cur);
+            const u32* w_cur = pipe.wait(cur, (blk >> 1u) & 1u);
             if constexpr (K2 == 0u) {
                 pf_s8::blk_mma_smem<0u, BOOK, PF_NT, USE_PAIR, 256u, 8u>(
                     w_cur, sm.k.btab[cur], sm.k.sc[cur][wg], j, lane, pt.active_ti, wm_pk, acc, ek);
@@ -318,7 +319,9 @@ static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
             if (more) {
                 if (blk + 2u < nblk) {
                     pf_wg_sync(wg);
-                    pipe.refill(cur, wtid == 0u, base + u64(blk + 2u) * stride, w_bytes());
+                    if (wtid == 0u) {
+                        pipe.refill(cur, base + u64(blk + 2u) * stride, w_bytes(), get_pol());
+                    }
                 }
                 matmul::cp_wait0();
                 prim::block_sync();
@@ -329,6 +332,7 @@ static __device__ __forceinline__ void pf_fc1_wg2_tok_half(
         return;
     }
 #endif
+    u64 wpol = pf_wpol(pt.keep_l2);
     u32 pref[trellis::blk_regs_b<MAX_K2, BOOK>];
     auto ld_w = [&](const u8* p) {
         if constexpr (K2 == 0u) pf_s8::ld_w_rt<MAX_K2>(ek, p, wtid, aln, wpol, pref);
@@ -603,7 +607,7 @@ static __device__ __forceinline__ void pf_down_wg2_body(
         u32 chunks = ffn >> 7u;
         bool active_wg = (wg == 0u) || pt.has1;
         const u32* dslot = reinterpret_cast<const u32*>(down_pre_f) + u64(pt.t) * chunks * PF_STRIDE;
-        bool in_side = (trellis::word(down_w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
+        bool in_side = pt.in_side; (void)down_w;
         u32 stride = (in_side ? (n >> 1u) : 64u) * TB;
         u64 ob_step = (in_side ? 64ull : u64(ffn >> 1u)) * u64(TB);
         const u8* base = pt.mat + u64(pt.ob0 + wg) * ob_step;
