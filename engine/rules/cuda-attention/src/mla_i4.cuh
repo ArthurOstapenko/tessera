@@ -575,6 +575,7 @@ static __device__ __forceinline__ void mla64_i4_pipe_body(const mla_args& a, mla
         if (has_next) prim::block_sync();
         ring = b2 | (b0 << 2u) | (b1 << 4u);
     }
+    TESSERA_PDL_GO();
     if (a.splits > 1u && tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
     if (a.splits > 1u) prim::block_sync();
     u32 out_row = sm.row, h0 = sm.h0;

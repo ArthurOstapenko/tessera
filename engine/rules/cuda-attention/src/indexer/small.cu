@@ -57,6 +57,7 @@ static __device__ __forceinline__ bool idx_qt_init_small(
     u32 lim_keys = idx_eff_out_keys(a.out_keys, a.live_keys);
     u32 j_begin = blockIdx.x * a.tile_keys, j_end = min(j_begin + a.tile_keys, lim_keys);
     if (r0 >= a.rows || j_begin >= j_end) return false;
+    TESSERA_PDL_WAIT();
     u32 nr = min(a.rows - r0, CTA_ROWS);
     if (tid == 0u) {
         u32 max_to = 0u, ng = 0u;
@@ -74,6 +75,7 @@ static __device__ __forceinline__ bool idx_qt_init_small(
     }
     prim::block_sync();
     if (h.j_begin >= h.max_to) {
+        TESSERA_PDL_GO();
 #pragma unroll
         for (u32 ri = 0u; ri < RPW; ri++)
             if (row_base + ri < a.rows) idx_fill_neg_inf(a.out, u64(row_base + ri) * a.out_keys, h.j_begin, h.j_end, lane, 32u);
@@ -283,6 +285,7 @@ static __device__ __forceinline__ void idx_qtile_small_body(const idx_qt_args& a
                 st = nst;
             }
         }
+        if (pass + 1u == sm.h.n_groups) TESSERA_PDL_GO();
         idx_qt_small_tail<RPW>(a.out, row_base, a.out_keys, w_mask, j0, je, lane);
         if (pass + 1u < sm.h.n_groups) prim::block_sync();
     }
@@ -290,27 +293,27 @@ static __device__ __forceinline__ void idx_qtile_small_body(const idx_qt_args& a
 
 #define IDX_QT_SMALL_DEF(NAME, H, FMT) \
     extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void NAME(IDX_PARAMS) { \
-        TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_small_smem sm; idx_qtile_small_body<H, FMT>(IDX_QT_ARGS, sm); \
+        (void)heads; (void)dim; __shared__ idx_qt_small_smem sm; idx_qtile_small_body<H, FMT>(IDX_QT_ARGS, sm); \
     }
 
 IDX_QT_SMALL_DEF(tessera_indexer_qt4_fp8, 4u, 0u)
 IDX_QT_SMALL_DEF(tessera_indexer_qt8_fp8, 8u, 0u)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt4_mx8(IDX_PARAMS) {
-    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_small_fp8_smem sm; idx_qtile_small_body<4u, 3u>(IDX_QT_ARGS, sm);
+    (void)heads; (void)dim; __shared__ idx_qt_small_fp8_smem sm; idx_qtile_small_body<4u, 3u>(IDX_QT_ARGS, sm);
 }
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt8_mx8(IDX_PARAMS) {
-    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_small_fp8_smem sm; idx_qtile_small_body<8u, 3u>(IDX_QT_ARGS, sm);
+    (void)heads; (void)dim; __shared__ idx_qt_small_fp8_smem sm; idx_qtile_small_body<8u, 3u>(IDX_QT_ARGS, sm);
 }
 #else
 IDX_QT_SMALL_DEF(tessera_indexer_qt4_mx8, 4u, 0u)
 IDX_QT_SMALL_DEF(tessera_indexer_qt8_mx8, 8u, 0u)
 #endif
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt4_bf16(IDX_PARAMS) {
-    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_small_bf16_smem sm; idx_qtile_small_body<4u, 1u>(IDX_QT_ARGS, sm);
+    (void)heads; (void)dim; __shared__ idx_qt_small_bf16_smem sm; idx_qtile_small_body<4u, 1u>(IDX_QT_ARGS, sm);
 }
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt8_bf16(IDX_PARAMS) {
-    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_small_bf16_smem sm; idx_qtile_small_body<8u, 1u>(IDX_QT_ARGS, sm);
+    (void)heads; (void)dim; __shared__ idx_qt_small_bf16_smem sm; idx_qtile_small_body<8u, 1u>(IDX_QT_ARGS, sm);
 }
 IDX_QT_SMALL_DEF(tessera_indexer_qt4_f32, 4u, 2u)
 IDX_QT_SMALL_DEF(tessera_indexer_qt8_f32, 8u, 2u)

@@ -305,6 +305,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
     constexpr u32 HG_PER_ROW = 4u / RG;
     u32 r_groups = (a.rows + RG - 1u) / RG;
     if (blockIdx.y >= r_groups || blockIdx.x >= a.splits) return;
+    TESSERA_PDL_WAIT();
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 hg = warp >> 2u, wl = warp & 3u, krow = lane & 15u, kcol8 = lane >> 4u;
     // Max zero-spill Q_KEEP: 6 for 576, 5+KV_FMT for 512.
@@ -396,6 +397,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
         if (tid == 0u) sm.tile_ids[15] += 1u;
         prim::block_sync();
     }
+    TESSERA_PDL_GO();
     if (a.splits > 1u && tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
     if (a.splits > 1u) prim::block_sync();
     u32 my_row = sm.tile_ids[28] + (hg / HG_PER_ROW);
@@ -523,6 +525,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
             if (has_next) prim::block_sync();
         }
     }
+    TESSERA_PDL_GO();
     if (a.splits > 1u && tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
     if (a.splits > 1u) prim::block_sync();
     u32 h0 = (blockIdx.y % (a.heads >> 6u)) << 6u;
@@ -549,7 +552,7 @@ static __device__ __forceinline__ void mla64_dispatch(const mla_args& a, u8* raw
 
 #define MLA64_ENTRY(NAME, T, FMT, ...) \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; mla64_dispatch<FMT, __VA_ARGS__>(MLA_PACK_ARGS, raw_smem); }
+        extern __shared__ u8 raw_smem[]; mla64_dispatch<FMT, __VA_ARGS__>(MLA_PACK_ARGS, raw_smem); }
 #if defined(MLA_ROT_OUT)
 #define MLA64_DEF576(NAME, T, FMT)
 #else
@@ -851,6 +854,7 @@ static __device__ __forceinline__ void mla64_mx8_body(const mla_args& a, mla64_m
     constexpr u32 RG = MLA64_MULTI_ROW, HG_PER_ROW = 4u / RG;
     u32 r_groups = (a.rows + RG - 1u) / RG, qa[QA_N][4], q_sa0, q_sa1 = 0x7Fu;
     if (blockIdx.y >= r_groups || blockIdx.x >= a.splits) return;
+    TESSERA_PDL_WAIT();
     {
         u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, hg = warp >> 2u, wl = warp & 3u;
         u32 r_base = (r_groups - 1u - blockIdx.y) * RG, qt[Q_STEPS][4], qs[Q_STEPS];
@@ -887,6 +891,7 @@ static __device__ __forceinline__ void mla64_mx8_body(const mla_args& a, mla64_m
     } else {
         mla64_mx8_mr_loop<KV_FMT, K_DIM, false>(a, sm, a.scale * LOG2E, qa, q_sa0, q_sa1, o);
     }
+    TESSERA_PDL_GO();
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, hg = warp >> 2u;
     if (a.splits > 1u) { if (tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2; prim::block_sync(); }
 #if defined(MLA_ROT_OUT)
@@ -903,8 +908,9 @@ static __device__ __forceinline__ void mla64_mx8_body(const mla_args& a, mla64_m
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u, hg = warp >> 2u, wl = warp & 3u;
     u32 split = blockIdx.x, hgroups = (a.heads + 63u) >> 6u, qa[QA_N][4], q_sa0, q_sa1 = 0x7Fu;
     if (blockIdx.y / hgroups >= a.rows || split >= a.splits) return;
+    TESSERA_PDL_WAIT();
     mla_window win = mla_window_for<5u, 6u>(a, sm);
-    if (win.p_begin >= win.p_end) { attn_store_empty<512u, 516u, 512u>(a.part, a.sinks, a.has_sinks, win.row, a.heads, win.h0, min(64u, a.heads - win.h0), split, a.splits, tid); return; }
+    if (win.p_begin >= win.p_end) { TESSERA_PDL_GO(); attn_store_empty<512u, 516u, 512u>(a.part, a.sinks, a.has_sinks, win.row, a.heads, win.h0, min(64u, a.heads - win.h0), split, a.splits, tid); return; }
     mla_stage st = mla_stage_for(a);
     if (tid == 0u) { sm.from = win.from; sm.to = win.to; }
     if (a.has_sinks != 0u && split == 0u && tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LOG2E;
@@ -936,6 +942,7 @@ static __device__ __forceinline__ void mla64_mx8_body(const mla_args& a, mla64_m
     } else {
         mla64_mx8_sr_loop<KV_FMT, K_DIM, false>(a, st, win, sm, a.scale * LOG2E, qa, q_sa0, q_sa1, o);
     }
+    TESSERA_PDL_GO();
     if (a.splits > 1u) { if (tid < 64u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2; prim::block_sync(); }
 #if defined(MLA_ROT_OUT)
     if (a.splits == 1u) { prim::block_sync(); mla64_mx8_wht_store_o(a, o, reinterpret_cast<float*>(&sm.nope[0][0][0]), sm.l + (hg << 4u), win.row, win.h0 + (hg << 4u), wl, g, t, tid); return; }
@@ -953,10 +960,10 @@ static __device__ __forceinline__ void mla64_mx8_body(const mla_args& a, mla64_m
 
 #define MLA64_FP8_MX8_DEF(NAME, KD) \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(u8)) { \
-        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; MLA64_FP8_MX8_BODY(KD); }
+        extern __shared__ u8 raw_smem[]; MLA64_FP8_MX8_BODY(KD); }
 #define MLA64_I4_MX8_DEF(NAME, KD) \
     extern "C" __global__ __launch_bounds__(MLA64_THREADS, MLA64_MIN_BLOCKS) void NAME(MLA_PARAMS(u8)) { \
-        TESSERA_PDL(); extern __shared__ u8 raw_smem[]; MLA64_I4_MX8_BODY(KD); }
+        extern __shared__ u8 raw_smem[]; MLA64_I4_MX8_BODY(KD); }
 
 MLA64_FP8_MX8_DEF(tessera_mla_attend_64_fp8_v512, 576u)
 MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512, 512u)

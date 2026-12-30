@@ -149,15 +149,21 @@ static __device__ __forceinline__ void idxtk_stage64(
     const u8* kp, u8 dst[64][128], u32 slot, u32 ctx, u32 j0, u32 lim,
     const u32* pt, u32 sh, u32 tid) {
     u32 kr0 = tid >> 3u, c = tid & 7u;
-    bool one_page = ((j0 & 63u) == 0u) && sh >= 6u && sh < 32u;
-    u32 page0 = (one_page && j0 < lim) ? (__ldg(pt + u64(slot) * ctx + (j0 >> sh)) & 0x3FFFFFFFu) : 0u;
+    bool fast_pg = ((j0 & 63u) == 0u) && sh >= 4u && sh < 32u;
+    u32 pg4 = 0u, lane = tid & 31u;
+    if (fast_pg && lane < 4u) {
+        u32 jk = j0 + (lane << 4u);
+        if (jk < lim) pg4 = __ldg(pt + u64(slot) * ctx + (jk >> sh)) & 0x3FFFFFFFu;
+    }
+    u32 row_mask = fast_pg ? ((1u << sh) - 1u) : 0u;
 #pragma unroll
     for (u32 q = 0u; q < 2u; q++) {
         u32 kr = kr0 + (q << 5u), j = j0 + kr, bytes = (j < lim) ? 16u : 0u;
+        u32 pg = fast_pg ? __shfl_sync(0xFFFFFFFFu, pg4, kr >> 4u) : 0u;
         u64 row_idx = 0ull;
         if (j < lim) {
-            row_idx = one_page ? ((u64(page0) << sh) | u64(j & ((1u << sh) - 1u)))
-                               : kv_row_at(pt, slot, j, ctx, sh);
+            row_idx = fast_pg ? ((u64(pg) << sh) | u64(j & row_mask))
+                              : kv_row_at(pt, slot, j, ctx, sh);
         }
         const u8* src = (j < lim) ? (kp + row_idx * 128ull + (u64(c) << 4u)) : kp;
         attn_cp_async16(&dst[kr][(c ^ (kr & 7u)) << 4u], src, bytes);
@@ -187,6 +193,7 @@ extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDXTK_MIN_BLOCKS) void t
     u32 row = r0 + warp;
     u32 nr = min(rows - r0, 8u);
     u32 lim_all = min(out_keys, live_keys);
+    TESSERA_PDL_WAIT();
 
     if (tid == 0u) {
         u32 max_to = 0u, ng = 0u;
@@ -294,6 +301,7 @@ extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDXTK_MIN_BLOCKS) void t
         u64* buf0 = scratch + u64(row) * (2ull * u64(k));
         const u64* top = cur_buf ? (buf0 + k) : buf0;
         u32* out_row = out + u64(row) * k;
+        TESSERA_PDL_GO();
         for (u32 i = lane; i < k; i += 32u) {
             out_row[i] = (i < filled) ? (~u32(top[i])) : whole;
         }

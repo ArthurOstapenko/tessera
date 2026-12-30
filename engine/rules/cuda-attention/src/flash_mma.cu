@@ -70,6 +70,7 @@ extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void te
     const u16* kh = k + u64(seq) * keys * kv_stride + u64(kvh) * FLASH_D;
     const u16* vh = v + u64(seq) * keys * kv_stride + u64(kvh) * FLASH_D;
     const u32 smem = u32(__cvta_generic_to_shared(flash_smem));
+    TESSERA_PDL_WAIT();
 #if FLASH_LISTED
     u32 own = 0u;
     if (!attn_listed_prefix(
@@ -78,9 +79,11 @@ extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void te
         attn_listed_slow<FLASH_D, FLASH_BQ, FLASH_WARPS>(
             q, k, v, out, lists, scale, queries, keys, past, heads, kv_heads, back, ahead, picks,
             seq, head, kvh, q0, tid);
+        TESSERA_PDL_GO();
         return;
     }
     if (own == 0u) {
+        TESSERA_PDL_GO();
         for (u32 i = tid; i < min(FLASH_BQ, queries - q0) * (FLASH_D >> 2u); i += FLASH_THREADS) {
             u32 row = i / (FLASH_D >> 2u), c4 = (i % (FLASH_D >> 2u)) << 2u;
             mma::store_y4(
@@ -103,6 +106,7 @@ extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void te
     const u32 solid_lo = lo_of(last_row), solid_hi = hi_of(q0);
     const u32 kb_lo = cta_lo / FLASH_BK, kb_hi = (min(cta_hi, keys) + FLASH_BK - 1u) / FLASH_BK;
     if (kb_hi <= kb_lo) {
+        TESSERA_PDL_GO();
         // No visible key: zero rows.
         for (u32 r = tid; r < min(FLASH_BQ, queries - q0) * (FLASH_D / 4u); r += FLASH_THREADS) {
             u32 row = r / (FLASH_D / 4u), c4 = (r % (FLASH_D / 4u)) << 2u;
@@ -218,6 +222,7 @@ extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void te
     }
 
     mma::y_t* oh = out + u64(seq) * queries * q_stride + u64(head) * FLASH_D;
+    TESSERA_PDL_GO();
     attn_flash_store<FLASH_DT>(oh, o, l0, l1, r0, r1, queries, q_stride, t);
 }
 

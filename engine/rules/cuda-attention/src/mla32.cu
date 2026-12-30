@@ -353,6 +353,7 @@ static __device__ __forceinline__ void mla_attend_32_int4_pipe(
         if (has_next) prim::block_sync();
         b = nb;
     }
+    TESSERA_PDL_GO();
     mla32_store_out<true>(a, sm, sm.kv_nope, win, o, split, hg, d_base, g, t, tid);
 }
 #elif defined(MLA32_256)
@@ -477,6 +478,7 @@ static __device__ __forceinline__ void mla_attend_32_int4_256(
         }
         if (has_next) prim::block_sync();
     }
+    TESSERA_PDL_GO();
     mla_finalize_m(a, tid, 32u, sm.m);
     u32 out_row = sm.row, h_base = sm.h0 + (hg << 4u);
     u32 nh = (h_base < a.heads) ? min(16u, a.heads - h_base) : 0u;
@@ -547,6 +549,7 @@ static __device__ __forceinline__ void mla_attend_32_int4_body(const mla_args& a
         if (do_hi) mla_pv_half<true, NT, 576u, 20u, true>(sm.kv[1], sm.p16[hg], 8u, d_base, lc.vrow, lc.vcol8, g, t, o);
         if (has_next) prim::block_sync();
     }
+    TESSERA_PDL_GO();
     mla32_store_out<false>(a, sm, sm.kv, win, o, split, hg, d_base, g, t, tid);
 }
 #endif
@@ -564,7 +567,6 @@ static __device__ __forceinline__ void mla_attend_32_int4_body(const mla_args& a
 
 extern "C" __global__ __launch_bounds__(MLA32_LAUNCH_THREADS, MLA32_LAUNCH_MIN_BLOCKS) void tessera_mla_attend_32_512_int4(
     MLA_PARAMS(u8)) {
-    TESSERA_PDL();
 #if defined(MLA32_PIPE)
     extern __shared__ uint4 raw_smem[];
     mla_attend_32_int4_pipe(MLA_PACK_ARGS, *reinterpret_cast<mla32_pipe_smem*>(raw_smem));

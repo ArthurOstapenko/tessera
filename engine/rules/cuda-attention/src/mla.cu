@@ -52,64 +52,88 @@
 
 template <u32 STEPS, u32 STRIDE, bool USE_BF16 = false>
 static __device__ __forceinline__ void attn_qk_tile(const u32 (*q)[STRIDE], const u32 (*k)[STRIDE],
-                                                    float red[4][16][16], u32 warp, u32 g, u32 t) {
+                                                    float red[4][16][16], u32 warp, u32 lane, u32 g, u32 t) {
     float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
+    u32 q_r = lane & 15u, q_c = (lane >> 4u) << 2u;
+    u32 k_r = ((lane >> 4u) << 3u) + (lane & 7u), k_c = ((lane >> 3u) & 1u) << 2u;
 #pragma unroll
     for (u32 step = 0u; step < STEPS; step++) {
         u32 k0 = (warp * STEPS + step) * 8u;
-        u32 a[4] = {q[g][k0 + t], q[g + 8u][k0 + t], q[g][k0 + t + 4u], q[g + 8u][k0 + t + 4u]};
-        u32 b0[2] = {k[g][k0 + t], k[g][k0 + t + 4u]};
-        u32 b1[2] = {k[g + 8u][k0 + t], k[g + 8u][k0 + t + 4u]};
-        attn_mma<USE_BF16>(s0, a, b0);
-        attn_mma<USE_BF16>(s1, a, b1);
+        u32 a[4], b[4];
+        attn_ldm_x4(a, &q[q_r][k0 + q_c]);
+        attn_ldm_x4(b, &k[k_r][k0 + k_c]);
+        attn_mma<USE_BF16>(s0, a, b);
+        attn_mma<USE_BF16>(s1, a, b + 2u);
     }
-    red[warp][g][t * 2u] = s0[0]; red[warp][g][t * 2u + 1u] = s0[1];
-    red[warp][g + 8u][t * 2u] = s0[2]; red[warp][g + 8u][t * 2u + 1u] = s0[3];
-    red[warp][g][8u + t * 2u] = s1[0]; red[warp][g][8u + t * 2u + 1u] = s1[1];
-    red[warp][g + 8u][8u + t * 2u] = s1[2]; red[warp][g + 8u][8u + t * 2u + 1u] = s1[3];
+    *reinterpret_cast<float2*>(&red[warp][g][t * 2u]) = make_float2(s0[0], s0[1]);
+    *reinterpret_cast<float2*>(&red[warp][g + 8u][t * 2u]) = make_float2(s0[2], s0[3]);
+    *reinterpret_cast<float2*>(&red[warp][g][8u + t * 2u]) = make_float2(s1[0], s1[1]);
+    *reinterpret_cast<float2*>(&red[warp][g + 8u][8u + t * 2u]) = make_float2(s1[2], s1[3]);
 }
 
 template <bool USE_BF16 = false>
-static __device__ __forceinline__ void attn_softmax_row(const float red[4][16][16], u32 valid_mask,
-                                                        u32 tid, float scale, float m[16],
-                                                        float l[16], float corr[16],
-                                                        u32 p16[16][8]) {
-    float sc[16], tmax = attn_neg_inf();
-#pragma unroll
-    for (u32 c = 0u; c < 16u; c++) {
-        float v = ((valid_mask >> c) & 1u)
-            ? (red[0][tid][c] + red[1][tid][c] + red[2][tid][c] + red[3][tid][c]) * scale
-            : attn_neg_inf();
-        sc[c] = v; if (v > tmax) tmax = v;
+static __device__ __forceinline__ void attn_softmax_128(
+    const float red[4][16][16], const u32 r_from[16], const u32 r_to[16], u32 grp, u32 nm, u32 nh,
+    u32 j0, u32 p_end, u32 tid, float scale2, float m[16], float l[16], float corr[16],
+    u32 p16[16][8]) {
+    u32 h = tid >> 3u, seg = tid & 7u, c = seg << 1u;
+    bool act = (h < nm) && (((grp >> (h / nh)) & 1u) != 0u);
+    float v0 = attn_neg_inf(), v1 = attn_neg_inf();
+    bool ok0 = false, ok1 = false;
+    if (act) {
+        u32 ri = h / nh, rf = r_from[ri], rt = r_to[ri];
+        u32 lo = (rf > j0) ? (rf - j0) : 0u;
+        u32 hi_lim = (rt < p_end) ? rt : p_end;
+        u32 hi = (hi_lim > j0) ? ((hi_lim - j0 < 16u) ? (hi_lim - j0) : 16u) : 0u;
+        ok0 = (c >= lo && c < hi);
+        ok1 = (c + 1u >= lo && c + 1u < hi);
+        if (ok0 || ok1) {
+            float2 r0 = *reinterpret_cast<const float2*>(&red[0][h][c]);
+            float2 r1 = *reinterpret_cast<const float2*>(&red[1][h][c]);
+            float2 r2 = *reinterpret_cast<const float2*>(&red[2][h][c]);
+            float2 r3 = *reinterpret_cast<const float2*>(&red[3][h][c]);
+            if (ok0) v0 = (r0.x + r1.x + r2.x + r3.x) * scale2;
+            if (ok1) v1 = (r0.y + r1.y + r2.y + r3.y) * scale2;
+        }
     }
-    float old_m = m[tid], old_l = l[tid], next_m = (old_m > tmax) ? old_m : tmax;
-    float cval = (old_l > 0.0f) ? __expf(old_m - next_m) : 0.0f, psum = 0.0f;
-#pragma unroll
-    for (u32 c = 0u; c < 16u; c += 2u) {
-        float p0v = ((valid_mask >> c) & 1u) ? __expf(sc[c] - next_m) : 0.0f;
-        float p1v = ((valid_mask >> (c + 1u)) & 1u) ? __expf(sc[c + 1u] - next_m) : 0.0f;
-        psum += p0v + p1v;
-        p16[tid][c >> 1] = attn_pack2<USE_BF16>(p0v, p1v);
-    }
-    m[tid] = next_m; l[tid] = old_l * cval + psum; corr[tid] = cval;
+    float tmax = fmaxf(v0, v1);
+    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u, 8));
+    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u, 8));
+    tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u, 8));
+    float old_m = act ? m[h] : attn_neg_inf(), old_l = act ? l[h] : 0.0f;
+    float next_m = (old_m > tmax) ? old_m : tmax;
+    float cval = (old_l > 0.0f) ? ((next_m > old_m) ? attn_exp2(old_m - next_m) : 1.0f) : 0.0f;
+    float p0v = ok0 ? attn_exp2(v0 - next_m) : 0.0f;
+    float p1v = ok1 ? attn_exp2(v1 - next_m) : 0.0f;
+    if (act) p16[h][seg] = attn_pack2<USE_BF16>(p0v, p1v);
+    float psum = p0v + p1v;
+    psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 4u, 8);
+    psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 2u, 8);
+    psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 1u, 8);
+    if (act && seg == 0u) { m[h] = next_m; l[h] = old_l * cval + psum; corr[h] = cval; }
 }
 
 template <u32 NT, u32 V_STRIDE16, bool USE_BF16 = false>
 static __device__ __forceinline__ void attn_pv_tile(float o[NT][4], const u32 p16[16][8],
                                                     const float corr[16], const u16* v16,
-                                                    u32 d_base, u32 g, u32 t) {
+                                                    u32 d_base, u32 lane, u32 g, u32 t) {
     u32 a_p[4] = {p16[g][t], p16[g + 8u][t], p16[g][t + 4u], p16[g + 8u][t + 4u]};
     float c0 = corr[g], c1 = corr[g + 8u];
-    u32 r0 = t << 1, r1 = r0 + 8u;
+    if (__any_sync(0xFFFFFFFFu, c0 != 1.0f)) {
 #pragma unroll
-    for (u32 nt = 0u; nt < NT; nt++) {
-        o[nt][0] *= c0; o[nt][1] *= c0; o[nt][2] *= c1; o[nt][3] *= c1;
-        u32 col = d_base + nt * 8u + g;
-        u32 b_v[2] = {
-            u32(v16[r0 * V_STRIDE16 + col]) | (u32(v16[(r0 + 1u) * V_STRIDE16 + col]) << 16),
-            u32(v16[r1 * V_STRIDE16 + col]) | (u32(v16[(r1 + 1u) * V_STRIDE16 + col]) << 16),
-        };
-        attn_mma<USE_BF16>(o[nt], a_p, b_v);
+        for (u32 nt = 0u; nt < NT; nt++) { o[nt][0] *= c0; o[nt][1] *= c0; }
+    }
+    if (__any_sync(0xFFFFFFFFu, c1 != 1.0f)) {
+#pragma unroll
+        for (u32 nt = 0u; nt < NT; nt++) { o[nt][2] *= c1; o[nt][3] *= c1; }
+    }
+    u32 vr = lane & 15u, vc = (lane >> 4u) << 3u;
+#pragma unroll
+    for (u32 nt = 0u; nt < NT; nt += 2u) {
+        u32 bv[4];
+        attn_ldm_x4_t(bv, v16 + vr * V_STRIDE16 + d_base + nt * 8u + vc);
+        attn_mma<USE_BF16>(o[nt], a_p, bv);
+        attn_mma<USE_BF16>(o[nt + 1u], a_p, bv + 2u);
     }
 }
 
@@ -269,6 +293,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
         if (do_hi) mla_pv_half<USE_BF16, NT, 576u, 20u, true>(sm.kv[1], sm.p16, 8u, d_base, vrow, vcol8, g, t, o);
         if (has_next) prim::block_sync();
     }
+    TESSERA_PDL_GO();
     mla_finalize_m(a, tid, 16u, sm.m);
     u32 nh = (h0 + 16u <= a.heads) ? 16u : (a.heads - h0);
 #if defined(MLA_ROT_OUT)
@@ -283,7 +308,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
 
 #define MLA_ENTRY(NAME, T, FMT, ...) \
     extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_MIN_BLOCKS) void NAME(MLA_PARAMS(T)) { \
-        TESSERA_PDL(); __shared__ mla_smem sm; mla_attend_body<FMT, __VA_ARGS__>(MLA_PACK_ARGS, sm); }
+        __shared__ mla_smem sm; mla_attend_body<FMT, __VA_ARGS__>(MLA_PACK_ARGS, sm); }
 #if defined(MLA_ROT_OUT)
 #define MLA_DEF576(NAME, T, FMT)
 #else
@@ -336,12 +361,14 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     u32 wg = lwarp >> 2u, wl = lwarp & 3u, split = blockIdx.x;
     u32 hgroups = (a.heads + (16u * HG) - 1u) >> HSHIFT;
     if (blockIdx.y / hgroups >= a.rows || split >= a.splits) return;
+    TESSERA_PDL_WAIT();
     if constexpr (KV_FMT == 3u) if (tid < 16u) sm.nope_max[tid] = 0u;
     auto win = mla_window_for<5u, HSHIFT>(a, sm);
     u32 row = win.row, h0 = win.h0 + (hg << 4u), slot = win.slot;
     u32 nh = (win.h0 + 16u * HG <= a.heads) ? (16u * HG) : (a.heads - win.h0);
     u32 from = win.from, to = win.to, p_begin = win.p_begin, p_end = win.p_end;
     if (p_begin >= p_end) {
+        TESSERA_PDL_GO();
         attn_store_empty<512u, 516u, NTH>(a.part, a.sinks, a.has_sinks, row, a.heads, win.h0, nh, split, a.splits, tid);
         return;
     }
@@ -503,6 +530,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
 #endif
         bi = nbi;
     }
+    TESSERA_PDL_GO();
     if (a.splits > 1u) {
         if (tid < 16u * HG && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LN2;
         prim::block_sync();
@@ -523,9 +551,9 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
 #define MLA_I4_MX8_BODY(HG, KD) if constexpr (HG == 1u) { __shared__ mla_smem sm; mla_attend_body<3u, 512u, KD>(MLA_PACK_ARGS, sm); }
 #endif
 #define MLA_FP8_MX8_DEF(NAME, KD) \
-    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_FP8_MIN_BLOCKS) void NAME(MLA_PARAMS(u8)) { TESSERA_PDL(); MLA_FP8_MX8_BODY(KD) }
+    extern "C" __global__ __launch_bounds__(MLA_THREADS, MLA_FP8_MIN_BLOCKS) void NAME(MLA_PARAMS(u8)) { MLA_FP8_MX8_BODY(KD) }
 #define MLA_I4_MX8_DEF(NAME, NTH, MB, HG, KD) \
-    extern "C" __global__ __launch_bounds__(NTH, MB) void NAME(MLA_PARAMS(u8)) { TESSERA_PDL(); MLA_I4_MX8_BODY(HG, KD) }
+    extern "C" __global__ __launch_bounds__(NTH, MB) void NAME(MLA_PARAMS(u8)) { MLA_I4_MX8_BODY(HG, KD) }
 
 MLA_FP8_MX8_DEF(tessera_mla_attend_fp8_v512, 576u)
 MLA_FP8_MX8_DEF(tessera_mla_attend_nope_fp8_v512, 512u)
@@ -542,9 +570,9 @@ MLA_I4_MX8_DEF(tessera_mla_attend_nope_int4_32_v512, 512, 1, 2u, 512u)
 #endif
 extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(MLA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits, u32 out_w) {
-    TESSERA_PDL();
     u32 list = blockIdx.x, tid = threadIdx.x, stride = out_w + 4u;
     if (list >= lists) return;
+    TESSERA_PDL_WAIT();
     __shared__ float s_w[32], s_inv;
     const float* base = part + u64(list) * splits * stride;
     if (tid < 32u) {
@@ -564,6 +592,7 @@ extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCK
         if (tid == 0u) s_inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     }
     prim::block_sync();
+    TESSERA_PDL_GO();
     for (u32 t4 = tid; t4 < (out_w >> 2u); t4 += blockDim.x) {
         float inv = s_inv;
         float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -634,6 +663,8 @@ static __device__ __forceinline__ void gqa_attend_body(
     u32 row_groups = (rows + r_tile - 1u) / r_tile;
     u32 kg_groups = kv_heads * per_kv, split = blockIdx.x, rg = blockIdx.y / kg_groups, kg = blockIdx.y % kg_groups;
     if (rg >= row_groups || split >= splits) return;
+    TESSERA_PDL_WAIT();
+    TESSERA_PDL_GO();
     u32 r_start = ((row_groups - 1u) - rg) * r_tile;
     u32 nr = (r_start + r_tile <= rows) ? r_tile : (rows - r_start), nm = nr * nh;
     u32 kv_head = kg / per_kv, h0 = kv_head * gqa + ((kg % per_kv) << 4);
@@ -691,9 +722,12 @@ static __device__ __forceinline__ void gqa_attend_body(
                     attn_store_empty<128u, 132u, 128u>(part, sinks, has_sinks, r_start + ri, heads, h0, nh, split, splits, tid);
             continue;
         }
+        constexpr float LOG2E = 1.4426950408889634074f, LN2 = 0.69314718055994530942f;
+        float scale2 = scale * LOG2E;
         if (tid < 16u) {
             if (tid < nm && ((grp >> (tid / nh)) & 1u)) {
                 attn_init_head_state(sm.m[tid], sm.l[tid], sinks, has_sinks, split, h0 + tid % nh);
+                if (has_sinks != 0u && split == 0u && sm.m[tid] > attn_neg_inf()) sm.m[tid] *= LOG2E;
             } else { sm.m[tid] = attn_neg_inf(); sm.l[tid] = 0.0f; }
             sm.corr[tid] = 0.0f;
 #pragma unroll
@@ -713,19 +747,12 @@ static __device__ __forceinline__ void gqa_attend_body(
             gqa_stage_vec<KV_FMT>(is_host ? v_host : v_ptr, kb, lane8, valid, is_host, sm.v[tk]);
             if constexpr (ASYNC_KV) attn_cp_wait1();
             prim::block_sync();
-            attn_qk_tile<2u, 68u, USE_BF16>(sm.q, sm.k, sm.red, warp, g, t);
+            attn_qk_tile<2u, 68u, USE_BF16>(sm.q, sm.k, sm.red, warp, lane, g, t);
             prim::block_sync();
-            if (tid < nm && ((grp >> (tid / nh)) & 1u)) {
-                u32 ri = tid / nh, rf = sm.r_from[ri], rt = sm.r_to[ri];
-                u32 lo = (rf > j0) ? (rf - j0) : 0u;
-                u32 hi_lim = (rt < p_end) ? rt : p_end;
-                u32 hi = (hi_lim > j0) ? ((hi_lim - j0 < 16u) ? (hi_lim - j0) : 16u) : 0u;
-                u32 vmask = (hi > lo) ? (((1u << (hi - lo)) - 1u) << lo) : 0u;
-                attn_softmax_row<USE_BF16>(sm.red, vmask, tid, scale, sm.m, sm.l, sm.corr, sm.p16);
-            }
+            attn_softmax_128<USE_BF16>(sm.red, sm.r_from, sm.r_to, grp, nm, nh, j0, p_end, tid, scale2, sm.m, sm.l, sm.corr, sm.p16);
             if constexpr (ASYNC_KV) attn_cp_wait0();
             prim::block_sync();
-            attn_pv_tile<4u, 136u, USE_BF16>(o, sm.p16, sm.corr, v16, d_base, g, t);
+            attn_pv_tile<4u, 136u, USE_BF16>(o, sm.p16, sm.corr, v16, d_base, lane, g, t);
             if (j0 + 16u < p_end) prim::block_sync();
         }
 #pragma unroll
@@ -742,8 +769,8 @@ static __device__ __forceinline__ void gqa_attend_body(
         }
         if (splits > 1u && tid < nm && ((grp >> (tid / nh)) & 1u)) {
             u64 ob = (u64((r_start + tid / nh) * heads + h0 + tid % nh) * splits + split) * 132ull;
-            mma::store_y(part, ob + 128u, sm.m[tid]);
-            mma::store_y(part, ob + 129u, sm.l[tid]);
+            float mf = (sm.m[tid] > attn_neg_inf()) ? (sm.m[tid] * LN2) : attn_neg_inf();
+            mma::store_y2(part + ob + 128u, mf, sm.l[tid]);
         }
         if (done != all_mask) prim::block_sync();
     }
@@ -751,7 +778,7 @@ static __device__ __forceinline__ void gqa_attend_body(
 
 #define GQA_DEF(NAME, T, FMT) \
     extern "C" __global__ __launch_bounds__(GQA_THREADS, GQA_MIN_BLOCKS) void NAME(const mma::x_t* q, const T* k, const T* v, const u32* slots, const u32* positions, const float* sinks, mma::y_t* part, float scale, u32 rows, u32 keys, u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits, const u32* page_table, u32 page_shift, u32 has_sinks, const T* k_host, const T* v_host) { \
-        TESSERA_PDL(); __shared__ gqa_smem sm; \
+        __shared__ gqa_smem sm; \
         gqa_attend_body<FMT>(q, k, v, slots, positions, sinks, part, scale, rows, keys, context, heads, kv_heads, before, after, splits, page_table, page_shift, has_sinks, k_host, v_host, sm); \
     }
 
@@ -770,9 +797,9 @@ GQA_DEF(tessera_gqa_attend_nvfp4, u8, 3u)
 #endif
 extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(GQA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits) {
-    TESSERA_PDL();
     u32 list = blockIdx.x * (GQA_REDUCE_THREADS / 32u) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
+    TESSERA_PDL_WAIT();
     const float* base = part + u64(list) * splits * 132ull;
     float best = attn_neg_inf(), denom = 0.0f;
     for (u32 s = lane; s < splits; s += 32u)
@@ -792,6 +819,7 @@ extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCK
         float my_w = (ml > 0.0f) ? __expf(base[u64(s) * 132ull + 128ull] - best) : 0.0f;
         for (u32 i = 0u; i < n; i++) { float w = __shfl_sync(0xFFFFFFFFu, my_w, i); if (w > 0.0f) attn_fma4(sum, base + u64(s0 + i) * 132ull + d4, w); }
     }
+    TESSERA_PDL_GO();
     mma::store_y4(out + u64(list) * 128ull + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
 }
 #endif

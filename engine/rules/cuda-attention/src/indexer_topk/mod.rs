@@ -62,6 +62,7 @@ pub(crate) struct IdxCache {
         self.o_bf16,
     )),
     unproven,
+    pdl,
 )]
 struct FastIndexerTopk {
     cache: IdxCache,

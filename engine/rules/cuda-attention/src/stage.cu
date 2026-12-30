@@ -44,6 +44,8 @@ static __device__ __forceinline__ u32 stage_claim(
 static __device__ __forceinline__ void stage_clear(u32* out, u32 cap) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
+    TESSERA_PDL_WAIT();
+    TESSERA_PDL_GO();
     if (tid == 0u) *reinterpret_cast<uint4*>(out) = make_uint4(0u, 0u, 0u, 0u);
     uint4* ht4 = reinterpret_cast<uint4*>(out + 4u);
     uint4 empty = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
@@ -56,6 +58,7 @@ static __device__ __forceinline__ void stage_map(
     u32 page_shift, u32 cap, u32 stage_ids_off) {
     u32 row = blockIdx.y;
     if (row >= rows) return;
+    TESSERA_PDL_WAIT();
     u32 slot = slots[row];
     u32 pos = positions[row];
     u32 from = (pos > before) ? (pos - before) : 0u;
@@ -85,10 +88,12 @@ static __device__ __forceinline__ void stage_map(
             : 0xFFFFFFFFu;
         stage_ids[row_off + p] = (staged != 0xFFFFFFFFu) ? (0x80000000u | staged) : c;
     }
+    TESSERA_PDL_GO();
 }
 
 static __device__ __forceinline__ void stage_copy(
     const void* kv_host, u32* out, u32 cap, u32 row_bytes, u32 stage_kv_off) {
+    TESSERA_PDL_WAIT();
     u32 count = out[0];
     if (count == 0u) return;
     const u32* ht_key = out + 4u;
@@ -107,9 +112,19 @@ static __device__ __forceinline__ void stage_copy(
         if (row_v16 == 36u) {
             uint4 a = __ldcs(src + lane);
             uint4 b = (lane < 4u) ? __ldcs(src + lane + 32u) : make_uint4(0u, 0u, 0u, 0u);
+            if (idx + stride >= count) TESSERA_PDL_GO();
             dst[lane] = a;
             if (lane < 4u) dst[lane + 32u] = b;
+        } else if (row_v16 == 72u) {
+            uint4 a = __ldcs(src + lane);
+            uint4 b = __ldcs(src + lane + 32u);
+            uint4 c = (lane < 8u) ? __ldcs(src + lane + 64u) : make_uint4(0u, 0u, 0u, 0u);
+            if (idx + stride >= count) TESSERA_PDL_GO();
+            dst[lane] = a;
+            dst[lane + 32u] = b;
+            if (lane < 8u) dst[lane + 64u] = c;
         } else {
+            if (idx + stride >= count) TESSERA_PDL_GO();
             for (u32 v = lane; v < row_v16; v += 32u) dst[v] = __ldcs(src + v);
         }
     }

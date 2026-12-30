@@ -109,6 +109,7 @@ FM_ENTRY(
     const u16* kh = k + u64(seq) * keys * kv_stride + u64(kvh) * FM_D;
     const u16* vh = v + u64(seq) * keys * kv_stride + u64(kvh) * FM_D;
     auto zero_out = [&]() {
+        TESSERA_PDL_GO();
         for (u32 i = tid; i < min(FM_BQ, queries - q0) * (FM_D >> 2u); i += FM_THREADS) {
             u32 row = i / (FM_D >> 2u), c4 = (i % (FM_D >> 2u)) << 2u;
             mma::store_y4(
@@ -116,6 +117,7 @@ FM_ENTRY(
                 make_float4(0.f, 0.f, 0.f, 0.f));
         }
     };
+    TESSERA_PDL_WAIT();
 #if FM_LISTED
     u32 own = 0u;
     if (!attn_listed_prefix(
@@ -124,6 +126,7 @@ FM_ENTRY(
         attn_listed_slow<FM_D, FM_BQ, FM_WARPS>(
             q, k, v, out, lists, scale, queries, keys, past, heads, kv_heads, back, ahead, picks,
             seq, head, kvh, q0, tid);
+        TESSERA_PDL_GO();
         return;
     }
     if (own == 0u) {
@@ -331,6 +334,7 @@ FM_ENTRY(
     }
 
     mma::y_t* oh = out + u64(seq) * queries * q_stride + u64(head) * FM_D + u64(dw) * FM_DW;
+    TESSERA_PDL_GO();
     attn_flash_store<FM_DT>(oh, o, l0, l1, r0, r1, queries, q_stride, t);
 }
 

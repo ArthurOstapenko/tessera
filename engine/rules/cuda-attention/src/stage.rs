@@ -178,6 +178,7 @@ pub(super) fn stage_cap(rows: usize, picks: usize, row_bytes: usize, budget_byte
     load = stage_load,
     load_key = tessera_lower::load_key((self.rows, self.picks, self.cap, self.row_bytes, self.context, self.kept.name(), self.min_blocks)),
     unproven,
+    pdl,
 )]
 pub(super) struct StageHost {
     pub(super) rows: usize,

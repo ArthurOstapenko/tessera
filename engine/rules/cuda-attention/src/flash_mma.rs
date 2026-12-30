@@ -55,6 +55,7 @@ fn smem(width: usize, keys: usize) -> usize {
     load = flash_load,
     load_key = tessera_lower::load_key((self.a.load_key(), self.scale.to_bits(), (self.warps, self.block_keys, self.listed), self.min_blocks, self.y_bf16)),
     unproven,
+    pdl,
 )]
 struct FlashMma {
     a: Attn,

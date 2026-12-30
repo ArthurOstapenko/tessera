@@ -516,9 +516,11 @@ static __device__ __forceinline__ bool mla_attend_init(
     constexpr u32 OUT_STRIDE = OUT_W + 4u;
     u32 split = blockIdx.x, hgroups = (a.heads + NH - 1u) >> HEAD_SHIFT;
     if (blockIdx.y / hgroups >= a.rows || split >= a.splits) return false;
+    TESSERA_PDL_WAIT();
     win = mla_window_for<5u, HEAD_SHIFT>(a, sm);
     if (win.p_begin >= win.p_end) {
         u32 nh = (win.h0 + NH <= a.heads) ? NH : (a.heads - win.h0);
+        TESSERA_PDL_GO();
         attn_store_empty<OUT_W, OUT_STRIDE, NTH>(
             a.part, a.sinks, a.has_sinks, win.row, a.heads, win.h0, nh, split, a.splits, threadIdx.x);
         return false;

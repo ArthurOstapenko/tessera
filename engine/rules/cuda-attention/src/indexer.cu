@@ -63,11 +63,13 @@ static __device__ __forceinline__ void idx_body(
     u32 row = idx_blk_row(), j_begin = idx_blk_key() * tile_keys;
     u32 j_end = min(j_begin + tile_keys, idx_eff_out_keys(out_keys, live_keys));
     if (row >= rows || j_begin >= j_end) return;
+    TESSERA_PDL_WAIT();
     u32 tid = threadIdx.x, slot = slots[row], to = live_keys;
     if (masked == 1u && positions[row] < to) to = positions[row] + 1u;
     mma::y_t* out_row = out + u64(row) * out_keys;
     float neg = attn_neg_inf();
     if (j_begin >= to) {
+        TESSERA_PDL_GO();
         for (u32 j = j_begin + tid; j < j_end; j += 128u) mma::store_y(out_row, j, neg);
         return;
     }
@@ -113,6 +115,7 @@ static __device__ __forceinline__ void idx_body(
             acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 16u);
         }
         if (g == 0u) {
+            if (j0 + 64u >= j_end) TESSERA_PDL_GO();
             u32 k0 = j0 + (t << 1), k2 = j0 + 8u + (t << 1);
             if (k0 < j_end) mma::store_y(out_row, k0, (k0 < to) ? acc[0] : neg);
             if (k0 + 1u < j_end) mma::store_y(out_row, k0 + 1u, (k0 + 1u < to) ? acc[1] : neg);
@@ -217,6 +220,7 @@ static __device__ __forceinline__ bool idx_qt_init_hdr(
     u32 lim_keys = idx_eff_out_keys(a.out_keys, a.live_keys);
     u32 j_begin = idx_blk_key() * a.tile_keys, j_end = min(j_begin + a.tile_keys, lim_keys);
     if (r0 >= a.rows || j_begin >= j_end) return false;
+    TESSERA_PDL_WAIT();
     u32 nr = min(a.rows - r0, 8u);
     if (tid == 0u) {
         u32 max_to = 0u, ng = 0u;
@@ -244,6 +248,7 @@ static __device__ __forceinline__ bool idx_qt_init_hdr(
     my_to = (row < a.rows) ? ((a.masked == 1u && a.positions[row] < a.live_keys) ? (a.positions[row] + 1u) : a.live_keys) : 0u;
     out_off = u64(row) * a.out_keys;
     if (h.j_begin >= h.max_to) {
+        TESSERA_PDL_GO();
         if (row < a.rows) idx_fill_neg_inf(a.out, out_off, h.j_begin, h.j_end, lane, 32u);
         return false;
     }
@@ -373,6 +378,7 @@ static __device__ __forceinline__ void idx_qtile_body(const idx_qt_args& a, idx_
             if (has_next) prim::block_sync();
             st = nst;
         }
+        if (pass + 1u == sm.h.n_groups) TESSERA_PDL_GO();
         if (active && j0 < sm.h.j_end) {
             idx_fill_neg_inf(a.out, out_off, j0, sm.h.j_end, lane, 32u);
         }
@@ -390,6 +396,29 @@ static __device__ __forceinline__ void idx_qt_stage64(
     constexpr u32 QSH = 8u - RSH;
     u32 kr0 = tid >> RSH, c = tid & ((1u << RSH) - 1u);
     const T* base = static_cast<const T*>(kp);
+    if constexpr (sizeof(T) == 1u) {
+        bool fast_pg = ((j0 & 63u) == 0u) && sh >= 4u && sh < 32u;
+        u32 pg4 = 0u, lane = tid & 31u;
+        if (fast_pg && lane < 4u) {
+            u32 jk = j0 + (lane << 4u);
+            if (jk < lim) pg4 = __ldg(pt + u64(slot) * ctx + (jk >> sh)) & 0x3FFFFFFFu;
+        }
+        u32 row_mask = fast_pg ? ((1u << sh) - 1u) : 0u;
+#pragma unroll
+        for (u32 q = 0u; q < REPS; q++) {
+            u32 kr = kr0 + (q << QSH), j = j0 + kr, bytes = (j < lim) ? 16u : 0u;
+            u32 pg = fast_pg ? __shfl_sync(0xFFFFFFFFu, pg4, kr >> 4u) : 0u;
+            u64 row_idx = 0ull;
+            if (j < lim) {
+                row_idx = fast_pg ? ((u64(pg) << sh) | u64(j & row_mask))
+                                  : kv_row_at(pt, slot, j, ctx, sh);
+            }
+            const T* src = (j < lim) ? (base + row_idx * 128ull + (u64(c) << CSH)) : base;
+            attn_cp_async16(&dst[kr][(c ^ (kr & 7u)) << CSH], src, bytes);
+        }
+        attn_cp_commit();
+        return;
+    }
     bool one_page = ((j0 & 63u) == 0u) && sh >= 6u && sh < 32u;
     u32 page0 = (one_page && j0 < lim) ? (__ldg(pt + u64(slot) * ctx + (j0 >> sh)) & 0x3FFFFFFFu) : 0u;
 #pragma unroll
@@ -494,6 +523,7 @@ static __device__ __forceinline__ void idx_qtile_bf16_body(const idx_qt_args& a,
             }
             st = nst;
         }
+        if (pass + 1u == passes) TESSERA_PDL_GO();
         if (active && j0 < je) idx_fill_neg_inf(a.out, out_off, j0, je, lane, 32u);
         if (pass + 1u < passes) prim::block_sync();
     }
@@ -622,6 +652,7 @@ static __device__ __forceinline__ void idx_qtile_fp8_warp16(
     if (row >= a.rows) return;
     u32 jb = sm.h.j_begin, je = sm.h.j_end, j_lim = min(my_to, je);
     if (jb >= j_lim) {
+        TESSERA_PDL_GO();
         idx_fill_neg_inf(a.out, out_off, jb, je, lane, 32u);
         return;
     }
@@ -693,6 +724,7 @@ static __device__ __forceinline__ void idx_qtile_fp8_warp16(
         }
         if (db) st ^= 1u;
     }
+    TESSERA_PDL_GO();
     if (j0 < je) idx_fill_neg_inf(a.out, out_off, j0, je, lane, 32u);
 }
 static __device__ __forceinline__ void idx_qtile_fp8_body(const idx_qt_args& a, idx_qt_fp8_smem& sm) {
@@ -758,6 +790,7 @@ static __device__ __forceinline__ void idx_qtile_fp8_body(const idx_qt_args& a, 
             }
             st = (st == 2u) ? 0u : (st + 1u);
         }
+        TESSERA_PDL_GO();
         if (active && has_prev) idx_qt_reduce_store(acc, a.out, out_off, prev_j, je, my_to, g, t);
         if (active && j0 < je) idx_fill_neg_inf(a.out, out_off, j0, je, lane, 32u);
     }
@@ -769,10 +802,11 @@ static __device__ __forceinline__ void idx_fp8_d128_body(
     u32 row = idx_blk_row(), j_begin = idx_blk_key() * tile_keys;
     u32 j_end = min(j_begin + tile_keys, idx_eff_out_keys(out_keys, live_keys));
     if (row >= rows || j_begin >= j_end) return;
+    TESSERA_PDL_WAIT();
     u32 tid = threadIdx.x, slot = slots[row], to = (masked == 1u && positions[row] < live_keys) ? (positions[row] + 1u) : live_keys;
     mma::y_t* out_row = out + u64(row) * out_keys;
     float neg = attn_neg_inf();
-    if (j_begin >= to) { for (u32 j = j_begin + tid; j < j_end; j += 128u) mma::store_y(out_row, j, neg); return; }
+    if (j_begin >= to) { TESSERA_PDL_GO(); for (u32 j = j_begin + tid; j < j_end; j += 128u) mma::store_y(out_row, j, neg); return; }
     u32 h_pad = (heads < 16u) ? 16u : heads;
     if (tid < h_pad) sm.w[tid] = (tid < heads) ? mma::load_o(weights, u64(row) * heads + tid) : 0.f;
     u32 grp4 = tid >> 2u, t = tid & 3u, total_blocks = h_pad << 2u;
@@ -830,6 +864,7 @@ static __device__ __forceinline__ void idx_fp8_d128_body(
             acc[i] += __shfl_xor_sync(0xFFFFFFFFu, acc[i], 16u);
         }
         if (g == 0u) {
+            if (j0 + 64u >= j_end) TESSERA_PDL_GO();
             u32 k0 = j0 + (t << 1u), k2 = j0 + 8u + (t << 1u);
             if (k0 < j_end) mma::store_y(out_row, k0, (k0 < to) ? acc[0] : neg);
             if (k0 + 1u < j_end) mma::store_y(out_row, k0 + 1u, (k0 + 1u < to) ? acc[1] : neg);
@@ -845,29 +880,29 @@ static __device__ __forceinline__ void idx_fp8_d128_body(
 #define IDX_QT_ARGS idx_qt_args{q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, masked, tile_keys, page_table, page_shift}
 #define IDX_DEF(NAME, QT_NAME, FMT, BOUNDS) \
     extern "C" __global__ BOUNDS void NAME(IDX_PARAMS) { \
-        TESSERA_PDL(); __shared__ idx_smem sm; idx_body<FMT>(IDX_ARGS, sm); \
+        __shared__ idx_smem sm; idx_body<FMT>(IDX_ARGS, sm); \
     } \
     extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void QT_NAME(IDX_PARAMS) { \
-        TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_smem sm; idx_qtile_body<FMT>(IDX_QT_ARGS, sm); \
+        (void)heads; (void)dim; __shared__ idx_qt_smem sm; idx_qtile_body<FMT>(IDX_QT_ARGS, sm); \
     }
 
 IDX_DEF(tessera_indexer_fp8, tessera_indexer_qt_fp8, 0u, IDX_BOUNDS)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 extern "C" __global__ IDX_D128_BOUNDS void tessera_indexer_mx8(IDX_PARAMS) {
-    TESSERA_PDL(); (void)dim; __shared__ idx_fp8_smem sm;
+    (void)dim; __shared__ idx_fp8_smem sm;
     idx_fp8_d128_body(q, k, weights, slots, positions, out, rows, out_keys, live_keys, context, heads, masked, tile_keys, page_table, page_shift, sm);
 }
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_mx8(IDX_PARAMS) {
-    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_fp8_smem sm; idx_qtile_fp8_body(IDX_QT_ARGS, sm);
+    (void)heads; (void)dim; __shared__ idx_qt_fp8_smem sm; idx_qtile_fp8_body(IDX_QT_ARGS, sm);
 }
 #else
 IDX_DEF(tessera_indexer_mx8, tessera_indexer_qt_mx8, 0u, IDX_D128_BOUNDS)
 #endif
 extern "C" __global__ IDX_BOUNDS void tessera_indexer_bf16(IDX_PARAMS) {
-    TESSERA_PDL(); __shared__ idx_smem sm; idx_body<1u>(IDX_ARGS, sm);
+    __shared__ idx_smem sm; idx_body<1u>(IDX_ARGS, sm);
 }
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDX_QT_MIN_BLOCKS) void tessera_indexer_qt_bf16(IDX_PARAMS) {
-    TESSERA_PDL(); (void)heads; (void)dim; __shared__ idx_qt_bf16_smem sm; idx_qtile_bf16_body(IDX_QT_ARGS, sm);
+    (void)heads; (void)dim; __shared__ idx_qt_bf16_smem sm; idx_qtile_bf16_body(IDX_QT_ARGS, sm);
 }
 IDX_DEF(tessera_indexer_f32, tessera_indexer_qt_f32, 2u, IDX_BOUNDS)
 

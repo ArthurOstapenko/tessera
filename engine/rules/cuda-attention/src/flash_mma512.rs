@@ -24,6 +24,10 @@ tessera_lower::knob_table! {
     shared_kv = 0, knob 0..=1;
     min_blocks, knob 1..=4, unset;
     warps = 4, rows 1..=128;
+    warps = 4, rows 129..=u64::MAX, chip "sm_120";
+    nosplit = 1, rows 128..=u64::MAX, chip "sm_120";
+    shared_kv = 1, rows 2049..=u64::MAX, chip "sm_120";
+    min_blocks = 2, rows 2049..=u64::MAX, chip "sm_120";
     warps = 4, rows 256..=u64::MAX, chip "sm_121";
     nosplit = 1, rows 256..=u64::MAX, chip "sm_121";
     shared_kv = 1, rows 513..=u64::MAX, chip "sm_121";
@@ -101,6 +105,7 @@ fn smem_bytes(width: usize, warps: usize, bk: usize, nosplit: bool, shared_kv: b
         self.a.load_key(), self.scale.to_bits(), (self.warps, self.block_keys, self.nosplit, self.shared_kv, self.listed), self.min_blocks, self.y_bf16
     )),
     unproven,
+    pdl,
 )]
 struct FlashMmaSplit {
     a: Attn,
