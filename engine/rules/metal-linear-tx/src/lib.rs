@@ -1,5 +1,6 @@
 //! Metal 4 tensor-op stacked and linear rules. Linking registers them.
 
+mod moe_mxfp4;
 mod stacked_i8;
 mod stacked_mx;
 

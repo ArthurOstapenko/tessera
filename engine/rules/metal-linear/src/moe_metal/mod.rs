@@ -2,7 +2,8 @@
 
 mod tensor;
 
-use tensor::{MoeTxShape, mxfp4_pf_way, tensor_way};
+pub use tensor::{MoeTxShape, moe_active_tiles, moe_grouped_load, pick_moe_bm};
+use tensor::{mxfp4_pf_way, tensor_way};
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
@@ -26,8 +27,8 @@ const GUESS: f64 = 1.0e-12;
 
 tessera_lower::knob_table! {
     kernel "moe_metal" as MoeTune;
-    pf_min_rows = 16, knob 8..=4096;
-    pf_min_rpe_x10 = 10, knob 1..=1000;
+    pf_min_rows, knob 4..=4096, unset;
+    pf_min_rpe_x10, knob 1..=1000, dynamic;
     bm8_max_rpe = 6, knob 1..=64;
     bm16_max_rpe = 14, knob 1..=128;
     bm32_max_rpe = 28, knob 1..=256;
@@ -50,10 +51,7 @@ const ENTRIES: &[(&str, &str, bool)] = &[
 ];
 
 fn lookup(form: &str) -> Option<(&'static str, bool)> {
-    ENTRIES
-        .iter()
-        .find(|(name, _, _)| *name == form)
-        .map(|(_, entry, block)| (*entry, *block))
+    ENTRIES.iter().find(|e| e.0 == form).map(|e| (e.1, e.2))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -78,12 +76,9 @@ struct MetalMoe {
 }
 
 fn moe_accepts(k: &MetalMoe, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == "f32",
-        1 => form.name() == k.form.name(),
-        2 => !form.narrow(),
-        _ => false,
-    }
+    (input == 0 && form.name() == "f32")
+        || (input == 1 && form.name() == k.form.name())
+        || (input == 2 && !form.narrow())
 }
 
 fn moe_load(k: &MetalMoe, _: usize) -> Option<Load> {
@@ -109,8 +104,35 @@ fn moe_load(k: &MetalMoe, _: usize) -> Option<Load> {
 fn moe_launches(k: &MetalMoe, step: &Step) -> Vec<Launch> {
     let s = k.shape;
     let shape = Shape::grid((s.n.div_ceil(COLS_PER_TG), s.rows), THREADS);
-    let args = s.args(step);
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args: s.args(step),
+        shape,
+    }]
+}
+
+fn has_tx_rule() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        tessera_lower::rules()
+            .iter()
+            .any(|r| r.name == "moe_mxfp4_metal")
+    })
+}
+
+fn grp_claims(tree: &Tree, s: MoeTxShape, tune: MoeTune<'_>) -> bool {
+    let tgt = plan_target(tree, s.rows / s.repeat.max(1));
+    let k = |nm| tree.knobs.at("moe_metal", nm, &tgt);
+    let max = k("grp_max_rpe_x10").unwrap_or(0);
+    let off = max == 0 || s.count == 0 || tune.force_bm().is_some() || k("tx_splits").is_some();
+    if off || k("tx_fast_nr").unwrap_or(0) > 0 {
+        return false;
+    }
+    let def = [4096, 12][usize::from(crate::is_g17_plus(&tree.chip))];
+    let min = k("grp_min_rows")
+        .or_else(|| k("down_pf_min_rows"))
+        .or_else(|| tune.pf_min_rows())
+        .unwrap_or(def);
+    s.rows >= min && s.rows.saturating_mul(10) <= s.count.saturating_mul(max)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -119,18 +141,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (mat, post, cap) = crate::post::match_relu2(tree, at).unwrap_or((at, 0, 0.0));
     let site: Matmul = tree.site(mat)?;
-    let Picked {
-        count,
-        stride,
-        offset,
-        repeat,
-        first,
-        ..
-    } = site.picked?;
-    if site.m == 0 || site.n == 0 || site.k == 0 {
-        return None;
-    }
-    if tree.node(site.x).form.name() != "f32" || tree.node(mat).form.name() != "f32" {
+    let p: Picked = site.picked?;
+    if [site.m, site.n, site.k].contains(&0)
+        || tree.node(site.x).form.name() != "f32"
+        || tree.node(mat).form.name() != "f32"
+    {
         return None;
     }
     let (entry, block) = lookup(site.form.name())?;
@@ -141,11 +156,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: site.m,
         n: site.n,
         k: site.k,
-        count,
-        stride,
-        offset,
-        repeat,
-        first: first.unwrap_or(0),
+        count: p.count,
+        stride: p.stride,
+        offset: p.offset,
+        repeat: p.repeat,
+        first: p.first.unwrap_or(0),
         post,
         cap_bits: cap.to_bits(),
     };
@@ -155,12 +170,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         entry,
     };
     let reads = site.reads();
-    let tune = MoeTune::at(&tree.knobs, plan_target(tree, site.m / repeat.max(1)));
+    let tune = MoeTune::at(&tree.knobs, plan_target(tree, site.m / p.repeat.max(1)));
     let mut drafts = vec![Draft::new(kernel, reads.clone(), site.m * site.n).choice(0)];
     let compute = tree.compute_at(mat);
     if site.form.name() == "mxfp4" {
-        drafts.extend(mxfp4_pf_way(shape, site.form, &reads, tune, 1));
-        if compute == Compute::Bf16 {
+        let tx = has_tx_rule();
+        if !tx || !grp_claims(tree, shape, tune) {
+            drafts.extend(mxfp4_pf_way(shape, site.form, &reads, tune, 1));
+        }
+        if !tx && compute == Compute::Bf16 {
             drafts.extend(tensor_way(shape, site.form, &reads, tune, 2));
         }
     } else if site.form.name() == BF16_FORM.name() && compute == Compute::Bf16 {

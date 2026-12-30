@@ -21,22 +21,22 @@ const GUESS: f64 = 1.0e-12;
 
 /// Picked MoE matmul sizes, expert layout, and optional fused post-op.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub(crate) struct MoeTxShape {
-    pub(crate) rows: usize,
-    pub(crate) n: usize,
-    pub(crate) k: usize,
-    pub(crate) count: usize,
-    pub(crate) stride: usize,
-    pub(crate) offset: usize,
-    pub(crate) repeat: usize,
-    pub(crate) first: usize,
-    pub(crate) post: u32,
-    pub(crate) cap_bits: u32,
+pub struct MoeTxShape {
+    pub rows: usize,
+    pub n: usize,
+    pub k: usize,
+    pub count: usize,
+    pub stride: usize,
+    pub offset: usize,
+    pub repeat: usize,
+    pub first: usize,
+    pub post: u32,
+    pub cap_bits: u32,
 }
 
 impl MoeTxShape {
     /// Inputs, output, sizes, layout, and optional post-op arguments.
-    pub(crate) fn args(&self, step: &Step) -> Vec<Arg> {
+    pub fn args(&self, step: &Step) -> Vec<Arg> {
         let cap = f32::from_bits(self.cap_bits);
         let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
         args.extend([self.rows, self.n, self.k, self.count].map(Arg::count));
@@ -47,43 +47,39 @@ impl MoeTxShape {
 }
 
 /// Expected active tiles under Poisson routing.
-fn active_tiles(rows: usize, count: usize, bm: usize) -> usize {
+pub fn moe_active_tiles(rows: usize, count: usize, bm: usize) -> f64 {
     let c = count.max(1) as f64;
     let avg = rows as f64 / c;
-    let unique = (c * (1.0 - (-avg).exp())).ceil().max(1.0) as usize;
-    let passes = rows.div_ceil(count.max(1)).div_ceil(bm);
-    max_tiles(rows, count, bm).min(unique.saturating_mul(passes).max(1))
+    let unique = (c * (1.0 - (-avg).exp())).max(1.0);
+    let passes = rows.div_ceil(count.max(1)).div_ceil(bm) as f64;
+    (max_tiles(rows, count, bm) as f64).min((unique * passes).max(1.0))
 }
 
 /// Adaptive tile height for grouped MoE prefill.
-fn pick_bm(
-    rows: usize,
-    count: usize,
-    n: usize,
-    min_bm: usize,
-    max_bm: usize,
-    t: MoeTune<'_>,
+pub fn pick_moe_bm(
+    dims: [usize; 3],
+    bounds: (usize, usize),
+    forced: Option<usize>,
+    lim: [usize; 3],
 ) -> usize {
-    if let Some(forced) = t.force_bm() {
-        let snapped = match forced {
-            ..=8 => 8,
-            9..=16 => 16,
-            17..=32 => 32,
-            _ => 64,
-        };
-        return snapped.clamp(min_bm, max_bm);
-    }
+    let [rows, count, n] = dims;
     let avg = rows / count.max(1);
-    let raw = if avg <= t.bm8_max_rpe() || rows < 16 {
-        8
-    } else if avg <= t.bm16_max_rpe() || rows < 32 {
-        16
-    } else if avg <= t.bm32_max_rpe() || rows < 64 || n < 128 {
-        32
-    } else {
-        64
+    let raw = match forced {
+        Some(..=8) => 8,
+        Some(9..=16) => 16,
+        Some(17..=32) => 32,
+        Some(_) => 64,
+        None if avg <= lim[0] || rows < 16 => 8,
+        None if avg <= lim[1] || rows < 32 => 16,
+        None if avg <= lim[2] || rows < 64 || n < 128 => 32,
+        None => 64,
     };
-    raw.clamp(min_bm, max_bm)
+    raw.clamp(bounds.0, bounds.1)
+}
+
+fn pick_bm(s: MoeTxShape, bounds: (usize, usize), t: MoeTune<'_>) -> usize {
+    let lim = [t.bm8_max_rpe(), t.bm16_max_rpe(), t.bm32_max_rpe()];
+    pick_moe_bm([s.rows, s.count, s.n], bounds, t.force_bm(), lim)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -112,64 +108,70 @@ struct MetalMoeTx {
 }
 
 fn tx_accepts(k: &MetalMoeTx, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 | 2 => form.name() == "f32",
-        1 => form.name() == k.form.name(),
-        _ => false,
-    }
-}
-
-fn tx_smem(k: &MetalMoeTx) -> usize {
-    let out_rows = k.bm.min(16);
-    let out_b = out_rows * k.bn * 4;
-    let ab = if k.form.name() == "mxfp4" {
-        (k.bm + k.bn) * MX4_STRIDE * 2
-    } else {
-        k.bm * BF16_STRIDE * 2
-    };
-    ab.max(out_b) + k.bm * 4
+    (matches!(input, 0 | 2) && form.name() == "f32") || (input == 1 && form.name() == k.form.name())
 }
 
 fn tx_needs(k: &MetalMoeTx) -> Needs {
+    let ab = match k.form.name() {
+        "mxfp4" => (k.bm + k.bn) * MX4_STRIDE * 2,
+        _ => k.bm * BF16_STRIDE * 2,
+    };
+    let smem = ab.max(k.bm.min(16) * k.bn * 4) + k.bm * 4;
     Needs {
         msl_bfloat: true,
         tensor_ops: true,
-        ..Needs::metal(k.threads, tx_smem(k))
+        ..Needs::metal(k.threads, smem)
     }
+}
+
+/// Shared analytic load for grouped MoE kernels.
+pub fn moe_grouped_load(
+    dims: [usize; 5],
+    tile: [usize; 5],
+    scale: (f64, f64),
+    form: &'static dyn Stored,
+) -> Load {
+    let [rows, n, k, count, repeat] = dims;
+    let [bm, bn, bk, threads, splits] = tile;
+    let tiles = max_tiles(rows, count, bm);
+    let active = moe_active_tiles(rows, count, bm);
+    let mut load = Load {
+        threads: n.div_ceil(bn) * splits * tiles * threads,
+        group: threads,
+        trips: k.div_ceil(bk * splits) as f64,
+        reads: vec![
+            scale.0 * form.bytes(n * k) as f64 * active,
+            (4 * (rows / repeat.max(1)) * k) as f64,
+            (4 * (1 + 3 * tiles + rows)) as f64,
+        ],
+        written: (4 * splits * rows * n) as f64,
+        flight: scale.1,
+        ..Load::default()
+    };
+    load.trip.fresh = 1.0;
+    load
 }
 
 fn tx_load(k: &MetalMoeTx, _: usize) -> Option<Load> {
     let s = k.shape;
-    let tiles = max_tiles(s.rows, s.count, k.bm);
-    let active = active_tiles(s.rows, s.count, k.bm);
-    let groups = s.n.div_ceil(k.bn) * tiles;
-    let mut load = Load {
-        threads: groups * k.threads,
-        group: k.threads,
-        trips: s.k.div_ceil(k.bk) as f64,
-        reads: vec![
-            k.form.bytes(active * s.n * s.k) as f64,
-            (4 * (s.rows / s.repeat) * s.k) as f64,
-            (4 * (1 + 3 * tiles + s.rows)) as f64,
-        ],
-        written: (4 * s.rows * s.n) as f64,
-        flight: 1024.0,
-        ..Load::default()
-    };
+    let d = [s.rows, s.n, s.k, s.count, s.repeat];
+    let mut load = moe_grouped_load(d, [k.bm, k.bn, k.bk, k.threads, 1], (1.0, 1024.0), k.form);
     load.trip.tensor_flops = (2 * k.bm * k.bn * k.bk / k.threads) as f64;
     load.trip.shared = (k.bm * k.bk / 2 / k.threads) as f64;
-    load.trip.fresh = 1.0;
     Some(load)
 }
 
-fn tx_launches(k: &MetalMoeTx, step: &Step) -> Vec<Launch> {
-    let s = k.shape;
-    let tiles = max_tiles(s.rows, s.count, k.bm);
-    let shape = Shape::grid((s.n.div_ceil(k.bn), tiles), k.threads);
+fn grid_launch(s: MoeTxShape, step: &Step, bm: usize, bn: usize, threads: usize) -> Vec<Launch> {
+    let tiles = max_tiles(s.rows, s.count, bm);
+    let shape = Shape::grid((s.n.div_ceil(bn), tiles), threads);
     vec![Launch {
         args: s.args(step),
         shape,
     }]
+}
+
+fn tx_launches(k: &MetalMoeTx, step: &Step) -> Vec<Launch> {
+    grid_launch(k.shape, step, k.bm, k.bn, k.threads)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -180,7 +182,7 @@ fn tx_launches(k: &MetalMoeTx, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     accepts = matches!((input, form.name()), (0 | 2, "f32") | (1, "mxfp4")),
     emits = tessera_linear::f32_only,
-    needs = pf_needs(self.bm),
+    needs = Needs { tile: true, ..Needs::metal(super::THREADS, (self.bm + 64) * PF_STRIDE * 4 + self.bm * 4) },
     order = Order::PerConfig,
     source = Source::metal(super::SOURCE, self.entry),
     launches = pf_launches,
@@ -194,46 +196,28 @@ struct MetalMoePf {
     entry: &'static str,
 }
 
-fn pf_needs(bm: usize) -> Needs {
-    let smem = (bm + 64) * PF_STRIDE * 4 + bm * 4;
-    Needs {
-        tile: true,
-        ..Needs::metal(super::THREADS, smem)
-    }
-}
-
 fn pf_load(k: &MetalMoePf, _: usize) -> Option<Load> {
     let s = k.shape;
-    let tiles = max_tiles(s.rows, s.count, k.bm);
-    let active = active_tiles(s.rows, s.count, k.bm);
-    let groups = s.n.div_ceil(64) * tiles;
-    let mut load = Load {
-        threads: groups * super::THREADS,
-        group: super::THREADS,
-        trips: s.k.div_ceil(MX4_BK) as f64,
-        reads: vec![
-            k.form.bytes(active * s.n * s.k) as f64,
-            (4 * (s.rows / s.repeat) * s.k) as f64,
-            (4 * (1 + 3 * tiles + s.rows)) as f64,
-        ],
-        written: (4 * s.rows * s.n) as f64,
-        flight: 512.0,
-        ..Load::default()
-    };
+    let d = [s.rows, s.n, s.k, s.count, s.repeat];
+    let mut load = moe_grouped_load(
+        d,
+        [k.bm, 64, MX4_BK, super::THREADS, 1],
+        (1.0, 512.0),
+        k.form,
+    );
     load.trip.tile_flops = (2 * k.bm * 64 * MX4_BK / super::THREADS) as f64;
     load.trip.shared = ((k.bm + 64) * MX4_BK / super::THREADS) as f64;
-    load.trip.fresh = 1.0;
     Some(load)
 }
 
 fn pf_launches(k: &MetalMoePf, step: &Step) -> Vec<Launch> {
-    let s = k.shape;
-    let tiles = max_tiles(s.rows, s.count, k.bm);
-    let shape = Shape::grid((s.n.div_ceil(64), tiles), super::THREADS);
-    vec![Launch {
-        args: s.args(step),
-        shape,
-    }]
+    grid_launch(k.shape, step, k.bm, 64, super::THREADS)
+}
+
+fn grouped_ok(s: MoeTxShape, min_rows: usize, tune: MoeTune<'_>) -> bool {
+    s.count > 0
+        && s.rows >= min_rows
+        && s.rows.saturating_mul(10) >= s.count.saturating_mul(tune.pf_min_rpe_x10(|| 10))
 }
 
 /// Grouped `MetalPickGroup` + Metal 4 `matmul2d` drafts for BF16 MoE prefill.
@@ -245,18 +229,15 @@ pub(crate) fn tensor_way(
     choice: usize,
 ) -> Vec<Draft> {
     let min_rows = if form.name() == "mxfp4" {
-        tune.pf_min_rows()
+        tune.pf_min_rows().unwrap_or(16)
     } else {
         64
     };
-    if s.count == 0
-        || s.rows < min_rows
-        || s.rows.saturating_mul(10) < s.count.saturating_mul(tune.pf_min_rpe_x10())
-    {
+    if !grouped_ok(s, min_rows, tune) {
         return Vec::new();
     }
     let (bm, bn, bk, threads, entry) = if form.name() == "mxfp4" {
-        let bm = pick_bm(s.rows, s.count, s.n, 8, 64, tune);
+        let bm = pick_bm(s, (8, 64), tune);
         match bm {
             8 => (8, 64, MX4_BK, 128, "pm_mxfp4_tx8"),
             16 => (16, 64, MX4_BK, 128, "pm_mxfp4_tx16"),
@@ -292,13 +273,10 @@ pub(crate) fn mxfp4_pf_way(
     tune: MoeTune<'_>,
     choice: usize,
 ) -> Vec<Draft> {
-    if s.count == 0
-        || s.rows < tune.pf_min_rows()
-        || s.rows.saturating_mul(10) < s.count.saturating_mul(tune.pf_min_rpe_x10())
-    {
+    if !grouped_ok(s, tune.pf_min_rows().unwrap_or(16), tune) {
         return Vec::new();
     }
-    let bm = pick_bm(s.rows, s.count, s.n, 8, 32, tune);
+    let bm = pick_bm(s, (8, 32), tune);
     let entry = match bm {
         8 => "pm_mxfp4_pf8",
         16 => "pm_mxfp4_pf16",

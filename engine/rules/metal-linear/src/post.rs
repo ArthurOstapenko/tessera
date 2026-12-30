@@ -83,7 +83,7 @@ impl Post {
 }
 
 /// Peels `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` at `at`.
-pub(crate) fn match_relu2(tree: &Tree, at: T) -> Option<(T, u32, f32)> {
+pub fn match_relu2(tree: &Tree, at: T) -> Option<(T, u32, f32)> {
     let ok = |n: T| matches!(tree.node(n).form.name(), "f32" | "bf16");
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.args.len() != 2 || node.args[0] != node.args[1]
