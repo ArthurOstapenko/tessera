@@ -788,6 +788,9 @@ impl Answer {
         };
         if cut {
             self.ended = true;
+            if let Some(entry) = lp.filter(|_| !text.is_empty()) {
+                let _ = (self.sink)(Step::Logprob(entry));
+            }
             self.finish(text, Finish::Stop);
             return false;
         }
