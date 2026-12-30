@@ -26,6 +26,58 @@ use tessera_ling32_moonshots::supergraph::{
     audit_multirank_while, pack_eos_key, pack_eos_key_device, unpack_eos_key,
 };
 
+const ZERO_META: CudaScreenMeta = CudaScreenMeta {
+    mu_x: 0.0,
+    mu_x_err_up: 0.0,
+    x_norm_up: 0.0,
+    x_par_norm_up: 0.0,
+    dx_total_up: 0.0,
+    fp_gamma_h_up: 0.0,
+};
+
+fn eye(k: usize, h: usize) -> Vec<Vec<f32>> {
+    let mut basis = vec![vec![0.0f32; h]; k];
+    for (r, row) in basis.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+    basis
+}
+
+fn shard_cfg(
+    temp: f32,
+    min_p: f32,
+    top_k: usize,
+    seed: u64,
+    pos: u64,
+    off: u32,
+    total: usize,
+) -> SparseSample {
+    SparseSample {
+        vocab_offset: off,
+        total_vocab: total,
+        ..SparseSample::single(temp, min_p, top_k, seed, pos)
+    }
+}
+
+fn one_row_buf(pca_q: i8, pca_scale: f32, res_code: u8, res_scale: f32) -> DeviceHeadBuffers {
+    DeviceHeadBuffers {
+        hidden: 256,
+        pca_dim: 256,
+        group_size: 256,
+        pca_q: vec![pca_q; 256],
+        pca_scale: vec![pca_scale],
+        pca_delta_up: vec![0.0f32],
+        row_dr_norm_up: vec![0.0f32],
+        row_aux_norm_up: vec![0.0f32],
+        row_norm_up: vec![0.0f32],
+        row_force_rescore: vec![0u8],
+        res_codes: vec![res_code; 64],
+        res_scales: vec![F16::from(res_scale)],
+        res_errs: vec![0u8],
+        err_step: 0.0f32,
+    }
+}
+
 #[test]
 fn pca_head_exact() {
     let b = HeadBudget::ling32_tp4();
@@ -69,10 +121,7 @@ fn pca_head_h4096_counterexample() {
     let t = 2.0f32.powi(-24);
     assert_eq!(f32::from(Bf16::from(t)), t);
 
-    let mut basis = vec![vec![0.0f32; h]; k];
-    for (r, row) in basis.iter_mut().enumerate() {
-        row[r] = 1.0f32;
-    }
+    let basis = eye(k, h);
 
     let mut bf16_w = Vec::with_capacity(2 * h);
     bf16_w.push(Bf16::from(0.0f32));
@@ -131,39 +180,25 @@ fn cuda_abi_shape_check() {
     assert!(DeviceHeadBuffers::from_pca_head(&bad_pca).is_err());
 
     // Reject group_size=512 with H=512, pca_dim=256.
-    let mut basis_512 = vec![vec![0.0f32; 512]; 256];
-    for (r, row) in basis_512.iter_mut().enumerate() {
-        row[r] = 1.0f32;
-    }
+    let basis_512 = eye(256, 512);
     let bad_grp = PcaHead::pack(vec![Bf16::from(0.0f32); 512], 1, 512, basis_512, 512);
     assert!(DeviceHeadBuffers::from_pca_head(&bad_grp).is_err());
 
     // Accept valid H=256, pca_dim=256, group_size=256 and run oracle.
-    let mut basis_256 = vec![vec![0.0f32; 256]; 256];
-    for (r, row) in basis_256.iter_mut().enumerate() {
-        row[r] = 1.0f32;
-    }
+    let basis_256 = eye(256, 256);
     let valid = PcaHead::pack(vec![Bf16::from(0.0f32); 256], 1, 256, basis_256, 256);
     let dev = DeviceHeadBuffers::from_pca_head(&valid).expect("valid 256/256 CUDA ABI");
     assert_eq!(dev.pca_q.len(), 256);
     assert_eq!(dev.res_codes.len(), 64);
     assert_eq!(dev.res_scales.len(), 1);
     assert_eq!(dev.res_errs.len(), 1);
-    let meta = CudaScreenMeta {
-        mu_x: 0.0,
-        mu_x_err_up: 0.0,
-        x_norm_up: 0.0,
-        x_par_norm_up: 0.0,
-        dx_total_up: 0.0,
-        fp_gamma_h_up: 0.0,
-    };
     let tr = cuda_screen_row(
         &dev,
         0,
         &vec![0.0f32; 256],
         &vec![0.0f32; 256],
         &[0.0f32],
-        meta,
+        ZERO_META,
     );
     assert_eq!(tr.acc_par, 0.0f32);
     assert_eq!(tr.acc_perp, 0.0f32);
@@ -288,33 +323,10 @@ fn cuda_underflow_counterexample() {
     }
 
     // Launchable row: 256 zero PCA codes, all residual codes=2, s=65504.
-    let buf = DeviceHeadBuffers {
-        hidden: 256,
-        pca_dim: 256,
-        group_size: 256,
-        pca_q: vec![0i8; 256],
-        pca_scale: vec![0.0f32],
-        pca_delta_up: vec![0.0f32],
-        row_dr_norm_up: vec![0.0f32],
-        row_aux_norm_up: vec![0.0f32],
-        row_norm_up: vec![0.0f32],
-        row_force_rescore: vec![0u8],
-        res_codes: vec![0xAAu8; 64],
-        res_scales: vec![F16::from(65_504.0f32)],
-        res_errs: vec![0u8],
-        err_step: 0.0f32,
-    };
+    let buf = one_row_buf(0i8, 0.0f32, 0xAAu8, 65_504.0f32);
 
-    let meta = CudaScreenMeta {
-        mu_x: 0.0,
-        mu_x_err_up: 0.0,
-        x_norm_up: 0.0,
-        x_par_norm_up: 0.0,
-        dx_total_up: 0.0,
-        fp_gamma_h_up: 0.0,
-    };
     let x_par_zero = vec![0.0f32; 256];
-    let tr = cuda_screen_row(&buf, 0, &x_par_zero, &x_rot, &g_norms_up, meta);
+    let tr = cuda_screen_row(&buf, 0, &x_par_zero, &x_rot, &g_norms_up, ZERO_META);
     // Confirm gradual underflow zeroed `acc_perp` while real dot > 7.5M * t.
     assert_eq!(tr.acc_perp, 0.0f32);
     assert!(tr.real_perp_dot > 7.5e6 * f64::from(t));
@@ -327,24 +339,16 @@ fn cuda_underflow_counterexample() {
     assert!(f64::from(tr.upper_logit) >= tr.real_perp_dot);
 
     // Subnormal-input PCA test scaled by stored binary32 `pca_scale`.
-    let buf_par = DeviceHeadBuffers {
-        hidden: 256,
-        pca_dim: 256,
-        group_size: 256,
-        pca_q: vec![1i8; 256],
-        pca_scale: vec![1.0e20f32],
-        pca_delta_up: vec![0.0f32],
-        row_dr_norm_up: vec![0.0f32],
-        row_aux_norm_up: vec![0.0f32],
-        row_norm_up: vec![0.0f32],
-        row_force_rescore: vec![0u8],
-        res_codes: vec![0u8; 64],
-        res_scales: vec![F16::from(0.0f32)],
-        res_errs: vec![0u8],
-        err_step: 0.0f32,
-    };
+    let buf_par = one_row_buf(1i8, 1.0e20f32, 0u8, 0.0f32);
     let x_par_sub = vec![t; 256];
-    let tr_par = cuda_screen_row(&buf_par, 0, &x_par_sub, &vec![0.0f32; 256], &[0.0f32], meta);
+    let tr_par = cuda_screen_row(
+        &buf_par,
+        0,
+        &x_par_sub,
+        &vec![0.0f32; 256],
+        &[0.0f32],
+        ZERO_META,
+    );
     let stored_ps = f64::from(buf_par.pca_scale[0]);
     let par_err = (tr_par.real_par_dot - f64::from(tr_par.acc_par) * stored_ps).abs();
     assert!(
@@ -358,10 +362,7 @@ fn cuda_underflow_counterexample() {
 fn pca_head_overflow_nonfinite() {
     let h = 64usize;
     let k = 8usize;
-    let mut basis = vec![vec![0.0f32; h]; k];
-    for (r, row) in basis.iter_mut().enumerate() {
-        row[r] = 1.0f32;
-    }
+    let basis = eye(k, h);
     // Rows 1 and 2 (`+/-1e20`) overflow F16 group scales.
     let mut bf16_w = vec![Bf16::from(0.5f32); 3 * h];
     for d in 0..h {
@@ -413,10 +414,7 @@ fn gumbel_verify_edges() {
     // Equal `2^100` logits (`T=1`) must preserve Gumbel noise.
     let h = 64usize;
     let vocab = 16usize;
-    let mut basis = vec![vec![0.0f32; h]; 8];
-    for (r, row) in basis.iter_mut().enumerate() {
-        row[r] = 1.0f32;
-    }
+    let basis = eye(8, h);
     let big = 2.0f32.powi(100);
     let mut bf16_w = vec![Bf16::from(0.0f32); vocab * h];
     for i in 0..vocab {
@@ -439,18 +437,14 @@ fn gumbel_verify_edges() {
         "equal 2^100 logits must preserve Gumbel diversity, got {winners:?}"
     );
 
-    // `min_p > 1.0` empties candidates -> matches engine fallback to exact argmax.
-    for top_k in [0usize, 4usize] {
-        let cfg = SparseSample::single(0.8, 1.5, top_k, 42, 7);
-        assert_eq!(
-            sparse_gumbel(&head, &x, cfg, None).token,
-            engine_oracle_gumbel(&head, &x, cfg)
-        );
-    }
-
-    // `T = 0.0` and `T < 0.0` dispatch greedy cleanly.
-    for temp in [0.0f32, -0.5f32] {
-        let cfg = SparseSample::single(temp, 0.05, 8, 99, 3);
+    for cfg in [
+        // `min_p > 1.0` falls back to exact argmax.
+        SparseSample::single(0.8, 1.5, 0, 42, 7),
+        SparseSample::single(0.8, 1.5, 4, 42, 7),
+        // `T = 0.0` and `T < 0.0` dispatch greedy cleanly.
+        SparseSample::single(0.0, 0.05, 8, 99, 3),
+        SparseSample::single(-0.5, 0.05, 8, 99, 3),
+    ] {
         assert_eq!(
             sparse_gumbel(&head, &x, cfg, None).token,
             engine_oracle_gumbel(&head, &x, cfg)
@@ -499,15 +493,7 @@ fn gumbel_tp_shard_parity() {
     );
     let ce_hits: Vec<_> = (0..4)
         .map(|r| {
-            let cfg = SparseSample {
-                temp: 1.0,
-                min_p: 0.0,
-                top_k: 1,
-                seed: 0,
-                pos: 0,
-                vocab_offset: r as u32,
-                total_vocab: 4,
-            };
+            let cfg = shard_cfg(1.0, 0.0, 1, 0, 0, r as u32, 4);
             sparse_shard_from_max(
                 &ce_shards[r],
                 &x_ce,
@@ -549,47 +535,20 @@ fn gumbel_tp_shard_parity() {
         other => panic!("expected -0.0 edge, got {other:?}"),
     }
     // Zero upper bound rescores and admits +0.0 past -0.0 edge.
-    let sz_cfg = SparseSample {
-        temp: 1.0,
-        min_p: 0.0,
-        top_k: 2,
-        seed: 0,
-        pos: 0,
-        vocab_offset: 2,
-        total_vocab: 4,
-    };
-    let hit_neg_edge = sparse_shard_from_max(
-        &ce_shards[2],
-        &x_ce,
-        &ce_screens[2],
-        sz_cfg,
-        0.0f32,
-        neg_edge,
-        None,
-        None,
-    );
-    assert!(hit_neg_edge.has_candidate && hit_neg_edge.global_token == 2);
-    let hit_pos_edge = sparse_shard_from_max(
-        &ce_shards[2],
-        &x_ce,
-        &ce_screens[2],
-        sz_cfg,
-        0.0f32,
-        pos_edge,
-        None,
-        None,
-    );
-    assert!(!hit_pos_edge.has_candidate);
+    let sz_cfg = shard_cfg(1.0, 0.0, 2, 0, 0, 2, 4);
+    for (edge, admitted) in [(neg_edge, true), (pos_edge, false)] {
+        let (sh, sc) = (&ce_shards[2], &ce_screens[2]);
+        let hit = sparse_shard_from_max(sh, &x_ce, sc, sz_cfg, 0.0, edge, None, None);
+        assert_eq!(hit.has_candidate, admitted);
+        assert!(!admitted || hit.global_token == 2);
+    }
 
     // 200 randomized 4-rank TP trials across greedy, min_p, and top_k.
     let mut rng = Rng::new(0x5eed_7777);
     let h = 64usize;
     let shard_v = 64usize;
     let total_v = shard_v * 4;
-    let mut basis = vec![vec![0.0f32; h]; 16];
-    for (r, row) in basis.iter_mut().enumerate() {
-        row[r] = 1.0f32;
-    }
+    let basis = eye(16, h);
 
     let mut full_w = Vec::with_capacity(total_v * h);
     for _ in 0..(total_v * h) {
@@ -649,15 +608,7 @@ fn gumbel_tp_shard_parity() {
 
         let hits: Vec<_> = (0..4)
             .map(|r| {
-                let cfg = SparseSample {
-                    temp,
-                    min_p,
-                    top_k,
-                    seed,
-                    pos,
-                    vocab_offset: (r * shard_v) as u32,
-                    total_vocab: total_v,
-                };
+                let cfg = shard_cfg(temp, min_p, top_k, seed, pos, (r * shard_v) as u32, total_v);
                 sparse_shard_from_max(
                     &shards[r],
                     &x,
@@ -699,15 +650,7 @@ fn gumbel_tp_unbounded_panics() {
     let shard = PcaHead::pack(vec![Bf16::from(0.0f32); h], 1, h, basis, 64);
     let x = vec![1.0f32; h];
     let sc = shard.screen(&x);
-    let cfg = SparseSample {
-        temp: 1.0,
-        min_p: 0.0,
-        top_k: 1,
-        seed: 0,
-        pos: 0,
-        vocab_offset: 0,
-        total_vocab: 4,
-    };
+    let cfg = shard_cfg(1.0, 0.0, 1, 0, 0, 0, 4);
     let _ = sparse_shard_from_max(&shard, &x, &sc, cfg, 0.0, ShardTopK::Unbounded, None, None);
 }
 
@@ -718,15 +661,7 @@ fn gumbel_oracle_offset_panics() {
     let basis = vec![vec![0.0f32; h]; 4];
     let shard = PcaHead::pack(vec![Bf16::from(0.0f32); 2 * h], 2, h, basis, 64);
     let x = vec![1.0f32; h];
-    let cfg = SparseSample {
-        temp: 1.0,
-        min_p: 0.0,
-        top_k: 0,
-        seed: 0,
-        pos: 0,
-        vocab_offset: 1,
-        total_vocab: 3,
-    };
+    let cfg = shard_cfg(1.0, 0.0, 0, 0, 0, 1, 3);
     // Global IDs 1 and 2 select token 1.
     let sc = shard.screen(&x);
     let hit = sparse_shard_from_max(&shard, &x, &sc, cfg, 0.0, ShardTopK::Unbounded, None, None);
@@ -756,7 +691,8 @@ fn moe_tail_prune_exact() {
         f32::MAX,
         f32::MIN,
     ];
-    for &z in &specials {
+    let randoms: Vec<f32> = (0..10_000).map(|_| rng_s.normal() * 100.0).collect();
+    for &z in specials.iter().chain(&randoms) {
         let y = softsign_f32(z);
         assert!(y.is_finite() && y.abs() <= 1.0);
         let exact = f64::from(z) / (1.0 + f64::from(z).abs());
@@ -764,13 +700,6 @@ fn moe_tail_prune_exact() {
     }
     assert!(softsign_f32(f32::NAN).is_nan());
     assert!(softsign_f32(f32::INFINITY).is_nan());
-    for _ in 0..10_000 {
-        let z = rng_s.normal() * 100.0;
-        let y = softsign_f32(z);
-        assert!(y.abs() <= 1.0);
-        let exact = f64::from(z) / (1.0 + f64::from(z).abs());
-        assert!((f64::from(y) - exact).abs() <= err_cap);
-    }
 
     let zipf = simulate_zipf(0x5eed_0303, 3000, DEFAULT_BUDGETS);
     assert!((zipf.analytical_u8 - 37.5).abs() < 0.6);
@@ -785,13 +714,9 @@ fn moe_tail_prune_exact() {
     // Tied group scores must select at most `keep_groups` groups.
     let tied_logits = vec![0.0f32; LING_EXPERTS];
     let tied_bias = vec![0.0f32; LING_EXPERTS];
-    let pick_tied = group_route(
-        &tied_logits,
-        &tied_bias,
-        LING_GROUPS,
-        LING_KEEP_GROUPS,
-        LING_TOP_K,
-    );
+    let ling_pick =
+        |l: &[f32]| group_route(l, &tied_bias, LING_GROUPS, LING_KEEP_GROUPS, LING_TOP_K);
+    let pick_tied = ling_pick(&tied_logits);
     assert_eq!(pick_tied.ids.len(), LING_TOP_K);
     let g_size = LING_EXPERTS / LING_GROUPS;
     for &id in &pick_tied.ids {
@@ -805,44 +730,24 @@ fn moe_tail_prune_exact() {
     for &(lo, hi) in &[(-90.0f32, -89.0f32), (-1000.0f32, -999.0f32)] {
         let mut neg_logits = vec![lo; LING_EXPERTS];
         neg_logits[LING_EXPERTS - 1] = hi;
-        let p = group_route(
-            &neg_logits,
-            &tied_bias,
-            LING_GROUPS,
-            LING_KEEP_GROUPS,
-            LING_TOP_K,
-        );
+        let p = ling_pick(&neg_logits);
         assert_eq!(p.ids[0], (LING_EXPERTS - 1) as u16);
         assert!(p.probs[0] > 0.27 && p.probs[0] < 0.29);
         assert!((p.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     }
     // Unrepresentably small -inf fallback returns normalized uniform weights.
-    let inf_pick = group_route(
-        &vec![f32::NEG_INFINITY; LING_EXPERTS],
-        &tied_bias,
-        LING_GROUPS,
-        LING_KEEP_GROUPS,
-        LING_TOP_K,
-    );
+    let inf_pick = ling_pick(&vec![f32::NEG_INFINITY; LING_EXPERTS]);
     assert_eq!(inf_pick.probs, vec![0.125f32; LING_TOP_K]);
 
     // Nonfinite rejection in `certify_greedy`.
-    assert_eq!(
-        certify_greedy(&[f32::NAN, 1.0, 2.0], 0.01).0,
-        VerifyAction::FallbackExact
-    );
-    assert_eq!(
-        certify_greedy(&[f32::INFINITY, 1.0], 0.01).0,
-        VerifyAction::FallbackExact
-    );
-    assert_eq!(
-        certify_greedy(&[5.0, 1.0], f64::NAN).0,
-        VerifyAction::FallbackExact
-    );
-    assert_eq!(
-        certify_greedy(&[5.0, 1.0], -0.1).0,
-        VerifyAction::FallbackExact
-    );
+    for (z, eps) in [
+        (&[f32::NAN, 1.0, 2.0][..], 0.01),
+        (&[f32::INFINITY, 1.0], 0.01),
+        (&[5.0, 1.0], f64::NAN),
+        (&[5.0, 1.0], -0.1),
+    ] {
+        assert_eq!(certify_greedy(z, eps).0, VerifyAction::FallbackExact);
+    }
 
     let cert = audit_moe_cert(0x5eed_0404, 500, DEFAULT_BUDGETS);
     assert_eq!(cert.certified_errors, 0);
@@ -874,19 +779,19 @@ fn split_trunk_invariant() {
     assert!(oracle.schedule_matches_bailing);
     assert_eq!(oracle.top_flushes, 1);
     assert_eq!(oracle.rollbacks, 0);
-    assert_eq!(oracle.token_mismatches, 0);
-    assert!(oracle.max_kda_state_diff.is_finite() && oracle.max_kda_state_diff < 1e-6);
-    assert!(oracle.max_conv_hist_diff.is_finite() && oracle.max_conv_hist_diff < 1e-6);
-    assert!(oracle.max_mla_kv_diff.is_finite() && oracle.max_mla_kv_diff < 1e-6);
-    assert!(oracle.max_logit_diff.is_finite() && oracle.max_logit_diff < 1e-6);
-
     let probe = audit_split_trunk(0x5eed_0506, 18, 9, false);
-    assert_eq!(probe.token_mismatches, 0);
     assert!(probe.rollbacks > 0);
-    assert!(probe.max_kda_state_diff.is_finite() && probe.max_kda_state_diff < 1e-6);
-    assert!(probe.max_conv_hist_diff.is_finite() && probe.max_conv_hist_diff < 1e-6);
-    assert!(probe.max_mla_kv_diff.is_finite() && probe.max_mla_kv_diff < 1e-6);
-    assert!(probe.max_logit_diff.is_finite() && probe.max_logit_diff < 1e-6);
+    for r in [&oracle, &probe] {
+        assert_eq!(r.token_mismatches, 0);
+        for d in [
+            r.max_kda_state_diff,
+            r.max_conv_hist_diff,
+            r.max_mla_kv_diff,
+            r.max_logit_diff,
+        ] {
+            assert!(d.is_finite() && d < 1e-6);
+        }
+    }
 
     // Fallback from token 0 matches baseline with `to_bits()`.
     let tie = audit_split_eps(0x5eed_0507, 12, 6, false, 10.0);

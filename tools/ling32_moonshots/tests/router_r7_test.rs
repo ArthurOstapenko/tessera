@@ -8,6 +8,14 @@ fn ling_pick(l: &[f32], b: &[f32]) -> RoutePick {
     group_route(l, b, LING_GROUPS, LING_KEEP_GROUPS, LING_TOP_K)
 }
 
+fn lead_pairs(fill: f32, lead: f32) -> Vec<f32> {
+    let mut v = vec![fill; LING_EXPERTS];
+    for id in [0, 1, 64, 65, 128, 129] {
+        v[id] = lead;
+    }
+    v
+}
+
 fn top1(l: &[f32], b: &[f32], g: usize) -> u16 {
     group_route(l, b, g, 1, 1).ids[0]
 }
@@ -15,10 +23,7 @@ fn top1(l: &[f32], b: &[f32], g: usize) -> u16 {
 #[test]
 fn router_competing_pairs() {
     // Astra R6 competing-pairs underflow witness at Ling 512/8/4/8 shape.
-    let mut logits = vec![-1100.0f32; LING_EXPERTS];
-    for id in [0, 1, 64, 65, 128, 129] {
-        logits[id] = -998.0;
-    }
+    let mut logits = lead_pairs(-1100.0, -998.0);
     logits[192] = -999.75;
     logits[256] = -1000.0;
     logits[257] = -1000.0;
@@ -27,10 +32,7 @@ fn router_competing_pairs() {
     assert!((pick.probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
 
     // Equal signed bias sums preserve competing-pair underflow ordering.
-    let mut eq_bias = vec![-1.0f32; LING_EXPERTS];
-    for id in [0, 1, 64, 65, 128, 129] {
-        eq_bias[id] = 1.0;
-    }
+    let mut eq_bias = lead_pairs(-1.0, 1.0);
     eq_bias[192] = 0.75;
     eq_bias[193] = -0.25;
     eq_bias[256] = 0.25;
@@ -47,25 +49,25 @@ fn router_competing_pairs() {
         vec![0, 1, 64, 65, 128, 129, 192, 193]
     );
 
-    // Seam, saturation, deep tail, and f32 weight underflow checks.
     let z4 = [0.0f32; 4];
-    assert_eq!(
-        group_route(&[-680.0, f32::NEG_INFINITY, -680.1, -680.1], &z4, 2, 1, 2).ids,
-        vec![2, 3]
-    );
-    assert_eq!(
-        group_route(&[1000.0, 999.75, 1000.0, 1000.0], &z4, 2, 1, 2).ids,
-        vec![2, 3]
-    );
-    assert_eq!(
-        group_route(&[-1000.0, -1100.0, -1000.0, -1050.0], &z4, 2, 1, 2).ids,
-        vec![2, 3]
-    );
-    // Astra R7 same-leading-member witness in both group orders.
-    let mut r7 = vec![-1200.0f32; LING_EXPERTS];
-    for id in [0, 1, 64, 65, 128, 129] {
-        r7[id] = -998.0;
+    for (l, want) in [
+        // Seam, saturation, deep tail, and f32 weight underflow checks.
+        ([-680.0, f32::NEG_INFINITY, -680.1, -680.1], [2, 3]),
+        ([1000.0, 999.75, 1000.0, 1000.0], [2, 3]),
+        ([-1000.0, -1100.0, -1000.0, -1050.0], [2, 3]),
+        // Near-ln(2) shifted pair comparison resolves strictly.
+        ([-1000.0, -1000.0, -999.3068, -2000.0], [2, 3]),
+        // Astra R8 shifted witness (-51,-99) vs (-52,-52) in both orders.
+        ([-51.0, -99.0, -52.0, -52.0], [0, 1]),
+        ([-52.0, -52.0, -51.0, -99.0], [2, 3]),
+        // Both sides of ln(2) crossing around y = -51.
+        ([-51.0, -51.0, -50.306854, -1000.0], [0, 1]),
+        ([-51.0, -51.0, -50.30685, -1000.0], [2, 3]),
+    ] {
+        assert_eq!(group_route(&l, &z4, 2, 1, 2).ids, want);
     }
+    // Astra R7 same-leading-member witness in both group orders.
+    let mut r7 = lead_pairs(-1200.0, -998.0);
     let z512 = vec![0.0f32; LING_EXPERTS];
     r7[192] = -1000.0;
     r7[193] = -1030.01;
@@ -80,29 +82,6 @@ fn router_competing_pairs() {
     assert_eq!(
         ling_pick(&r7, &z512).ids,
         vec![0, 1, 64, 65, 128, 129, 192, 193]
-    );
-    // Near-ln(2) shifted pair comparison resolves strictly.
-    assert_eq!(
-        group_route(&[-1000.0, -1000.0, -999.3068, -2000.0], &z4, 2, 1, 2).ids,
-        vec![2, 3]
-    );
-    // Astra R8 shifted witness (-51,-99) vs (-52,-52) in both orders.
-    assert_eq!(
-        group_route(&[-51.0, -99.0, -52.0, -52.0], &z4, 2, 1, 2).ids,
-        vec![0, 1]
-    );
-    assert_eq!(
-        group_route(&[-52.0, -52.0, -51.0, -99.0], &z4, 2, 1, 2).ids,
-        vec![2, 3]
-    );
-    // Both sides of ln(2) crossing around y = -51.
-    assert_eq!(
-        group_route(&[-51.0, -51.0, -50.306854, -1000.0], &z4, 2, 1, 2).ids,
-        vec![0, 1]
-    );
-    assert_eq!(
-        group_route(&[-51.0, -51.0, -50.30685, -1000.0], &z4, 2, 1, 2).ids,
-        vec![2, 3]
     );
     // Taxicab 5th-order cancellation (1,12) vs (9,10) resolves at p=1024.
     let (u1, u12) = (f32::from_bits(2), f32::from_bits(24));
