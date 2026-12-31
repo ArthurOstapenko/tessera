@@ -125,6 +125,13 @@ fn quantized_beats_bf16() {
 }
 
 #[test]
+fn prefill_tiles_rows() {
+    let g_pre = chain(&[Dim::bounded(Rows, 256)], 5120, 5120, 1);
+    let p_pre = lower(&g_pre, 0, &[(Rows, 128)], &device(bf16_pins())).unwrap();
+    assert!(p_pre.steps[1].kernel.load(128).unwrap().reads[1] <= (5120 * 5120 * 2 * 2) as f64);
+}
+
+#[test]
 fn stitches_two_stages() {
     let (mut s, mut w) = (3u32, vec![0.0f32; 128]);
     for v in &mut w {

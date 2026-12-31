@@ -17,6 +17,20 @@ const CONV_N: usize = 128;
 const CONV_K_MAX: usize = 384;
 /// Output columns per TENG reduction group.
 const N_STEP: usize = 8;
+/// DRAM channel interleave period in bytes.
+const DRAM_PERIOD: usize = 4096;
+
+/// Channel-conflict factor for strided weight loads.
+fn channel_stretch(stride: usize, line: usize) -> f64 {
+    if line == 0 || line >= stride {
+        return 1.0;
+    }
+    let (mut a, mut b) = (stride, DRAM_PERIOD);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (a as f64 / line as f64).clamp(1.0, 8.0)
+}
 
 tessera_lower::knob_table! {
     kernel "ax8860_gemm" as GemmTune;
@@ -176,10 +190,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tile_k = (tile_k / 2).next_multiple_of(K_STEP);
     };
 
-    let (trip, trips, flight) = if use_conv {
-        let jobs = n.div_ceil(CONV_N) * k.div_ceil(tile_k) * batches * w_div.div_ceil(tile_m);
+    let mut w_passes = 0usize;
+    for core in 0..cores {
+        let (r0, r1) = (core * rows / cores, (core + 1) * rows / cores);
+        for wb in r0 / w_div..r1.div_ceil(w_div) {
+            let wb_rows = r1.min((wb + 1) * w_div) - r0.max(wb * w_div);
+            w_passes += wb_rows.div_ceil(tile_m);
+        }
+    }
+    let w_elem = if fw == 1 { 4 } else { 2 };
+    let stretch = channel_stretch(k * w_elem, tile_k.min(k) * w_elem);
+    let line_bytes = 4 * BEAT_BYTES;
+    let (trip, trips) = if use_conv {
+        let jobs = n.div_ceil(CONV_N) * k.div_ceil(tile_k) * w_passes;
         let k_step = tile_k.min(k);
-        let line_bytes = 4 * BEAT_BYTES;
         // Fixed per-job dispatch overhead plus tensor work.
         let job_steps = 20_000.0 + (tile_m * CONV_N * k_step) as f64 / 32.0;
         (
@@ -191,26 +215,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ..Ops::default()
             },
             jobs.div_ceil(cores) as f64,
-            (2 * line_bytes) as f64,
         )
     } else {
+        let segs = (w_passes * n.div_ceil(tile_n)).div_ceil(cores);
         (
             Ops {
-                float: 10.0,
+                float: 2.5,
                 loads: 1.0,
                 width: BEAT_BYTES as f64,
                 fresh: 1.0,
                 ..Ops::default()
             },
-            (rows * n * k).div_ceil(8 * cores) as f64,
-            BEAT_BYTES as f64,
+            ((rows * n * k).div_ceil(8 * cores) + segs * 7_500) as f64,
         )
     };
     let load = Load {
-        flight,
+        flight: (2 * line_bytes) as f64,
         reads: vec![
             xn.form.bytes(m * k) as f64,
-            wn.form.bytes(batches * n * k) as f64,
+            wn.form.bytes(n * k) as f64 * w_passes as f64 * stretch,
         ],
         trip,
         trips,
