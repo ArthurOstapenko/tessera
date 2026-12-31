@@ -19,14 +19,26 @@ impl TokenizerEnv for Env {
         &self.trie
     }
 
+    /// Special token text stays text: llguidance applies raw token bytes.
     fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        self.encode(s, TokTrie::decode_raw)
+    }
+
+    fn tokenize_bytes_special(&self, s: &[u8]) -> Vec<TokenId> {
+        self.encode(s, TokTrie::decode)
+    }
+}
+
+impl Env {
+    /// Hf ids, or greedy ids when `decode` changes the bytes.
+    fn encode(&self, s: &[u8], decode: fn(&TokTrie, &[TokenId]) -> Vec<u8>) -> Vec<TokenId> {
         // Forced bytes may end inside a character.
         let valid = std::str::from_utf8(s).map_or_else(|e| e.valid_up_to(), |_| s.len());
         let (text, rest) = s.split_at(valid);
         let text = std::str::from_utf8(text).unwrap_or_default();
         let mut ids = self.hf.encode(text).unwrap_or_default();
-        // A normalizer may change the bytes.
-        if self.trie.decode(&ids) != text.as_bytes() {
+        // A normalizer or a special token may change the bytes.
+        if decode(&self.trie, &ids) != text.as_bytes() {
             ids = self.trie.greedy_tokenize(text.as_bytes());
         }
         ids.extend(self.trie.greedy_tokenize(rest));
@@ -88,7 +100,7 @@ impl Vocab {
 
     /// Ids for `bytes`, even when they end inside a character.
     pub fn tokenize(&self, bytes: &[u8]) -> Vec<u32> {
-        self.factory.tok_env().tokenize_bytes(bytes)
+        self.factory.tok_env().tokenize_bytes_special(bytes)
     }
 
     /// Answers that match a JSON schema.

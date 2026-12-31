@@ -62,6 +62,9 @@ fn schema_steps() {
     let mut k = vocab.schema(json!({ "properties": { "e\u{301}": {} }, "required": ["e\u{301}"], "additionalProperties": false })).unwrap();
     step(&mut k, b"{\"");
     assert_eq!(k.forced(), b"e\xcc\x81\"".map(u32::from));
+    let mut s = vocab.schema(json!({ "const": "<eos>" })).unwrap();
+    step(&mut s, b"\"");
+    assert_eq!(s.forced(), b"<eos>\"".map(u32::from));
 }
 
 #[test]
