@@ -74,8 +74,9 @@ impl Mode {
         }
     }
 
-    fn smem(self, width: usize, tensor: bool) -> usize {
+    fn smem(self, width: usize, tensor: bool, gqa16: bool) -> usize {
         match self {
+            Self::Prefill if gqa16 => 0,
             Self::Prefill if tensor => pf_tx_smem(width),
             Self::Prefill => pf_smem(width),
             Self::Multi => dec_smem(width, true),
@@ -196,6 +197,7 @@ struct Spec {
     q_bf16: bool,
     out_bf16: bool,
     tensor: bool,
+    gqa16: bool,
     mode: Mode,
     splits: usize,
     entry: &'static str,
@@ -247,7 +249,7 @@ fn attn_load_key(s: &Spec) -> u64 {
         s.mode,
         s.kept.name(),
         s.kv_form.name(),
-        [s.q_bf16, s.out_bf16, s.tensor],
+        [s.q_bf16, s.out_bf16, s.tensor, s.gqa16],
     ))
 }
 
@@ -268,7 +270,7 @@ fn attn_accepts(k: &MetalAttn, input: usize, form: &dyn Stored) -> bool {
 fn attn_needs(s: &Spec) -> Needs {
     Needs {
         lanes: Lanes::OneOf(&[32]),
-        group_bytes: s.mode.smem(s.width, s.tensor),
+        group_bytes: s.mode.smem(s.width, s.tensor, s.gqa16),
         group_threads: if s.tensor { TX_THREADS } else { THREADS },
         tile: s.mode.tile(),
         compiler: true,
@@ -302,6 +304,21 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
     };
     let dec_trips = keys / (8 * s.splits) as f64;
     let (groups, trips, kv_copies, written, trip) = match s.mode {
+        Mode::Prefill if s.gqa16 => {
+            let blocks = s.rows.div_ceil(4);
+            let sub = s.heads / 16;
+            let trip = Ops {
+                tensor_flops: (4 * 64 * 16 * s.width) as f64 / TX_THREADS as f64,
+                ..Ops::default()
+            };
+            (
+                blocks * sub,
+                keys / 16.0,
+                (blocks * (sub / s.kv_heads)) as f64,
+                out_bytes,
+                trip,
+            )
+        }
         Mode::Prefill => {
             let bq = pf_bq(s.width);
             let bk = if s.tensor { TX_BK } else { BK };
@@ -357,7 +374,7 @@ fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
         reads: vec![q_bytes, kv_pass * kv_copies],
         written,
         flight: 256.0,
-        group_bytes: s.mode.smem(s.width, s.tensor) as f64,
+        group_bytes: s.mode.smem(s.width, s.tensor, s.gqa16) as f64,
     })
 }
 
@@ -371,6 +388,7 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         .next()
         .unwrap_or_else(|| step.read(3));
     let across = match s.mode {
+        Mode::Prefill if s.gqa16 => s.rows.div_ceil(4) * (s.heads / 16),
         Mode::Prefill => s.rows.div_ceil(pf_bq(s.width)) * s.heads,
         Mode::Multi => multi_groups(s),
         Mode::Decode => s.rows * s.kv_heads * s.splits,
@@ -525,7 +543,22 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Mode::Decode
     };
     let tensor = mode == Mode::Prefill && tree.tensor_ops && width <= 128;
-    let entry = mode.entry(width, kv_form.name(), tensor)?;
+    let gqa16 = tensor
+        && width == 128
+        && kv_form.name() == "bf16"
+        && gqa >= 16
+        && gqa.is_multiple_of(16)
+        && match (kept.page(), kept.name()) {
+            (Some(p), _) => p >= 16,
+            (None, "dense") => true,
+            (None, "ring") => context.is_multiple_of(16),
+            _ => false,
+        };
+    let entry = if gqa16 {
+        "am_pf_g16_bf16"
+    } else {
+        mode.entry(width, kv_form.name(), tensor)?
+    };
     let keys = tree.node(k).extents[1];
     let seen = keys.most().min(back.saturating_add(1));
     let splits = match mode {
@@ -557,6 +590,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         q_bf16,
         out_bf16,
         tensor,
+        gqa16,
         mode,
         splits,
         entry,

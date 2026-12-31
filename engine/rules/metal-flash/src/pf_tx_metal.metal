@@ -154,6 +154,40 @@ static inline uint atx_live_span(
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 
 template <uint D, uint FMT>
+static inline void atx_slow_row(
+    device const atx_q_t *q, device const uchar *k_buf, device const uchar *v_buf,
+    device const uint *page_table, device const float *slot_bias, device atx_out_t *out,
+    float qscale, uint row, uint head, uint kvh, uint heads, uint kv_heads, uint slot,
+    uint k_lo, uint k_hi, uint kept_mode, uint kept_param, uint page_shift, uint page_mask,
+    uint bias_stride) {
+    float m = -INFINITY, l = 0.0f;
+    float acc[D];
+    for (uint d = 0u; d < D; d++) acc[d] = 0.0f;
+    ulong qb = (ulong(row) * heads + head) * D;
+    for (uint kp = k_lo; kp < k_hi; kp++) {
+        uint kr = atx_kept_row(slot, kp, kept_mode, kept_param, page_shift, page_mask, page_table);
+        ulong kb = (ulong(kr) * kv_heads + kvh) * D;
+        float dot = 0.0f;
+        for (uint d = 0u; d < D; d += 4u) {
+            float4 qv = float4(*(device const vec<atx_q_t, 4> *)(q + qb + d));
+            float4 kv = float4(atx_load4_bf16<FMT>(k_buf, kb + d));
+            dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+        }
+        float s = dot * qscale + atx_slot_bias(slot_bias, bias_stride, slot, kp, kv_heads, kvh);
+        float mn = max(m, s), sf = (mn == -INFINITY) ? 0.0f : mn;
+        float a = (l > 0.0f) ? exp2(m - sf) : 0.0f, w = exp2(s - sf);
+        m = mn; l = l * a + w;
+        for (uint d = 0u; d < D; d += 4u) {
+            float4 vv = float4(atx_load4_bf16<FMT>(v_buf, kb + d));
+            acc[d] = acc[d] * a + w * vv.x; acc[d + 1] = acc[d + 1] * a + w * vv.y;
+            acc[d + 2] = acc[d + 2] * a + w * vv.z; acc[d + 3] = acc[d + 3] * a + w * vv.w;
+        }
+    }
+    float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (uint d = 0u; d < D; d++) out[qb + d] = atx_out_t(acc[d] * inv);
+}
+
+template <uint D, uint FMT>
 static inline void atx_pf_slow(
     device const atx_q_t *q, device const uchar *k_buf, device const uchar *v_buf,
     device const uint *page_table, device const float *slot_bias, device atx_out_t *out,
@@ -164,31 +198,10 @@ static inline void atx_pf_slow(
     for (uint r = tid; r < live_q; r += ATX_THREADS) {
         uint fl = from_s[r], tl = to_s[r];
         if (tl <= fl) continue;
-        float m = -INFINITY, l = 0.0f;
-        float acc[D];
-        for (uint d = 0u; d < D; d++) acc[d] = 0.0f;
-        ulong qb = (ulong(q0 + r) * heads + head) * D;
-        for (uint kp = max(lo, fl); kp < min(hi, tl); kp++) {
-            uint kr = atx_kept_row(slot, kp, kept_mode, kept_param, page_shift, page_mask, page_table);
-            ulong kb = (ulong(kr) * kv_heads + kvh) * D;
-            float dot = 0.0f;
-            for (uint d = 0u; d < D; d += 4u) {
-                float4 qv = float4(*(device const vec<atx_q_t, 4> *)(q + qb + d));
-                float4 kv = float4(atx_load4_bf16<FMT>(k_buf, kb + d));
-                dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
-            }
-            float s = dot * qscale + atx_slot_bias(slot_bias, bias_stride, slot, kp, kv_heads, kvh);
-            float mn = max(m, s), sf = (mn == -INFINITY) ? 0.0f : mn;
-            float a = (l > 0.0f) ? exp2(m - sf) : 0.0f, w = exp2(s - sf);
-            m = mn; l = l * a + w;
-            for (uint d = 0u; d < D; d += 4u) {
-                float4 vv = float4(atx_load4_bf16<FMT>(v_buf, kb + d));
-                acc[d] = acc[d] * a + w * vv.x; acc[d + 1] = acc[d + 1] * a + w * vv.y;
-                acc[d + 2] = acc[d + 2] * a + w * vv.z; acc[d + 3] = acc[d + 3] * a + w * vv.w;
-            }
-        }
-        float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        for (uint d = 0u; d < D; d++) out[qb + d] = atx_out_t(acc[d] * inv);
+        atx_slow_row<D, FMT>(
+            q, k_buf, v_buf, page_table, slot_bias, out, qscale, q0 + r, head, kvh, heads,
+            kv_heads, slot, max(lo, fl), min(hi, tl), kept_mode, kept_param, page_shift,
+            page_mask, bias_stride);
     }
 }
 
@@ -450,3 +463,184 @@ kernel void am_pf_tx(ATX_ARGS) {
 
 ATX_DIM(64)
 ATX_DIM(128)
+
+// Verifies 16x16 QK, WL, and 16x128 O tensor layouts.
+template <typename QK, typename WL, typename O>
+static inline bool atx_g16_known(
+    thread const QK &qk, thread const WL &wl, thread const O &o, uint x0, uint h) {
+    bool ok = (qk.get_capacity() == 8) && (wl.get_capacity() == 8) && (o.get_capacity() == 64);
+    if (!ok) return false;
+    for (uint16_t j = 0; j < 2; j++) {
+        for (uint16_t n = 0; n < 4; n++) {
+            uint16_t at = j * 4 + n;
+            int x = int(x0 + n), y = int(h + j * 8u);
+            auto a = qk.get_multidimensional_index(at);
+            auto b = wl.get_multidimensional_index(at);
+            ok = ok && a[0] == x && a[1] == y && b[0] == x && b[1] == y;
+        }
+    }
+    for (uint16_t c = 0; c < 8; c++) {
+        for (uint16_t j = 0; j < 2; j++) {
+            for (uint16_t n = 0; n < 4; n++) {
+                uint16_t at = (c * 2 + j) * 4 + n;
+                int x = int(c * 16u + x0 + n), y = int(h + j * 8u);
+                auto d = o.get_multidimensional_index(at);
+                ok = ok && d[0] == x && d[1] == y;
+            }
+        }
+    }
+    return simd_all(ok);
+}
+
+// Zero-smem Metal 4 GQA-16 BF16 prefill (4 rows/TG, BK=16).
+kernel void am_pf_g16_bf16(ATX_ARGS) {
+    (void)splits; (void)seqs;
+    constexpr uint D = 128u, BK = 16u;
+    uint n_qblk = (rows + 3u) >> 2u;
+    uint gqa = heads / kv_heads;
+    uint g_sub = gqa >> 4u;
+    uint kvh = tg.x / (n_qblk * g_sub);
+    uint rem = tg.x % (n_qblk * g_sub);
+    uint q_ord = rem / g_sub;
+    uint hg = rem % g_sub;
+    uint qb = (q_ord == 0u) ? 0u : (n_qblk - q_ord);
+    uint sg = tid >> 5u, lane = tid & 31u;
+    uint q_row = qb * 4u + sg;
+    if (q_row >= rows) return;
+
+    uint head0 = kvh * gqa + (hg << 4u);
+    uint slot = slots[q_row];
+    uint pos = positions[q_row];
+    uint sg_to = (pos < keys) ? (pos + 1u) : keys;
+    uint sg_from = min((pos > back) ? (pos - back) : 0u, sg_to);
+    uint h = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+    uint x0 = ((lane & 1u) << 2u) | (lane & 8u);
+    float qscale = scale * ATX_LOG2E;
+
+    using DevQ = tensor<device atx_q_t, extents<int32_t, 128, 16>, tensor_inline>;
+    using DevKV = tensor<device bfloat, extents<int32_t, 128, 16>, tensor_inline>;
+    using DynKV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+    constexpr auto qk_d = matmul2d_descriptor(
+        16, 16, 128, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_d = matmul2d_descriptor(
+        16, 128, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_d, execution_simdgroup> qk_op;
+    matmul2d<pv_d, execution_simdgroup> pv_op;
+
+    auto ql = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto wl = pv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto o0 = pv_op.template get_destination_cooperative_tensor<decltype(wl), DevKV, float>();
+    auto chk = qk_op.template get_destination_cooperative_tensor<decltype(ql), DevKV, float>();
+    if (!atx_g16_known(chk, wl, o0, x0, h)) {
+        if (lane < 16u) {
+            atx_slow_row<128u, ATX_BF16>(
+                q, k_buf, v_buf, page_table, slot_bias, out, qscale, q_row, head0 + lane, kvh,
+                heads, kv_heads, slot, sg_from, sg_to, kept_mode, kept_param, page_shift,
+                page_mask, bias_stride);
+        }
+        return;
+    }
+
+    device atx_q_t *q_ptr = (device atx_q_t *)(q + (ulong(q_row) * heads + head0) * D);
+#ifdef X_BF16
+    DevQ tq(q_ptr, extents<int32_t, 128, 16>(), array<int32_t, 2>({1, int(D)}));
+    ql.load(tq);
+#else
+    for (uint16_t i = 0; i < ql.get_capacity(); i++) {
+        auto at = ql.get_multidimensional_index(i);
+        ql[i] = bfloat(q_ptr[uint(at[1]) * D + uint(at[0])]);
+    }
+#endif
+    #pragma unroll
+    for (uint16_t i = 0; i < 64; i++) o0[i] = 0.0f;
+
+    device const bfloat *kb = (device const bfloat *)k_buf;
+    device const bfloat *vb = (device const bfloat *)v_buf;
+    array<int32_t, 2> kv_stride({1, int(kv_heads * D)});
+    float2 m_cur = float2(-INFINITY), l_cur = float2(0.0f);
+    uint k_start = sg_from & ~15u;
+
+    for (uint k0 = k_start; k0 < sg_to; k0 += BK) {
+        uint kr = atx_kept_row(slot, k0, kept_mode, kept_param, page_shift, page_mask, page_table);
+        ulong kv_off = (ulong(kr) * kv_heads + kvh) * D;
+        device bfloat *kp = (device bfloat *)(kb + kv_off);
+        device bfloat *vp = (device bfloat *)(vb + kv_off);
+        uint rem_k = min(BK, sg_to - k0);
+
+        auto qk = qk_op.template get_destination_cooperative_tensor<decltype(ql), DevKV, float>();
+        if (rem_k == BK) {
+            DevKV tk(kp, extents<int32_t, 128, 16>(), kv_stride);
+            qk_op.run(ql, tk, qk);
+        } else {
+            DynKV tk(kp, dextents<int32_t, 2>(int(D), int(rem_k)), kv_stride);
+            qk_op.run(ql, tk, qk);
+        }
+
+        bool full_int = (k0 >= sg_from) && (rem_k == BK);
+        float4 sbv = float4(0.0f);
+        if (bias_stride > 0u) {
+            #pragma unroll
+            for (uint n = 0u; n < 4u; n++) {
+                sbv[n] = atx_slot_bias(slot_bias, bias_stride, slot, k0 + x0 + n, kv_heads, kvh);
+            }
+        }
+        float2 tmax = float2(-INFINITY);
+        #pragma unroll
+        for (uint16_t j = 0; j < 2; j++) {
+            uint16_t at = j * 4;
+            #pragma unroll
+            for (uint16_t n = 0; n < 4; n++) {
+                uint kp_idx = k0 + x0 + n;
+                bool seen = full_int || (kp_idx >= sg_from && kp_idx < sg_to);
+                float v = seen ? (qk[at + n] * qscale + sbv[n]) : -INFINITY;
+                qk[at + n] = v;
+                tmax[j] = max(tmax[j], v);
+            }
+        }
+        tmax = max(tmax, simd_shuffle_xor(tmax, 1));
+        tmax = max(tmax, simd_shuffle_xor(tmax, 8));
+        float2 next = max(m_cur, tmax);
+        float2 safe = select(next, float2(0.0f), next == -INFINITY);
+        float2 corr = select(float2(0.0f), exp2(m_cur - safe), l_cur > 0.0f);
+        float2 psum = float2(0.0f);
+        #pragma unroll
+        for (uint16_t j = 0; j < 2; j++) {
+            uint16_t at = j * 4;
+            float4 sv = float4(qk[at], qk[at + 1], qk[at + 2], qk[at + 3]);
+            float4 pw = exp2(sv - safe[j]);
+            bfloat4 bw = bfloat4(pw);
+            wl[at] = bw.x; wl[at + 1] = bw.y; wl[at + 2] = bw.z; wl[at + 3] = bw.w;
+            psum[j] += pw.x + pw.y + pw.z + pw.w;
+        }
+        psum += simd_shuffle_xor(psum, 1);
+        psum += simd_shuffle_xor(psum, 8);
+        m_cur = next;
+        l_cur = l_cur * corr + psum;
+        if (k0 > k_start && any(corr != 1.0f)) {
+            #pragma unroll
+            for (uint16_t i = 0; i < 64; i += 4) {
+                float c = corr[(i >> 2) & 1];
+                o0[i] *= c; o0[i + 1] *= c; o0[i + 2] *= c; o0[i + 3] *= c;
+            }
+        }
+        if (rem_k == BK) {
+            DevKV tv(vp, extents<int32_t, 128, 16>(), kv_stride);
+            pv_op.run(wl, tv, o0);
+        } else {
+            DynKV tv(vp, dextents<int32_t, 2>(int(D), int(rem_k)), kv_stride);
+            pv_op.run(wl, tv, o0);
+        }
+    }
+
+    float2 inv = select(float2(0.0f), 1.0f / l_cur, l_cur > 0.0f);
+    ulong ob_row0 = (ulong(q_row) * heads + head0 + h) * D + x0;
+    ulong ob_row1 = (ulong(q_row) * heads + head0 + h + 8u) * D + x0;
+    #pragma unroll
+    for (uint16_t c = 0; c < 8; c++) {
+        uint16_t i0 = c * 8, i1 = c * 8 + 4;
+        *(device atx_out4_t *)(out + ob_row0 + c * 16u) =
+            atx_out4_t(float4(o0[i0], o0[i0 + 1], o0[i0 + 2], o0[i0 + 3]) * inv[0]);
+        *(device atx_out4_t *)(out + ob_row1 + c * 16u) =
+            atx_out4_t(float4(o0[i1], o0[i1 + 1], o0[i1 + 2], o0[i1 + 3]) * inv[1]);
+    }
+}

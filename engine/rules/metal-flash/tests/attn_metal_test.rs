@@ -395,7 +395,7 @@ fn attn_ring_m5() {
         (2, &[], "attn_metal_dec", "am_dec_m128_bf16"),
         (4, &[], "attn_metal_dec", "am_dec_m128_bf16"),
         (16, &[], "attn_metal_dec", "am_dec_m128_bf16"),
-        (64, &[], "attn_metal_pf", "am_pf_tx_128_bf16"),
+        (64, &[], "attn_metal_pf", "am_pf_g16_bf16"),
         (96, &pf129[..], "attn_metal_dec", "am_dec_m128_bf16"),
     ] {
         let p = lower(&g_swa, 0, &sz16(r), &tuned(&d_m5, sp)).unwrap();
@@ -413,7 +413,7 @@ fn attn_ring_m5() {
     let (mut draws, g) = (Noise(521), swa(gqa_io([32, 2, 128], 512, true, true), 255));
     let (mut store, mut runner) = (Store::default(), None);
     let (s1, s2) = (["attn_metal:splits=1"], ["attn_metal:splits=2"]);
-    let (dm, pf) = ("am_dec_m128_bf16", "am_pf_tx_128_bf16");
+    let (dm, pf) = ("am_dec_m128_bf16", "am_pf_g16_bf16");
     let sp96 = ["attn_metal:prefill_min_rows=129", "attn_metal:splits=2"];
     for (segs, sp, wk, we) in [
         (&[(0u32, 0u32, 260u32)][..], &[][..], "attn_metal_pf", pf),
@@ -428,6 +428,25 @@ fn attn_ring_m5() {
         let plan = lower(&g, 0, &sizes, &tuned(&base, sp)).unwrap();
         assert!(ok(&plan, wk) && entries(&plan, |x| x == "attn_metal").first() == Some(&we));
         let got = advance(&mut runner, plan, &settings, None, &ins).remove(0);
+        let f = got.floats().unwrap();
+        assert!(
+            f.iter().all(|v| v.is_finite()) && max_abs_diff(f, want[0].floats().unwrap()) < 5e-2
+        );
+    }
+    // Paged16 GQA-16 prefill with ragged multi-slot and non-16 tail.
+    let mut pdev = base.clone();
+    pdev.kept = &kept::PAGED16;
+    let gp = gqa_io([32, 2, 128], 256, true, true);
+    let (mut pstore, mut prunner) = (Store::default(), None);
+    for segs in [
+        &[(0u32, 0u32, 45u32), (1, 0, 37)][..],
+        &[(0, 45, 35), (1, 37, 29)][..],
+    ] {
+        let (ins, sizes) = gqa_step(&mut draws, segs, [32, 2, 128], 2);
+        let want = run_kept(&gp, &[], &mut pstore, 0, &ins).unwrap();
+        let plan = lower(&gp, 0, &sizes, &pdev).unwrap();
+        assert!(ok(&plan, "attn_metal_pf") && entries(&plan, |x| x == "attn_metal") == [pf]);
+        let got = advance(&mut prunner, plan, &settings, None, &ins).remove(0);
         let f = got.floats().unwrap();
         assert!(
             f.iter().all(|v| v.is_finite()) && max_abs_diff(f, want[0].floats().unwrap()) < 5e-2
