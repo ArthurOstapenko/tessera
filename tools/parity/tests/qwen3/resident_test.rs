@@ -23,10 +23,10 @@ fn choices(layout: &'static dyn kept::Layout) -> tessera_lower::Recipe {
     lower
 }
 
-/// The small model, with room for every launch's positions.
+/// The small model with a wide FFN, room for positions.
 fn graph() -> Graph {
     let mut c = tessera_models::decoder::Config::qwen3_small();
-    c.stack.max_context = 64;
+    (c.stack.max_context, c.stack.ffn) = (64, 256);
     stepper::<Norm, Swiglu>(&c)
 }
 
