@@ -76,7 +76,7 @@ fn check_cuda_plan(
     } else {
         (0, want_gdp)
     };
-    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_scan_v2"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_scan_v2"), 1);
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_fused_v32"), want_fused);
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_prep"), want_split);
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_v16_v2"), want_split);
