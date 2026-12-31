@@ -6,10 +6,15 @@ use tessera_graph::Op;
 use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("reduce.axk"));
+static ROW_MEAN: Axk = Axk::new(include_str!("row_mean.axk"));
 /// Bytes of one OCM beat.
 const BEAT_BYTES: usize = 32;
 /// Inner tile alignment in elements.
 const INNER_STEP: usize = 16;
+/// TENG units of a core.
+const UNITS: usize = 4;
+/// Cores of the device.
+const CORES: usize = 4;
 
 tessera_lower::knob_table! {
     kernel "ax8860_reduce" as ReduceTune;
@@ -21,6 +26,79 @@ tessera_lower::knob_table! {
     core_rows = 4, knob 1..=1024;
     // Maximum Neutron cores for one launch.
     max_cores = 4, knob 1..=4;
+    // Rows of one job in a mean of rows.
+    row_group = 8, knob 1..=8;
+    // Row groups with inputs in OCM.
+    row_ahead = 8, knob 1..=1024;
+    // Rows of one segment in a mean of rows.
+    row_tile = 256, knob 1..=65536;
+    // Input bytes that pay for 4 cores.
+    row_bytes = 131_072, knob 0..=u32::MAX as u64;
+}
+
+/// The mean of each row.
+fn row_mean(tree: &Tree, at: T, [rows, width]: [usize; 2]) -> Option<Vec<Draft>> {
+    let x = tree.node(at).args[0];
+    let (from, to) = (tree.node(x).form, tree.node(at).form);
+    let wide = |form| is_bf16(form).map(|short| usize::from(!short));
+    let tune = ReduceTune::at(&tree.knobs, plan_target(tree, rows));
+    let bytes = from.bytes(rows * width);
+    let cores = match bytes >= tune.row_bytes() {
+        true => pick_cores(rows, CORES, tune.max_cores()),
+        false => 1,
+    };
+    let most = rows.div_ceil(cores);
+    let mut params = vec![
+        ("n_cores", cores),
+        ("rows", rows),
+        ("width", width),
+        ("fp32_x", wide(from)?),
+        ("fp32_out", wide(to)?),
+    ];
+    let consts = [("inv_count", Const::Value(1.0 / width as f32))];
+    let fixed = params.len();
+    let mut group = tune.row_group().min(most);
+    let mut ahead = tune.row_ahead().min(most.div_ceil(group));
+    let text = loop {
+        params.extend([("group", group), ("ahead", ahead)]);
+        let tile = tune.row_tile().min(most);
+        if let Some((text, _)) = ROW_MEAN.largest_with(tree, &params, &consts, "tile", tile) {
+            break text;
+        }
+        params.truncate(fixed);
+        match (group, ahead) {
+            (1, 1) => return None,
+            (1, _) => ahead /= 2,
+            _ => group /= 2,
+        }
+    };
+    let threads = cores * UNITS;
+    let load = Load {
+        flight: BEAT_BYTES as f64,
+        reads: vec![bytes as f64],
+        trip: Ops {
+            float: 8.0,
+            loads: 1.0,
+            width: BEAT_BYTES as f64,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        trips: (rows * width).div_ceil(8 * threads) as f64,
+        group: 1,
+        threads,
+        written: to.bytes(rows) as f64,
+        ..Load::default()
+    };
+    let kernel = AxKernel {
+        name: "ax8860_row_mean",
+        text,
+        sizes: vec![rows, width],
+        work: rows * width,
+        reads: vec![from],
+        writes: vec![to],
+        load,
+    };
+    Some(vec![Draft::new(kernel, vec![x], rows)])
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -44,6 +122,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let fp32 = |form| is_bf16(form).map(|short| usize::from(!short));
     let (fx, fo) = (fp32(xn.form)?, fp32(node.form)?);
+    if inner == 1
+        && mode == 1
+        && let Some(drafts) = row_mean(tree, at, [outer, count])
+    {
+        return Some(drafts);
+    }
     let fw = match w_opt {
         Some(w) => {
             let wn = tree.node(w);

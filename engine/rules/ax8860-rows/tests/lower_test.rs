@@ -220,6 +220,18 @@ fn reduces_axes() {
 }
 
 #[test]
+fn means_of_rows() {
+    for width in [1u64, 5, 16, 37, 2048] {
+        let m = model(&[(Heads, 3), (Hidden, width)]);
+        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Heads, Hidden])]);
+        let g = m.finish([(Role::Logits, &x.mean(2))]);
+        for knob in ["ax8860_reduce:row_group=1", "ax8860_reduce:row_bytes=0"] {
+            run_tiled(&g, knob, false, &["ax8860_reduce"]);
+        }
+    }
+}
+
+#[test]
 fn copies_views() {
     let (v1, v2) = (["ax8860_view"], ["ax8860_map", "ax8860_view"]);
     let d3: &[(DimName, u64)] = &[(Heads, 3), (Hidden, 12)];

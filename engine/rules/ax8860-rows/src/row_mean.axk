@@ -1,0 +1,89 @@
+# out[r] = mean(x[r, :])
+kernel row_mean
+
+param n_cores = 4 in [1, 4]
+param rows = 64
+param width = 4096
+param fp32_x = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# Rows of one segment on a core.
+param tile = 64
+# Rows of one job. A sum has 8 rows or fewer.
+param group = 8 in 1..=8
+# Groups with inputs in OCM.
+param ahead = 8 in 1..=1024
+
+cores n_cores
+assert rows >= cores, "each core must have a row"
+
+# Rows in OCM start at full beats.
+let pad = div_ceil(width, 16) * 16
+
+if fp32_x == 1 {
+    input x fp32[rows, width]
+} else {
+    input x bf16[rows, width]
+}
+if fp32_out == 1 {
+    output out fp32[rows, 1]
+} else {
+    output out bf16[rows, 1]
+}
+
+include "constants"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+
+def sum_rows(y, h, n, unit) {
+    if n > 1 {
+        y[:] = teng.sum(h) on teng[unit]
+    } else {
+        # A sum needs two rows.
+        buffer parts fp32[2, 1]
+        parts[:] = teng.sum(fp32[2, pad / 2] of h) on teng[unit]
+        y[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[unit]
+    }
+}
+
+let first = core * rows / cores
+let own_rows = (core + 1) * rows / cores - first
+
+for block in 0..div_ceil(own_rows, tile) {
+    segment {
+        let start = first + block * tile
+        let count = min(tile, own_rows - block * tile)
+        let groups = div_ceil(count, group)
+        let is_bf16 = fp32_x == 0
+        one32 = load unity32
+        zero = load zero32
+        inv = load inv_count
+        buffer h[ahead] fp32[group, pad]
+        buffer narrow[ahead] bf16[group * is_bf16 + (fp32_x == 1), pad * is_bf16 + 16 * (fp32_x == 1)]
+        buffer means[groups] fp32[group, 1]
+        buffer short[groups] bf16[group, 1]
+        for g in 0..groups {
+            let slot = g % ahead
+            let unit = g % 4
+            let n = min(group, count - group * g)
+            let at = start + group * g..+n
+            if pad > width {
+                # Values after the row are 0.
+                h[slot][..n, pad - 16..] = teng.min(zero, zero) on teng[unit]
+            }
+            if fp32_x == 1 {
+                h[slot][..n, ..width] = load x[at, :] on sdma[g % 2]
+            } else {
+                narrow[slot][..n, ..width] = load x[at, :] on sdma[g % 2]
+                h[slot][..n, ..width] = teng.mul(narrow[slot][..n, ..width], one32) on teng[unit]
+            }
+            sum_rows(means[g][..n, :], h[slot][..n, :], n, unit)
+            if fp32_out == 1 {
+                means[g][..n, :] = teng.mul(means[g][..n, :], inv) on teng[unit]
+                out[at, :] = store means[g][..n, :] on sdma[(g + 1) % 2]
+            } else {
+                short[g][..n, :] = teng.mul(means[g][..n, :], inv) on teng[unit]
+                out[at, :] = store short[g][..n, :] on sdma[(g + 1) % 2]
+            }
+        }
+    }
+}
