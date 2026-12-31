@@ -905,7 +905,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 Ok(()) if retune_ok(&mut engine, &asked.recipe, o.ranks.alone())? => {
                     let s = start.elapsed().as_secs_f64();
                     tuner.loaded(&engine, &asked.recipe, s, None);
-                    seat.loaded(engine.bytes(), s, engine.memory());
+                    seat.resized(engine.bytes());
                     (source.recipe, parked) = (asked.recipe, held);
                     continue;
                 }
