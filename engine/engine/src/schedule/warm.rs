@@ -193,6 +193,45 @@ impl Engine {
             .collect()
     }
 
+    /// Pre-binds max unembed scratch and restores the kept plan.
+    pub fn warm_unembed(&mut self) -> Result<(), Error> {
+        let Some(entry) = self.unembed else {
+            return Ok(());
+        };
+        let mut wants = vec![Wants::roles(&self.graph, entry, &[Role::Tokens])];
+        if conf_k(&self.graph, entry).is_some_and(|k| self.draft_vocab_cap.is_none_or(|v| v >= k)) {
+            wants.push(Wants::roles(
+                &self.graph,
+                entry,
+                &[Role::Candidates, Role::Picks],
+            ));
+        }
+        let filled = row_bucket(self.slots.max(1));
+        let mut sizes = vec![(Rows, filled as u64)];
+        if let Some(v) = self.draft_vocab_cap {
+            sizes.push((DimName::named("DraftVocab"), v as u64));
+        }
+        let cur = self.runner.plan();
+        if !cur.kept.is_empty() {
+            self.kept_plan = Some(cur.clone());
+        }
+        self.invalidate_bias_upload();
+        let mut res = Ok(());
+        for w in wants {
+            let step = self
+                .plans
+                .wanting_shared(&self.graph, entry, w, &sizes, &[], &self.device)
+                .map_err(Error::from)
+                .and_then(|(plan, _)| self.runner.replan_shared(plan).map_err(Error::from));
+            if let Err(e) = step {
+                res = Err(e);
+                break;
+            }
+        }
+        self.ensure_kept_plan()?;
+        res
+    }
+
     /// Reclaims oversized scratch buffers on unified memory after warming.
     pub fn trim_scratch(&mut self) -> Result<(), Error> {
         self.runner.trim_scratch().map_err(Error::from)

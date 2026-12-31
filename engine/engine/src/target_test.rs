@@ -324,4 +324,10 @@ fn warm_deep_contexts() {
     real.replan(&b).unwrap();
     assert_eq!(sized, real.held().total());
     assert_eq!(sized, 128 + (320 << 20));
+
+    // warm_unembed restores the kept plan when kept_plan starts unset.
+    let (ug, _) = crate::testing::toy_decoder(2, 16, 0);
+    let mut ue = Engine::open(ug, 16, &Recipe::default(), &host).unwrap();
+    ue.warm_unembed().unwrap();
+    assert!(!ue.runner.plan().kept.is_empty());
 }
