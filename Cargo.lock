@@ -3748,6 +3748,7 @@ dependencies = [
 name = "tessera-engine-cases"
 version = "0.1.0"
 dependencies = [
+ "tessera-ax8860-rt",
  "tessera-engine",
  "tessera-engine-hooks",
  "tessera-gpukit",

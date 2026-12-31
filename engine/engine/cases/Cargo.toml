@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Shared check bodies for engine, hooks and core integration tests"
 
+[features]
+default = []
+ax8860 = ["tessera-gpukit/ax8860", "tessera-run-device/ax8860"]
+
 [dependencies]
 tessera-engine = { workspace = true }
 tessera-engine-hooks = { workspace = true }
@@ -21,3 +25,6 @@ tessera-run-device = { workspace = true }
 tessera-speculate-core = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
+
+[dev-dependencies]
+tessera-ax8860-rt = { workspace = true, features = ["testutil"] }

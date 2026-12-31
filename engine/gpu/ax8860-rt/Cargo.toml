@@ -9,10 +9,13 @@ description = "Shared AX8860P NPU driver and CMM allocator"
 [features]
 default = []
 ax8860 = ["dep:ax_tinyc", "dep:tessera-dl", "tessera-dl/ax8860"]
+testutil = ["ax8860", "dep:ax_client", "dep:ax_sim"]
 
 [dependencies]
 ax_tinyc = { package = "open-ax8860-tinyc", version = "0.7.2", optional = true }
 tessera-dl = { workspace = true, optional = true }
+ax_client = { package = "open-ax8860-client", version = "0.7.2", optional = true }
+ax_sim = { package = "open-ax8860-sim", version = "0.7.2", optional = true }
 
 [dev-dependencies]
 ax_client = { package = "open-ax8860-client", version = "0.7.2" }

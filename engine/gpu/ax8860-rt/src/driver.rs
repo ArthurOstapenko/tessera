@@ -142,7 +142,41 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
+unsafe fn load_fn<F: Copy>(find: &dyn Fn(&str) -> Option<Ptr>, name: &str) -> Result<F, String> {
+    assert_eq!(size_of::<F>(), size_of::<Ptr>());
+    let raw = find(name).ok_or_else(|| format!("missing symbol {name}"))?;
+    Ok(unsafe { std::mem::transmute_copy::<Ptr, F>(&raw) })
+}
+
 impl Api {
+    fn load(find: &dyn Fn(&str) -> Option<Ptr>) -> Result<Self, String> {
+        type VoidFn = unsafe extern "C" fn() -> c_int;
+        type InitFn = unsafe extern "C" fn(CPtr) -> c_int;
+        unsafe {
+            let rc = load_fn::<VoidFn>(find, "AX_SYS_Init")?();
+            check(rc, "AX_SYS_Init")?;
+            let irc = load_fn::<InitFn>(find, "AX_NPU_Init_with_attr")?(null());
+            if irc != 0 {
+                let _ = load_fn::<VoidFn>(find, "AX_SYS_Deinit").map(|f| f());
+                return Err(format!("AX_NPU_Init_with_attr: {irc:#x}"));
+            }
+            Ok(Self {
+                alloc: load_fn(find, "AX_SYS_MemAlloc")?,
+                alloc_cached: load_fn(find, "AX_SYS_MemAllocCached").ok(),
+                free: load_fn(find, "AX_SYS_MemFree")?,
+                flush: load_fn(find, "AX_SYS_MflushCache").ok(),
+                invalidate: load_fn(find, "AX_SYS_MinvalidateCache").ok(),
+                create_handle: load_fn(find, "AX_NPU_Create_handle")?,
+                destroy_handle: load_fn(find, "AX_NPU_Destroy_handle")?,
+                get_io_info: load_fn(find, "AX_NPU_Get_io_info")?,
+                create_stream: load_fn(find, "AX_NPU_Create_stream")?,
+                destroy_stream: load_fn(find, "AX_NPU_Destroy_stream")?,
+                create_task: load_fn(find, "AX_NPU_Create_task")?,
+                cancel_task: load_fn(find, "AX_NPU_Cancel_task")?,
+            })
+        }
+    }
+
     fn open() -> Result<Self, String> {
         let s = Library::open_global("/opt/lib/libax_sys.so")
             .or_else(|_| Library::open_global("/usr/lib/libax_sys.so"))
@@ -153,37 +187,58 @@ impl Api {
             "libax_interpreter.so".into(),
         ];
         let i = Library::open_first(&names)?;
-        type VoidFn = unsafe extern "C" fn() -> c_int;
-        type InitFn = unsafe extern "C" fn(CPtr) -> c_int;
-        unsafe {
-            let rc = s.function::<VoidFn>("AX_SYS_Init")?();
-            check(rc, "AX_SYS_Init")?;
-            let irc = i.function::<InitFn>("AX_NPU_Init_with_attr")?(null());
-            if irc != 0 {
-                let _ = s.function::<VoidFn>("AX_SYS_Deinit").map(|f| f());
-                return Err(format!("AX_NPU_Init_with_attr: {irc:#x}"));
-            }
-            Ok(Self {
-                alloc: s.function("AX_SYS_MemAlloc")?,
-                alloc_cached: s.function("AX_SYS_MemAllocCached").ok(),
-                free: s.function("AX_SYS_MemFree")?,
-                flush: s.function("AX_SYS_MflushCache").ok(),
-                invalidate: s.function("AX_SYS_MinvalidateCache").ok(),
-                create_handle: i.function("AX_NPU_Create_handle")?,
-                destroy_handle: i.function("AX_NPU_Destroy_handle")?,
-                get_io_info: i.function("AX_NPU_Get_io_info")?,
-                create_stream: i.function("AX_NPU_Create_stream")?,
-                destroy_stream: i.function("AX_NPU_Destroy_stream")?,
-                create_task: i.function("AX_NPU_Create_task")?,
-                cancel_task: i.function("AX_NPU_Cancel_task")?,
-            })
-        }
+        Self::load(&|name| {
+            unsafe { s.function::<Ptr>(name) }
+                .or_else(|_| unsafe { i.function::<Ptr>(name) })
+                .ok()
+        })
     }
 }
 
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
 fn api() -> Result<&'static Api, String> {
-    static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(Api::open).as_ref().map_err(Clone::clone)
+}
+
+/// Routes driver calls to an in-process simulator server.
+#[cfg(feature = "testutil")]
+pub fn simulate() {
+    API.get_or_init(|| {
+        use ax_client::{interpreter as npu, sys};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("bind simulator: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("simulator addr: {e}"))?;
+        // SAFETY: set once before the client connects.
+        unsafe { std::env::set_var("AX_SIM_SERVER", addr.to_string()) };
+        std::thread::spawn(move || {
+            let _ = ax_sim::server::serve(&listener);
+        });
+        Api::load(&|name| {
+            Some(match name {
+                "AX_SYS_Init" => sys::AX_SYS_Init as *const () as Ptr,
+                "AX_SYS_Deinit" => sys::AX_SYS_Deinit as *const () as Ptr,
+                "AX_SYS_MemAlloc" => sys::AX_SYS_MemAlloc as *const () as Ptr,
+                "AX_SYS_MemAllocCached" => sys::AX_SYS_MemAllocCached as *const () as Ptr,
+                "AX_SYS_MemFree" => sys::AX_SYS_MemFree as *const () as Ptr,
+                "AX_SYS_MflushCache" => sys::AX_SYS_MflushCache as *const () as Ptr,
+                "AX_SYS_MinvalidateCache" => sys::AX_SYS_MinvalidateCache as *const () as Ptr,
+                "AX_NPU_Init_with_attr" => npu::AX_NPU_Init_with_attr as *const () as Ptr,
+                "AX_NPU_Create_handle" => npu::AX_NPU_Create_handle as *const () as Ptr,
+                "AX_NPU_Destroy_handle" => npu::AX_NPU_Destroy_handle as *const () as Ptr,
+                "AX_NPU_Get_io_info" => npu::AX_NPU_Get_io_info as *const () as Ptr,
+                "AX_NPU_Create_stream" => npu::AX_NPU_Create_stream as *const () as Ptr,
+                "AX_NPU_Destroy_stream" => npu::AX_NPU_Destroy_stream as *const () as Ptr,
+                "AX_NPU_Create_task" => npu::AX_NPU_Create_task as *const () as Ptr,
+                "AX_NPU_Cancel_task" => npu::AX_NPU_Cancel_task as *const () as Ptr,
+                _ => return None,
+            })
+        })
+    })
+    .as_ref()
+    .expect("simulator driver initialized");
 }
 
 fn raw_alloc(api: &Api, sz: usize, cached: bool) -> Result<(u64, u64, usize), String> {
