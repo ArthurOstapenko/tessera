@@ -103,6 +103,8 @@ fn reads_variables() {
     assert!(crate::knobs(&[]).is_ok() && crate::read().p2p && !crate::read().p2p_seed);
     crate::apply_p2p(true, true);
     assert!(crate::knobs(&[]).is_ok() && !crate::read().p2p && crate::read().p2p_seed);
+    unsafe { std::env::set_var("TESSERA_BACKEND", "CPU") };
+    assert!(std::panic::catch_unwind(|| crate::knobs(&[])).is_err());
 }
 
 #[test]

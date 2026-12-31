@@ -77,14 +77,19 @@ pub fn chosen(value: Option<&str>) -> Option<Pick> {
     }
     let named = Backend::named(value?)?;
     if !tessera_engine::built(named) {
-        let names: Vec<&str> = gpus().map(Backend::name).collect();
-        panic!(
-            "TESSERA_BACKEND={}: this build supports host, cpu and {}",
-            named.name(),
-            names.join(", ")
-        );
+        unusable(named.name());
     }
     Some(Pick::Gpu(named))
+}
+
+/// Stops on a `TESSERA_BACKEND` value this build cannot use.
+fn unusable(value: &str) -> ! {
+    let mut names = vec!["host", "cpu"];
+    names.extend(gpus().map(Backend::name));
+    panic!(
+        "TESSERA_BACKEND={value}: this build supports {}",
+        names.join(", ")
+    );
 }
 
 /// The `TESSERA_` variables.
@@ -416,6 +421,9 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         tessera_engine::select(device);
     }
     let chose = chosen(env.backend.as_deref());
+    if let (Some(value), None) = (env.backend.as_deref(), chose) {
+        unusable(value);
+    }
     let cache = |dir: &str| Some(std::env::home_dir()?.join(".cache/tessera").join(dir));
     let costs = env.costs.or_else(|| cache("costs"));
     let check = env.check.or_else(|| cache("check"));
