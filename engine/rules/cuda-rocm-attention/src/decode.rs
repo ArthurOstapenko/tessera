@@ -91,12 +91,17 @@ tessera_lower::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
     splits, knob 1..=64, dynamic;
     split_wave = 0, knob 0..=1024;
+    split_wave = 512, chip "sm_89";
     split_wave = 192, chip "sm_121";
     tc_split_wave = 0, knob 0..=1024;
+    tc_split_wave = 384, chip "sm_89";
+    tc_split_wave = 256, rows 1..=8, chip "sm_89";
     tc_split_wave = 96, chip "sm_121";
     split_cap = 32, knob 1..=64;
+    split_cap = 64, chip "sm_89";
     split_cap = 48, chip "sm_121";
     split_min_keys = 64, knob 16..=256;
+    split_min_keys = 32, chip "sm_89";
     split_min_keys = 40, chip "sm_121";
     slot_rows = 1, knob 0..=64;
     max_rows = 16, knob 1..=65;
