@@ -900,9 +900,9 @@ fn wide_lowering() {
         assert!(!p.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
     }
     for (rows, bm, up, down, sm, dm, tiles) in [
-        (256, 64, "r2w256_m64", "dm384sq", 66_368, 90_944, 2),
-        (2048, 64, "r2w256_m64", "dm384sq", 66_368, 90_944, 2),
-        (4096, 128, "r2w256_m128", "dm256ks", 83_520, 83_520, 3),
+        (256, 64, "r2w256_m64", "dm384sq", 74_560, 90_944, 2),
+        (2048, 64, "r2w256_m64", "dm384sq", 74_560, 90_944, 2),
+        (4096, 128, "r2w256_m128", "dm256ks", 91_712, 91_712, 3),
     ] {
         for wide in 1..=3 {
             let io = if wide == 2 { F32_FORM } else { BF16_FORM };
