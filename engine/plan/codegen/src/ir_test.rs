@@ -279,3 +279,28 @@ fn assigned_parts() {
     let names = assigned(&stmts);
     assert!(names.contains("a") && names.contains("v") && !names.contains("buf"));
 }
+
+/// Writes group memory and waits at a barrier.
+#[kernel]
+fn spill(v: f32) -> f32 {
+    let mut red = shared::<f32>(1);
+    red[0] = v;
+    barrier();
+    red[0]
+}
+
+/// Spills `v` when `flag` holds at build time.
+#[kernel]
+fn maybe_spill(mut out: BufMut<F32>, v: f32, #[build] flag: bool) {
+    out[0] = if flag { spill(v) } else { v };
+}
+
+#[test]
+fn taken_branch_inlines() {
+    assert_eq!(maybe_spill_ir(false).text().body, "    out[0] = v;\n");
+    let text = maybe_spill_ir(true).text().body;
+    assert!(
+        text.contains("f_barrier();\n    out[0] = red__1[0];"),
+        "{text}"
+    );
+}

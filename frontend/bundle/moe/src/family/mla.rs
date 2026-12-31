@@ -291,6 +291,12 @@ impl Hf {
 pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json::Error> {
     let v: serde_json::Value = serde_json::from_str(json)?;
     let h: Hf = parse_hf(&v)?;
+    if h.first_k_dense_replace > h.num_hidden_layers {
+        return Err(serde::de::Error::custom(format_args!(
+            "config.json: first_k_dense_replace {} exceeds num_hidden_layers {}",
+            h.first_k_dense_replace, h.num_hidden_layers
+        )));
+    }
     let sizes = [
         h.vocab_size,
         h.hidden_size,

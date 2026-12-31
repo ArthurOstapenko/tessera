@@ -403,7 +403,15 @@ pub fn check_indexer_bf16(sh: &Graph, ow: &Graph) {
     let s_off = tune(sm120, "fast_indexer:bf16_scores=0");
     chk(&low(ow, 2048, &s_off), false, "tessera_topk_row");
     let no_tk = tune(dev.clone(), "fast_top_k:min_width=262144");
-    assert!(all_f(&low(ow, 2048, &no_tk), "fast_indexer", true, "f32"));
+    // Other top-k rules scan the whole row.
+    for p in [low(sh, 1, &no_tk), low(ow, 2048, &no_tk)] {
+        assert!(all_f(&p, "fast_indexer", true, "f32"));
+        let ix = p.steps.iter().filter(|s| s.rule == "fast_indexer");
+        let tails: Vec<bool> = ix
+            .map(|s| src(s).contains("#define IDX_SKIP_TAIL 1"))
+            .collect();
+        assert_eq!(tails, [false; 12]);
+    }
     assert!(all_f(
         &low(ow, 2048, &dev.without("fast_indexer")),
         "fast_top_k",

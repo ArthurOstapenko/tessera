@@ -39,14 +39,14 @@ fn indexer_dynamic_swap_streaming() {
     assert!(!txt_big.contains("#define IDX_SKIP_TAIL 1"));
     let d_sm = draft_out(&ring_tree(&g_idx, &dev, 4), check_indexer);
     assert!(!draft_text(&d_sm[0]).contains("#define IDX_SWAP_GRID 1"));
-    // Runtime Context enables IDX_SKIP_TAIL and streaming topk.
+    // Runtime Context enables streaming topk. IDX_SKIP_TAIL needs fast_top_k.
     let g_tk = indexer_topk_graph(64, 4096, 2048);
     let sm121 = arch_dev("sm_121", FP8_FORM);
     let rt_tree = |r: u64| sized_tree(&g_tk, &sm121, r, 4096, &[Context]);
     let t_tk4 = rt_tree(4);
     let causal_t = t_tk4.node(t_tk4.outputs[0].0).args[0];
     let d_idx4 = check_indexer(&t_tk4, causal_t).unwrap().unwrap();
-    assert!(draft_text(&d_idx4[0]).contains("#define IDX_SKIP_TAIL 1"));
+    assert!(!draft_text(&d_idx4[0]).contains("#define IDX_SKIP_TAIL 1"));
     assert!(check_indexer_topk(&t_tk4, t_tk4.outputs[0].0).is_none());
     let t_tk32 = rt_tree(32);
     let out32 = t_tk32.outputs[0].0;

@@ -6,7 +6,7 @@ use tessera_linear::io::{THREADS, cuda_needs, epi_f16_accepts, push_epi_reads_si
 use tessera_linear::{Epi, MmDims, match_f16_site};
 use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::module::Target;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree};
+use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree};
 use tessera_sites::Near;
 
 tessera_lower::knob_table! {
@@ -243,6 +243,10 @@ fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
     }
     let near: Near = tree.site(x)?;
     let x_fmt = fmt_code(tree.node(near.src).form.name())?;
+    // The tiles round f32 x to bf16 or f16.
+    if x_fmt == 0 && tree.compute_at(mat) != Compute::Bf16 {
+        return None;
+    }
     let x_ok = matches!((w_f16, x_fmt), (true, 0 | 2) | (false, 0 | 1));
     let ok_dims = [near.pixels, near.in_pixels, near.cin, near.taps]
         .into_iter()

@@ -380,13 +380,14 @@ pub(crate) fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         qt_min_blocks: tune.qt_min_blocks().map(|v| v as u32),
         store_cs: tune.store_cs() != 0,
         swap_grid,
-        skip_tail,
+        skip_tail: false,
         entry,
     };
     let mut drafts = match site.draft((tk, qt), entry, make) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
+    let entry = entry.expect("draft checked entry");
     if tune.bf16_scores() != 0
         && !site.idx.y_bf16
         && let Some(top_node) = sole_topk_reader(tree, at, out_keys)
@@ -400,11 +401,22 @@ pub(crate) fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
             site.idx.keys.runtime() && tree.node(at).extents.last() == Some(&site.idx.keys);
         let bf16_k = FastIndexer {
             skip_tail: skip_tail || bf16_skip,
-            ..make(bf16_idx, entry.expect("draft checked entry"))
+            ..make(bf16_idx, entry)
         };
         drafts[0] = drafts[0]
             .clone()
             .when_chosen_form((top_node, "fast_top_k", BF16_FORM, true), bf16_k);
+    } else if skip_tail && let &[top] = tree.readers_of(at).as_slice() {
+        // fast_top_k reads only the live keys.
+        let tail_idx = TiledIndexer {
+            tile_keys: tk,
+            ..site.idx
+        };
+        let tail_k = FastIndexer {
+            skip_tail: true,
+            ..make(tail_idx, entry)
+        };
+        drafts[0] = drafts[0].clone().when_chosen(top, "fast_top_k", tail_k);
     }
     Some(Ok(drafts))
 }

@@ -567,7 +567,13 @@ fn expr(e: &Expr, ctx: &Ctx) -> Res {
                 nested @ Expr::If(_) => expr(nested, ctx)?,
                 other => return Err(Error::new(other.span(), "a block or `else if`")),
             };
-            let (c, a) = (expr(&i.cond, ctx)?, only(&i.then_branch)?);
+            let a = only(&i.then_branch)?;
+            // Settled at build time: only the taken branch inlines.
+            if is_const(&i.cond, ctx) {
+                let cond = &i.cond;
+                return Ok(quote!(if #cond { #a } else { #b }));
+            }
+            let c = expr(&i.cond, ctx)?;
             Ok(quote!(Expr::select(#c, #a, #b)))
         }
         Expr::Paren(p) => sub(&p.expr),

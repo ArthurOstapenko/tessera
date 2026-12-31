@@ -95,6 +95,11 @@ impl Config {
                 format!("must be {ffn}"),
             );
         }
+        let dense_layers: u64 = k.read(&at, "first_k_dense_replace");
+        if dense_layers > layers {
+            let why = format!("exceeds num_hidden_layers {layers}");
+            k.misfit("first_k_dense_replace", why);
+        }
         let sizes = [
             k.read(&at, VOCAB),
             k.read(&at, HIDDEN),
@@ -105,7 +110,7 @@ impl Config {
         ];
         let base = mla::Config {
             stack: Stack::sized(sizes, max_seqs, max_context),
-            dense_layers: k.read(&at, "first_k_dense_replace"),
+            dense_layers,
             nope: k.read(&at, "qk_nope_head_dim"),
             rope: k.read(&at, "qk_rope_head_dim"),
             rope_theta: k.read(&at, "rope_theta"),

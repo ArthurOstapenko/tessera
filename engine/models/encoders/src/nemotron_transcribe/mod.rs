@@ -180,8 +180,12 @@ impl CacheConfig {
     pub(crate) fn read_with(k: &mut Keys, diar: &At, defs: [u64; 6]) -> Self {
         let st = diar.child("streaming_config");
         let [clen, left, right, fifo, period, cache_len] = defs;
+        let chunk_length = k.read_or(diar, "chunk_length", clen);
+        if chunk_length == 0 {
+            k.misfit(&diar.path("chunk_length"), "must be positive");
+        }
         Self {
-            chunk_length: k.read_or(diar, "chunk_length", clen),
+            chunk_length,
             chunk_left: k.read_or(diar, "chunk_left_context", left),
             chunk_right: k.read_or(diar, "chunk_right_context", right),
             fifo_length: k.read_or(diar, "fifo_length", fifo),
