@@ -850,3 +850,12 @@ fn cuda_k3_packed_exact() {
         }
     }
 }
+
+#[test]
+fn sm120_k3_cutoff() {
+    let g = capped(768, 4096, 512, 10);
+    let dev = packed_dev(&rtx6000(), true, PACKED);
+    assert!(names(&low(&g, 32, &dev)).contains(&UP));
+    assert!(names(&low(&g, 48, &dev)).contains(&PF_UP));
+    assert!(names(&low(&g, 64, &dev)).contains(&PF_UP));
+}

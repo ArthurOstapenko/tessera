@@ -1,5 +1,7 @@
 //! Fused CUDA decode 2-projection ReLU^2 rotated trellis MoE.
 
+mod tune;
+
 use crate::relu2::{Scales, group_draft, match_relu2_chain, whole_experts};
 use tessera_cuda_rocm_trellis::{dtr_needs, parse_rows, parse_trellis, prefill_min_rows};
 use tessera_cuda_trellis_moe::relu2_defers;
@@ -68,33 +70,7 @@ tessera_device::device_module!(
     row_source_with = Cuda("moe_relu2_rows.kernel", ROWS, DEC_LOCAL)
 );
 
-tessera_lower::knob_table! {
-    kernel "picked_trellis_relu2_decode" as DecodeRelu2Tune;
-    max_rows = 72, knob 1..=256;
-    k2_max_rows_per_expert = 0, knob 0..=64;
-    group_min_rows = 2, knob 2..=257;
-    dual_ob_min_rows = 48, knob 1..=257;
-    up_split_k = 0, knob 0..=8;
-    dn_split_n_log2 = 0, knob 0..=3;
-    dual_up, knob 0..=1, unset;
-    evict, knob 0..=1, unset;
-    bm, knob 4..=8, unset;
-    k2_min_blocks, knob 1..=4, unset;
-    k3_min_blocks, knob 1..=4, unset;
-    gen_min_blocks, knob 1..=3, unset;
-    group_min_blocks, knob 1..=8, unset;
-    group_warps = 8, knob 1..=32;
-    live_max_rows = 0, knob 0..=256;
-    row_max_rows = 16, knob 0..=65536;
-    row_group = 1, knob 0..=1;
-    row_parts = 2, knob 1..=4;
-    k2_gen_min_blocks, knob 1..=3, unset;
-    k2_max_rows_per_expert = 9, chip "sm_121";
-    evict = 1, rows 1..=4, chip "sm_121";
-    k2_min_blocks = 2, rows 1..=4, chip "sm_121";
-    evict = 1, rows 1..=4, chip "sm_120";
-    gen_min_blocks = 3, chip "sm_120";
-}
+use tune::DecodeRelu2Tune;
 
 /// True when `m` fits the decode row cap.
 pub(crate) fn decode_allows(tree: &Tree, m: &crate::relu2::Relu2Chain, target: Target<'_>) -> bool {
@@ -113,7 +89,12 @@ pub(crate) fn decode_allows(tree: &Tree, m: &crate::relu2::Relu2Chain, target: T
         let pre_min = prefill_min_rows(tree, m.total_rows, whole);
         return m.total_rows <= whole.saturating_mul(k2_rpe) && m.total_rows < pre_min;
     }
-    m.x_rows <= tune.max_rows() && m.total_rows < m.pre_min
+    let cap = if !explicit_max && !is_k2 {
+        tune.max_rows().min(tune.gen_max_rows())
+    } else {
+        tune.max_rows()
+    };
+    m.x_rows <= cap && m.total_rows < m.pre_min
 }
 
 fn active_slot_count(tree: &Tree, weight: T, count: usize, max_slots: usize) -> usize {
