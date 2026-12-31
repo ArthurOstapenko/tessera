@@ -22,8 +22,10 @@ tessera_lower::knob_table! {
     min_rows = 5, knob 1..=16;
     min_rows = 3, chip "sm_121";
     min_rows = 3, chip "sm_120";
+    min_rows = 3, chip "sm_89";
     wide_min_rows = 17, knob 1..=17; // 17 = off
     wide_min_rows = 3, chip "sm_120";
+    wide_min_rows = 3, chip "sm_89";
     wide_min_ctas = 128, knob 0..=4096;
     mma8_blk = 2, knob 1..=3;
     mma16_blk = 2, knob 1..=3;

@@ -14,16 +14,64 @@ use tessera_testkit::{Noise, graphs::linear};
 
 const MMA: &str = "cuda_fp8_g128_mma";
 
+fn default_min_rows(arch: &str) -> u64 {
+    match arch {
+        "sm_89" | "sm_120" | "sm_121" => 3,
+        _ => 5,
+    }
+}
+
 #[test]
 fn fp8_mma_guards() {
     let f = form::named("fp8_g128").unwrap();
     let pf = Pins::default().pin("w", f);
     let g = linear(&[Dim::bounded(Rows, 16)], 512, 64);
-    for (arch, m) in [("sm_121", 2), ("sm_120", 2), ("sm_90", 4), ("sm_70", 8)] {
+    for (arch, m) in [
+        ("sm_121", 2),
+        ("sm_120", 2),
+        ("sm_89", 2),
+        ("sm_90", 4),
+        ("sm_80", 4),
+        ("sm_70", 8),
+    ] {
         let p = Platform::preset("cuda", arch).unwrap();
         let d = Device::default().on(p).pinned(pf.clone());
         let steps = lower(&g, 0, &[(Rows, m)], &d).unwrap().steps;
-        assert!(steps.iter().all(|s| s.kernel.name() != MMA));
+        assert!(
+            steps.iter().all(|s| s.kernel.name() != MMA),
+            "{arch} m={m} should decline {MMA}"
+        );
+    }
+    for (arch, m) in [
+        ("sm_121", 3),
+        ("sm_120", 3),
+        ("sm_89", 3),
+        ("sm_90", 5),
+        ("sm_80", 5),
+    ] {
+        let p = Platform::preset("cuda", arch).unwrap();
+        let d = Device::default().on(p).pinned(pf.clone());
+        let steps = lower(&g, 0, &[(Rows, m)], &d).unwrap().steps;
+        assert!(
+            steps.iter().any(|s| s.kernel.name() == MMA),
+            "{arch} m={m} should select {MMA}"
+        );
+    }
+    let sm89 = Device::default()
+        .on(Platform::preset("cuda", "sm_89").unwrap())
+        .pinned(pf.clone().activations(BF16));
+    for (n, want_entry) in [
+        (4096, "tessera_fp8_g128_mma8"),
+        (8192, "tessera_fp8_g128_wide8"),
+    ] {
+        let gw = linear(&[Dim::bounded(Rows, 16)], 512, n);
+        let steps = lower(&gw, 0, &[(Rows, 3)], &sm89).unwrap().steps;
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.kernel.name() == MMA && s.kernel.identity().0.as_ref() == want_entry),
+            "sm_89 n={n} m=3 should select {want_entry}"
+        );
     }
     tessera_gpukit::testing::require_gpu();
     if picked() != Some(Backend::Cuda) {
@@ -32,6 +80,13 @@ fn fp8_mma_guards() {
     let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
+    let dev_def = Device::guess(&s).pinned(pf.clone());
+    let min_rows = default_min_rows(&dev_def.platform.arch);
+    let below = lower(&g, 0, &[(Rows, min_rows - 1)], &dev_def).unwrap();
+    assert!(below.steps.iter().all(|s| s.kernel.name() != MMA));
+    let at_min = lower(&g, 0, &[(Rows, min_rows)], &dev_def).unwrap();
+    assert!(at_min.steps.iter().any(|s| s.kernel.name() == MMA));
+
     let mut rng = Noise(9128);
     for (m, n, k, bf16, spike, wide) in [
         (3, 67, 512, true, false, false),
@@ -65,6 +120,7 @@ fn fp8_mma_guards() {
             pf.clone()
         };
         let mut dev = Device::guess(&s).pinned(p);
+        dev.knobs.set("cuda_fp8_g128_mma:min_rows", 3).unwrap();
         if wide {
             dev.knobs.set("cuda_fp8_g128_mma:wide_min_rows", 1).unwrap();
             dev.knobs.set("cuda_fp8_g128_mma:wide_min_ctas", 0).unwrap();
