@@ -133,15 +133,15 @@ fn ranks_match() {
 }
 #[test]
 fn sizes_ranks_offline() {
-    let guard = tessera_engine::sizer::sizing();
+    let (guard, settings) = (tessera_engine::sizer::sizing(), host_settings());
     let mut ranks = ranked("1", "127.0.0.1:1,127.0.0.2:1");
-    ranks.flag("--sums", "arx").unwrap();
-    assert!(!ranks.follows());
-    let settings = host_settings();
+    assert!(ranks.flag("--sums", "arx").is_some() && ranks.flag("--parts", "1,1,1").is_some());
+    let bad = ranks.join(&settings, &Default::default(), &Default::default());
+    assert!(bad.is_err_and(|e| e.contains("--parts")) && ranks.flag("--parts", "1,1").is_some());
     let links = joined(&ranks, &settings);
     let at = (&Recipe::default(), &settings);
     let _engine = ranks.open(links, toy(), 16, at).unwrap();
-    assert!(guard.sized().weights > 0);
+    assert!(guard.sized().weights > 0 && !ranks.follows());
     // Unequal --parts size differently per rank after copy_topology.
     let size_part = |rank| {
         let (prep, mut sizing) = (ranked(rank, "127.0.0.1:1,127.0.0.2:1"), Ranks::default());

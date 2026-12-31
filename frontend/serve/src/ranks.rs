@@ -524,6 +524,10 @@ impl Ranks {
         if self.alone() {
             return Ok(None);
         }
+        let (shares, count) = (self.parts.len(), self.count());
+        if shares > 0 && shares != count {
+            return Err(format!("--parts has {shares} shares for {count} ranks"));
+        }
         if tessera_engine::sizer::counting() {
             let ranks = self.count() as u32;
             let dry = || {
