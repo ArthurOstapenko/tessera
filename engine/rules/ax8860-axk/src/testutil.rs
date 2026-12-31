@@ -7,7 +7,7 @@ use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{DimName, Graph};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Device, Extent, Limits, Pins, Plan, Slot, Source, lower};
+use tessera_lower::{Arg, Device, Extent, Limits, PEEK, Pins, Plan, Slot, Source, Step, lower};
 use tessera_testkit::{Noise, fill_port, weights};
 
 /// The planner's view of one chip.
@@ -65,8 +65,7 @@ impl Board {
         self.memory.alloc(bytes, 4096, false).unwrap().0
     }
 
-    /// Runs `plan` and returns the bytes of its outputs.
-    pub fn run(&mut self, plan: &Plan, weights: &[Tensor], inputs: &[Tensor]) -> Vec<Vec<u8>> {
+    fn prepare(&mut self, plan: &Plan, weights: &[Tensor], inputs: &[Tensor]) -> Vec<u64> {
         let mut at: Vec<u64> = plan.buffers.iter().map(|&b| self.alloc(b)).collect();
         for &(index, slot) in &plan.kept {
             let bytes = plan.buffers[slot.buffer as usize];
@@ -84,7 +83,11 @@ impl Board {
             let bytes = stored(t, slot.form);
             self.memory.write(address(slot), &bytes).unwrap();
         }
-        for step in &plan.steps {
+        at
+    }
+
+    fn exec(&mut self, steps: &[Step], at: &[u64]) {
+        for step in steps {
             let Source::Fixed { text, .. } = step.kernel.source() else {
                 panic!("{} has no text", step.rule)
             };
@@ -110,13 +113,24 @@ impl Board {
                 ran.unwrap_or_else(|e| panic!("{}: {e}", step.rule));
             }
         }
+    }
+
+    fn read_outputs(&self, plan: &Plan, at: &[u64]) -> Vec<Vec<u8>> {
         let mut outputs = Vec::new();
         for output in &plan.outputs {
             let mut bytes = vec![0; output.slot.bytes()];
-            self.memory.read(address(&output.slot), &mut bytes).unwrap();
+            let addr = at[output.slot.buffer as usize] + output.slot.start() as u64;
+            self.memory.read(addr, &mut bytes).unwrap();
             outputs.push(bytes);
         }
         outputs
+    }
+
+    /// Runs `plan` and returns the bytes of its outputs.
+    pub fn run(&mut self, plan: &Plan, weights: &[Tensor], inputs: &[Tensor]) -> Vec<Vec<u8>> {
+        let at = self.prepare(plan, weights, inputs);
+        self.exec(&plan.steps, &at);
+        self.read_outputs(plan, &at)
     }
 }
 
@@ -169,25 +183,138 @@ impl<'a> Parity<'a> {
         }
         let got = self.board.run(&plan, &weights, &given);
         let want = run_kept(self.graph, &weights, &mut self.store, 0, &given).unwrap();
-        let mut most = 0.0f64;
-        for ((bytes, out), want) in got.iter().zip(&plan.outputs).zip(&want) {
-            let Ok(want) = want.floats() else {
-                assert_eq!(bytes, want.bytes());
-                continue;
-            };
-            let (mut error, mut signal) = (0.0f64, 0.0f64);
-            for (g, w) in out.slot.form.unpack_all(bytes).iter().zip(want) {
-                error += f64::from(g - w).powi(2);
-                signal += f64::from(*w).powi(2);
-            }
-            assert!(
-                error.is_finite() && signal > 0.0,
-                "the output is not usable"
-            );
-            most = most.max((error / signal).sqrt());
-        }
-        most
+        rms_error(&got, &plan, &want)
     }
+
+    /// Peeks rows, commits `keep` rows with masked tail, runs next.
+    pub fn peek_commit(
+        &mut self,
+        [peek_sizes, next_sizes]: [&[(DimName, u64)]; 2],
+        [peek_in, next_in]: [&[Tensor]; 2],
+        slot_port: usize,
+        keep: usize,
+        rule: &str,
+    ) -> f64 {
+        let mut sizes = peek_sizes.to_vec();
+        sizes.push((PEEK, 1));
+        let p_peek = lower(self.graph, 0, &sizes, &self.device).unwrap();
+        assert!(
+            p_peek.steps[p_peek.forward()]
+                .iter()
+                .any(|s| s.rule == rule)
+        );
+        assert!(!p_peek.commit().is_empty());
+        let mut ws = self.weights.clone();
+        for loaded in &p_peek.weights {
+            let w = &mut ws[loaded.weight as usize];
+            *w = rounded(w, loaded.slot.form);
+        }
+        let given_p: Vec<_> = p_peek
+            .inputs
+            .iter()
+            .zip(peek_in)
+            .map(|(s, t)| rounded(t, s.form))
+            .collect();
+        let at_p = self.board.prepare(&p_peek, &ws, &given_p);
+        self.board.exec(&p_peek.steps[p_peek.forward()], &at_p);
+        let raw_slots = given_p[slot_port].bytes();
+        let rows = raw_slots.len() / 4;
+        let masked: Vec<u8> = (0..rows)
+            .flat_map(|i| {
+                if i < keep {
+                    raw_slots[4 * i..4 * i + 4].to_vec()
+                } else {
+                    u32::MAX.to_le_bytes().to_vec()
+                }
+            })
+            .collect();
+        let sl_s = p_peek.inputs[slot_port];
+        let sl_addr = at_p[sl_s.buffer as usize] + sl_s.start() as u64;
+        self.board.memory.write(sl_addr, &masked).unwrap();
+        self.board.exec(&p_peek.steps[p_peek.commit()], &at_p);
+        let p_next = lower(self.graph, 0, next_sizes, &self.device).unwrap();
+        let given_n: Vec<_> = p_next
+            .inputs
+            .iter()
+            .zip(next_in)
+            .map(|(s, t)| rounded(t, s.form))
+            .collect();
+        let got = self.board.run(&p_next, &ws, &given_n);
+        let kept_in: Vec<_> = given_p
+            .iter()
+            .map(|t| {
+                let mut shape = t.shape.clone();
+                let stride = t.bytes().len() / shape[0];
+                shape[0] = keep;
+                match t.floats() {
+                    Ok(v) => Tensor::f32(shape, v[..keep * stride / 4].to_vec()),
+                    Err(_) => {
+                        let words: Vec<u32> = t.bytes()[..keep * stride]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| u32::from_le_bytes(c))
+                            .collect();
+                        Tensor::u32(shape, words)
+                    }
+                }
+            })
+            .collect();
+        run_kept(self.graph, &ws, &mut self.store, 0, &kept_in).unwrap();
+        let want = run_kept(self.graph, &ws, &mut self.store, 0, &given_n).unwrap();
+        rms_error(&got, &p_next, &want)
+    }
+}
+
+/// Checks ragged kept-state orderings and masked peek/commit parity.
+pub fn check_ragged_kept(g: &Graph, port: usize, rule: &str, pins: Pins, tol: f64, peek: bool) {
+    let id = |p: &mut Parity, sl: Vec<u32>, ps: Vec<u32>| {
+        let mut ins = p.inputs(&[(DimName::Seqs, 4), (DimName::Rows, sl.len() as u64)]);
+        ins[port] = Tensor::u32(vec![sl.len()], sl);
+        ins[port + 1] = Tensor::u32(vec![ps.len()], ps);
+        ins
+    };
+    let mut p = Parity::new(g, pins);
+    let cases = [
+        ([0; 4], [0, 1, 2, 3]),
+        ([2, 0, 1, 0], [0, 4, 0, 4]),
+        ([0, 1, 2, 3], [0, 1, 1, 0]),
+    ];
+    for (sl, ps) in cases {
+        let ins = id(&mut p, sl.to_vec(), ps.to_vec());
+        assert!(p.step(&[(DimName::Seqs, 4), (DimName::Rows, 4)], &ins, &[rule]) < tol);
+    }
+    if peek {
+        let mut pk = Parity::new(g, Pins::default());
+        let i4 = id(&mut pk, vec![0; 4], vec![0, 1, 2, 3]);
+        let i1 = id(&mut pk, vec![0], vec![2]);
+        let sz = [
+            &[(DimName::Seqs, 4), (DimName::Rows, 4)][..],
+            &[(DimName::Seqs, 4), (DimName::Rows, 1)][..],
+        ];
+        assert!(pk.peek_commit(sz, [&i4, &i1], port, 2, rule) < 1e-4);
+    }
+}
+
+fn rms_error(got: &[Vec<u8>], plan: &Plan, want: &[Tensor]) -> f64 {
+    let mut most = 0.0f64;
+    for ((bytes, out), want) in got.iter().zip(&plan.outputs).zip(want) {
+        let Ok(want) = want.floats() else {
+            assert_eq!(bytes, want.bytes());
+            continue;
+        };
+        let (mut error, mut signal) = (0.0f64, 0.0f64);
+        for (g, w) in out.slot.form.unpack_all(bytes).iter().zip(want) {
+            error += f64::from(g - w).powi(2);
+            signal += f64::from(*w).powi(2);
+        }
+        assert!(
+            error.is_finite() && signal > 0.0,
+            "the output is not usable"
+        );
+        most = most.max((error / signal).sqrt());
+    }
+    most
 }
 
 /// Pins for bf16 weights and bf16 rows between steps.

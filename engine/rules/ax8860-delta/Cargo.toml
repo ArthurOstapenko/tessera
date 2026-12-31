@@ -1,0 +1,18 @@
+[package]
+name = "tessera-ax8860-delta"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "AX8860P rules for causal depthwise conv and gated delta"
+
+[dependencies]
+tessera-ax8860-axk = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
+
+[dev-dependencies]
+tessera-ax8860-axk = { workspace = true, features = ["testutil"] }
+tessera-interp = { workspace = true }
+tessera-testkit = { workspace = true }

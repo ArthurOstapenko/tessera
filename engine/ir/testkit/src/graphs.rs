@@ -18,7 +18,7 @@ pub use crate::matvec::{Epi, GdnAb, Multi, Proj, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix, sketched_mix};
 pub use crate::mixers::{
     ConvPost, ConvRows, ConvWhole, Decay, DeltaRule, DflashConv, SsmScan, conv_rows, conv_whole,
-    delta_rule, dflash_conv, ssm_scan, ssm_step,
+    delta_hh, delta_rule, dflash_conv, ssm_scan, ssm_step,
 };
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};
 pub use crate::norm_gate::{NormGate, PostGateNorm, norm_gate, post_gate_norm};

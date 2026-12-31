@@ -2,6 +2,7 @@
 
 use tessera_attention as _;
 use tessera_ax8860_attention as _;
+use tessera_ax8860_delta as _;
 use tessera_ax8860_linear as _;
 use tessera_ax8860_rows as _;
 use tessera_cpu as _;

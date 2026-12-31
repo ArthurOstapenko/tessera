@@ -305,6 +305,36 @@ fn whole_delta(spec: &DeltaRule, m: Model, scale: f32) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
+/// A ragged multi-Householder delta step, optional tree mode.
+pub fn delta_hh(seqs: u64, [h, g, dk, dv]: [u64; 4], hh: u32, tree: bool) -> Graph {
+    let h_dim = tessera_graph::DimName::named("HH");
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Seqs, seqs),
+        Dim::fixed(KvHeads, g),
+        Dim::fixed(Heads, h),
+        Dim::fixed(HeadDim, dk),
+        Dim::fixed(Hidden, dv),
+        Dim::fixed(h_dim, u64::from(hh)),
+    ]);
+    let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+    let ports = [
+        floats([Rows, KvHeads, HeadDim]),
+        floats([Rows, KvHeads, h_dim, HeadDim]),
+        floats([Rows, Heads, h_dim, Hidden]),
+        floats([Rows, Heads]),
+        floats([Rows, Heads, h_dim]),
+        port(Role::Slots, [Rows], DType::U32),
+        port(Role::Positions, [Rows], DType::U32),
+    ];
+    let [q, k, v, gd, bt, sl, ps] = m.entry(EntryKind::Step, ports);
+    let out = match tree {
+        true => m.delta_tree_hh(0.25, hh, &kept, [&q, &k, &v], [&gd, &bt], [&sl, &ps, &ps]),
+        false => m.delta_householder_rows(0.25, hh, &kept, [&q, &k, &v], [&gd, &bt], [&sl, &ps]),
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
 /// Selective state-space recurrence, whole or over ragged rows.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]

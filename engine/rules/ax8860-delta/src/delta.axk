@@ -1,0 +1,631 @@
+# Gated DeltaNet recurrence: forward, ragged kept-state, and chunkwise WY prefill.
+kernel delta_net
+
+param n_cores = 1 in [1, 4]
+param ragged = 1 in [0, 1]
+param wy = 0 in [0, 1]
+param slots = 1
+param batch = 1
+param heads = 4
+param kv_heads = 2
+param dk = 16
+param dv = 16
+param hh = 1
+param vec_decay = 0 in [0, 1]
+param fp32_q = 1 in [0, 1]
+param fp32_k = 1 in [0, 1]
+param fp32_v = 1 in [0, 1]
+param fp32_g = 1 in [0, 1]
+param fp32_b = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+param copy_state = 0 in [0, 1]
+param tile_dv = 64
+param row_tile = 16
+param seg_heads = 4
+param chunk_t = 32 in [16, 32, 64]
+
+cores n_cores
+
+let group = heads / kv_heads
+let total_rows = batch * (ragged == 1) + slots * batch * (ragged == 0)
+let h_start = core * heads / cores
+let h_own = (core + 1) * heads / cores - h_start
+let dk_pad = div_ceil(dk, 16) * 16
+let h_pad = div_ceil(heads, 16) * 16
+
+assert heads % kv_heads == 0, "heads must divide by kv_heads"
+assert h_own > 0, "each core must own heads"
+assert wy == 0 || (ragged == 0 && vec_decay == 0 && hh == 1 && dk == 128 && dv == 128 && batch % chunk_t == 0), "WY prefill requires forward vec_decay=0, hh=1, dk=dv=128"
+
+if fp32_q == 1 {
+    input q fp32[total_rows, kv_heads, dk]
+} else {
+    input q bf16[total_rows, kv_heads, dk]
+}
+if fp32_k == 1 {
+    input k fp32[total_rows, kv_heads, hh, dk]
+} else {
+    input k bf16[total_rows, kv_heads, hh, dk]
+}
+if fp32_v == 1 {
+    input v fp32[total_rows, heads, hh, dv]
+} else {
+    input v bf16[total_rows, heads, hh, dv]
+}
+if vec_decay == 1 {
+    if fp32_g == 1 {
+        input g fp32[total_rows, heads, dk]
+    } else {
+        input g bf16[total_rows, heads, dk]
+    }
+} else {
+    if fp32_g == 1 {
+        input g fp32[total_rows, heads]
+    } else {
+        input g bf16[total_rows, heads]
+    }
+}
+if fp32_b == 1 {
+    input beta fp32[total_rows, heads, hh]
+} else {
+    input beta bf16[total_rows, heads, hh]
+}
+if ragged == 1 {
+    input slot s32[batch]
+    input position s32[batch]
+    input state_in fp32[slots, heads, dk, dv]
+}
+if fp32_out == 1 {
+    output out fp32[total_rows, heads, dv]
+} else {
+    output out bf16[total_rows, heads, dv]
+}
+if ragged == 1 {
+    output state_out fp32[slots, heads, dk, dv]
+}
+
+include "ids.axk"
+include "constants"
+const identity = conv.identity(64)
+const exp2_table = teng.exp2_table()
+const log2e = teng.fp32(1.4426950408889634)
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const neg_one32 = teng.fp32(-1.0)
+const next_128 = teng.fp32(128.0)
+
+def clear(to, value) {
+    to[:] = teng.min(value, value)
+}
+
+def clear_u(to, value, u) {
+    to[:] = teng.min(value, value) on teng[u]
+}
+
+def eq_flag(dst, a, b, one32, zero) {
+    buffer tmp fp32[1, 8]
+    tmp[:] = teng.sub(a, b) on teng[0]
+    tmp[:] = teng.mul(tmp, tmp) on teng[0]
+    tmp[:] = teng.sub(one32, tmp) on teng[0]
+    dst[:] = teng.max(tmp, zero) on teng[0]
+}
+
+def fold_sum_u(buf, n, u) {
+    if n > 1 {
+        let half = n / 2
+        buf[..half, :] = teng.add(buf[..half, :], buf[n - half..n, :]) on teng[u]
+        fold_sum_u(buf, n - half, u)
+    }
+}
+
+def load_vec_u(dst, src, n, pad, is_fp32, one32, u) {
+    if is_fp32 == 1 {
+        dst[..n] = load src on sdma[0]
+    } else {
+        buffer narrow bf16[pad]
+        narrow[..n] = load src on sdma[0]
+        dst[:] = teng.mul(narrow, one32) on teng[u]
+    }
+}
+
+def load_scalar_u(dst, src, is_fp32, one32, u) {
+    if is_fp32 == 1 {
+        buffer tmp fp32[1, 8]
+        tmp[:, ..1] = load src on sdma[0]
+        dst[:] = teng.mul(tmp[:, ..1], one32) on teng[u]
+    } else {
+        buffer tmp bf16[1, 16]
+        tmp[:, ..1] = load src on sdma[0]
+        dst[:] = teng.mul(tmp[:, ..1], one32) on teng[u]
+    }
+}
+
+def load_mat_bf16(dst, src, rows_n, cols_n, is_fp32, one32, sd_u, tg_u) {
+    if is_fp32 == 1 {
+        buffer wide fp32[rows_n, cols_n]
+        wide[:] = load src on sdma[sd_u]
+        dst[:] = teng.mul(wide, one32) on teng[tg_u]
+    } else {
+        dst[:] = load src on sdma[sd_u]
+    }
+}
+
+def mm_cc_exact(dst_fp32, A_bf, B_bf, C, eye, one, one32, zero, c_unit, t_unit) {
+    buffer b_pad bf16[128, C]
+    buffer bt_full bf16[C, 128]
+    buffer bt_pad bf16[128, C]
+    buffer res_full fp32[C, 128]
+    b_pad[..C, :] = teng.mul(B_bf, one32) on teng[t_unit]
+    clear_u(b_pad[C..128, :], zero, t_unit)
+    bt_full[:] = conv.bf16(eye[..C, ..C], b_pad, one) on conv[c_unit]
+    bt_pad[..C, :] = teng.mul(bt_full[:, ..C], one32) on teng[t_unit]
+    clear_u(bt_pad[C..128, :], zero, t_unit)
+    res_full[:] = conv.bf16(A_bf, bt_pad, one) on conv[c_unit]
+    dst_fp32[:] = teng.mul(res_full[:, ..C], one32) on teng[t_unit]
+}
+
+def transpose_c_128(X_T, X_bf, C, eye, one, one32, zero, c_unit, t_unit) {
+    buffer x_pad bf16[128, 128]
+    buffer t0 bf16[64, 128]
+    buffer t1 bf16[64, 128]
+    x_pad[..C, :] = teng.mul(X_bf, one32) on teng[t_unit]
+    clear_u(x_pad[C..128, :], zero, t_unit)
+    t0[:] = conv.bf16(eye[..64, ..64], x_pad[:, ..64], one) on conv[c_unit]
+    t1[:] = conv.bf16(eye[..64, ..64], x_pad[:, 64..128], one) on conv[(c_unit + 1) % 4]
+    X_T[..64, :] = teng.mul(t0[:, ..C], one32) on teng[t_unit]
+    X_T[64..128, :] = teng.mul(t1[:, ..C], one32) on teng[(t_unit + 1) % 4]
+}
+
+def step_head_u(
+    st, out_row, prod, diff, q_buf, k_buf, v_buf,
+    row, h, j0, j_len, dv_pad, exp2, to_exp2, q_scale, one32, u
+) {
+    let kh = h / group
+    load_vec_u(q_buf, q[row, kh, :], dk, dk_pad, fp32_q, one32, u)
+    q_buf[:] = teng.mul(q_buf, q_scale) on teng[u]
+    if vec_decay == 1 {
+        buffer g_buf fp32[dk_pad]
+        buffer fade_buf fp32[dk_pad]
+        load_vec_u(g_buf, g[row, h, :], dk, dk_pad, fp32_g, one32, u)
+        fade_buf[:] = teng.exp2(exp2, g_buf, to_exp2) on teng[u]
+        st[:] = teng.mul(st, fp32[dk, 1] of fade_buf[..dk]) on teng[u]
+    } else {
+        buffer g_beat fp32[1, 8]
+        buffer fade_beat fp32[1, 8]
+        load_scalar_u(g_beat, g[row, h..+1], fp32_g, one32, u)
+        fade_beat[:] = teng.exp2(exp2, g_beat, to_exp2) on teng[u]
+        st[:] = teng.mul(st, fade_beat[:, ..1]) on teng[u]
+    }
+    buffer b_beat fp32[1, 8]
+    for m in 0..hh {
+        load_vec_u(k_buf, k[row, kh, m, :], dk, dk_pad, fp32_k, one32, u)
+        load_vec_u(v_buf, v[row, h, m, j0..+j_len], j_len, dv_pad, fp32_v, one32, u)
+        load_scalar_u(b_beat, beta[row, h, m..+1], fp32_b, one32, u)
+        let k_col = fp32[dk, 1] of k_buf[..dk]
+        prod[:] = teng.mul(st, k_col) on teng[u]
+        fold_sum_u(prod, dk, u)
+        diff[:] = teng.sub(fp32[1, dv_pad] of v_buf, prod[..1, :]) on teng[u]
+        diff[:] = teng.mul(diff, b_beat[:, ..1]) on teng[u]
+        st[:] = teng.mul_add(k_col, diff, st) on teng[u]
+    }
+    prod[:] = teng.mul(st, fp32[dk, 1] of q_buf[..dk]) on teng[u]
+    fold_sum_u(prod, dk, u)
+    out_row[:] = teng.mul(prod[..1, :], one32) on teng[u]
+}
+
+def store_row_u(src, row, h, j0, j_len, dv_pad, one32, u) {
+    if fp32_out == 1 {
+        buffer wide fp32[1, dv_pad]
+        wide[:] = teng.mul(src, one32) on teng[u]
+        out[row, h, j0..+j_len] = store wide[..1, ..j_len] on sdma[1]
+    } else {
+        buffer narrow bf16[1, dv_pad]
+        narrow[:] = teng.mul(src, one32) on teng[u]
+        out[row, h, j0..+j_len] = store narrow[..1, ..j_len] on sdma[1]
+    }
+}
+
+if wy == 1 {
+    let C = chunk_t
+    let n_chunks = batch / C
+    let n_dbl = 3 * (C == 16) + 4 * (C == 32) + 5 * (C == 64)
+    segment {
+        keep buffer m_tri fp32[C, C]
+        keep buffer m_strict fp32[C, C]
+        keep buffer eye_c fp32[C, C]
+        keep buffer st fp32[128, 128]
+        one32 = load unity32
+        zero = load zero32
+        low_m1 = load minus_one
+        buffer steps bf16[1, 128]
+        count_steps(steps)
+        buffer idx_row fp32[1, C]
+        idx_row[:] = teng.add(steps[:, ..C], low_m1) on teng[0]
+        buffer idx_col fp32[C, 1]
+        for i in 0..C {
+            idx_col[i..+1, :] = teng.mul(idx_row[:, i..+1], one32) on teng[0]
+        }
+        buffer dij fp32[C, C]
+        dij[:] = teng.sub(idx_col, idx_row) on teng[0]
+        m_strict[:] = teng.min(dij, one32) on teng[0]
+        m_strict[:] = teng.max(m_strict, zero) on teng[0]
+        dij[:] = teng.add(dij, one32) on teng[0]
+        m_tri[:] = teng.min(dij, one32) on teng[0]
+        m_tri[:] = teng.max(m_tri, zero) on teng[0]
+        eye_c[:] = teng.sub(m_tri, m_strict) on teng[0]
+    }
+    for s in 0..slots {
+        for lh in 0..h_own {
+            let h = h_start + lh
+            let kh = h / group
+            for ck in 0..n_chunks {
+                let t0 = s * batch + ck * C
+                segment {
+                    one = load one_scale
+                    eye = load identity
+                    exp2 = load exp2_table
+                    to_exp2 = load log2e
+                    q_scale = load scale
+                    one32 = load unity32
+                    zero = load zero32
+                    m_one = load neg_one32
+                    if ck == 0 {
+                        clear_u(st, zero, 3)
+                    }
+                    buffer q_c bf16[C, 128]
+                    buffer k_c bf16[C, 128]
+                    buffer v_c bf16[C, 128]
+                    buffer g_blk fp32[C, h_pad]
+                    buffer b_blk fp32[C, h_pad]
+                    load_mat_bf16(q_c, q[t0..+C, kh, :], C, 128, fp32_q, one32, 0, 0)
+                    q_c[:] = teng.mul(q_c, q_scale) on teng[0]
+                    load_mat_bf16(k_c, k[t0..+C, kh, 0, :], C, 128, fp32_k, one32, 1, 1)
+                    load_mat_bf16(v_c, v[t0..+C, h, 0, :], C, 128, fp32_v, one32, 0, 2)
+                    if fp32_g == 1 {
+                        g_blk[:, ..heads] = load g[t0..+C, :] on sdma[1]
+                    } else {
+                        buffer g16 bf16[C, h_pad]
+                        g16[:, ..heads] = load g[t0..+C, :] on sdma[1]
+                        g_blk[:] = teng.mul(g16, one32) on teng[3]
+                    }
+                    if fp32_b == 1 {
+                        b_blk[:, ..heads] = load beta[t0..+C, :, 0] on sdma[0]
+                    } else {
+                        buffer b16 bf16[C, h_pad]
+                        b16[:, ..heads] = load beta[t0..+C, :, 0] on sdma[0]
+                        b_blk[:] = teng.mul(b16, one32) on teng[3]
+                    }
+                    buffer G_col fp32[C, 1]
+                    buffer G_row fp32[1, C]
+                    G_col[0..+1, :] = teng.mul(g_blk[0..+1, h..+1], one32) on teng[0]
+                    G_row[:, 0..+1] = teng.mul(G_col[0..+1, :], one32) on teng[0]
+                    for t in 1..C {
+                        G_col[t..+1, :] = teng.add(G_col[t - 1..+1, :], g_blk[t..+1, h..+1]) on teng[0]
+                        G_row[:, t..+1] = teng.mul(G_col[t..+1, :], one32) on teng[0]
+                    }
+                    buffer dG fp32[C, C]
+                    dG[:] = teng.sub(G_col, G_row) on teng[0]
+                    dG[:] = teng.min(dG, zero) on teng[0]
+                    buffer D_tri fp32[C, C]
+                    D_tri[:] = teng.exp2(exp2, dG, to_exp2) on teng[0]
+                    D_tri[:] = teng.mul(D_tri, m_tri) on teng[0]
+                    buffer D_strict fp32[C, C]
+                    D_strict[:] = teng.mul(D_tri, m_strict) on teng[0]
+                    buffer exp_G fp32[C, 1]
+                    exp_G[:] = teng.exp2(exp2, G_col, to_exp2) on teng[1]
+                    buffer G_last fp32[1, 1]
+                    G_last[:] = teng.mul(G_col[C - 1..+1, :], one32) on teng[1]
+                    buffer exp_G_last fp32[1, 1]
+                    exp_G_last[:] = teng.exp2(exp2, G_last, to_exp2) on teng[1]
+                    buffer G_rem fp32[C, 1]
+                    G_rem[:] = teng.sub(G_last, G_col) on teng[1]
+                    G_rem[:] = teng.min(G_rem, zero) on teng[1]
+                    buffer exp_G_rem fp32[C, 1]
+                    exp_G_rem[:] = teng.exp2(exp2, G_rem, to_exp2) on teng[1]
+                    buffer k_pad bf16[128, 128]
+                    k_pad[..C, :] = teng.mul(k_c, one32) on teng[2]
+                    clear_u(k_pad[C..128, :], zero, 2)
+                    buffer kk_full fp32[C, 128]
+                    buffer qk_full fp32[C, 128]
+                    kk_full[:] = conv.bf16(k_c, k_pad, one) on conv[0]
+                    qk_full[:] = conv.bf16(q_c, k_pad, one) on conv[1]
+                    buffer b_col fp32[C, 1]
+                    b_col[:] = teng.mul(b_blk[:, h..+1], one32) on teng[2]
+                    buffer L_fp32 fp32[C, C]
+                    L_fp32[:] = teng.mul(kk_full[:, ..C], D_strict) on teng[0]
+                    L_fp32[:] = teng.mul(L_fp32, b_col) on teng[0]
+                    buffer T_fp32 fp32[C, C]
+                    T_fp32[:] = teng.mul_add(L_fp32, m_one, eye_c) on teng[0]
+                    buffer P_bf bf16[C, C]
+                    P_bf[:] = teng.mul(L_fp32, one32) on teng[0]
+                    buffer T_bf bf16[C, C]
+                    buffer P2_fp32 fp32[C, C]
+                    buffer F_bf bf16[C, C]
+                    for dbl in 0..n_dbl {
+                        mm_cc_exact(P2_fp32, P_bf, P_bf, C, eye, one, one32, zero, 0, 0)
+                        F_bf[:] = teng.add(eye_c, P2_fp32) on teng[0]
+                        T_bf[:] = teng.mul(T_fp32, one32) on teng[0]
+                        mm_cc_exact(T_fp32, T_bf, F_bf, C, eye, one, one32, zero, 1, 1)
+                        P_bf[:] = teng.mul(P2_fp32, one32) on teng[0]
+                    }
+                    T_bf[:] = teng.mul(T_fp32, one32) on teng[0]
+                    buffer b_expG fp32[C, 1]
+                    b_expG[:] = teng.mul(b_col, exp_G) on teng[1]
+                    buffer Kw_bf bf16[C, 128]
+                    buffer Vu_bf bf16[C, 128]
+                    Kw_bf[:] = teng.mul(k_c, b_expG) on teng[1]
+                    Vu_bf[:] = teng.mul(v_c, b_col) on teng[2]
+                    buffer Kw_T bf16[128, C]
+                    buffer Vu_T bf16[128, C]
+                    transpose_c_128(Kw_T, Kw_bf, C, eye, one, one32, zero, 0, 1)
+                    transpose_c_128(Vu_T, Vu_bf, C, eye, one, one32, zero, 2, 2)
+                    buffer W_bf bf16[C, 128]
+                    buffer U_fp32 fp32[C, 128]
+                    W_bf[:] = conv.bf16(T_bf, Kw_T, one) on conv[0]
+                    U_fp32[:] = conv.bf16(T_bf, Vu_T, one) on conv[1]
+                    buffer S_bf bf16[128, 128]
+                    S_bf[:] = teng.mul(st, one32) on teng[3]
+                    buffer S_T bf16[128, 128]
+                    S_T[..64, :] = conv.bf16(eye[..64, ..64], S_bf[:, ..64], one) on conv[2]
+                    S_T[64..128, :] = conv.bf16(eye[..64, ..64], S_bf[:, 64..128], one) on conv[3]
+                    buffer WS_fp32 fp32[C, 128]
+                    WS_fp32[:] = conv.bf16(W_bf, S_T, one) on conv[0]
+                    buffer Vnew_fp32 fp32[C, 128]
+                    Vnew_fp32[:] = teng.sub(U_fp32, WS_fp32) on teng[0]
+                    buffer Vnew_bf bf16[C, 128]
+                    Vnew_bf[:] = teng.mul(Vnew_fp32, one32) on teng[0]
+                    buffer Q_sc bf16[C, 128]
+                    Q_sc[:] = teng.mul(q_c, exp_G) on teng[1]
+                    buffer O_inter fp32[C, 128]
+                    O_inter[:] = conv.bf16(Q_sc, S_T, one) on conv[1]
+                    buffer A_attn bf16[C, C]
+                    A_attn[:] = teng.mul(qk_full[:, ..C], D_tri) on teng[2]
+                    buffer Vnew_T bf16[128, C]
+                    transpose_c_128(Vnew_T, Vnew_bf, C, eye, one, one32, zero, 2, 2)
+                    buffer O_intra fp32[C, 128]
+                    O_intra[:] = conv.bf16(A_attn, Vnew_T, one) on conv[0]
+                    buffer O_tot fp32[C, 128]
+                    O_tot[:] = teng.add(O_inter, O_intra) on teng[0]
+                    if fp32_out == 1 {
+                        out[t0..+C, h, :] = store O_tot on sdma[1]
+                    } else {
+                        buffer O_bf bf16[C, 128]
+                        O_bf[:] = teng.mul(O_tot, one32) on teng[0]
+                        out[t0..+C, h, :] = store O_bf on sdma[1]
+                    }
+                    buffer Krem_bf bf16[C, 128]
+                    Krem_bf[:] = teng.mul(k_c, exp_G_rem) on teng[3]
+                    buffer Krem_T bf16[128, C]
+                    transpose_c_128(Krem_T, Krem_bf, C, eye, one, one32, zero, 2, 3)
+                    buffer dS fp32[128, 128]
+                    dS[:] = conv.bf16(Krem_T, Vnew_T, one) on conv[1]
+                    st[:] = teng.mul_add(st, exp_G_last, dS) on teng[3]
+                }
+            }
+        }
+    }
+} else {
+    if ragged == 0 {
+    for hseg in 0..div_ceil(h_own, seg_heads) {
+        let hi0 = hseg * seg_heads
+        let seg_h = min(seg_heads, h_own - hi0)
+        for j_blk in 0..div_ceil(dv, tile_dv) {
+            let j0 = j_blk * tile_dv
+            let j_len = min(tile_dv, dv - j0)
+            let dv_pad = div_ceil(j_len, 16) * 16
+            for s in 0..slots {
+                segment {
+                    zero = load zero32
+                    keep buffer st[seg_h] fp32[dk, dv_pad]
+                    for lh in 0..seg_h {
+                        clear_u(st[lh], zero, lh % 4)
+                    }
+                }
+                for pass in 0..div_ceil(batch, row_tile) {
+                    let from_t = pass * row_tile
+                    let count = min(row_tile, batch - from_t)
+                    segment {
+                        exp2 = load exp2_table
+                        to_exp2 = load log2e
+                        q_scale = load scale
+                        one32 = load unity32
+                        buffer prod[seg_h] fp32[dk, dv_pad]
+                        buffer diff[seg_h] fp32[1, dv_pad]
+                        buffer q_buf[seg_h] fp32[dk_pad]
+                        buffer k_buf[seg_h] fp32[dk_pad]
+                        buffer v_buf[seg_h] fp32[dv_pad]
+                        buffer ys[seg_h] fp32[count, dv_pad]
+                        for lh in 0..seg_h {
+                            let h = h_start + hi0 + lh
+                            let u = lh % 4
+                            for t in 0..count {
+                                step_head_u(
+                                    st[lh], ys[lh][t..+1, :], prod[lh], diff[lh],
+                                    q_buf[lh], k_buf[lh], v_buf[lh],
+                                    s * batch + from_t + t, h, j0, j_len, dv_pad,
+                                    exp2, to_exp2, q_scale, one32, u
+                                )
+                            }
+                            if fp32_out == 1 {
+                                out[s * batch + from_t..+count, h, j0..+j_len] = store ys[lh][..count, ..j_len] on sdma[1]
+                            } else {
+                                buffer narrow bf16[count, dv_pad]
+                                narrow[:] = teng.mul(ys[lh], one32) on teng[u]
+                                out[s * batch + from_t..+count, h, j0..+j_len] = store narrow[..count, ..j_len] on sdma[1]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+} else {
+    let nums = div_ceil(slots, 128) * 128
+    segment {
+        low = load minus_one
+        more = load next_128
+        keep buffer slot_num fp32[1, nums]
+        buffer steps bf16[1, 128]
+        count_steps(steps)
+        slot_num[:, ..128] = teng.add(steps, low) on teng[0]
+        for j in 1..nums / 128 {
+            slot_num[:, 128 * j..+128] = teng.add(slot_num[:, 128 * j - 128..+128], more) on teng[0]
+        }
+    }
+    for hseg in 0..div_ceil(h_own, seg_heads) {
+        let hi0 = hseg * seg_heads
+        let seg_h = min(seg_heads, h_own - hi0)
+        for j_blk in 0..div_ceil(dv, tile_dv) {
+            let j0 = j_blk * tile_dv
+            let j_len = min(tile_dv, dv - j0)
+            let dv_pad = div_ceil(j_len, 16) * 16
+            segment {
+                zero = load zero32
+                low = load minus_one
+                keep buffer st[seg_h] fp32[dk, dv_pad]
+                keep buffer last_out[seg_h] fp32[slots, dv_pad]
+                keep buffer prev_pos fp32[slots, 8]
+                clear(prev_pos, low)
+                for lh in 0..seg_h {
+                    clear_u(last_out[lh], zero, lh % 4)
+                }
+            }
+            if copy_state == 1 {
+                for s in 0..slots {
+                    segment {
+                        buffer cp[seg_h] fp32[dk, dv_pad]
+                        for lh in 0..seg_h {
+                            let h = h_start + hi0 + lh
+                            cp[lh][:, ..j_len] = load state_in[s, h, :, j0..+j_len] on sdma[0]
+                            state_out[s, h, :, j0..+j_len] = store cp[lh][:, ..j_len] on sdma[1]
+                        }
+                    }
+                }
+            }
+            for pass in 0..div_ceil(batch, row_tile) {
+                let from_row = pass * row_tile
+                let count = min(row_tile, batch - from_row)
+                let all = div_ceil(count, 8) * 8
+                segment {
+                    one32 = load unity32
+                    zero = load zero32
+                    keep buffer hit_mat fp32[count * slots, 1]
+                    keep buffer adv_mat fp32[count * slots, 1]
+                    keep buffer row_adv fp32[count, 1]
+                    keep buffer row_valid fp32[count, 1]
+                    keep buffer row_keep fp32[count, 1]
+                    clear(row_adv, zero)
+                    clear(row_valid, zero)
+                    clear(row_keep, one32)
+                    buffer ids s32[2, all]
+                    ids[0, ..count] = load slot[from_row..+count]
+                    ids[1, ..count] = load position[from_row..+count]
+                    for r in count..all {
+                        ids[0, r..+1] = load slot[from_row..+1]
+                        ids[1, r..+1] = load position[from_row..+1]
+                    }
+                    buffer at_row fp32[2 * all, 1]
+                    to_values(at_row, ids, 2 * all)
+                    buffer hit_s fp32[1, 8]
+                    buffer same_p fp32[1, 8]
+                    buffer is_z fp32[1, 8]
+                    buffer adv fp32[1, 8]
+                    buffer not_adv fp32[1, 8]
+                    buffer keep_st fp32[1, 8]
+                    for r in 0..count {
+                        for s in 0..slots {
+                            eq_flag(hit_s, at_row[r..+1, :], slot_num[:, s..+1], one32, zero)
+                            eq_flag(same_p, at_row[all + r..+1, :], prev_pos[s..+1, ..1], one32, zero)
+                            eq_flag(is_z, at_row[all + r..+1, :], zero, one32, zero)
+                            adv[:] = teng.sub(one32, same_p) on teng[0]
+                            adv[:] = teng.mul(hit_s, adv) on teng[0]
+                            not_adv[:] = teng.sub(one32, adv) on teng[0]
+                            keep_st[:] = teng.mul_sub(adv, is_z, one32) on teng[0]
+                            keep_st[:] = teng.sub(zero, keep_st) on teng[0]
+                            hit_mat[r * slots + s..+1, :] = teng.mul(hit_s[:, ..1], one32) on teng[0]
+                            adv_mat[r * slots + s..+1, :] = teng.mul(adv[:, ..1], one32) on teng[0]
+                            row_valid[r..+1, :] = teng.max(row_valid[r..+1, :], hit_s[:, ..1]) on teng[0]
+                            row_adv[r..+1, :] = teng.max(row_adv[r..+1, :], adv[:, ..1]) on teng[0]
+                            row_keep[r..+1, :] = teng.min(row_keep[r..+1, :], keep_st[:, ..1]) on teng[0]
+                            prev_pos[s..+1, :] = teng.mul(prev_pos[s..+1, :], not_adv) on teng[0]
+                            prev_pos[s..+1, :] = teng.mul_add(at_row[all + r..+1, :], adv, prev_pos[s..+1, :]) on teng[0]
+                        }
+                    }
+                }
+                for r in 0..count {
+                    when s32[1] of row_adv[r, :] {
+                        for s in 0..slots {
+                            when s32[1] of adv_mat[r * slots + s, :] {
+                                segment {
+                                    for lh in 0..seg_h {
+                                        let h = h_start + hi0 + lh
+                                        if copy_state == 0 && pass == 0 && r == 0 {
+                                            st[lh][:, ..j_len] = load state_in[s, h, :, j0..+j_len] on sdma[0]
+                                        } else {
+                                            st[lh][:, ..j_len] = load state_out[s, h, :, j0..+j_len] on sdma[0]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        segment {
+                            exp2 = load exp2_table
+                            to_exp2 = load log2e
+                            q_scale = load scale
+                            one32 = load unity32
+                            buffer prod[seg_h] fp32[dk, dv_pad]
+                            buffer diff[seg_h] fp32[1, dv_pad]
+                            buffer q_buf[seg_h] fp32[dk_pad]
+                            buffer k_buf[seg_h] fp32[dk_pad]
+                            buffer v_buf[seg_h] fp32[dv_pad]
+                            buffer cur_out[seg_h] fp32[1, dv_pad]
+                            buffer not_h fp32[slots, 1]
+                            let h_vec = hit_mat[r * slots..+slots, :]
+                            not_h[:] = teng.sub(one32, h_vec) on teng[0]
+                            for lh in 0..seg_h {
+                                let h = h_start + hi0 + lh
+                                let u = lh % 4
+                                st[lh][:] = teng.mul(st[lh], row_keep[r..+1, :]) on teng[u]
+                                step_head_u(
+                                    st[lh], cur_out[lh], prod[lh], diff[lh],
+                                    q_buf[lh], k_buf[lh], v_buf[lh],
+                                    from_row + r, h, j0, j_len, dv_pad, exp2, to_exp2, q_scale, one32, u
+                                )
+                                last_out[lh][:] = teng.mul(last_out[lh], not_h) on teng[u]
+                                last_out[lh][:] = teng.mul_add(cur_out[lh], h_vec, last_out[lh]) on teng[u]
+                            }
+                        }
+                        for s in 0..slots {
+                            when s32[1] of adv_mat[r * slots + s, :] {
+                                segment {
+                                    one32 = load unity32
+                                    buffer st_w[seg_h] fp32[dk, dv_pad]
+                                    for lh in 0..seg_h {
+                                        let h = h_start + hi0 + lh
+                                        st_w[lh][:] = teng.mul(st[lh], one32) on teng[lh % 4]
+                                        state_out[s, h, :, j0..+j_len] = store st_w[lh][:, ..j_len] on sdma[1]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    when s32[1] of row_valid[r, :] {
+                        segment {
+                            one32 = load unity32
+                            let h_vec = hit_mat[r * slots..+slots, :]
+                            buffer sel[seg_h] fp32[slots, dv_pad]
+                            for lh in 0..seg_h {
+                                let h = h_start + hi0 + lh
+                                let u = lh % 4
+                                sel[lh][:] = teng.mul(last_out[lh], h_vec) on teng[u]
+                                fold_sum_u(sel[lh], slots, u)
+                                store_row_u(sel[lh][..1, :], from_row + r, h, j0, j_len, dv_pad, one32, u)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
