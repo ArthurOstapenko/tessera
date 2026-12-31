@@ -833,6 +833,7 @@ fn moe_tc_res_parity() {
         "cuda_ds41_pmx4:dmix_max_rpe=6",
         "cuda_grouped_mx4:min_rpe=6",
         "cuda_grouped_mx4:dmix_res=1",
+        "cuda_grouped_mx4:dmix_res_f32=1",
         "cuda_grouped_mx4:bm128_rpe=49",
         "cuda_grouped_mx4:bm256_rpe=112",
     ];
