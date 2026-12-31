@@ -33,12 +33,24 @@ knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
-fn tu_smem_for(threads: usize, cache_slots: usize) -> usize {
+fn cuda_cache_floats(threads: usize, cache_slots: usize, vec: usize) -> usize {
+    if cache_slots <= 1 || (vec == 4 && cache_slots == 2) {
+        0
+    } else {
+        cache_slots * vec * threads
+    }
+}
+
+fn tu_smem_for(threads: usize, cache_slots: usize, vec: usize) -> usize {
+    (threads / 32 + MAX_STREAMS * 3 + cuda_cache_floats(threads, cache_slots, vec)) * 4
+}
+
+fn rocm_smem_for(threads: usize, cache_slots: usize) -> usize {
     (threads / 32 + MAX_STREAMS * 3 + cache_slots * 4 * threads) * 4
 }
 
-fn dyn_smem2_for(threads: usize, cache_slots: usize) -> usize {
-    (2 * cache_slots * 4 * threads + MAX_STREAMS * 4 + (threads / 32) * 2) * 4
+fn dyn_smem2_for(threads: usize, cache_slots: usize, vec: usize) -> usize {
+    (2 * cuda_cache_floats(threads, cache_slots, vec) + MAX_STREAMS * 4 + (threads / 32) * 2) * 4
 }
 
 fn wr_mask(flags: &[bool]) -> u16 {
@@ -78,6 +90,7 @@ struct WideSpec {
     streams: usize,
     dim: usize,
     bf16: u16,
+    vec: usize,
     threads: usize,
     cache_slots: usize,
     stream: u8,
@@ -120,13 +133,14 @@ impl WideSpec {
             streams,
             dim,
             bf16,
+            vec: 4,
             threads: THREADS,
             cache_slots: CACHE_SLOTS,
             stream: 0,
         }
     }
 
-    fn base_key(&self) -> (u8, usize, usize, usize, u16, bool, usize, usize, u8) {
+    fn base_key(&self) -> (u8, usize, usize, usize, u16, bool, usize, usize, usize, u8) {
         (
             self.kind_idx() as u8,
             self.rows,
@@ -134,32 +148,34 @@ impl WideSpec {
             self.dim,
             self.bf16,
             self.emit_streams(),
+            self.vec,
             self.threads,
             self.cache_slots,
             self.stream,
         )
     }
 
-    fn tu_smem(&self) -> usize {
-        tu_smem_for(self.threads, self.cache_slots)
+    fn rocm_smem(&self) -> usize {
+        rocm_smem_for(self.threads, self.cache_slots)
     }
 
     fn smem(&self) -> usize {
         match self.kind {
             WideKind::Read => MAX_STREAMS * 4,
-            WideKind::ReadNorm(_) => {
-                (self.threads / 32 + MAX_STREAMS + self.cache_slots * 4 * self.threads) * 4
-            }
+            WideKind::ReadNorm(_) => (self.threads / 32 + MAX_STREAMS) * 4,
             WideKind::Write(_) => MAX_STREAMS * 2 * 4,
-            WideKind::WriteReadNorm(..) => self.tu_smem(),
+            WideKind::WriteReadNorm(..) => (self.threads / 32 + MAX_STREAMS * 3) * 4,
             WideKind::WriteReadNorm2(..) => 0,
         }
     }
 
     fn dynamic_smem(&self) -> usize {
         match self.kind {
-            WideKind::WriteReadNorm2(..) => dyn_smem2_for(self.threads, self.cache_slots),
-            _ => 0,
+            WideKind::Read | WideKind::Write(_) => 0,
+            WideKind::ReadNorm(_) | WideKind::WriteReadNorm(..) => {
+                cuda_cache_floats(self.threads, self.cache_slots, self.vec) * 4
+            }
+            WideKind::WriteReadNorm2(..) => dyn_smem2_for(self.threads, self.cache_slots, self.vec),
         }
     }
 
@@ -168,6 +184,22 @@ impl WideSpec {
             self.kind,
             WideKind::WriteReadNorm(_, _, true) | WideKind::WriteReadNorm2(_, _, _, true)
         )
+    }
+
+    fn use_vec8(&self) -> bool {
+        if !self.dim.is_multiple_of(8) {
+            return false;
+        }
+        let b = |bit| wr_bit(self.bf16, bit);
+        match self.kind {
+            WideKind::Read => b(0) && b(2),
+            WideKind::ReadNorm(_) => b(0) && b(3),
+            WideKind::Write(_) => b(0) && b(1) && b(4),
+            WideKind::WriteReadNorm(_, _, emit) => b(0) && b(1) && b(6) && (!emit || b(7)),
+            WideKind::WriteReadNorm2(_, _, _, emit) => {
+                b(0) && b(1) && b(8) && b(9) && (!emit || b(10))
+            }
+        }
     }
 
     const IN_COUNT: [usize; 5] = [2, 3, 4, 6, 8];
@@ -198,7 +230,7 @@ impl WideSpec {
 
     fn launches(&self, step: &Step) -> Vec<Launch> {
         let (c, v) = (Arg::count, Arg::value::<f32>);
-        let vec_blocks = (self.dim / 4).div_ceil(self.threads).max(1);
+        let vec_blocks = (self.dim / self.vec).div_ceil(self.threads).max(1);
         let rd = |n| (0..n).map(|i| step.read(i));
         let mut args: Vec<Arg> = rd(Self::IN_COUNT[self.kind_idx()]).collect();
         let (grid, dims) = match self.kind {
@@ -254,58 +286,32 @@ impl WideSpec {
     }
 
     fn load(&self) -> Option<Load> {
-        let rd_s = wr_bytes(self.bf16, 0, self.rows * self.streams * self.dim);
+        let (rows, dim) = (self.rows, self.dim);
+        let (rd, rs) = (rows * dim, rows * self.streams * dim);
+        let b = |bit, n| wr_bytes(self.bf16, bit, n);
+        let vec_blocks = (dim / self.vec).div_ceil(self.threads).max(1);
+        let rd_s = b(0, rs);
         let (reads, written, blocks) = match self.kind {
-            WideKind::Read => (
-                rd_s,
-                wr_bytes(self.bf16, 2, self.rows * self.dim),
-                (self.dim / 4).div_ceil(self.threads).max(1) * self.rows,
-            ),
-            WideKind::ReadNorm(_) => (
-                rd_s + wr_bytes(self.bf16, 2, self.dim),
-                wr_bytes(self.bf16, 3, self.rows * self.dim),
-                self.rows,
-            ),
-            WideKind::Write(_) => (
-                rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim),
-                wr_bytes(self.bf16, 4, self.rows * self.streams * self.dim),
-                (self.dim / 4).div_ceil(self.threads).max(1) * self.rows,
-            ),
+            WideKind::Read => (rd_s, b(2, rd), vec_blocks * rows),
+            WideKind::ReadNorm(_) => (rd_s + b(2, dim), b(3, rd), rows),
+            WideKind::Write(_) => (rd_s + b(1, rd), b(4, rs), vec_blocks * rows),
             WideKind::WriteReadNorm(_, _, emit) => {
-                let wr_s = if emit {
-                    wr_bytes(self.bf16, 7, self.rows * self.streams * self.dim)
-                } else {
-                    0.0
-                };
-                (
-                    rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim)
-                        + wr_bytes(self.bf16, 5, self.dim),
-                    wr_bytes(self.bf16, 6, self.rows * self.dim) + wr_s,
-                    self.rows,
-                )
+                let wr_s = if emit { b(7, rs) } else { 0.0 };
+                (rd_s + b(1, rd) + b(5, dim), b(6, rd) + wr_s, rows)
             }
             WideKind::WriteReadNorm2(_, _, _, emit) => {
-                let wr_s = if emit {
-                    wr_bytes(self.bf16, 10, self.rows * self.streams * self.dim)
-                } else {
-                    0.0
-                };
+                let wr_s = if emit { b(10, rs) } else { 0.0 };
                 (
-                    rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim)
-                        + wr_bytes(self.bf16, 5, self.dim)
-                        + wr_bytes(self.bf16, 7, self.dim),
-                    wr_bytes(self.bf16, 8, self.rows * self.dim)
-                        + wr_bytes(self.bf16, 9, self.rows * self.dim)
-                        + wr_s,
-                    self.rows,
+                    rd_s + b(1, rd) + b(5, dim) + b(7, dim),
+                    b(8, rd) + b(9, rd) + wr_s,
+                    rows,
                 )
             }
         };
-        let trips = ((self.dim / 4).div_ceil(self.threads).max(1)) as f64;
         Some(Load {
             threads: blocks * self.threads,
             group: self.threads,
-            trips,
+            trips: vec_blocks as f64,
             trip: Ops {
                 float: (self.streams * 8) as f64,
                 loads: (self.streams + 1) as f64,
@@ -385,17 +391,21 @@ impl WideResidual {
     fn source(&self) -> Source {
         let entry = Self::META[self.0.spec.kind_idx()].1;
         let spec = self.0.spec;
-        if spec.threads == self.0.tune.threads()
+        if spec.vec == 8
+            && spec.threads == self.0.tune.threads()
             && spec.cache_slots == self.0.tune.cache_slots()
             && usize::from(spec.stream) == self.0.tune.stream()
         {
             return self.0.port.source(self.0.tune, entry);
         }
-        let defs = [
+        let mut defs = vec![
             ("WR_THREADS", spec.threads),
             ("WR_CACHE_SLOTS", spec.cache_slots),
             ("WR_STREAM", usize::from(spec.stream)),
         ];
+        if spec.vec != 8 {
+            defs.push(("WR_VEC", spec.vec));
+        }
         Source::cuda(cuda_prefixed(self.0.port.module.text(), defs), entry)
     }
 }
@@ -411,7 +421,7 @@ impl WideResidual {
     accepts = spec_accepts,
     emits = spec_emits,
     emits_at = spec_emits_at,
-    needs = needs(Backend::Rocm, self.spec.tu_smem(), self.spec.threads),
+    needs = needs(Backend::Rocm, self.spec.rocm_smem(), self.spec.threads),
     source = self.source(),
     launches = spec_launches,
     load = spec_load,
@@ -847,28 +857,36 @@ fn cuda_cfg(
     tree: &Tree,
     port: &'static base::Port,
     spec: WideSpec,
-) -> (base::Tune, usize, usize, u8) {
+) -> (base::Tune, usize, usize, usize, u8) {
     let target = plan_target(tree, spec.rows);
     let tune = port.tune(&tree.knobs, &target);
-    let d4 = spec.dim / 4;
-    let user_t = tree.knobs.lookup_at("wide_residual", "threads", &target);
-    let user_s = tree
-        .knobs
-        .lookup_at("wide_residual", "cache_slots", &target);
-    let user_st = tree.knobs.lookup_at("wide_residual", "stream", &target);
+    let vec = if spec.use_vec8() { 8 } else { 4 };
+    let d_vec = spec.dim / vec;
+    let knob = |k| tree.knobs.lookup_at("wide_residual", k, &target);
+    let (user_t, user_wt, user_s, user_st) = (
+        knob("threads"),
+        knob("wide_threads"),
+        knob("cache_slots"),
+        knob("stream"),
+    );
     let base_t = tune.threads();
-    let threads = match user_t {
-        Some(t) => t,
-        None if d4 > base_t * CACHE_SLOTS => {
+    let threads = match (user_t, user_wt) {
+        (Some(t), _) => t,
+        (None, Some(wt)) if d_vec > base_t => wt.max(base_t),
+        (None, None) if d_vec > base_t && d_vec <= 768 => d_vec.next_multiple_of(32),
+        (None, None) if vec == 4 && d_vec > base_t && d_vec <= 1536 => {
+            d_vec.div_ceil(2).next_multiple_of(32).max(base_t)
+        }
+        (None, None) if d_vec > base_t * CACHE_SLOTS => {
             CudaTune::at(&tree.knobs, target).wide_threads().max(base_t)
         }
-        None => base_t,
+        _ => base_t,
     };
     let cache_slots = match user_s {
         Some(s) => s,
         None => {
-            let need = d4.div_ceil(threads.max(1));
-            if need <= MAX_CACHE_SLOTS && tu_smem_for(threads, need) <= tree.group_bytes {
+            let need = d_vec.div_ceil(threads.max(1));
+            if need <= MAX_CACHE_SLOTS && tu_smem_for(threads, need, vec) <= tree.group_bytes {
                 need
             } else {
                 0
@@ -888,19 +906,20 @@ fn cuda_cfg(
             }
         }
     };
-    (tune, threads, cache_slots, stream)
+    (tune, vec, threads, cache_slots, stream)
 }
 
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let bad = std::cell::RefCell::new(None);
     let drafts = propose_with(tree, at, true, |mut spec| {
-        let (tune, threads, cache_slots, stream) = cuda_cfg(tree, port, spec);
-        let tu = tu_smem_for(threads, cache_slots);
+        let (tune, vec, threads, cache_slots, stream) = cuda_cfg(tree, port, spec);
+        let tu = tu_smem_for(threads, cache_slots, vec);
         if !threads.is_multiple_of(32) {
             *bad.borrow_mut() = Some(format!("threads={threads} (requires a multiple of 32)"));
         } else if tu > tree.group_bytes {
             *bad.borrow_mut() = Some(format!("smem={tu} exceeds {}", tree.group_bytes));
         }
+        spec.vec = vec;
         spec.threads = threads;
         spec.cache_slots = cache_slots;
         spec.stream = stream;

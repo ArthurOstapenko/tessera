@@ -7,7 +7,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{Arg, Backend, Device, Pins, Settings, knob_faults, lower};
+use tessera_lower::{Arg, Backend, Device, Pins, Settings, Site, knob_faults, lower};
 use tessera_rule_cases::testing::cuda::{cuda_settings, step_text};
 use tessera_rule_cases::testing::{fixed_src, gpu_runs, names, tuned};
 use tessera_run::open;
@@ -173,33 +173,68 @@ fn wide_residual_plans() {
     use Mode::{Dual, Fused, ReadNorm, Write};
     let mut keys = Vec::new();
     for (r, d, m, dv, ki, cfg) in [
-        (4, 3072, Fused(true), &dev, 3, [256, 3, 0, 12_416, 0]),
-        (1, 5632, Fused(true), &dev, 3, [512, 3, 0, 24_736, 0]),
-        (1, 5632, ReadNorm, &dev, 1, [512, 3, 0, 24_672, 0]),
+        (4, 3072, Fused(true), &dev, 3, [384, 1, 0, 144, 0]),
+        (1, 5632, Fused(true), &dev, 3, [704, 1, 0, 184, 0]),
+        (1, 5632, ReadNorm, &dev, 1, [704, 1, 0, 120, 0]),
         (4, 12_288, ReadNorm, &dev, 1, [512, 0, 0, 96, 0]),
-        (4, 8192, Fused(true), &dev, 3, [512, 4, 0, 32_928, 0]),
+        (4, 8192, Fused(true), &dev, 3, [512, 2, 0, 160, 32_768]),
         (4, 12_288, Fused(true), &dev, 3, [512, 0, 0, 160, 0]),
-        (1, 5632, Fused(true), &d768, 3, [768, 2, 0, 24_768, 0]),
-        (4, 3072, Fused(true), &d0, 3, [256, 0, 0, 128, 0]),
-        (4, 3072, Fused(true), &v100, 3, [768, 1, 0, 12_480, 0]),
-        (4, 3072, Dual(true), &dev, 4, [256, 3, 0, 0, 24_768]),
-        (1, 5632, Dual(true), &dev, 4, [512, 3, 0, 0, 49_408]),
-        (1, 5632, Dual(false), &dev, 4, [512, 3, 0, 0, 49_408]),
-        (4, 8192, Dual(true), &dev, 4, [512, 4, 0, 0, 65_792]),
+        (1, 5632, Fused(true), &d768, 3, [768, 1, 0, 192, 0]),
+        (4, 3072, Fused(true), &d0, 3, [384, 0, 0, 144, 0]),
+        (4, 3072, Fused(true), &v100, 3, [768, 1, 0, 192, 0]),
+        (4, 3072, Dual(true), &dev, 4, [384, 1, 0, 0, 224]),
+        (1, 5632, Dual(true), &dev, 4, [704, 1, 0, 0, 304]),
+        (1, 5632, Dual(false), &dev, 4, [704, 1, 0, 0, 304]),
+        (4, 8192, Dual(true), &dev, 4, [512, 2, 0, 0, 65_792]),
         (4, 12_288, Dual(true), &dev, 4, [512, 0, 0, 0, 256]),
-        (1, 5632, Dual(true), &d0, 4, [512, 0, 0, 0, 256]),
-        (4, 3072, Dual(true), &v100, 4, [768, 1, 0, 0, 24_896]),
-        (256, 5632, Dual(true), &dev, 4, [512, 3, 1, 0, 49_408]),
-        (256, 5632, Dual(true), &s0, 4, [512, 3, 0, 0, 49_408]),
-        (256, 5632, Dual(true), &sm120, 4, [512, 3, 0, 0, 49_408]),
-        (256, 128, Fused(true), &dev, 3, [256, 1, 0, 4_224, 0]),
+        (1, 5632, Dual(true), &d0, 4, [704, 0, 0, 0, 304]),
+        (4, 3072, Dual(true), &v100, 4, [768, 1, 0, 0, 320]),
+        (256, 5632, Dual(true), &dev, 4, [704, 1, 1, 0, 304]),
+        (256, 5632, Dual(true), &s0, 4, [704, 1, 0, 0, 304]),
+        (256, 5632, Dual(true), &sm120, 4, [704, 1, 0, 0, 304]),
+        (256, 128, Fused(true), &dev, 3, [256, 1, 0, 128, 0]),
         (256, 12_288, ReadNorm, &dev, 1, [512, 0, 0, 96, 0]),
         (256, 12_288, Write, &dev, 2, [512, 0, 1, 64, 0]),
-        (1, 5632, Dual(true), &s2, 4, [512, 3, 2, 0, 49_408]),
+        (1, 5632, Dual(true), &s2, 4, [704, 1, 2, 0, 304]),
+        (512, 3072, Fused(true), &dev, 3, [384, 1, 1, 144, 0]),
+        (3, 5636, Fused(true), &dev, 3, [736, 2, 0, 188, 0]),
+        (4, 8192, ReadNorm, &dev, 1, [512, 2, 0, 96, 32_768]),
     ] {
         let g = wide_graph(r, 3, d, m);
         keys.push(check_cuda(&g, dv, CUDA_KS[ki], cfg));
         assert!(ki != 4 || !planned_kernels(&g, dv).contains(&CUDA_KS[1]));
+    }
+    let f32 = dev.clone().pinned(full_pins(F32_FORM));
+    let mix = dev
+        .clone()
+        .pinned(full_pins(BF16_FORM).site(Site::Residual, F32_FORM));
+    for (r, d, m, dv, ki, cfg, v4) in [
+        (8192, 3072, Fused(true), &f32, 3, [768, 1, 1, 192, 0], true),
+        (8192, 3072, Dual(true), &f32, 4, [768, 1, 1, 0, 320], true),
+        (4096, 5632, Fused(true), &f32, 3, [704, 2, 1, 184, 0], true),
+        (4096, 5632, Dual(true), &f32, 4, [704, 2, 1, 0, 304], true),
+        (
+            4,
+            8192,
+            Fused(true),
+            &f32,
+            3,
+            [512, 4, 0, 160, 32_768],
+            true,
+        ),
+        (512, 3072, Fused(true), &mix, 3, [768, 1, 1, 192, 0], true),
+        (512, 3072, Fused(false), &mix, 3, [384, 1, 1, 144, 0], false),
+        (3, 5636, Fused(true), &dev, 3, [736, 2, 0, 188, 0], true),
+    ] {
+        let g = wide_graph(r, 3, d, m);
+        check_cuda(&g, dv, CUDA_KS[ki], cfg);
+        let plan = lower(&g, 0, &[], dv).expect("lower");
+        let st = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == CUDA_KS[ki])
+            .unwrap();
+        assert_eq!(step_text(st).contains("#define WR_VEC 4\n"), v4);
     }
     assert!(keys[1] != keys[6] && keys[16] != keys[17] && keys[10] != keys[22]);
     // sm_75 falls back when dual dynamic SMEM exceeds 64 KiB.
@@ -238,16 +273,16 @@ fn run_case(
     rng: &mut Noise,
     s: &Settings,
     dev: &Device,
-    (mode, rows, dim, want): (Mode, usize, usize, &str),
+    (mode, rows, streams, dim, want): (Mode, usize, usize, usize, &str),
     (max_diff, min_cos): (f32, f32),
 ) {
-    let w = wide_weights(rng, 3, dim);
-    let s_in = rng.scaled(&[rows, 3, dim], false, 0.5);
+    let w = wide_weights(rng, streams, dim);
+    let s_in = rng.scaled(&[rows, streams, dim], false, 0.5);
     let xs = match mode {
         Mode::Read | Mode::ReadNorm => vec![s_in],
         _ => vec![s_in, rng.scaled(&[rows, dim], false, 0.5)],
     };
-    let g = wide_graph(rows as u64, 3, dim as u64, mode);
+    let g = wide_graph(rows as u64, streams as u64, dim as u64, mode);
     let (ks, actual) = eval_gpu(&g, dev, s, &w, &xs);
     assert!(ks.contains(&want), "dim={dim} want={want} got={ks:?}");
     for (got, want) in actual.iter().zip(run(&g, &w, 0, &xs).expect("run interp")) {
@@ -291,20 +326,35 @@ fn wide_residual_parity() {
             (Mode::Fused(false), 1, 3072, CUDA_KS[3]),
             (Mode::Dual(false), 1, 5632, CUDA_KS[4]),
         ] {
-            run_case(&mut rng, &s, &dev, (m, r, d, k), tol);
+            run_case(&mut rng, &s, &dev, (m, r, 3, d, k), tol);
         }
-        for (r, d, dv) in [
-            (4, 3072, &dev),
-            (1, 5632, &dev),
-            (64, 5632, &dev),
-            (3, 5636, &dev),
-            (2, 8192, &dev),
-            (2, 12_288, &dev),
-            (5, 5632, &t768),
-            (3, 5632, &u256),
+        for (r, sc, d, dv) in [
+            (4, 3, 3072, &dev),
+            (4, 2, 3072, &dev),
+            (4, 4, 3072, &dev),
+            (2, 8, 3072, &dev),
+            (1, 3, 5632, &dev),
+            (64, 3, 5632, &dev),
+            (3, 3, 5636, &dev),
+            (2, 3, 8192, &dev),
+            (2, 3, 12_288, &dev),
+            (5, 3, 5632, &t768),
+            (3, 3, 5632, &u256),
         ] {
-            run_case(&mut rng, &s, dv, (Mode::Fused(true), r, d, CUDA_KS[3]), tol);
-            run_case(&mut rng, &s, dv, (Mode::Dual(true), r, d, CUDA_KS[4]), tol);
+            run_case(
+                &mut rng,
+                &s,
+                dv,
+                (Mode::Fused(true), r, sc, d, CUDA_KS[3]),
+                tol,
+            );
+            run_case(
+                &mut rng,
+                &s,
+                dv,
+                (Mode::Dual(true), r, sc, d, CUDA_KS[4]),
+                tol,
+            );
         }
         for mode in [Mode::ReadNorm, Mode::Fused(true), Mode::Dual(true)] {
             let g = wide_graph(3, 3, 5632, mode);
@@ -395,7 +445,7 @@ fn rocm_wide_residual_parity() {
             (Mode::Fused(true), 4, 3072, true, ROCM_KS[3]),
         ] {
             let d = if use_alt { &alt } else { &dev };
-            run_case(&mut rng, &s, d, (mode, rows, dim, want), tol);
+            run_case(&mut rng, &s, d, (mode, rows, 3, dim, want), tol);
         }
     }
     let bf = base.pinned(full_pins(BF16_FORM));
