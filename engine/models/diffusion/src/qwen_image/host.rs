@@ -102,7 +102,7 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn read(k: &mut Keys) -> Self {
+    pub fn read(k: &mut Keys, schedule: &Schedule) -> Self {
         let p = Self {
             layer: k.or(&["text_layer"], 36),
             rows: k.or(&["text_rows"], 1024),
@@ -117,6 +117,8 @@ impl Pipeline {
         }
         if p.steps == 0 {
             k.misfit("steps", "must be positive");
+        } else if p.steps == 1 && schedule.terminal.is_some() {
+            k.misfit("steps", "must be at least 2 with shift_terminal");
         }
         if !p.guidance.is_finite() {
             k.misfit("guidance", "must be finite");

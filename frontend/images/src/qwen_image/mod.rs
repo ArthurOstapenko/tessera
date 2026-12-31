@@ -152,8 +152,8 @@ impl QwenImage {
         if largest == 0 {
             return Err("image size is smaller than one latent token".into());
         }
-        let pipeline = config.read("pipeline", None, Pipeline::read)?;
         let schedule = schedule(&dir, &config)?;
+        let pipeline = config.read("pipeline", None, |k| Pipeline::read(k, &schedule))?;
         let tokenizer = Hf::open(&dir.join("processor/tokenizer.json"))?;
         let (offload, _) = tessera_engine::diffusers_offload(&dir, &settings);
         if offload && !settings.weight_streaming {

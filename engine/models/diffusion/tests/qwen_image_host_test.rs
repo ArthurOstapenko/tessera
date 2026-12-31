@@ -1,7 +1,7 @@
 //! The host's times and positions against the published ones.
 
 use tessera_models_core::keys::{Keys, Offered};
-use tessera_models_diffusion::qwen_image::host::{Schedule, ids};
+use tessera_models_diffusion::qwen_image::host::{Pipeline, Schedule, ids};
 
 const SCHEDULER: &str = r#"{"_class_name": "FlowMatchEulerDiscreteScheduler",
   "base_image_seq_len": 256, "base_shift": 0.5, "invert_sigmas": false,
@@ -10,8 +10,9 @@ const SCHEDULER: &str = r#"{"_class_name": "FlowMatchEulerDiscreteScheduler",
   "use_beta_sigmas": false, "use_dynamic_shifting": true, "use_exponential_sigmas": false,
   "use_karras_sigmas": false}"#;
 
-fn schedule() -> Schedule {
-    let offers = [Offered::parse("scheduler_config.json", SCHEDULER).unwrap()];
+fn schedule(terminal: &str) -> Schedule {
+    let text = SCHEDULER.replace("0.02", terminal);
+    let offers = [Offered::parse("scheduler_config.json", &text).unwrap()];
     let mut k = Keys::new(&offers);
     let s = Schedule::read(&mut k);
     k.finish().unwrap();
@@ -27,12 +28,22 @@ fn times_match_diffusers() {
         (16384, 40, [1.0, 0.992_646, 0.772_437_6, 0.02, 0.0]),
     ];
     for (rows, steps, want) in cases {
-        let t = schedule().times(rows, steps);
+        let t = schedule("0.02").times(rows, steps);
         assert_eq!(t.len(), steps + 1);
         let got = [t[0], t[1], t[steps / 2], t[steps - 1], t[steps]];
         for (g, w) in got.iter().zip(want) {
             assert!((g - w).abs() < 1e-6, "{rows} rows, {steps} steps: {got:?}");
         }
+    }
+}
+
+#[test]
+fn one_step_terminal() {
+    for (terminal, fits) in [("0.02", false), ("null", true)] {
+        let offers = [Offered::parse("pipeline", r#"{"steps": 1}"#).unwrap()];
+        let mut k = Keys::new(&offers);
+        Pipeline::read(&mut k, &schedule(terminal));
+        assert_eq!(k.finish().is_ok(), fits, "{terminal}");
     }
 }
 
