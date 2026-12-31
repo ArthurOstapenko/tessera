@@ -60,8 +60,7 @@ unsafe impl Sync for Own {}
 impl Context {
     /// Initialize the driver and open a context on one device.
     pub fn new(config: ContextConfig) -> Result<Self, Error> {
-        let driver = driver::driver()?;
-        driver.check(unsafe { (driver.cu_init)(0) }, "cuInit")?;
+        let driver = driver::init()?;
         let (count, ordinal) = (driver.cu_device_get_count, config.device_ordinal);
         driver.visible(count, "cuDeviceGetCount", ordinal, "CUDA")?;
         let device_count = driver.int("cuDeviceGetCount", |n| unsafe { (count)(n) })?;
@@ -794,7 +793,7 @@ impl Api for Driver {
         name: &str,
         source: &str,
         flags: &[&str],
-        allow_pack: bool,
+        rebuild: bool,
     ) -> Result<(Vec<u8>, bool), Error> {
         let (major, minor) = ctx.compute_capability();
         let target = format!("sm_{major}{minor}");
@@ -804,12 +803,15 @@ impl Api for Driver {
             false => (compute_arch(&target)?, "ptx"),
         };
         let local = with_key(&arch, name, source, flags, |key, _| {
+            if rebuild {
+                cache::current().remove(key, ext);
+            }
             cache::current().load_local(key, ext)
         });
         if let Some(bytes) = local {
-            return Ok((bytes, false));
+            return Ok((bytes, true));
         }
-        if allow_pack
+        if !rebuild
             && flags.is_empty()
             && let Ok(Some(bytes)) = with_pack_args(&target, |a, base| {
                 cache::current().load_pack("cuda", a, base, source, "cubin")

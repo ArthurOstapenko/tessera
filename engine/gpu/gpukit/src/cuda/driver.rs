@@ -255,6 +255,13 @@ pub fn driver() -> Result<&'static Driver, Error> {
     )
 }
 
+/// The process-wide driver, after `cuInit` succeeds.
+pub fn init() -> Result<&'static Driver, Error> {
+    let driver = driver()?;
+    driver.check(unsafe { (driver.cu_init)(0) }, "cuInit")?;
+    Ok(driver)
+}
+
 /// NVRTC ships with the CUDA toolkit.
 pub(crate) static NVRTC: Rtc = Rtc {
     name: "NVRTC",
@@ -855,7 +862,7 @@ pub(super) fn l2_stream_attr(w: L2Window) -> StreamAttrValue {
 
 /// Other processes on a CUDA device, from NVML.
 pub mod nvml {
-    use super::driver;
+    use super::init;
     use crate::api::Api;
     use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
     use std::sync::OnceLock;
@@ -946,10 +953,7 @@ pub mod nvml {
 
     /// CUDA device `ordinal`'s PCI bus id, without a context.
     fn bus_id(ordinal: usize) -> Option<std::ffi::CString> {
-        let driver = driver().ok()?;
-        driver
-            .check(unsafe { (driver.cu_init)(0) }, "cuInit")
-            .ok()?;
+        let driver = init().ok()?;
         let get = |d: &mut c_int| unsafe { (driver.cu_device_get)(d, ordinal as c_int) };
         let device = driver.int("cuDeviceGet", get).ok()?;
         let get_bus = driver.cu_device_get_pci_bus_id;
