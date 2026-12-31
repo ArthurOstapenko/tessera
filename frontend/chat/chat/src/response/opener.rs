@@ -97,6 +97,21 @@ impl Opener {
         }
     }
 
+    /// At eof, also a literal cut before trailing whitespace.
+    pub(super) fn find_cut(&self, text: &str, eof: bool) -> Option<(usize, usize)> {
+        let found = self.find_for(text, eof);
+        let (Opener::Literal(opens), None, true) = (self, found, eof) else {
+            return found;
+        };
+        let len = opens
+            .iter()
+            .map(|s| s.trim_end())
+            .filter(|h| !h.is_empty() && text.ends_with(h))
+            .map(str::len)
+            .max()?;
+        Some((text.len() - len, len))
+    }
+
     /// Trailing bytes held to match this opener across chunks.
     pub(super) fn hold(&self, buf: &str) -> usize {
         match self {

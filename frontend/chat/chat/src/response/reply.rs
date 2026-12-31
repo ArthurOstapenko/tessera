@@ -845,7 +845,7 @@ impl<'a> ResponseStream<'a> {
             pick(at, len, Hit::Stop);
         }
         if let Some(t) = &self.parser.thinking
-            && let Some((at, skip)) = t.open.find_for(&self.buf, eof)
+            && let Some((at, skip)) = t.open.find_cut(&self.buf, eof)
         {
             pick(at, skip, Hit::Thinking);
         }
