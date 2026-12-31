@@ -158,6 +158,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let out_len = site.out();
     let rows_total = if ragged { batch } else { site.seqs * batch };
+    let active = if site.seqs == 1 { 1 } else { batch };
+    let copy = if copy_state == 1 { site.seqs } else { 0 };
     let work = rows_total * site.heads * site.key_width * site.width * (2 + 4 * site.householder);
     Some(stream_draft(
         tree,
@@ -175,7 +177,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 forms[2].bytes(tree.elements(v)),
             ],
             state: site.state,
-            state_elems: site.seqs * site.heads * site.key_width * site.width,
+            state_elems: (active + copy) * site.heads * site.key_width * site.width,
             trip_float: 6 * site.householder * 8,
             lane_work: work,
             cores,

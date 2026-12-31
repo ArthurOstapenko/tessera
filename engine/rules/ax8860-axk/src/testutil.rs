@@ -186,13 +186,13 @@ impl<'a> Parity<'a> {
         rms_error(&got, &plan, &want)
     }
 
-    /// Peeks rows, commits `keep` rows with masked tail, runs next.
+    /// Peeks rows, checks peek output, commits kept mask, runs next.
     pub fn peek_commit(
         &mut self,
         [peek_sizes, next_sizes]: [&[(DimName, u64)]; 2],
         [peek_in, next_in]: [&[Tensor]; 2],
         slot_port: usize,
-        keep: usize,
+        keep: &[bool],
         rule: &str,
     ) -> f64 {
         let mut sizes = peek_sizes.to_vec();
@@ -217,11 +217,16 @@ impl<'a> Parity<'a> {
             .collect();
         let at_p = self.board.prepare(&p_peek, &ws, &given_p);
         self.board.exec(&p_peek.steps[p_peek.forward()], &at_p);
+        let got_p = self.board.read_outputs(&p_peek, &at_p);
+        let mut peek_store = self.store.clone();
+        let want_p = run_kept(self.graph, &ws, &mut peek_store, 0, &given_p).unwrap();
+        let mut most = rms_error(&got_p, &p_peek, &want_p);
         let raw_slots = given_p[slot_port].bytes();
-        let rows = raw_slots.len() / 4;
-        let masked: Vec<u8> = (0..rows)
-            .flat_map(|i| {
-                if i < keep {
+        let masked: Vec<u8> = keep
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &k)| {
+                if k {
                     raw_slots[4 * i..4 * i + 4].to_vec()
                 } else {
                     u32::MAX.to_le_bytes().to_vec()
@@ -240,29 +245,47 @@ impl<'a> Parity<'a> {
             .map(|(s, t)| rounded(t, s.form))
             .collect();
         let got = self.board.run(&p_next, &ws, &given_n);
+        let kept_n = keep.iter().filter(|&&k| k).count();
         let kept_in: Vec<_> = given_p
             .iter()
             .map(|t| {
                 let mut shape = t.shape.clone();
                 let stride = t.bytes().len() / shape[0];
-                shape[0] = keep;
+                shape[0] = kept_n;
                 match t.floats() {
-                    Ok(v) => Tensor::f32(shape, v[..keep * stride / 4].to_vec()),
-                    Err(_) => {
-                        let words: Vec<u32> = t.bytes()[..keep * stride]
-                            .as_chunks::<4>()
-                            .0
+                    Ok(v) => {
+                        let elems = stride / 4;
+                        let out = keep
                             .iter()
-                            .map(|&c| u32::from_le_bytes(c))
+                            .enumerate()
+                            .filter(|&(_, &k)| k)
+                            .flat_map(|(i, _)| &v[i * elems..(i + 1) * elems])
+                            .copied()
                             .collect();
-                        Tensor::u32(shape, words)
+                        Tensor::f32(shape, out)
+                    }
+                    Err(_) => {
+                        let out = keep
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &k)| k)
+                            .flat_map(|(i, _)| {
+                                t.bytes()[i * stride..(i + 1) * stride]
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|&c| u32::from_le_bytes(c))
+                            })
+                            .collect();
+                        Tensor::u32(shape, out)
                     }
                 }
             })
             .collect();
         run_kept(self.graph, &ws, &mut self.store, 0, &kept_in).unwrap();
         let want = run_kept(self.graph, &ws, &mut self.store, 0, &given_n).unwrap();
-        rms_error(&got, &p_next, &want)
+        most = most.max(rms_error(&got, &p_next, &want));
+        most
     }
 }
 
@@ -274,25 +297,59 @@ pub fn check_ragged_kept(g: &Graph, port: usize, rule: &str, pins: Pins, tol: f6
         ins[port + 1] = Tensor::u32(vec![ps.len()], ps);
         ins
     };
-    let mut p = Parity::new(g, pins);
-    let cases = [
-        ([0; 4], [0, 1, 2, 3]),
-        ([2, 0, 1, 0], [0, 4, 0, 4]),
-        ([0, 1, 2, 3], [0, 1, 1, 0]),
+    let make = |pins: Pins, tile2: bool| {
+        let mut p = Parity::new(g, pins);
+        if tile2 {
+            p.device.knobs.parse(&format!("{rule}:row_tile=2")).unwrap();
+        }
+        p
+    };
+    let cases: &[(&[u32], &[u32])] = &[
+        (&[0; 8], &[0, 1, 2, 3, 4, 5, 6, 7]),
+        (&[0, 1, 0, 1], &[1, 1, 2, 2]),
+        (&[2, 0, 1, 0], &[0, 4, 0, 4]),
+        (&[0, 1, 2, 3], &[0, 1, 1, 0]),
     ];
-    for (sl, ps) in cases {
+    let mut p = make(pins.clone(), false);
+    for &(sl, ps) in cases {
         let ins = id(&mut p, sl.to_vec(), ps.to_vec());
-        assert!(p.step(&[(DimName::Seqs, 4), (DimName::Rows, 4)], &ins, &[rule]) < tol);
+        let sz = [(DimName::Seqs, 4), (DimName::Rows, sl.len() as u64)];
+        assert!(p.step(&sz, &ins, &[rule]) < tol);
     }
-    if peek {
-        let mut pk = Parity::new(g, Pins::default());
-        let i4 = id(&mut pk, vec![0; 4], vec![0, 1, 2, 3]);
-        let i1 = id(&mut pk, vec![0], vec![2]);
-        let sz = [
-            &[(DimName::Seqs, 4), (DimName::Rows, 4)][..],
-            &[(DimName::Seqs, 4), (DimName::Rows, 1)][..],
-        ];
-        assert!(pk.peek_commit(sz, [&i4, &i1], port, 2, rule) < 1e-4);
+    if !peek {
+        return;
+    }
+    let mut pt = make(pins, true);
+    for &(sl, ps) in &[cases[0], cases[2]] {
+        let ins = id(&mut pt, sl.to_vec(), ps.to_vec());
+        let sz = [(DimName::Seqs, 4), (DimName::Rows, sl.len() as u64)];
+        assert!(pt.step(&sz, &ins, &[rule]) < tol);
+    }
+    type PeekCase = (bool, [&'static [u32]; 4], &'static [bool]);
+    let peek_cases: &[PeekCase] = &[
+        (
+            false,
+            [&[0; 4], &[0, 1, 2, 3], &[0], &[3]],
+            &[true, false, true, false],
+        ),
+        (
+            true,
+            [&[0; 4], &[0, 1, 2, 3], &[0], &[3]],
+            &[false, true, true, false],
+        ),
+        (
+            true,
+            [&[0, 1, 0, 1], &[0, 0, 1, 1], &[0, 1], &[2, 1]],
+            &[true, true, true, false],
+        ),
+    ];
+    for &(tile2, [sl, ps, nsl, nps], mask) in peek_cases {
+        let mut pk = make(Pins::default(), tile2);
+        let i4 = id(&mut pk, sl.to_vec(), ps.to_vec());
+        let i1 = id(&mut pk, nsl.to_vec(), nps.to_vec());
+        let s0 = [(DimName::Seqs, 4), (DimName::Rows, sl.len() as u64)];
+        let s1 = [(DimName::Seqs, 4), (DimName::Rows, nsl.len() as u64)];
+        assert!(pk.peek_commit([&s0, &s1], [&i4, &i1], port, mask, rule) < 1e-4);
     }
 }
 
