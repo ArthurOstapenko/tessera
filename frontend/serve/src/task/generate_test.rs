@@ -145,6 +145,8 @@ fn dtypes_fold() {
     assert!(!set(&mut opts, "--shape", "p2p_sum:lanes=64"));
     let sh = lowering(&opts, None).shape;
     assert_eq!(sh.get("p2p_sum", "threads"), Some(256));
+    assert!(set(&mut opts, "--shape", "spec:draft_mode=1"));
+    assert_eq!(opts.draft_knobs().get("spec", "draft_mode"), None);
     assert!(!set(&mut opts, "--draft-shape", "spec:suffix_max=8"));
     assert!(set(&mut opts, "--draft-shape", "p2p_sum:threads=128"));
     assert_eq!(opts.draft_knobs().get("p2p_sum", "threads"), Some(128));

@@ -305,7 +305,7 @@ impl Options {
     pub fn draft_knobs(&self) -> tessera_engine::Knobs {
         let base = match &self.draft_lower {
             Some(dl) => dl.shape.clone(),
-            None => self.knobs(),
+            None => crate::lower::without_spec(&self.knobs()),
         };
         base.then(&self.draft_shapes)
     }
