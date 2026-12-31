@@ -250,8 +250,7 @@ fn copies_views() {
             rv(m.finish([(role, &a.concat(&b))]), &v1);
             let bad = one(d3, a3, |x| x.permute(&[2, 1, 0]));
             assert!(lower(&bad, 0, &[(Rows, 2)], &device(Pins::default())).is_err());
-            let dyn_sl = one(d3, a3, |x| x.slice(2, Rows, 2u64));
-            assert!(lower(&dyn_sl, 0, &[(Rows, 2)], &device(Pins::default())).is_err());
+            rv(one(d3, a3, |x| x.slice(2, Rows, 2u64)), &v1);
         }
         rv(one(de, a3, |x| x.expand(1, 3u64)), &v1);
         // Permute splits d1 below 4, outer at 4+.

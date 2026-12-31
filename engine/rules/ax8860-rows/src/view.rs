@@ -2,7 +2,7 @@
 
 use crate::pick_cores;
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
-use tessera_graph::{DimExpr, Op, View};
+use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
 
@@ -32,16 +32,6 @@ fn elem_kind(form: &dyn Stored) -> Option<usize> {
         return Some(2);
     }
     is_bf16(form).map(|narrow| usize::from(!narrow))
-}
-
-/// Evaluates a constant start expression.
-fn const_start(expr: &DimExpr) -> Option<usize> {
-    match expr {
-        DimExpr::Const(n) => usize::try_from(*n).ok(),
-        DimExpr::Add(a, b) => const_start(a)?.checked_add(const_start(b)?),
-        DimExpr::Mul(a, b) => const_start(a)?.checked_mul(const_start(b)?),
-        DimExpr::Dim(_) => None,
-    }
 }
 
 /// Collapses `Permute` into `(outer, d0, d1, inner)` blocks.
@@ -121,7 +111,7 @@ fn describe(tree: &Tree, at: T, view: &View, x: T, a_kind: usize, out_kind: usiz
             if ax >= xn.shape.len() || ax >= node.shape.len() {
                 return None;
             }
-            let off = const_start(start)?;
+            let off = usize::try_from(tree.eval(start)?).ok()?;
             if off.checked_add(node.shape[ax])? > xn.shape[ax] {
                 return None;
             }
