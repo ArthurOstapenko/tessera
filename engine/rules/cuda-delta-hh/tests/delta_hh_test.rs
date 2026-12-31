@@ -210,7 +210,9 @@ fn cuda_hh_wy_prefill() {
     pipe(&g_tp2, &tile(&dev, 2), wy);
     let sm120 = dev.clone().on(cuda_plat("sm_120", 99));
     pipe(&g_tp1, &sm120, wy8);
+    pipe(&hh_graph(32, [24, 24, 128, 64], 3), &sm120, wy8);
     pipe(&hh_graph(1, [24, 24, 128, 128], 3), &sm120, wy);
+    pipe(&hh_graph(32, [24, 24, 128, 128], 3), &sm120, wy);
     // Long sm_121 prefill auto-fuses 32-col WY past L2 capacity.
     let g_tp1_bf = retyped(g_tp1.clone(), Bf, Bf);
     let dev_bf = dev.clone().pinned(bf16_io(Pins::all(BF16_FORM)));
@@ -326,7 +328,8 @@ fn cuda_hh_wy_prefill() {
         };
         let plan = |r, dev: &Device| lower(&graph, 0, &[(Rows, r)], dev).unwrap();
         let pf = plan(257, &device);
-        let want_wy = [wy, wy8][usize::from(device.platform.arch == "sm_70")];
+        let want_wy = [wy, wy8]
+            [usize::from(device.platform.arch == "sm_70" || device.platform.arch == "sm_120")];
         let got = Vec::from_iter(pf.steps.iter().map(step_entry));
         assert_eq!(got, [scan, prep, want_wy]);
         let mut fast = open(pf, &settings).unwrap();

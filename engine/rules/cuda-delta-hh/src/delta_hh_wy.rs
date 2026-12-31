@@ -6,8 +6,8 @@ use tessera_device::{Backend, cuda_prefixed, flag_bf16, flag_bytes, form_bf16, n
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Keeping, Kernel, Launch, Load, Needs, Ops, Platform, Read, Shape,
-    Source, Step, T, Tree, load_key,
+    Arg, Compute, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Needs, Ops, Platform, Read,
+    Shape, Source, Step, T, Tree, load_key,
 };
 
 const WY_KERNEL: &str = include_str!("delta_hh_wy.cu");
@@ -85,7 +85,7 @@ fn wy_store(site: &tessera_sites::Delta, io_flags: u8) -> usize {
 }
 
 fn wy_scan_work(k: &CudaDeltaHhWyScan) -> f64 {
-    (k.site.rows.most() as f64) * (k.site.seqs as f64)
+    (k.rows.most() as f64) * (k.seqs as f64)
 }
 
 fn wy_prep_work(k: &CudaDeltaHhWyPrep) -> f64 {
@@ -104,7 +104,7 @@ fn wy_rec_work(d: &tessera_sites::Delta) -> f64 {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_delta_hh_wy_scan",
-    sizes = [self.site.seqs, self.site.rows.most()],
+    sizes = [self.seqs, self.rows.most()],
     work = wy_scan_work(self),
     guess = GUESS * 0.05,
     accepts = wy_scan_accepts,
@@ -114,11 +114,13 @@ fn wy_rec_work(d: &tessera_sites::Delta) -> f64 {
     source = wy_src(self.groups, WY_BASE_THREADS, "cuda_delta_hh_wy_scan_v2"),
     launches = wy_scan_launches,
     load = wy_scan_load,
-    load_key = load_key((self.site.seqs, self.site.rows, self.max_toks, self.max_chunks, self.groups)),
+    load_key = load_key((self.seqs, self.rows, self.max_toks, self.max_chunks, self.groups)),
     pdl,
+    shared,
 )]
 struct CudaDeltaHhWyScan {
-    site: tessera_sites::Delta,
+    seqs: usize,
+    rows: Extent,
     max_toks: usize,
     max_chunks: usize,
     groups: usize,
@@ -134,10 +136,10 @@ fn wy_f32_emits<K>(_: &K, form: &dyn Stored) -> bool {
 }
 
 fn wy_scan_load(k: &CudaDeltaHhWyScan, _: usize) -> Option<Load> {
-    let rows = k.site.rows.most().max(1);
+    let rows = k.rows.most().max(1);
     let chunks = rows.div_ceil(k.max_toks.max(1)).clamp(1, k.max_chunks);
-    let seq_passes = k.site.seqs.div_ceil(8).max(1);
-    let words = 4 + ((k.site.seqs + 3) & !3) + chunks * WY_DESC_WORDS;
+    let seq_passes = k.seqs.div_ceil(8).max(1);
+    let words = 4 + ((k.seqs + 3) & !3) + chunks * WY_DESC_WORDS;
     let idx_bytes = (rows * 4) as f64;
     Some(Load {
         threads: WY_BASE_THREADS,
@@ -163,8 +165,8 @@ fn wy_scan_launches(k: &CudaDeltaHhWyScan, step: &Step) -> Vec<Launch> {
         step.read(0),
         step.read(1),
         step.out(),
-        Arg::count(k.site.seqs),
-        Arg::size(Keeping::Stores.rows(k.site.rows)),
+        Arg::count(k.seqs),
+        Arg::size(Keeping::Stores.rows(k.rows)),
         Arg::count(k.max_toks),
         Arg::count(k.max_chunks),
     ];
@@ -515,11 +517,8 @@ fn wy_auto_v8(site: &tessera_sites::Delta, chip: &str) -> bool {
                 site.seqs.saturating_mul(site.heads).saturating_mul(tiles) < p.units
             });
     }
-    if site.seqs != 1 {
-        return false;
-    }
     if chip != "sm_120" {
-        return site.heads <= 16;
+        return site.seqs == 1 && site.heads <= 16;
     }
     // Tree carries the chip name, not the live SM count.
     let tiles = site.width.div_ceil(16);
@@ -659,7 +658,8 @@ fn wy_drafts(
             .checked_mul(tiles)?
             .checked_mul(WY_FUSED_THREADS)?;
         let scan = CudaDeltaHhWyScan {
-            site,
+            seqs: site.seqs,
+            rows: site.rows,
             max_toks,
             max_chunks,
             groups: 1,
@@ -700,7 +700,8 @@ fn wy_drafts(
         .checked_mul(WY_PREP_WORDS)?;
     let _ = prep_words.checked_mul(4)?;
     let scan = CudaDeltaHhWyScan {
-        site,
+        seqs: site.seqs,
+        rows: site.rows,
         max_toks,
         max_chunks,
         groups,
