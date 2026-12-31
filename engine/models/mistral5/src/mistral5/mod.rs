@@ -32,6 +32,8 @@ pub(super) const INDEX_DIM: DimName = DimName::named("IndexDim");
 pub(super) const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 /// Active vocabulary prefix for headless MTP unembed.
 const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
+/// Tap offset base matching DFlash `tap_mode = "readout"`.
+pub const READOUT_TAP_BASE: u64 = 4001;
 
 /// Nano 95B hybrid sublayer pattern.
 const NANO_PATTERN: &str =
@@ -274,6 +276,13 @@ impl Config {
         }
     }
 
+    /// Total sublayers in the hybrid pattern (`mixer_sub` + `ffn_sub`).
+    pub fn sublayers(&self) -> u64 {
+        self.blocks
+            .last()
+            .map_or(0, |b| b.ffn_sub.unwrap_or(b.mixer_sub) as u64 + 1)
+    }
+
     pub fn dims(&self) -> Vec<Dim> {
         let own = [
             (KvHeads, self.kv_heads),
@@ -355,10 +364,16 @@ impl Pass<'_> {
         lead.into_iter().chain(rest).collect()
     }
 
-    fn run_block<R: Routed>(&self, l: usize, blk: &Block<R>, streams: &Tensor) -> Tensor {
+    fn run_block<R: Routed>(
+        &self,
+        l: usize,
+        blk: &Block<R>,
+        streams: &Tensor,
+        want_taps: [bool; 2],
+    ) -> (Tensor, Option<Tensor>, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
-        let [next] = m.composite(Composite::Layer, || {
+        let body = || {
             let x_attn = blk
                 .attn_conn
                 .read(streams, &lead)
@@ -410,13 +425,16 @@ impl Pass<'_> {
                 }
             });
             let streams = blk.attn_conn.write(streams, &y_attn, &lead, c.max_forget);
-            let streams = match &blk.ffn {
-                FfnBlock::None => streams,
+            let (streams, x_ffn) = match &blk.ffn {
+                FfnBlock::None => (streams, None),
                 FfnBlock::Dense { conn, norm, mlp } => {
                     let x_ffn = conn.read(&streams, &lead).rms_norm(norm, c.eps);
                     let [y_ffn] =
                         m.composite(Composite::Mlp, || [mlp.apply(&x_ffn, c.clamp_scale)]);
-                    conn.write(&streams, &y_ffn, &lead, c.max_forget)
+                    (
+                        conn.write(&streams, &y_ffn, &lead, c.max_forget),
+                        Some(x_ffn),
+                    )
                 }
                 FfnBlock::Moe { conn, norm, moe } => {
                     let x_ffn = conn.read(&streams, &lead).rms_norm(norm, c.eps);
@@ -424,12 +442,41 @@ impl Pass<'_> {
                     let rows = c.blocks[l].rows;
                     let [y_ffn] =
                         m.composite(Composite::Moe, || [moe.apply(m, c, &x_ffn, short, rows)]);
-                    conn.write(&streams, &y_ffn, &lead, c.max_forget)
+                    (
+                        conn.write(&streams, &y_ffn, &lead, c.max_forget),
+                        Some(x_ffn),
+                    )
                 }
             };
-            [streams]
-        });
-        next
+            (streams, x_attn, x_ffn)
+        };
+        match want_taps {
+            [false, false] => {
+                let [next] = m.composite(Composite::Layer, || [body().0]);
+                (next, None, None)
+            }
+            [true, false] => {
+                let [next, x_attn] = m.composite(Composite::Layer, || {
+                    let (next, x_attn, _) = body();
+                    [next, x_attn]
+                });
+                (next, Some(x_attn), None)
+            }
+            [false, true] => {
+                let [next, x_ffn] = m.composite(Composite::Layer, || {
+                    let (next, _, x_ffn) = body();
+                    [next, x_ffn.expect("ffn readout tap")]
+                });
+                (next, None, Some(x_ffn))
+            }
+            [true, true] => {
+                let [next, x_attn, x_ffn] = m.composite(Composite::Layer, || {
+                    let (next, x_attn, x_ffn) = body();
+                    [next, x_attn, x_ffn.expect("ffn readout tap")]
+                });
+                (next, Some(x_attn), Some(x_ffn))
+            }
+        }
     }
 
     fn logits_taps<R: Routed>(
@@ -441,6 +488,11 @@ impl Pass<'_> {
     ) -> (Tensor, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
+        // A lone tap exports its node, so copy live activations.
+        let lone_copy = |x: &Tensor| match layers.len() {
+            1 => x.scale(1.0),
+            _ => x.clone(),
+        };
         let run = |tap: &mut dyn FnMut(u64, &Tensor)| -> Tensor {
             let x = match ple {
                 Some(p) => p.clone(),
@@ -448,7 +500,20 @@ impl Pass<'_> {
             };
             let mut streams = wide_init(&x, &lead);
             for (l, blk) in w.blocks.iter().enumerate() {
-                streams = self.run_block(l, blk, &streams);
+                let spec = c.blocks[l];
+                let mixer_tap = READOUT_TAP_BASE + spec.mixer_sub as u64;
+                let ffn_tap = spec.ffn_sub.map(|fs| READOUT_TAP_BASE + fs as u64);
+                let want_mixer = layers.contains(&mixer_tap);
+                let want_ffn = ffn_tap.is_some_and(|id| layers.contains(&id));
+                let (next, attn_in, ffn_in) =
+                    self.run_block(l, blk, &streams, [want_mixer, want_ffn]);
+                streams = next;
+                if let Some(t) = attn_in {
+                    tap(mixer_tap, &lone_copy(&t));
+                }
+                if let Some(t) = ffn_in {
+                    tap(ffn_tap.expect("ffn sublayer"), &lone_copy(&t));
+                }
                 let at = (l + 1) as u64;
                 if layers.contains(&at) {
                     let snap = w.readout.read(&streams, &lead);
@@ -457,6 +522,10 @@ impl Pass<'_> {
             }
             let out = w.readout.read(&streams, &lead).rms_norm(&w.norm, c.eps);
             tap(c.stack.layers + 1, &out);
+            let readout_final = READOUT_TAP_BASE + c.sublayers();
+            if layers.contains(&readout_final) {
+                tap(readout_final, &lone_copy(&out));
+            }
             out.matmul(&w.head)
         };
         if layers.is_empty() {

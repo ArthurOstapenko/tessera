@@ -1,6 +1,6 @@
 use super::{
-    BiasSpace, Config, FLASH_PATTERN, FfnKind, MixerKind, Moe, NANO_PATTERN, RotatedMoe,
-    parse_pattern, program, stepper, stepper_host_embed,
+    BiasSpace, Config, FLASH_PATTERN, FfnKind, MixerKind, Moe, NANO_PATTERN, READOUT_TAP_BASE,
+    RotatedMoe, parse_pattern, program, stepper, stepper_host_embed,
 };
 use tessera_graph::{Composite, DType, Op, Parts, PathSeg, Placement, Row, Stage, verify};
 use tessera_graph_passes::{MoeShard, coalesce_moe_sums, shard_mode};
@@ -32,6 +32,8 @@ fn parses_layer_patterns() {
         ];
         assert_eq!(got, want);
     }
+    assert_eq!(Config::nano(1, 16).sublayers(), 72);
+    assert_eq!(Config::flash(1, 16).sublayers(), 92);
 }
 
 fn check_forward_step_parity<R: super::Routed>(c: &Config) {
@@ -242,26 +244,65 @@ fn tree_verify_graphs() {
             .unwrap()
     };
     let parts = Parts::even(2);
-    for (taps, host) in [(vec![], false), (vec![1, 4], false), (vec![1, 4], true)] {
-        let mut c = Config::mistral5_small();
-        (c.stack.taps, c.tree_verify) = (taps, true);
-        let build = |g: tessera_graph::Graph| {
-            verify(&g).unwrap();
-            let (tree_at, comp_at) = (at(&g, Role::TreeMeta), at(&g, Role::CompactSrc));
-            assert_eq!(at(&g, Role::TreeParents), tree_at);
-            assert!(tree_at > 0 && comp_at > tree_at);
-            let tr = trim(&trim(&g, 0).unwrap(), tree_at).unwrap();
-            for mode in [MoeShard::Tp, MoeShard::Ep] {
-                let sh = shard_mode(&tr, &parts, &|_, _, _, _| true, mode).unwrap();
-                verify(&sh.graph).unwrap();
+    let r = READOUT_TAP_BASE;
+    for taps in [vec![], vec![1, 4], vec![r, r + 3, r + 7]] {
+        for host in [false, true] {
+            let mut c = Config::mistral5_small();
+            (c.stack.taps, c.tree_verify) = (taps.clone(), true);
+            let build = |g: tessera_graph::Graph| {
+                verify(&g).unwrap();
+                let (tree_at, comp_at) = (at(&g, Role::TreeMeta), at(&g, Role::CompactSrc));
+                assert_eq!(at(&g, Role::TreeParents), tree_at);
+                assert!(tree_at > 0 && comp_at > tree_at);
+                let tr = trim(&trim(&g, 0).unwrap(), tree_at).unwrap();
+                for mode in [MoeShard::Tp, MoeShard::Ep] {
+                    let sh = shard_mode(&tr, &parts, &|_, _, _, _| true, mode).unwrap();
+                    verify(&sh.graph).unwrap();
+                }
+            };
+            if host {
+                build(stepper_host_embed::<Moe>(&c));
+                build(stepper_host_embed::<RotatedMoe>(&c));
+            } else {
+                build(stepper::<Moe>(&c));
+                build(stepper::<RotatedMoe>(&c));
             }
-        };
-        if host {
-            build(stepper_host_embed::<Moe>(&c));
-            build(stepper_host_embed::<RotatedMoe>(&c));
-        } else {
-            build(stepper::<Moe>(&c));
-            build(stepper::<RotatedMoe>(&c));
         }
+    }
+}
+
+#[test]
+fn readout_taps() {
+    let (base, r) = (Config::mistral5_small(), |s| READOUT_TAP_BASE + s);
+    let (h, mk) = (base.stack.hidden as usize, |t: &[u64]| {
+        let mut c = base.clone();
+        c.stack.taps = t.to_vec();
+        stepper::<Moe>(&c)
+    });
+    let g_ro = mk(&[r(0), r(1), r(3), r(4), r(7)]);
+    let ws = weights(&g_ro, &mut Noise(31));
+    let feeds = [vec![3, 17, 5], vec![0, 1, 2], vec![0, 0, 0]].map(|v| T::u32(vec![3], v));
+    let go = |g| run_kept(g, &ws, &mut Store::default(), 0, &feeds).unwrap();
+    let [o_ro, o_rev, o_pl] = [&g_ro, &mk(&[r(7), r(3), r(0)]), &mk(&[1, 4, 5])].map(go);
+    let fl: fn(&T) -> &[f32] = |t| t.floats().unwrap();
+    let sl: fn(&[f32], usize, usize) -> &[f32] = |x, k, h| &x[k * h..][..h];
+    let eq = |a, b| max_abs_diff(a, b) < 1e-6;
+    assert!(base.sublayers() == 7 && eq(fl(&o_ro[1]), fl(&o_pl[1])));
+    let (ro, rev, pl) = (fl(&o_ro[2]), fl(&o_rev[2]), fl(&o_pl[2]));
+    let (emb, rl, n0) = (fl(&ws[0]), fl(&ws[1]), fl(&ws[4]));
+    assert_eq!(PathSeg::dotted(&g_ro.weights[4].path), "layers.0.attn_norm");
+    let s0: f32 = rl.iter().map(|v| (1.0 + (-v).exp()).recip()).sum();
+    for (row, &tok) in [3usize, 17, 5].iter().enumerate() {
+        let (rr, vr, e) = (&ro[row * 5 * h..], &rev[row * 3 * h..], sl(emb, tok, h));
+        let rms = (e.iter().map(|&v| v * v).sum::<f32>() * s0 * s0 / h as f32 + base.eps).sqrt();
+        let w0: Vec<f32> = e.iter().zip(n0).map(|(&v, &g)| v * s0 * g / rms).collect();
+        assert!(max_abs_diff(&rr[..h], &w0) < 1e-5 && eq(sl(rr, 4, h), sl(pl, row * 3 + 2, h)));
+        let p = [(0, 4), (1, 2), (2, 0)];
+        assert!(p.iter().all(|&(i, j)| eq(sl(vr, i, h), sl(rr, j, h))));
+    }
+    for s in [r(3), r(7)] {
+        let g = mk(&[s]);
+        let out = g.entries[0].outputs[2].node;
+        assert!(matches!(g.node(out).op, Op::Row(_)));
     }
 }

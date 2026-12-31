@@ -65,6 +65,9 @@ pub struct MarkovConfig {
 /// Default top-k shortlist width for fast Markov decoding.
 pub(super) const DEFAULT_MARKOV_SHORTLIST: u64 = 256;
 
+/// Tap offset base for readout mode.
+pub(super) const READOUT_TAP_BASE: u64 = 4001;
+
 const DF: &str = "dflash_config";
 const BRIDGE: &str = "dflash_config.selected_prefix_code_bridge";
 
@@ -369,6 +372,8 @@ pub struct Config {
     pub mix_ask: MixAsk,
     /// Taps that mix, once the loader confirms target support.
     pub next_mix: bool,
+    /// Target emits normalized sublayer readout taps.
+    pub readout_taps: bool,
     pub output_multiplier: f32,
     pub logit_softcap: Option<f32>,
     pub softcap_after_correction: bool,
@@ -462,7 +467,10 @@ impl Config {
         let block_size = k.or(&["block_size", "dflash_config.block_size"], 16u64);
         let mask_token: u32 = k.need(&["dflash_config.mask_token_id", "mask_token_id"]);
         let total_target = k
-            .or::<Option<u64>>(&["num_target_layers"], None)
+            .or::<Option<u64>>(
+                &["num_target_layers", "dflash_config.num_target_layers"],
+                None,
+            )
             .unwrap_or(target.layers);
         let max_layer = total_target.max(target.layers);
         let explicit: Option<Vec<u64>> = k.or(
@@ -574,17 +582,20 @@ impl Config {
                 );
             }
         }
-        if let Some(mode) = k
-            .or::<Option<String>>(&["dflash_config.tap_mode", "tap_mode"], None)
-            .as_deref()
-            && !matches!(mode, "block_readout" | "hidden" | "hidden_states")
-        {
-            k.misfit("tap_mode", format!("unsupported tap_mode `{mode}`"));
-        }
+        let tap_mode = k.or::<Option<String>>(&["dflash_config.tap_mode", "tap_mode"], None);
+        let readout_taps = match tap_mode.as_deref() {
+            None | Some("block_readout" | "hidden" | "hidden_states") => false,
+            Some("readout") => true,
+            Some(mode) => {
+                k.misfit("tap_mode", format!("unsupported tap_mode `{mode}`"));
+                false
+            }
+        };
         let explicit_causal = k.prefer::<Option<bool>>(
             &[
                 "dflash_config.causal",
                 "dflash_config.draft_block_causal",
+                "dflash_config.is_causal",
                 "is_causal",
                 "transformer_layer_config.is_causal",
             ],
@@ -594,6 +605,12 @@ impl Config {
         let selector = SelectorConfig::read(k);
         let tiered_head = TieredHeadConfig::read(k);
         let shared_tap_gauge: bool = k.or(&["dflash_config.shared_tap_gauge"], false);
+        if readout_taps && shared_tap_gauge {
+            k.misfit(
+                "tap_mode",
+                "tap_mode `readout` cannot combine with shared_tap_gauge",
+            );
+        }
         let source = ["dflash_config.feature_source", "feature_source"];
         let mix_ask = match k.prefer::<Option<serde_json::Value>>(&source, None) {
             Some(v) if v == "post_next_hc_mix" => MixAsk::Named,
@@ -748,6 +765,7 @@ impl Config {
             shared_tap_gauge,
             mix_ask,
             next_mix: false,
+            readout_taps,
             output_multiplier,
             logit_softcap,
             softcap_after_correction,
@@ -843,15 +861,16 @@ impl Config {
 
     /// Grants next-mix taps where the target exports them (`mixes`).
     pub fn settle_taps(&mut self, layers: u64, mixes: bool, melded: bool) -> Result<(), String> {
-        // SGLang implied ask stays off gauge and KFly adapters.
+        // SGLang implied ask stays off gauge, readout, and KFly adapters.
         let gauge = self.shared_tap_gauge;
-        let plain = gauge || self.kfly_tap_ffn.is_some();
+        let plain = gauge || self.readout_taps || self.kfly_tap_ffn.is_some();
         self.next_mix = match self.mix_ask {
             MixAsk::No => false,
             MixAsk::Sglang => mixes && !plain && !melded,
-            MixAsk::Named if mixes && !gauge => true,
+            MixAsk::Named if mixes && !gauge && !self.readout_taps => true,
             MixAsk::Named => {
-                let why = "post_next_hc_mix needs a Qwen4 target without shared_tap_gauge";
+                let why =
+                    "post_next_hc_mix needs a Qwen4 target without shared_tap_gauge or readout";
                 return Err(why.to_string());
             }
         };
@@ -863,10 +882,14 @@ impl Config {
 
     /// 1-based layer positions for `Stack::taps`, offset by tap kind.
     pub fn tap_layers(&self) -> Vec<u64> {
-        let base = match (self.shared_tap_gauge, self.next_mix) {
-            (true, _) => 1001,
-            (false, true) => 3001,
-            (false, false) => 1,
+        let base = if self.readout_taps {
+            READOUT_TAP_BASE
+        } else {
+            match (self.shared_tap_gauge, self.next_mix) {
+                (true, _) => 1001,
+                (false, true) => 3001,
+                (false, false) => 1,
+            }
         };
         self.target_layers.iter().map(|&l| l + base).collect()
     }

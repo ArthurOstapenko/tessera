@@ -187,4 +187,18 @@ fn mistral5_target_spec() {
     assert_eq!(target_spec(&ldir, &ov).unwrap().layers, 106);
     let em = "model.language_model.embed_tokens";
     assert!(shared_rules(&[s(&format!("{em}.weight"))]).contains(&("embed".into(), em.into())));
+
+    // Readout tap_mode accepts Mistral 5 sublayer ids up to 72.
+    let ddir = tessera_testkit::Scratch::new("dflash-mistral5-readout");
+    let draft_json = r#"{"vocab_size":262144,"hidden_size":3072,"intermediate_size":9216,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-5,"rope_theta":1000000.0,"tie_word_embeddings":false,"is_causal":true,"use_sliding_window":true,"sliding_window":2048,"block_size":16,"dflash_config":{"arch":"A","block_size":16,"mask_token_id":262143,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72],"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":32}}"#;
+    std::fs::write(ddir.join("config.json"), draft_json).unwrap();
+    let cfg = crate::dflash_ple::read_plain_config([&dir, &ddir], &ov, &ov, sp, false, [1, 4096])
+        .unwrap();
+    assert!(cfg.readout_taps && cfg.causal && cfg.sliding_window == Some(2048));
+    assert_eq!(cfg.tap_layers(), vec![4006, 4022, 4040, 4058, 4073]);
+    std::fs::write(ddir.join("config.json"), draft_json.replace("72]", "73]")).unwrap();
+    assert!(
+        crate::dflash_ple::read_plain_config([&dir, &ddir], &ov, &ov, sp, false, [1, 4096])
+            .is_err()
+    );
 }

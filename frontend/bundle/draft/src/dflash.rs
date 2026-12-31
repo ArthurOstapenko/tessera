@@ -883,14 +883,14 @@ pub fn load(
     let mut config = match (&df2p, &melded) {
         (Some(pack), _) => pack.config(target_dir, &spec, has_en, [slots, context])?,
         (None, Some(file)) => melded_config(file, &spec, has_en, [slots, context])?,
-        (None, None) => {
-            let mut cfg =
-                draft_over.config(draft_dir, |k| Config::read(k, &spec, slots, context))?;
-            if has_en {
-                cfg.embed_norm = true;
-            }
-            cfg
-        }
+        (None, None) => crate::dflash_ple::read_plain_config(
+            [target_dir, draft_dir],
+            overrides,
+            &draft_over,
+            spec,
+            has_en,
+            [slots, context],
+        )?,
     };
     crate::dflash_ple::apply_quant_override(&draft_over, &mut config.quant)?;
     let spec_defaults = tessera_engine::parse_spec_defaults(&config.knobs)?;

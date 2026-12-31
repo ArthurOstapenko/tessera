@@ -292,3 +292,29 @@ fn kfly_reads_config() {
     assert_eq!(quant, super::DraftQuant::Int4All);
     assert_eq!(super::DraftQuant::parse("bogus"), None);
 }
+
+#[test]
+fn mistral5_readout_dflash2() {
+    let json = r#"{"architectures":["DFlashDraftModel"],"vocab_size":262144,"hidden_size":3072,"intermediate_size":9216,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-5,"rope_theta":1000000.0,"tie_word_embeddings":false,"is_causal":true,"use_sliding_window":true,"sliding_window":2048,"block_size":16,"num_target_layers":72,"dflash_config":{"arch":"A","block_size":16,"mask_token_id":262143,"tap_mode":"readout","target_layer_ids":[5,21,39,57,72],"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":32}}"#;
+    let (blk, sub) = (target(262_144, 3072, 40), target(262_144, 3072, 72));
+    let mut cfg = parse(json, &blk).unwrap();
+    let want = vec![4006, 4022, 4040, 4058, 4073];
+    assert!(cfg.readout_taps && cfg.causal && cfg.sliding_window == Some(2048));
+    assert_eq!((cfg.tap_layers(), cfg.tap_width()), (want.clone(), 15_360));
+    assert!(cfg.conv.is_some_and(|c| (c.taps, c.group_size) == (2, 16)));
+    assert!(cfg.selector.is_some_and(|s| (s.rank, s.top_k) == (256, 32)));
+    cfg.settle_taps(72, false, false).unwrap();
+    assert!(!cfg.next_mix && cfg.tap_layers() == want);
+    tessera_graph::verify(&stepper::<Norm>(&cfg)).unwrap();
+    let add = |s: &str, f: &str| s.replace("\"readout\",", &format!("\"readout\",{f},"));
+    let no_num = json.replace("\"num_target_layers\":72,", "");
+    assert_eq!(parse(&no_num, &sub).unwrap().tap_layers(), want);
+    let nested = add(&no_num, "\"num_target_layers\":72");
+    assert_eq!(parse(&nested, &blk).unwrap().tap_layers(), want);
+    let plain = parse(&json.replace("\"readout\"", "\"block_readout\""), &sub).unwrap();
+    assert!(!plain.readout_taps && plain.tap_layers() == vec![6, 22, 40, 58, 73]);
+    assert!(parse(&json.replace("72]", "73]"), &blk).is_err());
+    assert!(parse(&add(json, "\"shared_tap_gauge\":true"), &blk).is_err());
+    let mut m = parse(&add(json, "\"feature_source\":\"post_next_hc_mix\""), &blk).unwrap();
+    assert!(m.settle_taps(72, true, false).is_err());
+}

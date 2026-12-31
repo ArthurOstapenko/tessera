@@ -524,6 +524,53 @@ pub(crate) fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpe
     })
 }
 
+/// Adjusts `TargetSpec.layers` to Mistral 5's sublayer count for `tap_mode = "readout"`.
+pub(crate) fn draft_target_spec(
+    [target_dir, draft_dir]: [&Path; 2],
+    overrides: &Overrides,
+    draft_over: &Overrides,
+    base: TargetSpec,
+) -> Result<TargetSpec> {
+    let readout = draft_over
+        .config(draft_dir, |k| {
+            k.or::<Option<String>>(&["dflash_config.tap_mode", "tap_mode"], None)
+        })
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("readout");
+    if !readout {
+        return Ok(base);
+    }
+    if let Ok((json, arch)) = tessera_bundle_core::arch::read(target_dir, overrides)
+        && arch.name == "mistral5"
+    {
+        let cfg = tessera_bundle_moe::family::mistral5::parse_config(&json, [1, 1])?;
+        return Ok(TargetSpec {
+            layers: cfg.sublayers(),
+            ..base
+        });
+    }
+    Ok(base)
+}
+
+/// Reads a plain `config.json` drafter against `target_dir`.
+pub(crate) fn read_plain_config(
+    dirs: [&Path; 2],
+    overrides: &Overrides,
+    draft_over: &Overrides,
+    spec: TargetSpec,
+    has_en: bool,
+    [slots, context]: [u64; 2],
+) -> Result<Config> {
+    let spec = draft_target_spec(dirs, overrides, draft_over, spec)?;
+    let mut cfg = draft_over.config(dirs[1], |k| Config::read(k, &spec, slots, context))?;
+    if has_en {
+        cfg.embed_norm = true;
+    }
+    Ok(cfg)
+}
+
 /// Whether the target exports next-layer mix taps, as Qwen4 does.
 pub(crate) fn target_mixes(dir: &Path, overrides: &Overrides) -> Result<bool> {
     Ok(matches!(
