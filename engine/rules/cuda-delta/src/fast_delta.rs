@@ -36,6 +36,7 @@ tessera_lower::knob_table! {
     rec_v_tile = 16, rows 1024..=u64::MAX, chip "sm_120";
     v_split, knob 1..=16, dynamic;
     small_v_split = 8, knob 1..=16;
+    small_v_split = 4, chip "sm_89";
     small_v_split = 4, chip "sm_121";
     dec_min_blocks, knob 1..=8, unset;
 }

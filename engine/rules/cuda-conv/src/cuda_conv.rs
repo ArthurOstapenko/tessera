@@ -37,7 +37,9 @@ tessera_lower::knob_table! {
     fast_math = 1, knob 0..=1;
     tri = 1, knob 0..=1;
     tri_min_rows = 4, knob 1..=65;
+    tri_min_rows = 2, chip "sm_89";
     tri_walk_rows = 256, knob 0..=65536;
+    tri_walk_rows = 127, chip "sm_89";
     tri_rtile = TRI_SPAN_RTILE, knob 4..=64;
 }
 

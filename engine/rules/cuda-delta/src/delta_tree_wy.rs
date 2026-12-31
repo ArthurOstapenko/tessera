@@ -49,6 +49,7 @@ tessera_lower::knob_table! {
     prep_min_rows = PREP_MIN_ROWS_DEF, knob 0..=65536;
     fast_max_rows = FAST_MAX_ROWS_DEF, knob 0..=128;
     fast_slots = 0, knob 0..=64;
+    fast_slots = 16, rows 32..=128, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -71,6 +72,7 @@ kernel_file! {
         twy_wide: TWY_WIDE = 0, knob 0..=1;
     }
     entries {
+        twy_fast_groups = 6, chip "sm_89";
         twy_wide = 1, chip "sm_121";
         twy_wide = 1, rows 1..=127, chip "sm_120";
     }
