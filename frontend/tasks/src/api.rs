@@ -246,6 +246,8 @@ pub enum Step {
     Token { id: u32, text: String },
     /// Buffered text released from an earlier generated token.
     Text { token: usize, text: String },
+    /// The stop string that cut the answer, sent before `Done`.
+    Stopped(String),
     /// The last text, the reason, and the token count.
     Done {
         text: String,
@@ -338,6 +340,16 @@ pub trait Generator: Send + Sync {
         _pcm_16k: &[f32],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         Err("this model has no audio encoder".into())
+    }
+
+    /// Encodes like `prepare_audio`, stopping once `cancel` is set.
+    fn prepare_audio_until(
+        &self,
+        prompt: Vec<u32>,
+        pcm_16k: &[f32],
+        _cancel: Option<&tessera_engine::Cancel>,
+    ) -> Result<(Vec<u32>, VisualPrompt), Error> {
+        self.prepare_audio(prompt, pcm_16k)
     }
 
     /// Vision tower identifier advertised on `/v1/models`, when attached.

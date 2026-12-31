@@ -166,6 +166,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
         language: req.query_param("language").filter(|s| !s.is_empty()),
         prompt: req.query_param("prompt").filter(|s| !s.is_empty()),
         lookahead,
+        cancel: None,
     };
     let speaker_diarization = match req.query_param("speaker_diarization").as_deref() {
         None | Some("false") | Some("0") => false,

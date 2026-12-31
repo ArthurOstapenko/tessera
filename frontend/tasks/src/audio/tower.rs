@@ -11,7 +11,7 @@ use tessera_engine::codec::audio::{
     AudioCodec, Encode, Frames, Host, HostTensors, Job, Plan, Profile, Session, Source, Stages,
     Tower,
 };
-use tessera_engine::{Model, Settings, Tensor, VisualPrompt};
+use tessera_engine::{Cancel, Model, Settings, Tensor, VisualPrompt};
 use tessera_tokenize::hf::Hf;
 
 /// The opened encoder stages, in loader order.
@@ -104,10 +104,34 @@ impl Tower for AudioTower {
     }
 }
 
+/// A tower whose jobs stop once `cancel` is set.
+struct CancelTower<'a>(&'a AudioTower, Option<Cancel>);
+
+impl Tower for CancelTower<'_> {
+    fn submit(&self, job: Job) -> Result<(), Error> {
+        let cancel = self.1.clone();
+        self.0.submit(Box::new(move |stages| {
+            job(&mut CancelStages(stages, cancel))
+        }))
+    }
+}
+
+/// Stages that fail once `cancel` is set.
+struct CancelStages<'a>(&'a mut dyn Stages, Option<Cancel>);
+
+impl Stages for CancelStages<'_> {
+    fn run(&mut self, stage: usize, inputs: &[Tensor]) -> Result<Vec<f32>, Error> {
+        if self.1.as_ref().is_some_and(Cancel::is_set) {
+            return Err("audio encoding cancelled".into());
+        }
+        self.0.run(stage, inputs)
+    }
+}
+
 // Codecs call these. Dead code checks need a caller here.
 const _: () = {
     let _ = (Opening::tokenizer, Opening::start, Opened::run);
-    let _ = AudioTower::submit;
+    let _ = (AudioTower::submit, CancelTower::submit, CancelStages::run);
 };
 
 impl AudioTower {
@@ -181,8 +205,10 @@ impl AudioTower {
         &self,
         prompt: Vec<u32>,
         pcm_16k: &[f32],
+        cancel: Option<&Cancel>,
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
-        let audio = self.session.encode(self, pcm_16k)?;
+        let tower = CancelTower(self, cancel.cloned());
+        let audio = self.session.encode(&tower, pcm_16k)?;
         self.expand(prompt, audio)
     }
 
@@ -191,6 +217,7 @@ impl AudioTower {
         &self,
         tokenizer: &Hf,
         req: &DiarizeRequest,
+        cancel: Option<&Cancel>,
         run_llm: impl Fn(Vec<u32>, VisualPrompt, Params) -> Result<Vec<u32>, Error>,
     ) -> Result<Diarization, Error> {
         let decode = |prompt: &str, audio: Frames| {
@@ -203,11 +230,13 @@ impl AudioTower {
                     temperature: req.temperature,
                     ..tessera_engine::Sampling::default()
                 },
+                cancel: cancel.cloned(),
                 ..Params::default()
             };
             let gen_ids = run_llm(expanded, visual, params)?;
             Ok(tokenizer.decode_raw(&gen_ids))
         };
-        self.session.diarize(self, req, &decode)
+        let tower = CancelTower(self, cancel.cloned());
+        self.session.diarize(&tower, req, &decode)
     }
 }

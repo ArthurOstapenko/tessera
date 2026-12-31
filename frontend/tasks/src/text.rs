@@ -190,28 +190,34 @@ impl Stops {
         self.hold > 0
     }
 
-    /// Adds `piece`. Returns text safe to show, and if cut.
-    pub fn push(&mut self, piece: &str) -> (String, bool) {
+    /// Adds `piece`. Returns safe text, and the stop that cut.
+    pub fn push(&mut self, piece: &str) -> (String, Option<String>) {
         let (parts, cut) = self.push_tagged(0, piece);
         let out = parts.into_iter().map(|(_, t)| t).collect();
         (out, cut)
     }
 
     /// Adds `piece` for `token`, returning safe `(token, text)` chunks.
-    pub fn push_tagged(&mut self, token: usize, piece: &str) -> (Vec<(usize, String)>, bool) {
+    pub fn push_tagged(
+        &mut self,
+        token: usize,
+        piece: &str,
+    ) -> (Vec<(usize, String)>, Option<String>) {
         let before = self.text.len();
         self.text.push_str(piece);
         self.spans.push((token, before, self.text.len()));
         // Only a match that ends in `piece` is new.
         let from = back(&self.text, before, self.hold);
-        let mut cut: Option<usize> = None;
+        let mut cut: Option<(usize, &String)> = None;
         for stop in &self.stops {
-            if let Some(at) = self.text[from..].find(stop.as_str()) {
-                cut = Some(cut.map_or(from + at, |c| c.min(from + at)));
+            if let Some(at) = self.text[from..].find(stop.as_str())
+                && cut.is_none_or(|(c, _)| from + at < c)
+            {
+                cut = Some((from + at, stop));
             }
         }
         let end = match cut {
-            Some(at) => {
+            Some((at, _)) => {
                 self.text.truncate(at);
                 at
             }
@@ -242,7 +248,7 @@ impl Stops {
         }
         self.spans.truncate(kept);
         self.sent = end;
-        (out, cut.is_some())
+        (out, cut.map(|(_, stop)| stop.clone()))
     }
 
     /// The text still held, once the answer ends.

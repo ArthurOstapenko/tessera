@@ -104,6 +104,7 @@ fn keep_alive_stream() {
     assert_eq!(crate::base64(&big).len(), 136);
     let any = crate::base64_decode_any;
     assert_eq!(any(" aGVs\n bG8= ").unwrap(), b"hello");
+    assert_eq!(any("QQ==\r\n\r\n").unwrap(), b"A");
     assert!(any("ab=c").is_err() && any("abc").is_err());
     assert_eq!(any("-_8=").unwrap(), [0xfb, 0xff]);
     assert!(crate::base64_decode("-_8=").is_err());
@@ -362,10 +363,12 @@ fn http_metrics() {
             let cancel = r.peer.cancel();
             let _ = hit.lock().unwrap().send(cancel.clone());
             if r.path == "/whole" {
-                while !r.peer.disconnected() {
-                    std::thread::yield_now();
-                }
-                let _ = w_tx.lock().unwrap().send(cancel.is_set());
+                let watched = r.peer.watch(|| {
+                    while !cancel.is_set() {
+                        std::thread::yield_now();
+                    }
+                });
+                let _ = w_tx.lock().unwrap().send(watched.is_ok());
                 return Response::json(200, &json!({}));
             }
             let (_keep, rx) = mpsc::channel::<String>();

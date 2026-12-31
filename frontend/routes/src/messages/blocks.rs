@@ -1,8 +1,24 @@
-//! Anthropic SSE content block emitter.
+//! Anthropic content blocks, whole or as SSE events.
 
 use crate::wire::next_id;
 use serde_json::{Value, json};
-use tessera_chat::ResponseEvent;
+use tessera_chat::{ResponseEvent, ToolCall};
+
+/// Formats one Anthropic SSE event line pair.
+pub(super) fn sse(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}")
+}
+
+/// Formats a parsed tool call as an Anthropic `tool_use` block.
+pub(super) fn tool_block(tc: &ToolCall) -> Value {
+    let id = tc.id.clone().unwrap_or_else(|| next_id("toolu"));
+    let input = match &tc.function.arguments {
+        Value::Object(m) => Value::Object(m.clone()),
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+        _ => json!({}),
+    };
+    json!({"type": "tool_use", "id": id, "name": tc.function.name, "input": input})
+}
 
 /// Anthropic SSE content block state.
 #[derive(Default)]

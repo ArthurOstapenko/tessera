@@ -13,7 +13,7 @@ use tessera_engine::nemotron_transcribe::cache::SpeakerCache;
 use tessera_engine::nemotron_transcribe::dsp::{pack_pre_encode, project_packed};
 use tessera_engine::nemotron_transcribe::subpixel_inputs;
 use tessera_engine::progress::Progress;
-use tessera_engine::{Linear, Model, Recipe, Settings, Tensor};
+use tessera_engine::{Cancel, Linear, Model, Recipe, Settings, Tensor};
 
 const DEFAULT_THRESHOLD: f32 = 0.5;
 const FRAME_SEC: f64 = 0.01;
@@ -80,6 +80,7 @@ struct OfflineReq {
     total_mel: usize,
     audio_dur: f64,
     threshold: f32,
+    cancel: Option<Cancel>,
     reply: mpsc::Sender<Result<DiarOutput, String>>,
 }
 
@@ -194,6 +195,9 @@ impl WorkerState {
         let mut all_logits = Vec::with_capacity(padded_mel * ns);
         let mut start = 0usize;
         while start < num_embeds {
+            if req.cancel.as_ref().is_some_and(Cancel::is_set) {
+                return Err("diarization cancelled".into());
+            }
             let end = (start + clen).min(num_embeds);
             let n_chunk = end - start;
             let ctx_s = start.saturating_sub(left);
@@ -397,8 +401,12 @@ impl NemotronDiarRunner {
     }
 
     /// Runs offline speaker diarization on 16 kHz mono PCM.
-    pub fn diarize_offline(&self, pcm_16k: &[f32]) -> Result<DiarOutput, DiarError> {
-        self.diarize_offline_at(pcm_16k, DEFAULT_THRESHOLD)
+    pub fn diarize_offline(
+        &self,
+        pcm_16k: &[f32],
+        cancel: Option<&Cancel>,
+    ) -> Result<DiarOutput, DiarError> {
+        self.diarize_offline_at(pcm_16k, DEFAULT_THRESHOLD, cancel)
     }
 
     /// Runs offline speaker diarization with an explicit activity threshold.
@@ -406,6 +414,7 @@ impl NemotronDiarRunner {
         &self,
         pcm_16k: &[f32],
         threshold: f32,
+        cancel: Option<&Cancel>,
     ) -> Result<DiarOutput, DiarError> {
         let (mel, valid_mel, total_mel) = self.mel.offline_mel(pcm_16k);
         let ns = self.cfg.diar.num_speakers as usize;
@@ -426,6 +435,7 @@ impl NemotronDiarRunner {
             total_mel,
             audio_dur,
             threshold,
+            cancel: cancel.cloned(),
             reply,
         })))?;
         rx.recv()

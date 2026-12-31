@@ -105,14 +105,12 @@ fn byte_fallback() {
 
 #[test]
 fn stops_hold() {
-    let mut held = Stops::new(vec!["END".into()]);
+    let mut held = Stops::new(vec!["Dx".into(), "END".into()]);
     let got: Vec<_> = ["ab", "cE", "N", "Dx"].map(|p| held.push(p)).into();
-    assert_eq!(
-        got,
-        [("", false), ("ab", false), ("c", false), ("", true)].map(|(t, c)| (t.into(), c))
-    );
+    let want = [("", None), ("ab", None), ("c", None), ("", Some("END"))];
+    assert_eq!(got, want.map(|(t, c)| (t.into(), c.map(String::from))));
     let mut tail = Stops::new(vec!["END".into()]);
-    assert_eq!(tail.push("abEN"), ("ab".into(), false));
+    assert_eq!(tail.push("abEN"), ("ab".into(), None));
     assert_eq!(tail.rest(), "EN");
     check_stops_tagged();
 }
@@ -122,9 +120,9 @@ fn check_stops_tagged() {
     let mut utf8 = Stops::new(vec!["ZZ".into()]);
     assert_eq!(
         utf8.push_tagged(1, "<think>"),
-        (vec![(1, "<think".into())], false)
+        (vec![(1, "<think".into())], None)
     );
-    assert_eq!(utf8.push_tagged(2, ""), (vec![], false));
-    assert_eq!(utf8.push_tagged(3, "é"), (vec![(1, ">".into())], false));
+    assert_eq!(utf8.push_tagged(2, ""), (vec![], None));
+    assert_eq!(utf8.push_tagged(3, "é"), (vec![(1, ">".into())], None));
     assert_eq!(utf8.rest_tagged(), vec![(2, "".into()), (3, "é".into())]);
 }

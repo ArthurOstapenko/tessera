@@ -456,6 +456,7 @@ impl Transcribe {
             on_decode: Some(&mut on_decode),
             on_text: (!will_diarize).then_some(&mut on_text as &mut dyn FnMut(&str)),
             on_segment: Some(&mut on_segment),
+            cancel: None,
         };
         let outcome = run_audio(model, form, mode, fmt, &mut hooks)?;
         let rows = outcome_segments(&outcome);

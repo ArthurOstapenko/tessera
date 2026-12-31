@@ -18,7 +18,9 @@ pub(crate) fn collect(
     let (mut ids, mut all) = (Vec::new(), String::new());
     for step in steps {
         let (text, done) = match step {
-            Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => continue,
+            Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) | Step::Stopped(_) => {
+                continue;
+            }
             Step::Token { id, text } => {
                 ids.push(id);
                 (text, None)

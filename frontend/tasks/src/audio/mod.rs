@@ -15,15 +15,15 @@ use std::io::Cursor;
 use std::panic::catch_unwind;
 use std::time::Instant;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use tessera_engine::Knobs;
 use tessera_engine::metrics::enter_request;
 use tessera_engine::progress::Unit;
+use tessera_engine::{Cancel, Knobs};
 
 pub use diarize::{
     AudioBody, AudioForm, AudioHooks, AudioOutcome, AudioSegment, DiarizeMode, format_clock,
@@ -92,25 +92,7 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
         )
         .map_err(|e| format!("audio probe failed: {e}"))?;
     let mut format = probed.format;
-    // MP4 and MOV list video tracks too, often first.
-    let sound = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.sample_rate.is_some());
-    let track = sound
-        .or(format.default_track())
-        .ok_or("audio is missing a default track")?;
-    let track_id = track.id;
-    let sample_rate = track
-        .codec_params
-        .sample_rate
-        .ok_or("audio missing sample rate")?;
-    if sample_rate == 0 {
-        return Err("audio has zero sample rate".into());
-    }
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("audio codec unsupported: {e}"))?;
+    let (mut track_id, sample_rate, mut decoder) = open_track(&*format)?;
 
     // An HE-AAC sample entry can state twice the decoded rate.
     let mut rate = sample_rate;
@@ -120,8 +102,13 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            // Each link of a chained Ogg file brings new tracks.
             Err(SymError::ResetRequired) => {
-                decoder.reset();
+                let (id, link, next) = open_track(&*format)?;
+                if link != rate && !samples.is_empty() {
+                    return Err(format!("audio sample rate changes from {rate} to {link}").into());
+                }
+                (track_id, decoder) = (id, next);
                 continue;
             }
             Err(e) => return Err(format!("audio read error: {e}").into()),
@@ -173,6 +160,29 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
         samples,
         sample_rate: rate,
     })
+}
+
+/// The first track with a sample rate: id, rate, decoder.
+fn open_track(format: &dyn FormatReader) -> Result<(u32, u32, Box<dyn Decoder>), Error> {
+    // MP4 and MOV list video tracks too, often first.
+    let sound = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.sample_rate.is_some());
+    let track = sound
+        .or(format.default_track())
+        .ok_or("audio is missing a default track")?;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or("audio missing sample rate")?;
+    if sample_rate == 0 {
+        return Err("audio has zero sample rate".into());
+    }
+    let decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("audio codec unsupported: {e}"))?;
+    Ok((track.id, sample_rate, decoder))
 }
 
 /// Windowed-sinc resampling with `crossings` zero crossings a side.
@@ -480,9 +490,12 @@ pub(crate) fn transcribe_pcm(
     let mut detected_lang = forced_lang.map(str::to_string);
     let mut emitted_any = false;
     for (start_sample, chunk) in chunks {
+        if hooks.cancel.as_ref().is_some_and(Cancel::is_set) {
+            return Err(TranscribeError::err(500, "transcription cancelled"));
+        }
         let prep_guard = enter_request(0, true);
         let (expanded, visual) = generator
-            .prepare_audio(prompt_ids.clone(), chunk)
+            .prepare_audio_until(prompt_ids.clone(), chunk, hooks.cancel.as_ref())
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
         drop(prep_guard);
         let rem = model.info.context.saturating_sub(expanded.len());
@@ -504,6 +517,7 @@ pub(crate) fn transcribe_pcm(
                 temperature: form.temperature,
                 ..tessera_engine::Sampling::default()
             },
+            cancel: hooks.cancel.clone(),
             ..crate::api::Params::default()
         };
         let failed = |e: Error| TranscribeError::err(500, e.to_string());
@@ -569,6 +583,7 @@ fn transcribe_stream(
         language: form.language.clone(),
         prompt: form.prompt.clone(),
         lookahead: None,
+        cancel: hooks.cancel.clone(),
     };
     let (text, words) = if hooks.on_text.is_some() {
         let chunk_len = SAMPLE_RATE as usize;
@@ -647,9 +662,14 @@ fn transcribe_stream(
 pub(crate) fn transcribe_audio(
     model: &crate::api::Model,
     form: &AudioForm,
+    cancel: Option<Cancel>,
 ) -> Result<Transcription, TranscribeError> {
     let (pcm, duration) = form.pcm(&model.knobs)?;
-    transcribe_pcm(model, form, &pcm, duration, &mut AudioHooks::default())
+    let mut hooks = AudioHooks {
+        cancel,
+        ..AudioHooks::default()
+    };
+    transcribe_pcm(model, form, &pcm, duration, &mut hooks)
 }
 
 /// Parses, transcribes or diarizes, and formats `/v1/audio/transcriptions`.
@@ -657,15 +677,16 @@ pub fn handle_transcribe(
     model: &crate::api::Model,
     content_type: Option<&str>,
     body: &[u8],
+    cancel: Option<Cancel>,
 ) -> Result<AudioBody, TranscribeError> {
     let ct = content_type.ok_or_else(|| TranscribeError::bad("missing Content-Type", "file"))?;
     let form = parse_form(ct, body)?;
     let wants_diarize = form.diarize || form.response_format.as_deref() == Some("diarized_json");
     if wants_diarize {
         let fmt = form.response_format.as_deref().unwrap_or("diarized_json");
-        return run_diarize(model, &form, fmt);
+        return run_diarize(model, &form, fmt, cancel);
     }
-    let out = transcribe_audio(model, &form)?;
+    let out = transcribe_audio(model, &form, cancel)?;
     let fmt = form.response_format.as_deref().unwrap_or("json");
     format_plain(&out, fmt)
 }

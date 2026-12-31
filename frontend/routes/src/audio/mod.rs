@@ -3,6 +3,7 @@
 use crate::http::{Request, Response};
 use crate::wire::refuse;
 use crate::{Slot, with_model};
+use tessera_engine::Cancel;
 use tessera_tasks::audio::{AudioBody, TranscribeError, handle_diarize, handle_transcribe};
 
 /// Default request body limit for audio upload routes (256 MiB).
@@ -26,7 +27,8 @@ crate::endpoint!("GET", "/v1/realtime", workload = "live", "tessera:realtime_req
 crate::endpoint!("POST", "/v1/live/sessions", workload = "live", "tessera:live_requests_total", "Requests to /v1/live/sessions." => |ctx| live(ctx.slot, ctx.request));
 crate::endpoint!(prefix "/v1/live/sessions/", workload = "live" => |ctx| Some(tessera_realtime::close_live(ctx.request)));
 
-type Run = fn(&crate::Model, Option<&str>, &[u8]) -> Result<AudioBody, TranscribeError>;
+type Run =
+    fn(&crate::Model, Option<&str>, &[u8], Option<Cancel>) -> Result<AudioBody, TranscribeError>;
 
 /// Extracts trimmed `model` fields from a multipart request body.
 pub(crate) fn multipart_models(req: &Request) -> Vec<String> {
@@ -88,8 +90,10 @@ fn audio(slot: &Slot, req: &Request, f: Run, stt: bool) -> Response {
         if stt {
             check_stt(m, req)?;
         }
-        let out = f(m, req.header("content-type"), &req.body)
-            .map_err(|e| refuse(e.status, e.message, e.field))?;
+        let (ct, cancel) = (req.header("content-type"), req.peer.cancel());
+        let ran = req.peer.watch(|| f(m, ct, &req.body, Some(cancel)));
+        let ran = ran.map_err(|e| refuse(500, format!("spawn disconnect watch: {e}"), None))?;
+        let out = ran.map_err(|e| refuse(e.status, e.message, e.field))?;
         Ok(crate::full(out.content_type, out.bytes))
     })
     .unwrap_or_else(Into::into)
