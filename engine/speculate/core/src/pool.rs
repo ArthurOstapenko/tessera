@@ -308,6 +308,10 @@ pub struct Policy {
     pub draft_temp_cap_milli: usize,
     /// True when `spec:draft_mode = 1` bypasses model drafting.
     pub draft_off: bool,
+    /// Whether several prompts may share one prefill launch.
+    pub pack: bool,
+    /// Prefill ordering policy (`batch:prefill_order`, `0..=2`).
+    pub prefill_order: usize,
     /// Spare KV rows required before admitting when busy.
     pub headroom: usize,
     /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
@@ -329,10 +333,14 @@ impl Policy {
             self.lone.near,
             self.probe,
         ];
+        let flags = usize::from(self.gumbel)
+            | (usize::from(self.residual) << 1)
+            | (usize::from(!self.pack) << 2)
+            | (self.prefill_order.min(2) << 3);
         self.suffix.encode_batch(
             w,
             head,
-            usize::from(self.gumbel) | (usize::from(self.residual) << 1),
+            flags,
             self.draft_temp_cap_milli,
             self.draft_off,
             self.prefill_rows,
@@ -356,7 +364,8 @@ impl Policy {
             draft_off,
             prefill_rows,
         ) = SuffixCfg::decode_batch(r)?;
-        let (gumbel, residual) = (flags & 1 != 0, flags & 2 != 0);
+        let (gumbel, residual, pack) = (flags & 1 != 0, flags & 2 != 0, flags & 4 == 0);
+        let prefill_order = (flags >> 3) & 3;
         let headroom = usize::try_from(r.u64()?).ok()?;
         let packed = r.u32()?;
         let chain_max_batch = r.u32()? as usize;
@@ -364,7 +373,14 @@ impl Policy {
         let conf = ((packed >> 8) & 0xff) as usize;
         let refill = ((packed >> 16) & 0xff) as usize;
         let wide_conf = ((packed >> 24) & 0xff) as usize;
-        if chunk == 0 || !(1..=3).contains(&blocks) || conf > 100 || refill > 1 || wide_conf > 100 {
+        if chunk == 0
+            || flags >> 5 != 0
+            || prefill_order > 2
+            || !(1..=3).contains(&blocks)
+            || conf > 100
+            || refill > 1
+            || wide_conf > 100
+        {
             return None;
         }
         Some(Self {
@@ -378,6 +394,8 @@ impl Policy {
             residual,
             draft_temp_cap_milli,
             draft_off,
+            pack,
+            prefill_order,
             headroom,
             chain_cfg: [blocks, conf, refill],
             chain_max_batch,

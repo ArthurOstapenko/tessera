@@ -262,8 +262,8 @@ pub struct Round<'a, D: SlotDraft<'a>> {
     pub reuse: bool,
     pub prefilling: VecDeque<Prefill<D::Pre>>,
     pub active: Vec<Slot<D::Slot>>,
-    next_arrival: u64,
-    slot_arrival: Vec<u64>,
+    pub(crate) next_arrival: u64,
+    pub(crate) slot_arrival: Vec<u64>,
 }
 
 impl<'a, D: SlotDraft<'a>> Round<'a, D> {
@@ -410,7 +410,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             }
             base
         };
-        let order = target.knob("batch", "prefill_order").unwrap_or(0);
+        let order = self.cfg.prefill_order;
         let (rows, packed) = pack_prefill_ordered(
             &mut self.prefilling,
             (chunk, order, &self.slot_arrival),
@@ -559,7 +559,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         if cands.len() > 1 && cands.iter().any(|&(rem, _, s, _)| rem == 1 && !D::fast(s)) {
             return;
         }
-        let order = self.core.target.knob("batch", "prefill_order").unwrap_or(0);
+        let order = self.cfg.prefill_order;
         cands.sort_by_key(|&(rem, slot, _, _)| {
             let arrival = self.slot_arrival.get(slot as usize).copied().unwrap_or(0);
             prefill_key(order, rem, arrival, slot)
@@ -616,12 +616,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             let slot = item.slot;
             match D::admit_one(self, item, follower) {
                 Ok(Some(p)) => {
-                    let s = p.slot as usize;
-                    if s >= self.slot_arrival.len() {
-                        self.slot_arrival.resize(s + 1, 0);
-                    }
-                    self.slot_arrival[s] = self.next_arrival;
-                    self.next_arrival = self.next_arrival.wrapping_add(1);
+                    self.note_arrival(p.slot);
                     self.prefilling.push_back(p);
                 }
                 Ok(None) => done.push(slot),

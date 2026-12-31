@@ -388,6 +388,7 @@ pub struct DualCfg {
     pub(crate) moe: Option<(usize, usize)>,
     pub pending_timing: Option<(u32, f64)>,
     pub tap_width: usize,
+    pub prefill_order: usize,
     pub interleave: Box<dyn Interleave>,
 }
 
@@ -407,10 +408,16 @@ impl DualCfg {
         let slots = target.slots().min(drafter_slots);
         let max_ctx = drafter_ctx.map_or(target.context(), |c| target.context().min(c));
         let spec_len = SpecLen::fixed(max_k).with_cost(cost);
-        let mut cfg = Self::of(spec_len, target.moe_shape());
+        let mut cfg = Self::of_target(spec_len, target);
         cfg.tap_width = tap_width;
         cfg.interleave = Box::new(Cooldown::from_knobs(&|k, n| target.knob(k, n)));
         Ok((BatchCore::new(target, slots, max_ctx, true), cfg))
+    }
+
+    pub(crate) fn of_target(spec_len: SpecLen, target: &dyn Hooks) -> Self {
+        let mut cfg = Self::of(spec_len, target.moe_shape());
+        cfg.prefill_order = target.knob("batch", "prefill_order").unwrap_or(0).min(2);
+        cfg
     }
 
     pub(crate) fn of(spec_len: SpecLen, moe: Option<(usize, usize)>) -> Self {
@@ -423,6 +430,7 @@ impl DualCfg {
             moe,
             pending_timing: None,
             tap_width: 0,
+            prefill_order: 0,
             interleave: Box::new(Cooldown::default()),
         }
     }
@@ -439,6 +447,9 @@ impl DualCfg {
         let mut next = self.boot_spec.tuned(knob);
         next.sync_timing(&timing);
         self.apply_spec_len(next);
+        if let Some(o) = knob("batch", "prefill_order") {
+            self.prefill_order = o.min(2);
+        }
         self.interleave = Box::new(Cooldown::from_knobs(knob));
         self.spec_sync = true;
     }
@@ -545,6 +556,16 @@ pub fn pack_round_timing(
 }
 
 impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
+    /// Records monotonic admission order for `slot`.
+    pub(crate) fn note_arrival(&mut self, slot: u32) {
+        let s = slot as usize;
+        if s >= self.slot_arrival.len() {
+            self.slot_arrival.resize(s + 1, 0);
+        }
+        self.slot_arrival[s] = self.next_arrival;
+        self.next_arrival = self.next_arrival.wrapping_add(1);
+    }
+
     /// Warms PLE entries for live anchor (and draft) rows.
     pub fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
         if !self.core.target.has_ple() {

@@ -204,6 +204,7 @@ impl BatchMtp<'_> {
             seq.d.guided = guided;
             seq.d.emitted = emitted;
             seq.d.cancelled = cancelled;
+            self.note_arrival(seq.slot);
             self.prefilling.push_back(seq);
         }
         for slot in done {

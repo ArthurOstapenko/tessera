@@ -588,3 +588,34 @@ fn batch_mtp_depth_resume() {
         }
     }
 }
+
+#[test]
+fn paged_tp_packed() {
+    let (paged, page, ctx) = tight_paged(8, 4);
+    let (tg, mg) = masked_pair(ctx, 4);
+    let (tw, mw) = (weights(&tg, &mut Noise(401)), weights(&mg, &mut Noise(409)));
+    let hs = host_settings();
+    let prompts = [
+        (ramp(page + 4, 3, 1), 6usize),
+        (ramp(6, 5, 2), 6),
+        (ramp(page + 2, 7, 3), 6),
+    ];
+    let expected = greedy_answers(&mut open_target(&tg, &tw, ctx, &hs), &prompts);
+    let mut target = open_engine(&tg, &tw, ctx, &paged, &hs);
+    let mut drafter = open_mtp_on(&mg, &mw, ctx, (&paged, &hs));
+    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(page + 4)
+        .with_admit_headroom(0);
+    batch.reuse();
+    let got = run_all(&mut batch, asks(&prompts));
+    assert_eq!(ids_of(&got), expected);
+    run_tp_preempt(
+        (tg, mg, ctx, page + 4),
+        (&paged, &hs),
+        (401, 409),
+        (None, false),
+        Some(0),
+        |b| assert_eq!(ids_of(&run_all(b, asks(&prompts))), expected),
+    );
+}

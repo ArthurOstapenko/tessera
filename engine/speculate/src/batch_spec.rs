@@ -370,7 +370,7 @@ impl<'a> Mtp<'a> {
         let spec_len = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
             .with_mtp_seeds();
-        let cfg = DualCfg::of(spec_len, target.moe_shape());
+        let cfg = DualCfg::of_target(spec_len, target);
         let mut core = BatchCore::new(target, slots, max_ctx, true);
         core.visual_reuse = core.target.rank().is_none();
         let draft = Self {

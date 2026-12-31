@@ -8,6 +8,7 @@ mod drive;
 pub mod guided;
 mod gumbel;
 mod helpers;
+pub mod mtp_packed;
 pub mod mtp_reuse;
 pub mod ple;
 mod shaped;

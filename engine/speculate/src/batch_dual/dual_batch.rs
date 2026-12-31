@@ -222,9 +222,9 @@ impl BatchMtp<'_> {
         let yoco_tail = usize::from(tail == 1 || self.core.kept.is_none()) * tail;
         let (period, draft_off) = (self.core.target.state_period(), self.core.draft_off);
         let yoco_pad = yoco_tail + usize::from(yoco_tail > 0) * period.saturating_sub(1);
-        let (rows, packed) = loop {
-            let (rows, mut packed) = pack_prefill(
-                &mut self.prefilling,
+        let Some((rows, packed)) = self.pack_and_ensure(|this| {
+            pack_prefill(
+                &mut this.prefilling,
                 chunk,
                 |s| {
                     let y = usize::from(draft_off || s.request.max_tokens <= 1) * yoco_pad;
@@ -240,50 +240,10 @@ impl BatchMtp<'_> {
                     )
                 },
                 |s| &s.request.tokens,
-            );
-            match self.ensure_pages(&rows) {
-                Ok(()) => break (rows, packed),
-                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
-                    let paused_packed = packed
-                        .iter()
-                        .rposition(|s| !self.core.target.has_slot_visual(s.seq.slot))
-                        .or_else(|| (!packed.is_empty()).then(|| packed.len() - 1));
-                    if let Some(idx) = paused_packed
-                        && (packed.len() > 1 || !self.active.is_empty())
-                    {
-                        let victim = packed.remove(idx).seq;
-                        for s in packed.into_iter().rev() {
-                            self.prefilling.push_front(s.seq);
-                        }
-                        self.pause_prefill_seq(victim);
-                        if self.prefilling.is_empty() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    for s in packed.into_iter().rev() {
-                        self.prefilling.push_front(s.seq);
-                    }
-                    if self.preempt_other(false) {
-                        if self.prefilling.is_empty() {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
-                }
-                Err(e) => {
-                    let retryable = matches!(e, Error::Kept(tessera_kv::Error::TierFull));
-                    for s in packed.into_iter().rev() {
-                        if retryable {
-                            self.prefilling.push_front(s.seq);
-                        } else {
-                            self.drop_prefill_slot(s.seq.slot);
-                        }
-                    }
-                    return Err(e);
-                }
-            }
+            )
+        })?
+        else {
+            return Ok(());
         };
         let need_taps = packed.iter().any(|s| {
             s.pos0 + s.len == s.seq.request.tokens.len()

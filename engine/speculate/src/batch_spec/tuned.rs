@@ -196,6 +196,9 @@ impl BatchMtp<'_> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
+        if let Some(o) = knob("batch", "prefill_order") {
+            self.cfg.prefill_order = o.min(2);
+        }
         if self.draft.dual.is_none() {
             self.cfg.tune_spec_len(&knob);
             self.draft.batch_depth = knob("spec", "batch_depth").unwrap_or(0);
@@ -234,6 +237,8 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         residual: core.residual_verify,
         draft_temp_cap_milli: core.draft_temp_cap_milli,
         draft_off: core.draft_off,
+        pack: core.pack,
+        prefill_order: r.cfg.prefill_order,
         headroom: core.headroom,
         chain_cfg,
         chain_max_batch,
@@ -258,6 +263,7 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     if let Some(wide_conf) = r.draft.wide_conf() {
         *wide_conf = policy.wide_conf;
     }
+    r.cfg.prefill_order = policy.prefill_order;
     let core = &mut r.core;
     core.prefill_chunk = policy.chunk;
     core.prefill_rows = (policy.prefill_rows > 0).then_some(policy.prefill_rows);
@@ -267,6 +273,7 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     core.residual_verify = policy.residual;
     core.draft_temp_cap_milli = policy.draft_temp_cap_milli;
     core.draft_off = policy.draft_off;
+    core.pack = policy.pack;
     if core.headroom != policy.headroom {
         core.set_headroom(policy.headroom);
     }
@@ -283,6 +290,12 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Swaps live knobs in place without dropping batch state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
         self.core.apply_knobs(knobs, chunk);
+        self.cfg.prefill_order = self
+            .core
+            .target
+            .knob("batch", "prefill_order")
+            .unwrap_or(0)
+            .min(2);
         D::swap_knobs(self);
     }
 

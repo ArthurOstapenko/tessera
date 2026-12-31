@@ -187,12 +187,48 @@ impl BatchMtp<'_> {
         Ok(true)
     }
 
+    /// Whether a queued prompt can take a slot now.
+    fn can_seat_waiting(&mut self) -> bool {
+        if self.draft.dual.is_some()
+            || self.has_paused()
+            || self.active.iter().any(|s| s.seq.cancelled)
+        {
+            return false;
+        }
+        let slots = self.core.target.slots().min(self.draft.drafter.slots());
+        if self.active.len() + self.prefilling.len() >= slots {
+            return false;
+        }
+        let Some((req, _)) = self.core.waiting.front() else {
+            return false;
+        };
+        let Some(kept) = self.core.kept.as_ref() else {
+            return true;
+        };
+        if self.core.target.lanes().is_none() {
+            return true;
+        }
+        let len = self
+            .core
+            .target
+            .bounded_c_max()
+            .map_or(req.tokens.len(), |c| req.tokens.len().min(c));
+        let pool = kept.totals().pool;
+        if self.core.admit.admit(admit::Ask::of(pool, true, len)) {
+            return true;
+        }
+        let max = crate::batch_dual::dual_max_pool_pages(&self.core, self.draft.drafter);
+        kept.grow_needed_for_admit(len)
+            .and_then(|need| kept.grow_target(need, max, self.core.pool[0]))
+            .is_some()
+    }
+
     /// Advances a suspended sliced prefill chunk by one slice.
     pub(super) fn resume_slice(&mut self, mut seq: PrefillSeq) -> Result<(), Error> {
+        let done = self.active.is_empty() || (self.core.pack && self.can_seat_waiting());
         let PrefillPhase::Sliced(sp) = &mut seq.d.phase else {
             panic!("prefill is not sliced");
         };
-        let done = self.active.is_empty();
         match self
             .core
             .target
@@ -779,6 +815,7 @@ impl BatchMtp<'_> {
             s.prompt_lp_sent = p.prompt_lp_sent;
             (s.d.guided, s.d.sampler, s.d.emitted, s.d.cancelled) =
                 (p.guided, p.sampler, p.emitted, p.cancelled);
+            self.note_arrival(s.slot);
             self.prefilling.push_back(s);
         }
         Ok(())
