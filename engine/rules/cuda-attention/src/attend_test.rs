@@ -824,3 +824,28 @@ fn kept_alloc_preserves_splits() {
     let p = |k| lower_upto(&g, 0, Wants::ALL, &sz, &[Context], &d(k)).unwrap();
     assert!(p(256).steps == p(4096).steps && p(4096).buffers > p(256).buffers);
 }
+
+#[test]
+fn sm89_attention_knobs() {
+    let mut g_mla = ring_graph(32, 1, MLA_WIDTH as u64, true);
+    g_mla.dims[1] = Dim::bounded(Rows, 256);
+    slice_latent(&mut g_mla);
+    let sm89_i4 = arch_dev("sm_89", INT4_FORM);
+    let d_mla = draft_out(&ring_tree(&g_mla, &sm89_i4, 16), check_mla);
+    assert!(draft_text(&d_mla[0]).contains("#define MLA32_PIPE 1"));
+    assert!(!draft_text(&d_mla[0]).contains("#define ATTN_CP_CA 1"));
+    let sm89_bf = arch_dev("sm_89", BF16_FORM);
+    let g_gqa = ring_graph(32, 8, GQA_WIDTH as u64, false);
+    let d_gqa = draft_out(&ring_tree(&g_gqa, &sm89_bf, 4), check_gqa);
+    assert!(draft_text(&d_gqa[0]).contains("#define ATTN_CP_CA 1"));
+    let mut g_idx = indexer_graph_for(8, 128);
+    g_idx.dims[1] = Dim::bounded(Rows, 256);
+    let t_idx = ring_tree(&g_idx, &arch_dev("sm_89", FP8_FORM), 64);
+    assert_eq!(
+        draft_entry(&t_idx, check_indexer),
+        "tessera_indexer_qt8_mx8"
+    );
+    let g_bf = indexer_graph();
+    let t_bf1 = ring_tree(&g_bf, &sm89_bf, 1);
+    assert_eq!(draft_entry(&t_bf1, check_indexer), "tessera_indexer_bf16");
+}

@@ -26,12 +26,14 @@ tessera_lower::knob_table! {
     split_cap = 24, chip "sm_121";
     split_wave = 96, knob 1..=512;
     split_wave = 376, rows 1..=32, chip "sm_120";
+    split_wave = 256, chip "sm_89";
     split_min_keys = 128, knob 0..=4096;
     min_blocks, knob 1..=16, unset;
     reduce_min_blocks = 8, knob 1..=16;
     reduce_threads = 128, knob 32..=1024;
     fp8_db = 1, knob 0..=1;
     kv_l1 = 1, knob 0..=1;
+    kv_l1 = 0, chip "sm_89";
 }
 
 /// Split-K Blackwell MLA dual-bank attention kernel.

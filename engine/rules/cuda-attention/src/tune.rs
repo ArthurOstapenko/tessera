@@ -47,6 +47,9 @@ mla_knob_table! {
     i4_wide_min_heads = 17, chip "sm_121";
     i4_pipe = 1, chip "sm_121";
     i4_sparse_256 = 1, chip "sm_121";
+    split_wave = 256, chip "sm_89";
+    split_min_keys = 128, chip "sm_89";
+    i4_pipe = 1, chip "sm_89";
 }
 
 mla_knob_table! {
@@ -72,6 +75,11 @@ mla_knob_table! {
     split_min_keys = 128, chip "sm_121";
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
+    multirow_min_keys = 4096, rows 128..=u64::MAX, chip "sm_89";
+    multirow_i4_min_rows = 128, chip "sm_89";
+    multirow_i4_min_keys = 2048, chip "sm_89";
+    split_wave = 128, chip "sm_89";
+    split_min_keys = 64, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -92,6 +100,9 @@ tessera_lower::knob_table! {
     split_cap = 60, chip "sm_121";
     split_min_keys = 48, chip "sm_121";
     kv_l1 = 1, chip "sm_121";
+    split_wave = 512, chip "sm_89";
+    split_min_keys = 64, chip "sm_89";
+    kv_l1 = 1, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -131,6 +142,8 @@ tessera_lower::knob_table! {
     qt_long_tile = 4096, rows 1024..=65536, chip "sm_121";
     store_cs = 1, rows 128..=65536, chip "sm_121";
     bf16_scores = 1, rows 256..=65536, chip "sm_121";
+    qt_wave = 256, chip "sm_89";
+    qt_small_heads = 1, chip "sm_89";
 }
 
 #[derive(Clone, Copy)]

@@ -32,6 +32,10 @@ tessera_lower::knob_table! {
     nosplit = 1, rows 256..=u64::MAX, chip "sm_121";
     shared_kv = 1, rows 513..=u64::MAX, chip "sm_121";
     min_blocks = 2, rows 513..=u64::MAX, chip "sm_121";
+    warps = 4, rows 129..=u64::MAX, chip "sm_89";
+    nosplit = 1, rows 256..=u64::MAX, chip "sm_89";
+    shared_kv = 1, rows 2048..=u64::MAX, chip "sm_89";
+    min_blocks = 2, rows 2048..=u64::MAX, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -40,6 +44,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=2, unset;
     block_keys = 32, chip "sm_120";
     block_keys = 32, chip "sm_121";
+    block_keys = 32, rows 64..=u64::MAX, chip "sm_89";
 }
 
 fn split_d(width: usize, nosplit: bool) -> usize {
