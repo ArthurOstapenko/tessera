@@ -354,21 +354,21 @@ impl Recipe {
             if self.serve_sets(name) {
                 continue;
             }
-            let loaded;
-            let active = match settings {
-                Some(s) => s,
-                None => {
-                    loaded = tessera_frontend_settings::read();
-                    &loaded
-                }
+            let mut active = match settings {
+                Some(s) => s.clone(),
+                None => tessera_frontend_settings::read(),
             };
+            // MODEL_LOADER_MODEL names the main weights only.
+            if let Some(loader) = &mut active.model_loader {
+                loader.model = None;
+            }
             // Extras are fetched whole, drafter included.
             let manifest = self.companion_manifest(name);
             let hf = self.weights.extra.get(name).map(String::as_str);
             let magnet = self.weights.extra_magnets.get(name).map(String::as_str);
             let dir = magnet::snapshot_remote(
                 name, hf, magnet, None, cache, token, progress, None, manifest, None, true, files,
-                active,
+                &active,
             )?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
