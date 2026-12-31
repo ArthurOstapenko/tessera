@@ -442,18 +442,6 @@ static __device__ __forceinline__ void mx4_slab_loop(
     }
 }
 
-static __device__ __forceinline__ float mx4_relu2(float v, float cap, u32 flags) {
-    if ((flags & 1u) != 0u) v = prim::round_bf16(v);
-    if (cap > 0.0f) {
-        float arg = v * __frcp_rn(cap);
-        v = cap * tanhf(fminf(8.0f, fmaxf(-8.0f, arg)));
-    }
-    float r = fmaxf(v, 0.0f);
-    float sq = r * r;
-    if ((flags & 2u) != 0u) sq = prim::round_bf16(sq);
-    return sq;
-}
-
 template <bool OUT_F32, bool FUSED, u32 BM, bool DMIX = false, bool GU_Q = false,
           bool SORTED_X = false, bool RELU2 = false>
 static __device__ __forceinline__ void mx4_grouped_body(

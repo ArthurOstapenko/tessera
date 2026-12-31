@@ -57,9 +57,10 @@ static __device__ __forceinline__ void mx4_w4_pack34(
 }
 
 // Loads four activation scales for one BK=128 stage.
+template <u32 PAD = 0x7F7F7F7Fu>
 static __device__ __forceinline__ u32 mx4_w4_ld_as(
     const u8* x_s, u32 sr, u32 ks, u32 nb64, u32 k_blks) {
-    if (sr == 0xFFFFFFFFu) return 0x7F7F7F7Fu;
+    if (sr == 0xFFFFFFFFu) return PAD;
     const u8* sp = x_s + u64(sr) * u64(k_blks) + (u64(ks) << 2u);
     if (nb64 > 1u) {
         if (((k_blks & 3u) == 0u) && ((reinterpret_cast<u64>(x_s) & 3ull) == 0ull)) {
@@ -69,7 +70,7 @@ static __device__ __forceinline__ u32 mx4_w4_ld_as(
         u32 hi = u32(__ldg(reinterpret_cast<const u16*>(sp + 2u)));
         return lo | (hi << 16u);
     }
-    return u32(__ldg(reinterpret_cast<const u16*>(sp))) | 0x7F7F0000u;
+    return u32(__ldg(reinterpret_cast<const u16*>(sp))) | (PAD & 0xFFFF0000u);
 }
 
 // Copies one BK=128 activation slab into swizzled SMEM.
@@ -88,26 +89,25 @@ static __device__ __forceinline__ void mx4_w4_load_a(
     if (tid < BM) a_s[tid] = mx4_w4_ld_as(x_s, src_row(tid), ks, nb64, k_blks);
 }
 
-// Register-only SwiGLU epilogue emitting MXFP4 or MXFP8.
-template <bool OUT_MX4>
-static __device__ __forceinline__ void mx4_w4_epi(
-    const float acc[8][4], u32 idx, float lim, u8* oq, u8* os,
-    u64 s_row, u32 col_blk, u32 n, u32 t4, bool ok, u64 ef) {
-    float s0 = mx4_swiglu(acc[0][idx], acc[4][idx], lim);
-    float s1 = mx4_swiglu(acc[0][idx + 1u], acc[4][idx + 1u], lim);
-    float s2 = mx4_swiglu(acc[1][idx], acc[5][idx], lim);
-    float s3 = mx4_swiglu(acc[1][idx + 1u], acc[5][idx + 1u], lim);
-    float s4 = mx4_swiglu(acc[2][idx], acc[6][idx], lim);
-    float s5 = mx4_swiglu(acc[2][idx + 1u], acc[6][idx + 1u], lim);
-    float s6 = mx4_swiglu(acc[3][idx], acc[7][idx], lim);
-    float s7 = mx4_swiglu(acc[3][idx + 1u], acc[7][idx + 1u], lim);
-    u32 uam = max(mx4_u4(make_float4(s0, s1, s2, s3)), mx4_u4(make_float4(s4, s5, s6, s7)));
+// Quantizes and writes one 32-element register block.
+template <bool OUT_MX4, bool ZERO_SKIP>
+static __device__ __forceinline__ void mx4_w4_store32(
+    float4 lo, float4 hi, u8* oq, u8* os, u64 s_row, u32 col_blk, u32 n,
+    u32 t4, bool ok, u64 ef) {
+    u32 uam = max(mx4_u4(lo), mx4_u4(hi));
     uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
     uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 2u));
+    if constexpr (ZERO_SKIP && OUT_MX4) {
+        if (!__any_sync(0xFFFFFFFFu, uam != 0u)) {
+            if (ok && t4 == 0u) os[s_row * u64(n >> 5u) + u64(col_blk)] = 0u;
+            return;
+        }
+    }
     float inv = 1.0f;
     if constexpr (OUT_MX4) {
-        u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx4_scale(__uint_as_float(uam), inv);
-        u32 w = mma::e2m1x8(make_float4(s0, s1, s2, s3), make_float4(s4, s5, s6, s7), inv);
+        bool z = ZERO_SKIP && (uam == 0u);
+        u32 sc = z ? 0u : ((uam > 0x7F800000u) ? 0xFFu : mma::mx4_scale(__uint_as_float(uam), inv));
+        u32 w = z ? 0u : mma::e2m1x8(lo, hi, inv);
         u32 p1 = __shfl_xor_sync(0xFFFFFFFFu, w, 1u);
         bool odd = (t4 & 1u) != 0u;
         u32 v1 = __byte_perm(odd ? p1 : w, odd ? w : p1, odd ? 0x7351u : 0x6240u);
@@ -115,17 +115,20 @@ static __device__ __forceinline__ void mx4_w4_epi(
         bool hi2 = (t4 & 2u) != 0u;
         u32 out_w = __byte_perm(hi2 ? p2 : v1, hi2 ? v1 : p2, hi2 ? 0x7632u : 0x5410u);
         if (ok) {
-            u64 off = s_row * u64(n >> 1u) + (u64(col_blk) << 4u) + (u64(t4) << 2u);
-            asm volatile("st.global.L2::cache_hint.u32 [%0], %1, %2;"
-                         :: "l"(oq + off), "r"(out_w), "l"(ef) : "memory");
+            if (!z) {
+                u64 off = s_row * u64(n >> 1u) + (u64(col_blk) << 4u) + (u64(t4) << 2u);
+                asm volatile("st.global.L2::cache_hint.u32 [%0], %1, %2;"
+                             :: "l"(oq + off), "r"(out_w), "l"(ef) : "memory");
+            }
             if (t4 == 0u) os[s_row * u64(n >> 5u) + u64(col_blk)] = static_cast<u8>(sc);
         }
     } else {
-        u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-        u32 w0 = u32(mma::f2_e4m3x2(s0 * inv, s1 * inv))
-               | (u32(mma::f2_e4m3x2(s2 * inv, s3 * inv)) << 16u);
-        u32 w1 = u32(mma::f2_e4m3x2(s4 * inv, s5 * inv))
-               | (u32(mma::f2_e4m3x2(s6 * inv, s7 * inv)) << 16u);
+        bool z = ZERO_SKIP && (uam == 0u);
+        u32 sc = z ? 127u : ((uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv));
+        u32 w0 = z ? 0u : (u32(mma::f2_e4m3x2(lo.x * inv, lo.y * inv))
+                           | (u32(mma::f2_e4m3x2(lo.z * inv, lo.w * inv)) << 16u));
+        u32 w1 = z ? 0u : (u32(mma::f2_e4m3x2(hi.x * inv, hi.y * inv))
+                           | (u32(mma::f2_e4m3x2(hi.z * inv, hi.w * inv)) << 16u));
         u32 x0 = __shfl_xor_sync(0xFFFFFFFFu, w0, 1u);
         u32 x1 = __shfl_xor_sync(0xFFFFFFFFu, w1, 1u);
         bool odd = (t4 & 1u) != 0u;
@@ -143,6 +146,42 @@ static __device__ __forceinline__ void mx4_w4_epi(
             if (t4 == 0u) os[s_row * u64(n >> 5u) + u64(col_blk)] = static_cast<u8>(sc);
         }
     }
+}
+
+// Register-only SwiGLU epilogue emitting MXFP4 or MXFP8.
+template <bool OUT_MX4, u32 IDX>
+static __device__ __forceinline__ void mx4_w4_epi(
+    const float acc[8][4], float lim, u8* oq, u8* os,
+    u64 s_row, u32 col_blk, u32 n, u32 t4, bool ok, u64 ef) {
+    float4 lo = make_float4(
+        mx4_swiglu(acc[0][IDX], acc[4][IDX], lim),
+        mx4_swiglu(acc[0][IDX + 1u], acc[4][IDX + 1u], lim),
+        mx4_swiglu(acc[1][IDX], acc[5][IDX], lim),
+        mx4_swiglu(acc[1][IDX + 1u], acc[5][IDX + 1u], lim));
+    float4 hi = make_float4(
+        mx4_swiglu(acc[2][IDX], acc[6][IDX], lim),
+        mx4_swiglu(acc[2][IDX + 1u], acc[6][IDX + 1u], lim),
+        mx4_swiglu(acc[3][IDX], acc[7][IDX], lim),
+        mx4_swiglu(acc[3][IDX + 1u], acc[7][IDX + 1u], lim));
+    mx4_w4_store32<OUT_MX4, false>(lo, hi, oq, os, s_row, col_blk, n, t4, ok, ef);
+}
+
+// Register-only clamped ReLU^2 epilogue emitting MXFP4 or MXFP8.
+template <bool OUT_MX4, u32 BASE, u32 IDX>
+static __device__ __forceinline__ void mx4_r24_epi(
+    const float acc[8][4], float cap, u32 flags, u8* oq, u8* os,
+    u64 s_row, u32 col_blk, u32 n, u32 t4, bool ok, u64 ef) {
+    float4 lo = make_float4(
+        mx4_relu2(acc[BASE][IDX], cap, flags),
+        mx4_relu2(acc[BASE][IDX + 1u], cap, flags),
+        mx4_relu2(acc[BASE + 1u][IDX], cap, flags),
+        mx4_relu2(acc[BASE + 1u][IDX + 1u], cap, flags));
+    float4 hi = make_float4(
+        mx4_relu2(acc[BASE + 2u][IDX], cap, flags),
+        mx4_relu2(acc[BASE + 2u][IDX + 1u], cap, flags),
+        mx4_relu2(acc[BASE + 3u][IDX], cap, flags),
+        mx4_relu2(acc[BASE + 3u][IDX + 1u], cap, flags));
+    mx4_w4_store32<OUT_MX4, true>(lo, hi, oq, os, s_row, col_blk, n, t4, ok, ef);
 }
 
 template <u32 BM, u32 BN, u32 STAGES>
@@ -238,19 +277,21 @@ static __device__ __forceinline__ void mx4_w4_kloop(u32 n_iters, IssueFn&& issue
     }
 }
 
-// W4A4 grouped gate+up+SwiGLU kernel body.
-template <u32 BM, u32 BN, bool PLANAR, bool OUT_MX4>
+// W4A4 grouped SwiGLU or clamped ReLU^2 up kernel body.
+template <u32 BM, u32 BN, bool PLANAR, bool OUT_MX4, bool RELU2 = false>
 static __device__ __forceinline__ void mx4_gu4_body(
     const u8* x_q, const u8* x_s, const u8* wg, const u8* wu, const u32* offsets, const u32* perm,
-    const u32* tile_meta, void* oq, void* os, u32 n, u32 k, u32 stride, u32 repeat, float lim) {
+    const u32* tile_meta, void* oq, void* os, u32 n, u32 k, u32 stride, u32 w_off, u32 repeat,
+    float lim, u32 flags) {
     constexpr u32 WARPS_M = BM >> 5u, WARPS_N = BN >> 5u;
     constexpr u32 THR = WARPS_M * WARPS_N * 32u;
     constexpr u32 STAGES = (BM == 128u && BN >= 96u) ? 3u : 2u;
+    constexpr u32 BN_OUT = RELU2 ? (BN * 2u) : BN;
     extern __shared__ u32 sm_raw[];
     auto& sm = *reinterpret_cast<mx4_smem_gu4<BM, BN, STAGES>*>(sm_raw);
     Mx4GuTile tile;
-    if (!mx4_gu_q_setup<BM, BN>(wg, wu, offsets, perm, tile_meta, oq, os, n, k,
-                                stride, repeat, lim, sm.rows, sm.epi, tile)) {
+    if (!mx4_gu_q_setup<BM, BN_OUT>(wg, wu, offsets, perm, tile_meta, oq, os, n, k,
+                                    stride, repeat, lim, sm.rows, sm.epi, tile, w_off, flags)) {
         return;
     }
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -260,7 +301,7 @@ static __device__ __forceinline__ void mx4_gu4_body(
     u64 q_rb = u64(k) >> 1u, s_rb = u64(k_blks), q_exp = u64(stride) * q_rb;
     u64 exp_off = u64(tile.e) * u64(stride) * (q_rb + s_rb);
     const u8 *wg_q = wg + exp_off, *wg_s = wg_q + q_exp;
-    const u8 *wu_q = wu + exp_off, *wu_s = wu_q + q_exp;
+    const u8 *wu_q = RELU2 ? wg_q : (wu + exp_off), *wu_s = RELU2 ? wg_s : (wu_q + q_exp);
     u64 w_pol = (tile.n_tok <= BM) ? mx4_evict_pol() : mx4_norm_pol();
     auto issue = [&](u32 st, u32 it) {
         u32 nb64 = min(2u, k64_tot - (it << 1u));
@@ -272,9 +313,9 @@ static __device__ __forceinline__ void mx4_gu4_body(
             u32 c0 = kh << 1u, c1 = c0 | 1u;
             bool ok = kh < nb64;
             if constexpr (PLANAR) {
-                u32 r_in = tile.n0 + (wr < BN ? wr : (wr - BN));
-                const u8* wq_r = (wr < BN ? wg_q : wu_q) + u64(r_in) * q_rb;
-                const u8* ws_r = (wr < BN ? wg_s : wu_s) + u64(r_in) * s_rb;
+                u32 r_in = w_off + tile.n0 + (RELU2 ? wr : (wr < BN ? wr : (wr - BN)));
+                const u8* wq_r = ((RELU2 || wr < BN) ? wg_q : wu_q) + u64(r_in) * q_rb;
+                const u8* ws_r = ((RELU2 || wr < BN) ? wg_s : wu_s) + u64(r_in) * s_rb;
                 u64 bo = (u64(it) << 6u) + (u64(kh) << 5u);
                 matmul::cp16(&sm.w_q[st][wr][mx4_swiz16(wr, c0)], ok ? (wq_r + bo) : wg_q, ok);
                 matmul::cp16(&sm.w_q[st][wr][mx4_swiz16(wr, c1)], ok ? (wq_r + bo + 16u) : wg_q, ok);
@@ -284,8 +325,9 @@ static __device__ __forceinline__ void mx4_gu4_body(
                 uint4 qa = make_uint4(0u, 0u, 0u, 0u), qb = qa;
                 u32 sp = 0x7F7Fu;
                 if (ok) {
-                    const u8* wrow = (wr < BN) ? (tile.wb0 + u64(wr) * tile.rb)
-                                               : (tile.wb1 + u64(wr - BN) * tile.rb);
+                    const u8* wrow = (RELU2 || wr < BN)
+                        ? (tile.wb0 + u64(wr) * tile.rb)
+                        : (tile.wb1 + u64(wr - BN) * tile.rb);
                     mx4_w4_pack34(wrow + u64((it << 2u) + c0) * 17ull, w_pol, qa, qb, sp);
                 }
                 *reinterpret_cast<uint4*>(&sm.w_q[st][wr][mx4_swiz16(wr, c0)]) = qa;
@@ -306,6 +348,7 @@ static __device__ __forceinline__ void mx4_gu4_body(
     const volatile Mx4Epi* ep = &sm.epi;
     u8 *eoq = static_cast<u8*>(ep->out_ptr), *eos = static_cast<u8*>(ep->out_s_ptr);
     u32 e_start = ep->start, e_ntok = ep->n_tok, e_m0 = ep->m0, e_n0 = ep->n0, e_n = ep->n;
+    u32 e_flags = ep->g_bf16;
     float e_lim = ep->swiglu_lim;
     u32 g = lane >> 2u, t4 = lane & 3u, col_blk = (e_n0 >> 5u) + wn;
     u64 ef = mx4_evict_pol();
@@ -313,10 +356,22 @@ static __device__ __forceinline__ void mx4_gu4_body(
     for (u32 mi = 0u; mi < 2u; mi++) {
         if ((m_mask >> mi) & 1u) {
             u32 t_r0 = e_m0 + ((wm * 2u + mi) << 4u) + g;
-            mx4_w4_epi<OUT_MX4>(acc[mi], 0u, e_lim, eoq, eos, u64(e_start + t_r0),
-                                col_blk, e_n, t4, t_r0 < e_ntok, ef);
-            mx4_w4_epi<OUT_MX4>(acc[mi], 2u, e_lim, eoq, eos, u64(e_start + t_r0 + 8u),
-                                col_blk, e_n, t4, t_r0 + 8u < e_ntok, ef);
+            if constexpr (RELU2) {
+                u32 col_blk1 = col_blk + (BN >> 5u);
+                mx4_r24_epi<OUT_MX4, 0u, 0u>(acc[mi], e_lim, e_flags, eoq, eos,
+                                             u64(e_start + t_r0), col_blk, e_n, t4, t_r0 < e_ntok, ef);
+                mx4_r24_epi<OUT_MX4, 0u, 2u>(acc[mi], e_lim, e_flags, eoq, eos,
+                                             u64(e_start + t_r0 + 8u), col_blk, e_n, t4, t_r0 + 8u < e_ntok, ef);
+                mx4_r24_epi<OUT_MX4, 4u, 0u>(acc[mi], e_lim, e_flags, eoq, eos,
+                                             u64(e_start + t_r0), col_blk1, e_n, t4, t_r0 < e_ntok, ef);
+                mx4_r24_epi<OUT_MX4, 4u, 2u>(acc[mi], e_lim, e_flags, eoq, eos,
+                                             u64(e_start + t_r0 + 8u), col_blk1, e_n, t4, t_r0 + 8u < e_ntok, ef);
+            } else {
+                mx4_w4_epi<OUT_MX4, 0u>(acc[mi], e_lim, eoq, eos, u64(e_start + t_r0),
+                                        col_blk, e_n, t4, t_r0 < e_ntok, ef);
+                mx4_w4_epi<OUT_MX4, 2u>(acc[mi], e_lim, eoq, eos, u64(e_start + t_r0 + 8u),
+                                        col_blk, e_n, t4, t_r0 + 8u < e_ntok, ef);
+            }
         }
     }
 }
@@ -352,7 +407,7 @@ static __device__ __forceinline__ void mx4_dm4_comp(
     u32 sa[MI];
 #pragma unroll
     for (u32 mi = 0u; mi < MI; mi++) {
-        sa[mi] = ((m_mask >> mi) & 1u) ? a_s[m_base + (mi << 4u) + sa_off] : 0x7F7F7F7Fu;
+        sa[mi] = ((m_mask >> mi) & 1u) ? a_s[m_base + (mi << 4u) + sa_off] : 0u;
     }
     u32 sw = w_s[wn_base + (t << 3u) + g];
     u32 wr_d = ((lane >> 4u) << 3u) + (lane & 7u), wc_h = (lane >> 3u) & 1u;
@@ -369,12 +424,15 @@ static __device__ __forceinline__ void mx4_dm4_comp(
 #pragma unroll
         for (u32 mi = 0u; mi < MI; mi++) {
             if ((m_mask >> mi) & 1u) {
-                u32 af[4], r0 = m_base + (mi << 4u) + a_ld_r;
-                mma::ldmatrix_x4(af, &a_q[r0][mx4_swiz16(r0, ac)]);
-                mma::mma_mxf4_k64(acc[mi][0], af, bl0, sa[mi], sw, bid, 0u, bid, 0u);
-                mma::mma_mxf4_k64(acc[mi][1], af, bl1, sa[mi], sw, bid, 0u, bid, 1u);
-                mma::mma_mxf4_k64(acc[mi][2], af, bh0, sa[mi], sw, bid, 0u, bid, 2u);
-                mma::mma_mxf4_k64(acc[mi][3], af, bh1, sa[mi], sw, bid, 0u, bid, 3u);
+                u32 sp = (p == 0u) ? (sa[mi] & 0xFFFFu) : (sa[mi] >> 16u);
+                if (__any_sync(0xFFFFFFFFu, sp != 0u)) {
+                    u32 af[4], r0 = m_base + (mi << 4u) + a_ld_r;
+                    mma::ldmatrix_x4(af, &a_q[r0][mx4_swiz16(r0, ac)]);
+                    mma::mma_mxf4_k64(acc[mi][0], af, bl0, sa[mi], sw, bid, 0u, bid, 0u);
+                    mma::mma_mxf4_k64(acc[mi][1], af, bl1, sa[mi], sw, bid, 0u, bid, 1u);
+                    mma::mma_mxf4_k64(acc[mi][2], af, bh0, sa[mi], sw, bid, 0u, bid, 2u);
+                    mma::mma_mxf4_k64(acc[mi][3], af, bh1, sa[mi], sw, bid, 0u, bid, 3u);
+                }
             }
         }
     }
@@ -433,9 +491,18 @@ static __device__ __forceinline__ void mx4_dm4_body(
         if constexpr (SORTED_X) return (m0 + r < n_tok) ? (start + m0 + r) : 0xFFFFFFFFu;
         else return sm.rows[r];
     };
+    constexpr u32 A_ITERS = (BM * 4u + THR - 1u) / THR;
     auto issue = [&](u32 st, u32 it) {
         u32 nb64 = min(2u, k64_tot - (it << 1u));
-        mx4_w4_load_a<BM, THR>(sm.a_q[st], sm.a_s[st], x_q, x_s, k, k_blks, it, nb64, tid, src_row);
+        u32 sv[A_ITERS];
+#pragma unroll
+        for (u32 j = 0u; j < A_ITERS; j++) {
+            u32 u = tid + j * THR;
+            sv[j] = 0u;
+            if (u < BM * 4u && (u & 3u) == 0u) {
+                sv[j] = mx4_w4_ld_as<0u>(x_s, src_row(u >> 2u), it, nb64, k_blks);
+            }
+        }
         u32 wr = tid >> 1u, kh = tid & 1u, c0 = kh << 1u, c1 = c0 | 1u;
         bool ok = kh < nb64;
         if constexpr (PLANAR) {
@@ -444,8 +511,8 @@ static __device__ __forceinline__ void mx4_dm4_body(
             u64 bo = (u64(it) << 6u) + (u64(kh) << 5u);
             matmul::cp16(&sm.w_q[st][wr][mx4_swiz16(wr, c0)], ok ? (wq_r + bo) : wq_e, ok);
             matmul::cp16(&sm.w_q[st][wr][mx4_swiz16(wr, c1)], ok ? (wq_r + bo + 16u) : wq_e, ok);
-            u16 sv = ok ? __ldg(reinterpret_cast<const u16*>(ws_r + (it << 2u) + c0)) : u16(0x7F7Fu);
-            reinterpret_cast<u16*>(&sm.w_s[st][wr])[kh] = sv;
+            u16 wsv = ok ? __ldg(reinterpret_cast<const u16*>(ws_r + (it << 2u) + c0)) : u16(0x7F7Fu);
+            reinterpret_cast<u16*>(&sm.w_s[st][wr])[kh] = wsv;
         } else {
             uint4 qa = make_uint4(0u, 0u, 0u, 0u), qb = qa;
             u32 sp = 0x7F7Fu;
@@ -453,6 +520,20 @@ static __device__ __forceinline__ void mx4_dm4_body(
             *reinterpret_cast<uint4*>(&sm.w_q[st][wr][mx4_swiz16(wr, c0)]) = qa;
             *reinterpret_cast<uint4*>(&sm.w_q[st][wr][mx4_swiz16(wr, c1)]) = qb;
             reinterpret_cast<u16*>(&sm.w_s[st][wr])[kh] = static_cast<u16>(sp);
+        }
+        u64 k_byte = u64(it) << 6u;
+#pragma unroll
+        for (u32 j = 0u; j < A_ITERS; j++) {
+            u32 u = tid + j * THR;
+            if (u < BM * 4u) {
+                u32 r = u >> 2u, c16 = u & 3u, sr = src_row(r);
+                u32 s4 = __shfl_sync(0xFFFFFFFFu, sv[j], lane & ~3u);
+                if (c16 == 0u) sm.a_s[st][r] = s4;
+                u32 sc = (s4 >> (c16 << 3u)) & 0xFFu;
+                bool a_ok = (sr != 0xFFFFFFFFu) && (c16 < (nb64 << 1u)) && (sc != 0u);
+                const u8* src = a_ok ? (x_q + u64(sr) * q_rb + k_byte + (c16 << 4u)) : x_q;
+                matmul::cp16(&sm.a_q[st][r][mx4_swiz16(r, c16)], src, a_ok);
+            }
         }
         matmul::cp_commit();
     };
@@ -476,19 +557,37 @@ static __device__ __forceinline__ void mx4_dm4_body(
     }
 }
 
-#define DS41_MX4_GU4_DEF(NAME, BN, THR, MB, PL, O4)                                                \
+#define DS41_MX4_GU4_DEF(NAME, BN, THR, MB)                                                        \
     extern "C" __global__ __launch_bounds__(THR, MB) void NAME(                                    \
         const u8* xq, const u8* xs, const u8* wg, const u8* wu, const u32* o, const u32* p,        \
         const u32* tm, void* oq, void* os, u32 n, u32 k, u32 s, u32 r, float lim) {                \
-        mx4_gu4_body<u32(DS41_MX4_W4A4_BM), BN, PL, O4>(                                           \
-            xq, xs, wg, wu, o, p, tm, oq, os, n, k, s, r, lim);                                    \
+        mx4_gu4_body<u32(DS41_MX4_W4A4_BM), BN, (u32(DS41_MX4_W4A4_PLANAR) != 0u),                 \
+                     (u32(DS41_MX4_W4A4_OUT4) != 0u), false>(                                      \
+            xq, xs, wg, wu, o, p, tm, oq, os, n, k, s, 0u, r, lim, 0u);                            \
     }
-#define DS41_MX4_DM4_DEF(NAME, BN, THR, MB, SQ, PL, OF)                                            \
+#define DS41_MX4_R24_DEF(NAME, BN, THR, MB)                                                        \
+    extern "C" __global__ __launch_bounds__(THR, MB) void NAME(                                    \
+        const u8* xq, const u8* xs, const u8* w, const u32* o, const u32* p, const u32* tm,        \
+        void* oq, void* os, u32 n, u32 k, u32 s, u32 wo, u32 r, float cap, u32 flags) {            \
+        mx4_gu4_body<u32(DS41_MX4_W4A4_BM), BN, (u32(DS41_MX4_W4A4_PLANAR) != 0u),                 \
+                     (u32(DS41_MX4_W4A4_OUT4) != 0u), true>(                                       \
+            xq, xs, w, nullptr, o, p, tm, oq, os, n, k, s, wo, r, cap, flags);                     \
+    }
+#define DS41_MX4_R2W4_DEF(NAME, BM)                                                                \
+    extern "C" __global__ __launch_bounds__(DS41_MX4_THR_WIDE, DS41_MX4_MIN_BLK_96) void NAME(     \
+        const u8* xq, const u8* xs, const u8* w, const u32* o, const u32* p, const u32* tm,        \
+        void* out, void* out_s, u32 n, u32 k, u32 s, u32 wo, u32 r, float cap, u32 flags) {        \
+        extern __shared__ uint4 raw_sm[];                                                          \
+        auto& sm = *reinterpret_cast<mx4_smem_wide<BM, 256u>*>(raw_sm);                            \
+        mx4_r2q_wide<BM, true>(xq, xs, w, o, p, tm, out, out_s, n, k, s, wo, r, cap, flags, sm);   \
+    }
+#define DS41_MX4_DM4_DEF(NAME, BN, THR, MB)                                                        \
     extern "C" __global__ __launch_bounds__(THR, MB) void NAME(                                    \
         const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
         const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
         const void* bias, u32 bmode) {                                                             \
-        mx4_dm4_body<u32(DS41_MX4_W4A4_BM), BN, SQ, PL, OF>(                                       \
+        mx4_dm4_body<u32(DS41_MX4_W4A4_BM), BN, (u32(DS41_MX4_W4A4_SQ) != 0u),                     \
+                     (u32(DS41_MX4_W4A4_PLANAR) != 0u), (u32(DS41_MX4_W4A4_F32) != 0u)>(           \
             xq, xs, w, gates, o, p, tm, out, Mx4Dm4Cfg{n, k, s, wo, r, gb, tk, bmode, bias});      \
     }
 
@@ -504,70 +603,56 @@ ds41_mx4_quant4_f32(const void* x, u32* out, u32 x_rows, u32 k) {
 }
 #endif
 
-#if DS41_MX4_W4A4_KIND == 1u
+#define DS41_W4_JOIN2(A, B) A##B
+#define DS41_W4_JOIN(A, B) DS41_W4_JOIN2(A, B)
+#define DS41_W4_CAT2(A, B) A##B
+#define DS41_W4_CAT(A, B) DS41_W4_CAT2(A, B)
+#if DS41_MX4_W4A4_PLANAR != 0u
+#define DS41_W4_P(B) B##p
+#else
+#define DS41_W4_P(B) B
+#endif
+
+#if DS41_MX4_W4A4_KIND == 1u || DS41_MX4_W4A4_KIND == 3u
 #define DS41_W4_GU_THR(BN) (((DS41_MX4_W4A4_BM) >> 5u) * ((BN) >> 5u) * 32u)
 #define DS41_W4_GU_MB(BN) (((DS41_MX4_W4A4_BM) == 64u || (BN) == 64u) ? 2 : 1)
 #if DS41_MX4_W4A4_OUT4 != 0u
-#if DS41_MX4_W4A4_PLANAR != 0u
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn96p_q4, 96u, DS41_W4_GU_THR(96u), DS41_W4_GU_MB(96u), true, true)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn128p_q4, 128u, DS41_W4_GU_THR(128u), DS41_W4_GU_MB(128u), true, true)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn64p_q4, 64u, DS41_W4_GU_THR(64u), DS41_W4_GU_MB(64u), true, true)
+#define DS41_W4_SFX _q4
 #else
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn96_q4, 96u, DS41_W4_GU_THR(96u), DS41_W4_GU_MB(96u), false, true)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn128_q4, 128u, DS41_W4_GU_THR(128u), DS41_W4_GU_MB(128u), false, true)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn64_q4, 64u, DS41_W4_GU_THR(64u), DS41_W4_GU_MB(64u), false, true)
+#define DS41_W4_SFX _q8
 #endif
+#if DS41_MX4_W4A4_KIND == 1u
+DS41_MX4_GU4_DEF(DS41_W4_CAT(DS41_W4_P(ds41_mx4_gu4_bn96), DS41_W4_SFX), 96u, DS41_W4_GU_THR(96u), DS41_W4_GU_MB(96u))
+DS41_MX4_GU4_DEF(DS41_W4_CAT(DS41_W4_P(ds41_mx4_gu4_bn128), DS41_W4_SFX), 128u, DS41_W4_GU_THR(128u), DS41_W4_GU_MB(128u))
+DS41_MX4_GU4_DEF(DS41_W4_CAT(DS41_W4_P(ds41_mx4_gu4_bn64), DS41_W4_SFX), 64u, DS41_W4_GU_THR(64u), DS41_W4_GU_MB(64u))
 #else
-#if DS41_MX4_W4A4_PLANAR != 0u
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn96p_q8, 96u, DS41_W4_GU_THR(96u), DS41_W4_GU_MB(96u), true, false)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn128p_q8, 128u, DS41_W4_GU_THR(128u), DS41_W4_GU_MB(128u), true, false)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn64p_q8, 64u, DS41_W4_GU_THR(64u), DS41_W4_GU_MB(64u), true, false)
-#else
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn96_q8, 96u, DS41_W4_GU_THR(96u), DS41_W4_GU_MB(96u), false, false)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn128_q8, 128u, DS41_W4_GU_THR(128u), DS41_W4_GU_MB(128u), false, false)
-DS41_MX4_GU4_DEF(ds41_mx4_gu4_bn64_q8, 64u, DS41_W4_GU_THR(64u), DS41_W4_GU_MB(64u), false, false)
-#endif
+DS41_MX4_R24_DEF(DS41_W4_CAT(DS41_W4_P(ds41_mx4_r24_bn256), DS41_W4_SFX), 128u, DS41_W4_GU_THR(128u), DS41_W4_GU_MB(128u))
+DS41_MX4_R24_DEF(DS41_W4_CAT(DS41_W4_P(ds41_mx4_r24_bn192), DS41_W4_SFX), 96u, DS41_W4_GU_THR(96u), DS41_W4_GU_MB(96u))
+DS41_MX4_R24_DEF(DS41_W4_CAT(DS41_W4_P(ds41_mx4_r24_bn128), DS41_W4_SFX), 64u, DS41_W4_GU_THR(64u), DS41_W4_GU_MB(64u))
 #endif
 #endif
 
 #if DS41_MX4_W4A4_KIND == 2u
 #define DS41_W4_DM256_MB (((DS41_MX4_W4A4_BM) == 64u) ? 2 : 1)
+#if DS41_MX4_W4A4_SQ != 0u
+#define DS41_W4_DM_SQ(B) DS41_W4_JOIN(DS41_W4_P(B), _sq)
+#else
+#define DS41_W4_DM_SQ(B) DS41_W4_P(B)
+#endif
 #if DS41_MX4_W4A4_F32 != 0u
-#if DS41_MX4_W4A4_PLANAR != 0u
-#if DS41_MX4_W4A4_SQ != 0u
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256p_sq_f32, 256u, 512u, DS41_W4_DM256_MB, true, true, true)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128p_sq_f32, 128u, 256u, 2, true, true, true)
+#define DS41_W4_DM_SFX _f32
 #else
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256p_f32, 256u, 512u, DS41_W4_DM256_MB, false, true, true)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128p_f32, 128u, 256u, 2, false, true, true)
+#define DS41_W4_DM_SFX _bf16
 #endif
-#else
-#if DS41_MX4_W4A4_SQ != 0u
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256_sq_f32, 256u, 512u, DS41_W4_DM256_MB, true, false, true)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128_sq_f32, 128u, 256u, 2, true, false, true)
-#else
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256_f32, 256u, 512u, DS41_W4_DM256_MB, false, false, true)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128_f32, 128u, 256u, 2, false, false, true)
+DS41_MX4_DM4_DEF(DS41_W4_CAT(DS41_W4_DM_SQ(ds41_mx4_dm4_256), DS41_W4_DM_SFX), 256u, 512u, DS41_W4_DM256_MB)
+DS41_MX4_DM4_DEF(DS41_W4_CAT(DS41_W4_DM_SQ(ds41_mx4_dm4_128), DS41_W4_DM_SFX), 128u, 256u, 2)
 #endif
-#endif
+
+#if DS41_MX4_W4A4_KIND == 4u
+#if DS41_MX4_W4A4_BM == 64u
+DS41_MX4_R2W4_DEF(ds41_mx4_r2w256_m64_q4, 64u)
 #else
-#if DS41_MX4_W4A4_PLANAR != 0u
-#if DS41_MX4_W4A4_SQ != 0u
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256p_sq_bf16, 256u, 512u, DS41_W4_DM256_MB, true, true, false)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128p_sq_bf16, 128u, 256u, 2, true, true, false)
-#else
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256p_bf16, 256u, 512u, DS41_W4_DM256_MB, false, true, false)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128p_bf16, 128u, 256u, 2, false, true, false)
-#endif
-#else
-#if DS41_MX4_W4A4_SQ != 0u
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256_sq_bf16, 256u, 512u, DS41_W4_DM256_MB, true, false, false)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128_sq_bf16, 128u, 256u, 2, true, false, false)
-#else
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_256_bf16, 256u, 512u, DS41_W4_DM256_MB, false, false, false)
-DS41_MX4_DM4_DEF(ds41_mx4_dm4_128_bf16, 128u, 256u, 2, false, false, false)
-#endif
-#endif
+DS41_MX4_R2W4_DEF(ds41_mx4_r2w256_m128_q4, 128u)
 #endif
 #endif
 

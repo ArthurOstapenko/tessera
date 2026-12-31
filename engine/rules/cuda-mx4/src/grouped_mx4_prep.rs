@@ -890,7 +890,7 @@ pub(crate) fn match_clamped_relu2_pick(tree: &Tree, at: T, n_align: usize) -> Op
     if tree.root(mat) || !plain_float(tree.node(mat).form) {
         return None;
     }
-    let pick = match_mx4_pick(tree, mat, n_align, Some(MAX_EXPERTS))?;
+    let pick = match_mx4_pick_any(tree, mat, n_align, Some(MAX_EXPERTS))?;
     let up_bf16 = tree.node(mat).form.name() == "bf16";
     let inner_bf16 = node.form.name() == "bf16";
     let flags = u32::from(up_bf16) | (u32::from(inner_bf16) << 1);

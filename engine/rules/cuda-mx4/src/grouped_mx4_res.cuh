@@ -36,6 +36,18 @@ static __device__ __forceinline__ float mx4_swiglu(float a, float b, float lim) 
     return mx4_silu(a) * b;
 }
 
+static __device__ __forceinline__ float mx4_relu2(float v, float cap, u32 flags) {
+    if ((flags & 1u) != 0u) v = prim::round_bf16(v);
+    if (cap > 0.0f) {
+        float arg = v * __frcp_rn(cap);
+        v = cap * tanhf(fminf(8.0f, fmaxf(-8.0f, arg)));
+    }
+    float r = fmaxf(v, 0.0f);
+    float sq = r * r;
+    if ((flags & 2u) != 0u) sq = prim::round_bf16(sq);
+    return sq;
+}
+
 // Computes inclusive-exclusive pick span `[lo, hi)` for block `b`.
 static __device__ __forceinline__ void mx4_pick_span(
     u32 total_picks, u32 b, u32 num_blocks, u32& lo, u32& hi) {
@@ -458,7 +470,7 @@ template <u32 BM, u32 BN>
 static __device__ __forceinline__ bool mx4_gu_q_setup(
     const u8* wg, const u8* wu, const u32* offsets, const u32* perm, const u32* tile_meta,
     void* out_ptr, void* out_s_ptr, u32 n, u32 k, u32 stride, u32 repeat, float swiglu_lim,
-    u32 rows[BM], Mx4Epi& epi, Mx4GuTile& out) {
+    u32 rows[BM], Mx4Epi& epi, Mx4GuTile& out, u32 w_off = 0u, u32 flags = 0u) {
     u32 total_m = tile_meta[0];
     if (blockIdx.y >= total_m) return false;
     u32 n_tiles = gridDim.x, linear = blockIdx.y * n_tiles + blockIdx.x, gm = DS41_MX4_GM;
@@ -467,11 +479,11 @@ static __device__ __forceinline__ bool mx4_gu_q_setup(
     u32 n_tile = rem / gm_size, m_tile = mg * gm + (rem - n_tile * gm_size);
     u32 e = tile_meta[1u + 2u * m_tile], m0 = tile_meta[2u + 2u * m_tile];
     u32 start = offsets[e], n_tok = offsets[e + 1u] - start, n0 = n_tile * BN;
-    u64 rb = u64(k >> 5u) * u64(DS41_MX4_BLK_B), w_shift = (u64(e) * stride + n0) * rb;
-    const u8 *wb0 = wg + w_shift, *wb1 = wu + w_shift;
+    u64 rb = u64(k >> 5u) * u64(DS41_MX4_BLK_B), w_shift = (u64(e) * stride + w_off + n0) * rb;
+    const u8 *wb0 = wg + w_shift, *wb1 = wu ? (wu + w_shift) : nullptr;
     u32 tid = threadIdx.x;
     if (tid == 0u) {
-        epi = {out_ptr, out_s_ptr, nullptr, perm, start, n_tok, m0, n0, n, 1u, 0u, swiglu_lim};
+        epi = {out_ptr, out_s_ptr, nullptr, perm, start, n_tok, m0, n0, n, 1u, flags, swiglu_lim};
     }
     if (tid < BM) {
         u32 t_r = m0 + tid;

@@ -5,7 +5,6 @@
 #define DS41_MX4_RES_GM 2u
 #endif
 
-static __device__ __forceinline__ float mx4_relu2(float v, float cap, u32 flags);
 
 static __device__ __forceinline__ uint4 mx4_res_ld_ev256_4(const void* p, u64 pol) {
     uint4 v;

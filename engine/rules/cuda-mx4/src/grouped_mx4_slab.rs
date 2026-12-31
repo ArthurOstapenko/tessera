@@ -441,7 +441,11 @@ pub(crate) fn mx4_load(k: &GroupedMx4) -> Option<Load> {
     let w_factor = if k.fused { 2 } else { 1 };
     let w_row = (k.k / 32) * 17;
     let in_rows = k.rows / k.repeat;
-    let x_row = if k.w4a4 != 0 { k.k / 2 } else { k.k } + k.k / BK;
+    let x_row = if matches!(k.w4a4, 1 | 2) {
+        k.k / 2
+    } else {
+        k.k
+    } + k.k / BK;
     let reads = vec![
         (w_factor * w_passes * active * k.n * w_row) as f64,
         (in_rows * x_row) as f64,
@@ -453,7 +457,7 @@ pub(crate) fn mx4_load(k: &GroupedMx4) -> Option<Load> {
     };
     let out_rows = k.rows.checked_div(k.dmix_topk).unwrap_or(k.rows);
     let written = if k.gu_q {
-        (k.rows * (if k.w4a4 == 1 { k.n / 2 } else { k.n } + k.n / BK)) as f64
+        (k.rows * (if (k.w4a4 & 1) != 0 { k.n / 2 } else { k.n } + k.n / BK)) as f64
     } else {
         k.out_form.bytes(out_rows * k.n) as f64
     };
@@ -490,7 +494,7 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
     let pre_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     let off_start = k.sort_blocks * k.count;
     let in_rows = k.rows / k.repeat;
-    let xs_off = if k.w4a4 != 0 {
+    let xs_off = if matches!(k.w4a4, 1 | 2) {
         in_rows * (k.k / 8)
     } else {
         match k.x_mode {
@@ -534,7 +538,7 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
         if k.gu_q {
             args.push(Arg::at(
                 step.write,
-                k.rows * (k.n / if k.w4a4 == 1 { 8 } else { 4 }),
+                k.rows * (k.n / if (k.w4a4 & 1) != 0 { 8 } else { 4 }),
             ));
         }
         args.extend([Arg::count(k.n), Arg::count(k_arg), Arg::count(k.stride)]);

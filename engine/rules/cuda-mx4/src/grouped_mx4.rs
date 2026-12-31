@@ -13,8 +13,8 @@ use crate::grouped_mx4_slab::{
     SMEM_GU_TMA, THREADS_TMA, gu_tma_ok, mx4_launches, mx4_load, slab_scratch, slab_window,
 };
 use crate::grouped_mx4_w4a4::{
-    build_w4a4_dmix, build_w4a4_routed, w4a4_dm_ok, w4a4_n_tile, w4a4_needs, w4a4_source,
-    w4a4_threads,
+    build_w4a4_dmix, build_w4a4_routed, push_routed_drafts, w4a4_dm_ok, w4a4_n_tile, w4a4_needs,
+    w4a4_source, w4a4_threads,
 };
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order, Stage};
@@ -71,7 +71,7 @@ tessera_lower::knob_table! {
     share_prep = 0, knob 0..=1;
     w4a8_wide = 0, knob 0..=3;
     w4a8_wide = 2, chip "sm_121";
-    w4a4 = 0, knob 0..=2;
+    w4a4 = 0, knob 0..=3;
 }
 
 fn gemm_source(k: &GroupedMx4) -> Source {
@@ -631,7 +631,7 @@ fn match_relu2(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<
         clamp_bits,
         flags,
     } = match_clamped_relu2_pick(tree, at, 64)?;
-    if tree.compute_at(mat) != Compute::Bf16 {
+    if pick.planar || tree.compute_at(mat) != Compute::Bf16 {
         return None;
     }
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, pick.rows / pick.repeat));
@@ -678,7 +678,7 @@ fn match_down_mix(
     {
         return None;
     }
-    if tune.w4a4() == 1 && w4a4_dm_ok(&site) {
+    if (tune.w4a4() & 1) != 0 && w4a4_dm_ok(&site) {
         return Some(build_w4a4_dmix(
             tree,
             &site,
@@ -710,13 +710,13 @@ fn match_down_mix(
     ))
 }
 
-enum UpStage {
+pub(crate) enum UpStage {
     Swiglu(PickSite, T, f32),
     Relu2(Relu2Site),
 }
 
 impl UpStage {
-    fn pick(&self) -> &PickSite {
+    pub(crate) fn pick(&self) -> &PickSite {
         match self {
             Self::Swiglu(s, _, _) => s,
             Self::Relu2(r) => &r.pick,
@@ -765,17 +765,14 @@ fn match_routed_ffn(
     {
         return None;
     }
-    if let UpStage::Swiglu(gs, w_up, lim) = &up
-        && let Some(d) = build_w4a4_routed(
-            tree,
-            (gs, *w_up, *lim),
-            (&ds, &m),
-            out_form,
-            bias,
-            &tune,
-            (sm121, target.rows),
-        )
-    {
+    if let Some(d) = build_w4a4_routed(
+        tree,
+        &up,
+        (&ds, &m),
+        out_form,
+        bias,
+        (&tune, sm121, target.rows),
+    ) {
         return Some(d);
     }
     let u = |v: Option<usize>| v.map(|x| x as u32);
@@ -930,27 +927,14 @@ fn match_routed_ffn(
             bias.map_or(0, |(_, b)| b),
         ),
     );
-    let mut gu_reads = vec![Read::Draft(sh), Read::Node(gs.w)];
-    if let UpStage::Swiglu(_, w_up, _) = up {
-        gu_reads.push(Read::Node(w_up));
-    }
-    gu_reads.extend([Read::Draft(2 + sh), Read::Draft(3 + sh)]);
-    drafts.push(Draft::new(gu, gu_reads, mid_words));
-    let dmix_reads = vec![
-        Read::Draft(4 + sh),
-        Read::Node(ds.w),
-        Read::Node(m.gates),
-        Read::Draft(2 + sh),
-        Read::Draft(3 + sh),
-    ];
-    drafts.push(dmix_draft(
+    push_routed_drafts(
         tree,
-        dmix,
-        dmix_reads,
-        m.x_rows * ds.n(),
-        bias,
-        &tune,
-    ));
+        &mut drafts,
+        (&up, &ds, &m),
+        (gu, dmix),
+        (sh, mid_words),
+        (bias, &tune),
+    );
     Some(drafts)
 }
 

@@ -1,8 +1,6 @@
 // Wide BK=128 W4A8 (MXFP8xMXFP4) grouped MoE prefill kernels.
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-static __device__ __forceinline__ float mx4_relu2(float v, float cap, u32 flags);
-
 constexpr u32 DS41_MX4_THR_WIDE = DS41_MX4_THR_R256;
 constexpr u32 DS41_MX4_SLAB4 = 4u;
 constexpr u32 DS41_MX4_ROW_U32_K128 = 24u;
@@ -246,7 +244,7 @@ static __device__ __forceinline__ bool mx4_wide_map(u32 total_m, mx4_wide_tile& 
     return true;
 }
 
-template <u32 BM>
+template <u32 BM, bool OUT_MX4 = false>
 static __device__ __forceinline__ void mx4_r2q_wide(
     const u8* x_q, const u8* x_s, const u8* w0, const u32* offsets, const u32* perm,
     const u32* tile_meta, void* out_ptr, void* out_s_ptr, u32 n, u32 k, u32 stride,
@@ -316,16 +314,32 @@ static __device__ __forceinline__ void mx4_r2q_wide(
         uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
         if (ok) {
             u64 s_row = u64(e_start + t_r);
-            uint4* dst_q = reinterpret_cast<uint4*>(oq + s_row * u64(e_n) + u64(e_n0 + col0));
-            if (uam == 0u) {
-                *dst_q = make_uint4(0u, 0u, 0u, 0u);
-                if (sub == 0u) os[s_row * u64(n_blks) + u64((e_n0 >> 5u) + blk)] = 127u;
+            u8* s_dst = os + s_row * u64(n_blks) + u64((e_n0 >> 5u) + blk);
+            if constexpr (OUT_MX4) {
+                if (uam == 0u) {
+                    if (sub == 0u) *s_dst = 0u;
+                } else {
+                    float inv = 1.0f;
+                    u32 sc = (uam > 0x7F800000u)
+                        ? 0xFFu : mma::mx4_scale(__uint_as_float(uam), inv);
+                    *reinterpret_cast<uint2*>(
+                        oq + s_row * u64(e_n >> 1u) + u64((e_n0 + col0) >> 1u)) =
+                        make_uint2(mma::e2m1x8(v0, v1, inv), mma::e2m1x8(v2, v3, inv));
+                    if (sub == 0u) *s_dst = static_cast<u8>(sc);
+                }
             } else {
-                float inv = 1.0f;
-                u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-                *dst_q = make_uint4(mx4_pack4(v0, inv), mx4_pack4(v1, inv),
-                                    mx4_pack4(v2, inv), mx4_pack4(v3, inv));
-                if (sub == 0u) os[s_row * u64(n_blks) + u64((e_n0 >> 5u) + blk)] = static_cast<u8>(sc);
+                uint4* dst_q = reinterpret_cast<uint4*>(oq + s_row * u64(e_n) + u64(e_n0 + col0));
+                if (uam == 0u) {
+                    *dst_q = make_uint4(0u, 0u, 0u, 0u);
+                    if (sub == 0u) *s_dst = 127u;
+                } else {
+                    float inv = 1.0f;
+                    u32 sc = (uam > 0x7F800000u)
+                        ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+                    *dst_q = make_uint4(mx4_pack4(v0, inv), mx4_pack4(v1, inv),
+                                        mx4_pack4(v2, inv), mx4_pack4(v3, inv));
+                    if (sub == 0u) *s_dst = static_cast<u8>(sc);
+                }
             }
         }
         prim::block_sync();

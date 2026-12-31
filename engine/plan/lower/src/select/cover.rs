@@ -656,7 +656,11 @@ impl<'a> Cover<'a> {
         // The zone must also cover each root the drafts absorb.
         let mut own = 0.0;
         for (r, u, n) in absorbed {
-            own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))? * (u as f64 / n as f64);
+            if let Some(c) = self.solve(r, zone) {
+                own += c * (u as f64 / n as f64);
+            } else if !(u == n && self.tree.joins_square(r)) {
+                return Err(Why::Unsolved(r.0));
+            }
         }
         // Restore credit a read took for a recomputed non-root.
         cost += self.recomputed(t, zone, read_buf, write_buf);
