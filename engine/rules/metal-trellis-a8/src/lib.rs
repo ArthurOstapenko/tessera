@@ -54,6 +54,18 @@ pub fn mode([on, block]: [usize; 2], [k2, book]: [u32; 2], turned: bool, k: usiz
     1 + u32::from(block != 0)
 }
 
+macro_rules! a8_dense_row {
+    ($kn:literal) => {
+        [
+            concat!("tm_densetx16_a8tok_", $kn),
+            concat!("tm_densetx32_a8tok_", $kn),
+            concat!("tm_densetx48_a8tok_", $kn),
+            concat!("tm_densetx_a8tok_", $kn),
+            concat!("tm_densetx128_a8tok_", $kn),
+        ]
+    };
+}
+
 macro_rules! a8_tok_row {
     ($pfx:literal, $kn:literal) => {
         [
@@ -74,6 +86,17 @@ macro_rules! a8_blk_row {
     };
 }
 
+fn dense_tok_tier(bm: usize) -> usize {
+    match bm {
+        16 => 0,
+        32 => 1,
+        48 => 2,
+        64 => 3,
+        128 => 4,
+        _ => panic!("unsupported dense A8 token bm {bm}"),
+    }
+}
+
 fn tok_tier(bm: usize) -> usize {
     match bm {
         16 => 0,
@@ -86,14 +109,14 @@ fn tok_tier(bm: usize) -> usize {
 
 /// Dense matmul entry for tile height, book, width, and `mode`.
 pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
-    const FIXED: &[(u32, u32, [&str; 4])] = &[
-        (PMUL1X_F16, 4, a8_tok_row!("densetx", "k2")),
-        (PMUL1X_F16, 5, a8_tok_row!("densetx", "k2p5")),
-        (PMUL1X_F16, 6, a8_tok_row!("densetx", "k3")),
-        (PMUL1X_F16, 8, a8_tok_row!("densetx", "k4")),
-        (PMUL1X_F16, 9, a8_tok_row!("densetx", "k4p5")),
-        (MUL1_F16, 10, a8_tok_row!("densetx", "m1f_k5")),
-        (MUL1_F16, 12, a8_tok_row!("densetx", "m1f_k6")),
+    const FIXED: &[(u32, u32, [&str; 5])] = &[
+        (PMUL1X_F16, 4, a8_dense_row!("k2")),
+        (PMUL1X_F16, 5, a8_dense_row!("k2p5")),
+        (PMUL1X_F16, 6, a8_dense_row!("k3")),
+        (PMUL1X_F16, 8, a8_dense_row!("k4")),
+        (PMUL1X_F16, 9, a8_dense_row!("k4p5")),
+        (MUL1_F16, 10, a8_dense_row!("m1f_k5")),
+        (MUL1_F16, 12, a8_dense_row!("m1f_k6")),
     ];
     match mode {
         2 => match book {
@@ -101,7 +124,7 @@ pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
             _ => "tm_densetx_a8_blk",
         },
         1 => {
-            let tier = tok_tier(bm);
+            let tier = dense_tok_tier(bm);
             if let Some((_, _, row)) = FIXED.iter().find(|&&(bk, k, _)| bk == book && k == bits) {
                 return row[tier];
             }
@@ -109,6 +132,7 @@ pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
                 [
                     "tm_densetx16_a8_m1f_tok",
                     "tm_densetx32_a8_m1f_tok",
+                    "tm_densetx48_a8_m1f_tok",
                     "tm_densetx_a8_m1f_tok",
                     "tm_densetx128_a8_m1f_tok",
                 ][tier]
@@ -116,6 +140,7 @@ pub fn dense_entry(bm: usize, book: u32, bits: u32, mode: u32) -> &'static str {
                 [
                     "tm_densetx16_a8_tok",
                     "tm_densetx32_a8_tok",
+                    "tm_densetx48_a8_tok",
                     "tm_densetx_a8_tok",
                     "tm_densetx128_a8_tok",
                 ][tier]

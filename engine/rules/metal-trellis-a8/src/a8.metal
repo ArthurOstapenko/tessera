@@ -154,6 +154,24 @@ struct TmA8Rows {
     }
 };
 
+// Overlapped 8KB single-simdgroup int8 K-loop via `tm_sg_loop_ex`.
+template <uint K2, uint BM>
+static inline auto tm_a8_ovl_accum(
+    device const int8_t *xt, TmWalk walk, uint k, uint tid, threadgroup int8_t *ws) {
+    using Ta = tensor<device int8_t, extents<int32_t, 32, int32_t(BM)>, tensor_inline>;
+    using Tb = tensor<threadgroup int8_t, extents<int32_t, 32, 16>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto acc = op.template get_destination_cooperative_tensor<Ta, Tb, int>();
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+    uint simd = tid >> 5u, lane = tid & 31u;
+    tm_sg_loop_ex<K2, BM, 0u, 32u, false, TM_BOOK_PMUL1X_I8, int8_t>(
+        xt, walk, k, simd, simd, lane, ws, op, acc, op, acc);
+    return acc;
+}
+
 // Sub-16KB pipelined double-buffered single-simdgroup token-scale A8 matmul.
 template <uint K2, uint BOOK, bool PICKED, uint BM>
 static inline void tm_a8_tok_pipe(
@@ -161,17 +179,24 @@ static inline void tm_a8_tok_pipe(
     ulong sv_off, device const float *extra, device float *out, uint m, uint n, uint k,
     uint post, float cap, uint turned, uint ob, uint r0, uint nr, uint tid,
     threadgroup int8_t *ws, threadgroup float *os,
-    threadgroup float *rs, threadgroup const uint *row_ids) {
+    threadgroup float *rs, threadgroup const uint *row_ids, uint ks = 1u, uint p = 0u) {
     uint simd = tid >> 5u;
     device const int8_t *xrow = PICKED ? xq : (xq + ulong(r0) * k);
-    auto acc = tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, 32u, BM, false, true, int8_t, int>(
-        xrow, 0u, walk, k, tid, ws);
+    uint x_first = PICKED ? 0u : walk.first;
+    auto acc = [&]() {
+        if constexpr ((K2 == 6u || K2 == 8u) && BOOK == TM_BOOK_PMUL1X_I8 && BM <= 64u) {
+            return tm_a8_ovl_accum<K2, BM>(xrow, walk, k, tid, ws);
+        } else {
+            return tm_tx_fast_accum_pipe<K2, BOOK, TM_TX32_KC, 32u, BM, false, true, int8_t, int>(
+                xrow, x_first, walk, k, tid, ws);
+        }
+    }();
     if (tid < nr) rs[tid] = xs[PICKED ? tid : (r0 + tid)];
     else if (tid < BM) rs[tid] = 0.0f;
     TmA8Rows<decltype(acc)> vals{&acc, rs};
     tm_tx_store_ex<PICKED, 16u>(
         acc, vals, TM_A8_STEP, sv, sv_off, extra, out, n, post, cap, turned,
-        ob, r0, nr, tid, simd * 16u, os, row_ids, m);
+        ob, r0, nr, tid, simd * 16u, os, row_ids, m, ks, p);
 }
 
 // The block sums tensor, in block mode only.
@@ -267,23 +292,35 @@ static inline void tm_a8_body(
 
 #define TM_A8_TOK_CALL(K2, BOOK, PAD, H)                                                         \
     tm_a8_tok_pipe<K2, BOOK, false, H>(                                                          \
-        (device const int8_t *)x, TM_A8_XS_DENSE(PAD), tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u),   \
+        (device const int8_t *)x, TM_A8_XS_DENSE(PAD), tm_walk<K2, BOOK>(w, n, k, ks, ob, p),    \
         svh, 0ull, nullptr, out, m, n, k, 0u, 0.0f, turned, ob, r0, nr, tid,                     \
-        scratch.ws, scratch.os, rs, nullptr)
+        scratch.ws, scratch.os, rs, nullptr, ks, p)
 
 #define TM_A8_TOK_DISPATCH(K2, BOOK, BM_TILE)                                                    \
     if constexpr ((BM_TILE) == 128u) {                                                           \
         if (nr > 64u) { TM_A8_TOK_CALL(K2, BOOK, 128u, 128u); }                                  \
-        else { TM_A8_TOK_CALL(K2, BOOK, 128u, 64u); }                                            \
+        else if (nr > 48u) { TM_A8_TOK_CALL(K2, BOOK, 128u, 64u); }                              \
+        else if (nr > 32u) { TM_A8_TOK_CALL(K2, BOOK, 128u, 48u); }                              \
+        else if (nr > 16u) { TM_A8_TOK_CALL(K2, BOOK, 128u, 32u); }                              \
+        else { TM_A8_TOK_CALL(K2, BOOK, 128u, 16u); }                                            \
+    } else if constexpr ((BM_TILE) == 64u) {                                                     \
+        if (nr > 48u) { TM_A8_TOK_CALL(K2, BOOK, 64u, 64u); }                                    \
+        else if (nr > 32u) { TM_A8_TOK_CALL(K2, BOOK, 64u, 48u); }                               \
+        else if (nr > 16u) { TM_A8_TOK_CALL(K2, BOOK, 64u, 32u); }                               \
+        else { TM_A8_TOK_CALL(K2, BOOK, 64u, 16u); }                                             \
+    } else if constexpr ((BM_TILE) == 48u) {                                                     \
+        if (nr > 32u) { TM_A8_TOK_CALL(K2, BOOK, 48u, 48u); }                                    \
+        else if (nr > 16u) { TM_A8_TOK_CALL(K2, BOOK, 48u, 32u); }                               \
+        else { TM_A8_TOK_CALL(K2, BOOK, 48u, 16u); }                                             \
     } else {                                                                                     \
         TM_A8_TOK_CALL(K2, BOOK, BM_TILE, BM_TILE);                                              \
     }
 
 #define TM_A8_TOK_KERNEL(NAME, BM_TILE, BODY)                                                    \
     kernel void NAME(TM_ARGS) {                                                                  \
-        (void)suh; (void)ks; (void)book; (void)bias; (void)bits;                                 \
-        uint ob = tg.x, r0 = tg.y * uint(BM_TILE);                                               \
-        if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
+        (void)suh; (void)book; (void)bias; (void)bits;                                           \
+        uint nblk = n >> 7u, ob = tg.x % nblk, p = tg.x / nblk, r0 = tg.y * uint(BM_TILE);       \
+        if (ob >= nblk || p >= ks || r0 >= m) return;                                            \
         uint nr = min(uint(BM_TILE), m - r0);                                                    \
         threadgroup union {                                                                      \
             int8_t ws[2u * 128u * 32u];                                                          \
@@ -296,6 +333,7 @@ static inline void tm_a8_body(
 #define TM_A8_TOK_FIXED(KN, K2, BOOK)                                                            \
     TM_A8_TOK_KERNEL(tm_densetx16_a8tok_##KN, 16u, TM_A8_TOK_DISPATCH(K2, BOOK, 16u))            \
     TM_A8_TOK_KERNEL(tm_densetx32_a8tok_##KN, 32u, TM_A8_TOK_DISPATCH(K2, BOOK, 32u))            \
+    TM_A8_TOK_KERNEL(tm_densetx48_a8tok_##KN, 48u, TM_A8_TOK_DISPATCH(K2, BOOK, 48u))            \
     TM_A8_TOK_KERNEL(tm_densetx_a8tok_##KN, 64u, TM_A8_TOK_DISPATCH(K2, BOOK, 64u))              \
     TM_A8_TOK_KERNEL(tm_densetx128_a8tok_##KN, 128u, TM_A8_TOK_DISPATCH(K2, BOOK, 128u))
 
@@ -304,6 +342,8 @@ static inline void tm_a8_body(
         TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 16u))                                     \
     TM_A8_TOK_KERNEL(tm_densetx32_a8##TAG##_tok, 32u,                                            \
         TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 32u))                                     \
+    TM_A8_TOK_KERNEL(tm_densetx48_a8##TAG##_tok, 48u,                                            \
+        TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 48u))                                     \
     TM_A8_TOK_KERNEL(tm_densetx_a8##TAG##_tok, 64u,                                              \
         TM_DISPATCH_K2(BOOK, bits, TM_A8_TOK_DISPATCH, 64u))                                     \
     TM_A8_TOK_KERNEL(tm_densetx128_a8##TAG##_tok, 128u,                                          \

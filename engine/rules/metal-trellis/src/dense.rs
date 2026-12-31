@@ -45,6 +45,7 @@ tessera_lower::knob_table! {
     a8_scale = 0, knob 0..=1;
     a8_min_rows = 0, knob 0..=65536;
     a8_deq_min_rows = 0, knob 0..=65536;
+    a8_split_rows = 0, knob 0..=1024;
     tx_mode = 0, knob 0..=6;
     geglu = 1, knob 0..=1;
     geglu_chain_tgs = 1024, knob 1..=8192;
@@ -140,6 +141,29 @@ pub(crate) fn split_k_scaled(
 
 pub(crate) fn split_k(tune: TrellisTune<'_>, tree: &Tree, m: usize, n: usize, k: usize) -> usize {
     split_k_scaled(tune, tree, m, n, k, 1)
+}
+
+pub(crate) fn a8_split_k(
+    tune: TrellisTune<'_>,
+    goal: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    bm: usize,
+) -> usize {
+    let ibs = k / BLOCK;
+    if bm == 0 || ibs <= 1 || m > tune.a8_split_rows() || k < tune.pf_split_min_k() {
+        return 1;
+    }
+    let base = (n / BLOCK) * m.div_ceil(bm);
+    if base == 0 || base >= goal {
+        return 1;
+    }
+    let cap = tune
+        .split_cap()
+        .min((ibs / tune.tx_split_min_blocks()).max(1));
+    let s = (goal / base).clamp(1, cap).min(ibs);
+    trim_splits(ibs, s)
 }
 
 pub(crate) fn tx_split_k_scaled(
@@ -773,7 +797,7 @@ fn build_drafts(
             (Read::Node(w), 1)
         };
         let need_red = tx_plan.splits > 1 || (tx_plan.tx_sg >= 2 && (t.turned_out || t.scale_out));
-        if need_red && t.a8 == 0 {
+        if need_red && (t.a8 == 0 || (t.a8 == 1 && !tx_plan.deq)) {
             let tx_mm = TrellisMetal {
                 tx: tx_plan.bm,
                 deq: tx_plan.deq,
@@ -827,6 +851,8 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     let tx_goal = dense_tx_split_goal(tune, tree);
     let tx_splits = if a8 == 0 {
         tx_split_k_scaled(tune, tx_goal, m, n, k, tx_bm, sg_mult(tx_sg))
+    } else if a8 == 1 && !tx_deq {
+        a8_split_k(tune, tx_goal, m, n, k, tx_bm)
     } else {
         1
     };

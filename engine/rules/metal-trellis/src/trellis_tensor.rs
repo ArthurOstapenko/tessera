@@ -180,16 +180,21 @@ pub(crate) fn dense_tx_bm(
     }
     let (nb, goal) = (n / BLOCK, tune.tx_tile_goal());
     let has_128 = dense_fixed_entry(book, bits, 3).is_some();
-    let can_128 = a8 == 1
-        || (!dense_fast_active(book, bits, a8, tune.tx_mode())
-            && ((book == MUL1_F16_BOOK && bits == 12)
-                || (has_128 && nb * m.div_ceil(128) >= goal)));
+    let a8_sk = a8 == 1 && tune.a8_split_rows() > 0 && m <= tune.a8_split_rows();
+    let can_128 = if a8 == 1 {
+        !a8_sk || nb * m.div_ceil(128) >= 128
+    } else {
+        !dense_fast_active(book, bits, a8, tune.tx_mode())
+            && ((book == MUL1_F16_BOOK && bits == 12) || (has_128 && nb * m.div_ceil(128) >= goal))
+    };
     if can_128 && tune.tx_bm128() > 0 && m >= tune.tx_bm128() {
         128
     } else if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
         16
     } else if m <= tune.pf32_max_rows() || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
         32
+    } else if a8 == 1 && (m <= 48 || (a8_sk && m < 128 && m.div_ceil(48) == m.div_ceil(ROWS))) {
+        48
     } else {
         ROWS
     }

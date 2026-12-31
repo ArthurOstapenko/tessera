@@ -61,6 +61,42 @@ fn a8_turned_parity() {
         let want = int8_turned(&x, [&suh, &load.unpack_all(&bytes), &svh], span);
         assert!(got == want, "{fname} m={m} sc={sc}");
     }
+    // Split-K overlapped A8 parity for k4 and k3 across M=16..128.
+    let sk = [
+        "trellis_metal:a8_split_rows=128",
+        "trellis_metal:tx_tile_goal=1",
+    ];
+    for (tag, m, want_mm) in [
+        ("k4_pmul1x", 40usize, "tm_densetx48_a8tok_k4"),
+        ("k3_pmul1x", 40, "tm_densetx48_a8tok_k3"),
+        ("k4_pmul1x", 96, "tm_densetx48_a8tok_k4"),
+        ("k3_pmul1x", 96, "tm_densetx48_a8tok_k3"),
+        ("k4_pmul1x", 128, "tm_densetx_a8tok_k4"),
+        ("k4_pmul1x", 16, "tm_densetx16_a8tok_k4"),
+    ] {
+        let fname = format!("trellis_{tag}_f16");
+        let load = named(&fname).unwrap();
+        let mut dev = tuned(&pinned(&live, Compute::Bf16, &fname), &sk)
+            .without(load.suffixed("trellis_turned"))
+            .without(load.suffixed("trellis_metal"));
+        dev.pins.act_dtypes.dense = ActDtype::Int8;
+        let plan = low(&g, m as u64, &dev);
+        assert_eq!(
+            entries(&plan, |r| r == "trellis_metal"),
+            ["tm_a8_prep_tok8", want_mm, "tm_reduce"]
+        );
+        let bytes = pack_form([1, 512, 128], &fname, None, INPUT_SIDE, &mut rng);
+        let ts = [vec![512], vec![128], vec![m, 512]].map(|s| fill_f32(s, 1.0, &mut rng));
+        let got = run_turned(plan, &target, Weight::Packed(load, bytes.clone()), &ts);
+        let [suh, svh, x] = ts.map(|t| t.floats().unwrap().to_vec());
+        let want = int8_turned(&x, [&suh, &load.unpack_all(&bytes), &svh], 512);
+        let max_d = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_d < 1e-4, "{fname} sk m={m}: max_d={max_d:e}");
+    }
 }
 
 /// Picked MoE pmul1x-f16 and mul1-f16 A8 prefill, bit-exact.

@@ -299,17 +299,17 @@ TM_PICKTX_PIPE_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
 TM_PICKTX_PIPE_SET(q7x, k1, 4u, TM_BOOK_Q7X)
 TM_PICKTX_PIPE_SET(q7x, k1p25, 5u, TM_BOOK_Q7X)
 
-// Decodes one or two pmul1x-f16 tiles into stride-WS scratch.
-template <uint K2, uint WS = 32u, bool COOP = false>
+// Decodes one or two pmul1x tiles into stride-WS scratch.
+template <uint K2, uint WS = 32u, bool COOP = false, uint BOOK = TM_BOOK_PMUL1X_F16, typename E = half>
 static inline void tm_sg_dec(
     uint2 raw0, uint2 raw1, TmWordMap wm, uint sh, uint rsh, uint rsh3,
-    threadgroup half *dst, uint wrt) {
-    half4 wa, wb;
-    tm_decode_fetched<K2, TM_BOOK_PMUL1X_F16>(raw0.x, raw0.y, 0u, wm, sh, rsh, rsh3, wa, wb);
-    tm_tx_put<half, WS>(dst + wrt, wa, wb);
+    threadgroup E *dst, uint wrt) {
+    vec<E, 4> wa, wb;
+    tm_decode_fetched<K2, BOOK>(raw0.x, raw0.y, 0u, wm, sh, rsh, rsh3, wa, wb);
+    tm_tx_put<E, WS>(dst + wrt, wa, wb);
     if constexpr (!COOP) {
-        tm_decode_fetched<K2, TM_BOOK_PMUL1X_F16>(raw1.x, raw1.y, 0u, wm, sh, rsh, rsh3, wa, wb);
-        tm_tx_put<half, WS>(dst + 16u + wrt, wa, wb);
+        tm_decode_fetched<K2, BOOK>(raw1.x, raw1.y, 0u, wm, sh, rsh, rsh3, wa, wb);
+        tm_tx_put<E, WS>(dst + 16u + wrt, wa, wb);
     } else {
         (void)raw1;
     }
@@ -376,65 +376,65 @@ static inline void tm_densetx_sg_emit(
 }
 
 // Runs one chunk across one or two row halves.
-template <uint H1, uint H2, typename Tb, typename Op1, typename Acc1, typename Op2, typename Acc2>
+template <uint H1, uint H2, typename E, typename Tb, typename Op1, typename Acc1, typename Op2, typename Acc2>
 static inline void tm_sg_chunk(
-    device const half *xp, uint k, thread Tb &tb,
+    device const E *xp, uint k, thread Tb &tb,
     thread Op1 &op1, thread Acc1 &acc1, thread Op2 &op2, thread Acc2 &acc2) {
-    using Ta1 = tensor<device half, extents<int32_t, 32, int32_t(H1)>, tensor_inline>;
-    Ta1 ta1((device half *)(xp), extents<int32_t, 32, int32_t(H1)>(), array<int32_t, 2>({1, int(k)}));
+    using Ta1 = tensor<device E, extents<int32_t, 32, int32_t(H1)>, tensor_inline>;
+    Ta1 ta1((device E *)(xp), extents<int32_t, 32, int32_t(H1)>(), array<int32_t, 2>({1, int(k)}));
     op1.run(ta1, tb, acc1);
     if constexpr (H2 > 0u) {
-        using Ta2 = tensor<device half, extents<int32_t, 32, int32_t(H2)>, tensor_inline>;
-        Ta2 ta2((device half *)(xp + ulong(H1) * k), extents<int32_t, 32, int32_t(H2)>(),
+        using Ta2 = tensor<device E, extents<int32_t, 32, int32_t(H2)>, tensor_inline>;
+        Ta2 ta2((device E *)(xp + ulong(H1) * k), extents<int32_t, 32, int32_t(H2)>(),
                 array<int32_t, 2>({1, int(k)}));
         op2.run(ta2, tb, acc2);
     }
 }
 
 // Double-buffered single-SG or cooperative K-loop with stride WS.
-template <uint K2, uint H1, uint H2, uint WS, bool COOP,
-          typename Op1, typename Acc1, typename Op2, typename Acc2>
+template <uint K2, uint H1, uint H2, uint WS, bool COOP, uint BOOK = TM_BOOK_PMUL1X_F16,
+          typename E = half, typename Op1, typename Acc1, typename Op2, typename Acc2>
 static inline void tm_sg_loop_ex(
-    device const half *xt, TmWalk walk, uint k, uint ws_idx, uint cg, uint lane,
-    threadgroup half *ws, thread Op1 &op1, thread Acc1 &acc1, thread Op2 &op2, thread Acc2 &acc2,
+    device const E *xt, TmWalk walk, uint k, uint ws_idx, uint cg, uint lane,
+    threadgroup E *ws, thread Op1 &op1, thread Acc1 &acc1, thread Op2 &op2, thread Acc2 &acc2,
     uint sg_p = 0u) {
     if (walk.blocks == 0u) return;
-    constexpr uint TW = tm_tile_words<K2, TM_BOOK_PMUL1X_F16>();
+    constexpr uint TW = tm_tile_words<K2, BOOK>();
     constexpr uint STEP = 8u * TW;
-    using TbS = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
-    TmWordMap wm = tm_word_map<K2, TM_BOOK_PMUL1X_F16>(lane);
+    using TbS = tensor<threadgroup E, extents<int32_t, 32, 16>, tensor_inline>;
+    TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint sh = (K2 == 8u) ? 20u : wm.sh;
     uint rsh = 32u - sh, rsh3 = 26u - sh;
     uint wrt = (lane >> 2u) * WS + ((lane & 3u) << 1u) + (COOP ? (sg_p << 4u) : 0u);
-    threadgroup half *ws0 = ws + ws_idx * (2u * 16u * WS);
-    threadgroup half *ws1 = ws0 + (16u * WS);
+    threadgroup E *ws0 = ws + ws_idx * (2u * 16u * WS);
+    threadgroup E *ws1 = ws0 + (16u * WS);
     auto tb_e = extents<int32_t, 32, 16>();
     TbS tb0(ws0, tb_e, array<int32_t, 2>({1, int(WS)}));
     TbS tb1(ws1, tb_e, array<int32_t, 2>({1, int(WS)}));
     device const uint *tp =
         (device const uint *)walk.at + cg * TW + (COOP ? (sg_p * STEP) : 0u);
     ulong wstride = walk.stride >> 2u;
-    device const half *xp = xt + (ulong(walk.first) << 7u);
+    device const E *xp = xt + (ulong(walk.first) << 7u);
     uint2 r0w = tm_sg_load<K2>(tp, 0u, lane, wm), r1w = uint2(0u);
     uint2 r2w = tm_sg_load<K2>(tp, 2u * STEP, lane, wm), r3w = uint2(0u);
     if constexpr (!COOP) {
         r1w = tm_sg_load<K2>(tp, STEP, lane, wm);
         r3w = tm_sg_load<K2>(tp, 3u * STEP, lane, wm);
     }
-    tm_sg_dec<K2, WS, COOP>(r0w, r1w, wm, sh, rsh, rsh3, ws0, wrt);
+    tm_sg_dec<K2, WS, COOP, BOOK, E>(r0w, r1w, wm, sh, rsh, rsh3, ws0, wrt);
     r0w = tm_sg_load<K2>(tp, 4u * STEP, lane, wm);
     if constexpr (!COOP) r1w = tm_sg_load<K2>(tp, 5u * STEP, lane, wm);
     tm_sg_sync<COOP>();
     for (uint b = 0u; b < walk.blocks; b++) {
         bool has_nxt = (b + 1u) < walk.blocks;
         tm_sg_chunk<H1, H2>(xp, k, tb0, op1, acc1, op2, acc2);
-        tm_sg_dec<K2, WS, COOP>(r2w, r3w, wm, sh, rsh, rsh3, ws1, wrt);
+        tm_sg_dec<K2, WS, COOP, BOOK, E>(r2w, r3w, wm, sh, rsh, rsh3, ws1, wrt);
         r2w = tm_sg_load<K2>(tp, 6u * STEP, lane, wm);
         if constexpr (!COOP) r3w = tm_sg_load<K2>(tp, 7u * STEP, lane, wm);
         tm_sg_sync<COOP>();
 
         tm_sg_chunk<H1, H2>(xp + 32u, k, tb1, op1, acc1, op2, acc2);
-        tm_sg_dec<K2, WS, COOP>(r0w, r1w, wm, sh, rsh, rsh3, ws0, wrt);
+        tm_sg_dec<K2, WS, COOP, BOOK, E>(r0w, r1w, wm, sh, rsh, rsh3, ws0, wrt);
         if (has_nxt) {
             tp += wstride;
             r0w = tm_sg_load<K2>(tp, 0u, lane, wm);
@@ -443,7 +443,7 @@ static inline void tm_sg_loop_ex(
         tm_sg_sync<COOP>();
 
         tm_sg_chunk<H1, H2>(xp + 64u, k, tb0, op1, acc1, op2, acc2);
-        tm_sg_dec<K2, WS, COOP>(r2w, r3w, wm, sh, rsh, rsh3, ws1, wrt);
+        tm_sg_dec<K2, WS, COOP, BOOK, E>(r2w, r3w, wm, sh, rsh, rsh3, ws1, wrt);
         if (has_nxt) {
             r2w = tm_sg_load<K2>(tp, 2u * STEP, lane, wm);
             if constexpr (!COOP) r3w = tm_sg_load<K2>(tp, 3u * STEP, lane, wm);
@@ -452,7 +452,7 @@ static inline void tm_sg_loop_ex(
 
         tm_sg_chunk<H1, H2>(xp + 96u, k, tb1, op1, acc1, op2, acc2);
         if (has_nxt) {
-            tm_sg_dec<K2, WS, COOP>(r0w, r1w, wm, sh, rsh, rsh3, ws0, wrt);
+            tm_sg_dec<K2, WS, COOP, BOOK, E>(r0w, r1w, wm, sh, rsh, rsh3, ws0, wrt);
             r0w = tm_sg_load<K2>(tp, 4u * STEP, lane, wm);
             if constexpr (!COOP) r1w = tm_sg_load<K2>(tp, 5u * STEP, lane, wm);
             tm_sg_sync<COOP>();
