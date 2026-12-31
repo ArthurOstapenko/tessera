@@ -566,7 +566,7 @@ impl Started {
         let mut step_lp: Vec<StepLogprob> = Vec::new();
         let mut prompt_lp: Vec<StepLogprob> = Vec::new();
         let mut echo_sent = false;
-        let mut text_off = 0usize;
+        let (mut text_off, mut held) = (0usize, Vec::new());
         let mut spec = None;
         while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
             if let Step::PromptLogprobs(chunk) = step {
@@ -607,7 +607,7 @@ impl Started {
                 Ok(choice) => choice,
                 Err(refused) => return self.done(out, Some(refused.body())),
             };
-            crate::echo::shift_offsets(&mut choice, text_off);
+            crate::echo::stream_offsets(&mut choice, text_off, &chunk_lps, &mut held);
             text_off += text.chars().count();
             if !send(self.body(json!([choice]), None)) {
                 return;

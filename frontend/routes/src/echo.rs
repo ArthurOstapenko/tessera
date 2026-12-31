@@ -226,7 +226,48 @@ fn text_logprobs(entries: &[StepLogprob]) -> Value {
                 .collect()
         })
         .collect();
-    json!({"tokens": tokens, "token_logprobs": token_lps, "top_logprobs": top})
+    let bytes = entries.iter().map(|e| e.bytes.as_slice());
+    let (offsets, _) = char_offsets(bytes, &mut Vec::new());
+    json!({
+        "tokens": tokens,
+        "token_logprobs": token_lps,
+        "top_logprobs": top,
+        "text_offset": offsets,
+    })
+}
+
+/// Start of each piece in characters, then the end.
+fn char_offsets<'a>(
+    pieces: impl IntoIterator<Item = &'a [u8]>,
+    held: &mut Vec<u8>,
+) -> (Vec<usize>, usize) {
+    let (mut starts, mut end) = (Vec::new(), 0);
+    for piece in pieces {
+        // Held bytes this piece cannot finish are one U+FFFD.
+        if let Some(&b) = piece.first()
+            && !held.is_empty()
+            && std::str::from_utf8(&[&held[..], &[b]].concat())
+                .is_err_and(|e| e.error_len().is_some())
+        {
+            held.clear();
+            end += 1;
+        }
+        starts.push(end);
+        held.extend_from_slice(piece);
+        // A partial last character waits for the next piece.
+        loop {
+            let (good, bad) = match std::str::from_utf8(held) {
+                Ok(_) => (held.len(), None),
+                Err(e) => (e.valid_up_to(), e.error_len()),
+            };
+            end += String::from_utf8_lossy(&held[..good]).chars().count();
+            held.drain(..good);
+            let Some(bad) = bad else { break };
+            end += 1;
+            held.drain(..bad);
+        }
+    }
+    (starts, end)
 }
 
 /// Formats generated `entries` for chat or text completions.
@@ -238,24 +279,18 @@ pub(crate) fn format_logprobs(kind: Kind, enabled: bool, entries: &[StepLogprob]
     }
 }
 
-/// Sets streamed `text_offset` values starting from `delta` characters.
-pub(crate) fn shift_offsets(choice: &mut Value, delta: usize) {
-    let Some(obj) = choice.get_mut("logprobs").and_then(Value::as_object_mut) else {
+/// Sets streamed `text_offset` after `delta` characters and `held` bytes.
+pub(crate) fn stream_offsets(
+    choice: &mut Value,
+    delta: usize,
+    lps: &[StepLogprob],
+    held: &mut Vec<u8>,
+) {
+    let Some(offsets) = choice.pointer_mut("/logprobs/text_offset") else {
         return;
     };
-    let Some(toks) = obj.get("tokens").and_then(Value::as_array) else {
-        return;
-    };
-    let mut off = delta;
-    let offsets: Vec<usize> = toks
-        .iter()
-        .map(|t| {
-            let cur = off;
-            off += t.as_str().map_or(0, |s| s.chars().count());
-            cur
-        })
-        .collect();
-    obj.insert("text_offset".into(), json!(offsets));
+    let (starts, _) = char_offsets(lps.iter().map(|e| e.bytes.as_slice()), held);
+    *offsets = json!(starts.iter().map(|s| s + delta).collect::<Vec<_>>());
 }
 
 /// Formats OpenAI echoed `logprobs` with null at position 0.
@@ -269,12 +304,9 @@ pub(crate) fn echo_logprobs(
     let mut tokens: Vec<&str> = Vec::with_capacity(total);
     let mut token_lps: Vec<Value> = Vec::with_capacity(total);
     let mut top: Vec<Value> = Vec::with_capacity(total);
-    let mut offsets: Vec<usize> = Vec::with_capacity(total);
     tokens.push(first_token);
     token_lps.push(Value::Null);
     top.push(Value::Null);
-    offsets.push(0);
-    let mut offset = first_token.chars().count();
     for entry in prompt_lps.iter().chain(gen_lps.iter()) {
         tokens.push(entry.token.as_str());
         token_lps.push(json!(entry.logprob));
@@ -285,9 +317,10 @@ pub(crate) fn echo_logprobs(
                 .or_insert_with(|| json!(t.logprob));
         }
         top.push(Value::Object(map));
-        offsets.push(offset);
-        offset += entry.token.chars().count();
     }
+    let bytes = prompt_lps.iter().chain(gen_lps).map(|e| e.bytes.as_slice());
+    let pieces = std::iter::once(first_token.as_bytes()).chain(bytes);
+    let (offsets, end) = char_offsets(pieces, &mut Vec::new());
     (
         json!({
             "tokens": tokens,
@@ -295,7 +328,7 @@ pub(crate) fn echo_logprobs(
             "top_logprobs": top,
             "text_offset": offsets,
         }),
-        offset,
+        end,
     )
 }
 
