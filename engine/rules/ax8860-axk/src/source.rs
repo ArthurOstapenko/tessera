@@ -1,8 +1,10 @@
 //! Kernel files, compiled once for each set of parameters.
 
+use crate::kernel::LANES;
 use ax_tinyc::{asm::print, compile::Source};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
+use tessera_lower::Tree;
 
 type Params = Vec<(&'static str, usize)>;
 
@@ -45,13 +47,17 @@ impl Axk {
         text
     }
 
-    /// Halves `knob` from `most` until it fits.
+    /// Halves `knob` until it fits. Other devices compile nothing.
     pub fn largest(
         &self,
+        tree: &Tree,
         params: &[(&'static str, usize)],
         knob: &'static str,
         most: usize,
     ) -> Option<(&'static str, usize)> {
+        if tree.lanes != LANES {
+            return None;
+        }
         let mut params = params.to_vec();
         params.push((knob, most));
         let mut value = most;
