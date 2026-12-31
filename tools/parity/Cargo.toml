@@ -40,3 +40,4 @@ tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-models = { workspace = true }
 tessera-recipe = { workspace = true }
+tessera-routes = { workspace = true, features = ["testing"] }

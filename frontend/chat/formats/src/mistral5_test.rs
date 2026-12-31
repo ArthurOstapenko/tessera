@@ -26,7 +26,7 @@ fn mistral5_v15_chat() {
     assert!(Mistral5.detect(&s));
     s.dir = &v7;
     assert!(!Mistral5.detect(&s));
-    let j = r#"[{"role":"system","content":"Sys"},{"role":"user","parts":[{"type":"image_url"},{"type":"text","text":"Hi"}]},{"role":"assistant","reasoning":"Ok","tool_calls":[{"function":{"name":"f","arguments":{"a":1}}}]},{"role":"tool","content":"2"}]"#;
+    let j = r#"[{"role":"system","content":"Sys"},{"role":"user","parts":[{"type":"image_url"},{"type":"text","text":"Hi"},{"type":"image_url"}]},{"role":"assistant","reasoning":"Ok","tool_calls":[{"function":{"name":"f","arguments":{"a":1}}}]},{"role":"tool","content":"2"}]"#;
     let msgs: Vec<Message> = from_str(j).unwrap();
     let tools = [json!({"type": "function"})];
     let opts = RenderOptions {
@@ -36,11 +36,12 @@ fn mistral5_v15_chat() {
     };
     let out = Mistral5.render(&msgs, &opts, None).unwrap();
     assert!(out.starts_with("<s>[SYSTEM_PROMPT]Sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
-    assert!(out.contains(r#""reasoning_effort": "low""#) && out.contains("[INST][IMG]Hi[/INST]"));
+    assert!(out.contains(r#""reasoning_effort": "low""#));
+    assert!(out.contains("[INST][IMG]Hi[IMG][/INST]"));
     assert!(out.ends_with(
         r#"[THINK]Ok[/THINK][TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]2[/TOOL_RESULTS]"#
     ));
-    assert_eq!(Mistral5.image_order(&msgs), vec![0]);
+    assert_eq!(Mistral5.image_order(&msgs), vec![0, 1]);
 
     let mut chat = Chat::from_config(&v15, "{}").unwrap();
     let controls = vec!["<s>".into(), "[INST]".into()];

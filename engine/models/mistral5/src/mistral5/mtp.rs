@@ -15,6 +15,7 @@ pub fn mtp_config(target: &Config) -> Config {
     c.stack.layers = 1;
     c.stack.steps = Steps::Plain;
     c.stack.taps.clear();
+    c.multimodal = false;
     c.blocks = vec![BlockSpec {
         mixer: MixerKind::SparseMqa,
         ffn: FfnKind::Moe,

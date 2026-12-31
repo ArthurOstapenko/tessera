@@ -71,6 +71,7 @@ tessera-codec-ds41 = { path = "engine/codecs/ds41" }
 tessera-codec-glm53 = { path = "engine/codecs/glm53" }
 tessera-codec-hy4 = { path = "engine/codecs/hy4" }
 tessera-codec-inkling2 = { path = "engine/codecs/inkling2" }
+tessera-codec-mistral5 = { path = "engine/codecs/mistral5" }
 tessera-codec-nemotron-parse = { path = "engine/codecs/nemotron-parse" }
 tessera-codec-nemotron-transcribe = { path = "engine/codecs/nemotron-transcribe" }
 tessera-codec-qwen3-asr = { path = "engine/codecs/qwen3-asr" }

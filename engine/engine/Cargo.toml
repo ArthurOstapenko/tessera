@@ -20,6 +20,7 @@ tessera-codec-ds41 = { workspace = true }
 tessera-codec-glm53 = { workspace = true }
 tessera-codec-hy4 = { workspace = true }
 tessera-codec-inkling2 = { workspace = true }
+tessera-codec-mistral5 = { workspace = true }
 tessera-codec-nemotron-parse = { workspace = true }
 tessera-codec-nemotron-transcribe = { workspace = true }
 tessera-codec-qwen3-asr = { workspace = true }

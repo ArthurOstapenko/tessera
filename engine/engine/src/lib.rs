@@ -5,6 +5,7 @@ use tessera_codec_ds41 as _;
 use tessera_codec_glm53 as _;
 use tessera_codec_hy4 as _;
 use tessera_codec_inkling2 as _;
+use tessera_codec_mistral5 as _;
 use tessera_codec_nemotron_parse as _;
 use tessera_codec_nemotron_transcribe as _;
 use tessera_codec_qwen3_asr as _;

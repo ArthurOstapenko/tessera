@@ -10,7 +10,7 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights_with};
 use tessera_trace::Linear;
 
-fn ref_mm(x: &[f32], k: usize, w: &[f32], b: Option<&[f32]>) -> Vec<f32> {
+pub(crate) fn ref_mm(x: &[f32], k: usize, w: &[f32], b: Option<&[f32]>) -> Vec<f32> {
     let (m, n) = (x.len() / k, w.len() / k);
     let mut out = Vec::with_capacity(m * n);
     for r in 0..m {
@@ -22,7 +22,7 @@ fn ref_mm(x: &[f32], k: usize, w: &[f32], b: Option<&[f32]>) -> Vec<f32> {
     out
 }
 
-fn ref_rms(x: &[f32], d: usize, w: &[f32], eps: f32) -> Vec<f32> {
+pub(crate) fn ref_rms(x: &[f32], d: usize, w: &[f32], eps: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(x.len());
     for row in x.chunks_exact(d) {
         let rs = (row.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps)

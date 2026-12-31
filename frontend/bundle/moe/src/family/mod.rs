@@ -23,6 +23,7 @@ mod kimi_k31_test;
 pub mod mistral5;
 #[cfg(test)]
 mod mistral5_test;
+mod mistral5_vision;
 pub mod mla;
 #[cfg(test)]
 mod mla_test;

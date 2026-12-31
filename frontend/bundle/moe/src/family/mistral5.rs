@@ -1,5 +1,6 @@
 //! Mistral 5 (NemoChonk) `params.json` config and weight rules.
 
+use super::mistral5_vision;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::error::Error;
@@ -125,6 +126,9 @@ fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
+    if mistral5_vision::has_vision(ask.dir, ask.json, ask.manifest, ask.overrides)? {
+        cfg.multimodal = true;
+    }
     if ask.overrides.uses_tree_verify() {
         cfg.tree_verify = true;
     }
@@ -151,6 +155,9 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let slices = tessera_bundle_core::offer(&cut.dir, cut.manifest)?.slices();
     let make = (FAMILY.rules)(&slices);
     let mut cfg = parse_config(cut.json, cut.sized(FAMILY.part_context))?;
+    if mistral5_vision::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)? {
+        cfg.multimodal = true;
+    }
     if cut.overrides.uses_tree_verify() {
         cfg.tree_verify = true;
     }
@@ -172,6 +179,7 @@ tessera_bundle_core::arch!(
     forward: |_, ask| FAMILY.build(ask, false),
     part: part,
     ple: ple,
+    vision: mistral5_vision::vision,
 );
 
 fn default_one() -> u64 {
@@ -407,6 +415,7 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
         blocks,
         eps: p.norm_eps,
         tree_verify: false,
+        multimodal: false,
     })
 }
 

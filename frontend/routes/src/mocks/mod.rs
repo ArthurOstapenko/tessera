@@ -9,6 +9,7 @@ use crate::http::{Body, Request, Response};
 use crate::responses::MemoryStore;
 use crate::{Fault, Model, Models, Slot, route};
 pub(crate) use chat::MockChat;
+pub use chat::config_chat;
 use detect::MockDetect;
 use embed::MockEmbed;
 pub use generator::MockGenerator;

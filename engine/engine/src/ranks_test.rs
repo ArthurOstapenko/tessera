@@ -79,6 +79,39 @@ fn multimodal_mla_ranks() {
 }
 
 #[test]
+fn multimodal_mistral5_ranks() {
+    use tessera_models::mistral5;
+    let mut c = mistral5::Config::mistral5_small();
+    (c.stack.ffn, c.stack.max_context, c.multimodal) = (512, 32, true);
+    let h = c.stack.hidden as usize;
+    let g = mistral5::stepper::<mistral5::Moe>(&c);
+    let open = |(g, mt), lk| open_on(g, lk, (32, &Recipe::default(), &host_settings()), (17, mt));
+    let emb = (0..3 * h)
+        .map(|i| (((i * 23 + 7) % 19) as f32 - 9.0) * 0.25)
+        .collect();
+    let vis = crate::testing::image(1, [1, 3], emb);
+    let rows: Vec<_> = (0..5)
+        .map(|i| row(0, [2, 10, 10, 10, 5][i], i as u32))
+        .collect();
+    let tail = [row(0, 7, 5)];
+    let ll = |e: &mut Engine| e.last_logits(&rows).unwrap().0;
+    for mt in [true, false] {
+        let mut r = lead_follow((g.clone(), mt), open);
+        let (l, mut a) = (&mut r.lead, open((g.clone(), mt), None));
+        l.set_slot_visual(0, Some(vis.clone()));
+        a.set_slot_visual(0, Some(vis.clone()));
+        let (gv, wv) = (ll(l), ll(&mut a));
+        assert!(rel_err(&gv, &wv) < 1e-4, "moe_tp={mt} visual diff");
+        assert_eq!(l.last(&tail).unwrap(), a.last(&tail).unwrap());
+        l.set_slot_visual(0, None);
+        a.set_slot_visual(0, None);
+        let (gt, wt) = (ll(l), ll(&mut a));
+        assert!(rel_err(&gt, &wt) < 1e-4 && rel_err(&gv, &gt) > 1e-3);
+        r.dismiss();
+    }
+}
+
+#[test]
 fn ranks_park_profile_carries() {
     let g = stepper::<PlainLatent>(&Config::hy4_small());
     let mut ranked = lead_follow(g.clone(), |g, links| open_vis(g, links, Some(2)));

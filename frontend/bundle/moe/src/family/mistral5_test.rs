@@ -1,13 +1,16 @@
 use super::ds41_test::covers;
 use super::mistral5::{mtp_rules, parse_config, parse_mtp_config, rules_with};
+use super::mistral5_vision::{has_vision, load_vision, vision, vision_rules};
 use std::collections::{HashMap, HashSet};
-use tessera_bundle_core::arch::spot;
+use tessera_bundle_core::arch::{Ask, spot};
 use tessera_bundle_core::testing::{FloatOffer, rule_slices, shape_of};
+use tessera_bundle_core::{Overrides, VISION_LOADERS};
 use tessera_checkpoint::Stored;
-use tessera_engine::PathSeg;
+use tessera_engine::mistral5::vision::{VisionConfig, vision_program};
 use tessera_engine::mistral5::{
     BiasSpace, Config, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed, stepper,
 };
+use tessera_engine::{Linear, PathSeg};
 
 const NANO_JSON: &str = r#"{
   "dim": 3072, "vocab_size": 262144, "n_heads": 16, "n_kv_heads": 1, "head_dim": 256,
@@ -136,4 +139,86 @@ fn pruned_flash() {
         assert!(parse_config(&json.replace("[512,1792]", bad), [1, 64]).is_err());
     }
     assert!(parse_config(&json.replace("pruned_v1", "pruned_v2"), [1, 64]).is_err());
+}
+
+#[test]
+fn mistral5_vision_loader() {
+    use tessera_bundle_core::names::resolve;
+    use tessera_bundle_core::testing::St;
+    use tessera_testkit::Scratch;
+    assert!(tessera_engine::registries::find(&VISION_LOADERS, "mistral5").is_some());
+    for oh in [3072u64, 5632] {
+        let mut vc = VisionConfig::mistral5_nano(0);
+        vc.out_hidden = oh;
+        let (g, rules) = (vision_program::<Linear>(&vc), vision_rules(&vc));
+        covers(&g, &rules);
+        let mut sl = rule_slices(&g, &rules, Stored::BF16, |_| false);
+        sl[0].shape = vec![2048, 3, 14, 14];
+        assert_eq!(resolve(&g, &sl, &[&rules]).unwrap().len(), 276);
+    }
+    let sm = VisionConfig::small();
+    let (sg, sr, hid) = (
+        vision_program::<Linear>(&sm),
+        vision_rules(&sm),
+        sm.out_hidden as usize,
+    );
+    let mut vj: serde_json::Value = serde_json::from_str(NANO_JSON).unwrap();
+    vj["dim"] = serde_json::json!(sm.out_hidden);
+    vj["vision_encoder"] = serde_json::json!({"hidden_size":sm.hidden,"num_channels":3,"image_size":64,"max_image_size":64,"patch_size":4,"rope_theta":10000.0,"intermediate_size":sm.intermediate,"num_hidden_layers":sm.depth,"num_attention_heads":sm.heads,"mm_projector_id":"patch_merge","spatial_merge_size":2,"add_pre_mm_projector_layer_norm":true,"adapter_bias":false,"projector_gelu_tanh_approximate":true,"image_token_id":10,"image_break_token_id":12,"image_end_token_id":13});
+    let vis_json = vj.to_string();
+    let mut emb = vec![0.0f32; 16 * hid];
+    for c in 0..hid {
+        (emb[12 * hid + c], emb[13 * hid + c]) = (12.5 + c as f32, 13.75 - c as f32);
+    }
+    let write_vis = |path: &std::path::Path, key: Option<&str>| {
+        let mut st = St::default();
+        for s in rule_slices(&sg, &sr, Stored::F32, |_| false) {
+            let sh = if s.name.contains("patch_conv") {
+                vec![32, 3, 4, 4]
+            } else {
+                s.shape
+            };
+            st.f32(&s.name, &sh, &vec![0.25; sh.iter().product()]);
+        }
+        if let Some(k) = key {
+            st.f32(k, &[16, hid], &emb);
+        }
+        st.write(path);
+    };
+    let (d1, d2) = (Scratch::new("m5-vis-1"), Scratch::new("m5-vis-2"));
+    write_vis(&d1.join("model.safetensors"), Some("tok_embeddings.weight"));
+    let mut st2 = St::default();
+    st2.f32("mm_embeddings.tok_embeddings.weight", &[16, hid], &emb);
+    st2.write(&d2.join("model.safetensors"));
+    write_vis(&d2.join("exlr8-extra-vision.safetensors"), None);
+    let ov = Overrides::default();
+    let mut off = Overrides::default();
+    off.set_vision_path("off".into());
+    let mut cap = Overrides::default();
+    cap.set_vision_max_tokens(16);
+    assert!(!has_vision(&d1, NANO_JSON, None, &ov).unwrap());
+    assert!(has_vision(&d1, &vis_json, None, &ov).unwrap());
+    assert!(!has_vision(&d1, &vis_json, None, &off).unwrap());
+    for (dir, overrides, max_m, side) in [(&*d1, &cap, 16, false), (&*d2, &ov, 64, true)] {
+        let ask = Ask {
+            dir,
+            manifest: None,
+            json: &vis_json,
+            sizes: [1, 64],
+            user: &[],
+            steps: tessera_engine::Steps::Plain,
+            taps: &[],
+            overrides,
+        };
+        let d = vision(&ask).unwrap().unwrap();
+        let ld = load_vision(&d).unwrap();
+        assert_eq!(
+            (d.kind, d.image_token, d.max_merged),
+            ("mistral5", 10, max_m)
+        );
+        assert_eq!(d.vision_path.is_some(), side);
+        assert_eq!(ld.weights.len(), sg.weights.len());
+        assert_eq!(ld.newline.as_deref(), Some(&emb[12 * hid..13 * hid]));
+        assert_eq!(ld.pos_embed.as_deref(), Some(&emb[13 * hid..14 * hid]));
+    }
 }

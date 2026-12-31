@@ -2936,6 +2936,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-codec-mistral5"
+version = "0.1.0"
+dependencies = [
+ "tessera-codec",
+ "tessera-mem",
+]
+
+[[package]]
 name = "tessera-codec-nemotron-parse"
 version = "0.1.0"
 dependencies = [
@@ -3685,6 +3693,7 @@ dependencies = [
  "tessera-codec-glm53",
  "tessera-codec-hy4",
  "tessera-codec-inkling2",
+ "tessera-codec-mistral5",
  "tessera-codec-nemotron-parse",
  "tessera-codec-nemotron-transcribe",
  "tessera-codec-qwen3-asr",
@@ -4724,6 +4733,7 @@ dependencies = [
  "tessera-models",
  "tessera-recipe",
  "tessera-registry",
+ "tessera-routes",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
