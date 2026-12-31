@@ -2630,13 +2630,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-axk"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-sim",
+ "open-ax8860-tinyc",
+ "tessera-ax8860-axk",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
  "open-ax8860-sim",
  "open-ax8860-tinyc",
  "tessera-ax8860",
- "tessera-gpukit",
+ "tessera-ax8860-axk",
  "tessera-graph",
  "tessera-lower",
  "tessera-testkit",

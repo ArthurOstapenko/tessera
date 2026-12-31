@@ -215,6 +215,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="engine/registry">registry/</a></td><td>tessera-registry</td><td>Link-time registries: declaration, selection and faults</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/rules"><b>rules/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-axk">ax8860-axk/</a></td><td>tessera-ax8860-axk</td><td>Builds AX8860P kernels from .axk files for lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
