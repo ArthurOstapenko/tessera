@@ -676,3 +676,61 @@ fn row1_knobs() {
         assert_eq!(fused, want, "{tail}");
     }
 }
+
+#[test]
+fn tri_compact_dense() {
+    let g = common::build_tri_io(512, 512, 1024, 128, true, true, false);
+    let p120 = tessera_lower::Platform::preset("cuda", "sm_120").unwrap();
+    let d120 = Device::default().on(p120).pinned(io_pins(true, true, true));
+    let plan = common::tri_plan(&g, 32, 3, false, &d120);
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name().contains("conv_silu_tri_cuda"))
+        .unwrap();
+    assert_eq!(kit::grid(step).1, 3);
+    let Some(s) = common::live(Backend::Cuda) else {
+        return;
+    };
+    let mut rng = Noise(0xC047_6012);
+    let mut dev = Device::guess(&s).pinned(io_pins(true, true, true));
+    dev.knobs
+        .parse("conv_silu_rms_cuda:compact_slots=1;conv_span_cuda:tri=0")
+        .unwrap();
+    let mut g32 = g;
+    *g32.dims.iter_mut().find(|d| d.name == Seqs).unwrap() = Dim::fixed(Seqs, 32);
+    let p6 = common::tri_plan(&g32, 32, 6, false, &dev);
+    let p12 = common::tri_plan(&g32, 32, 12, false, &dev);
+    let p4 = common::tri_plan(&g32, 32, 4, true, &dev);
+    let mut runner = open(p6.clone(), &s).unwrap();
+    let ws = [512, 512, 1024];
+    let ref_w: Vec<_> = ws
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| load_packed(runner.as_mut(), i, vec![w, 4], true, &mut rng))
+        .collect();
+    let mut store = Store::default();
+    let b6: Vec<_> = (0..6u32).map(|i| (7, i)).collect();
+    let b12: Vec<_> = (6..18u32).map(|i| (7, i)).collect();
+    for (p, batch, tag) in [
+        (&p6, b6.as_slice(), "dense6"),
+        (&p12, b12.as_slice(), "dense12"),
+    ] {
+        runner.replan(p).unwrap();
+        let inp = common::tri_inputs(ws, batch, true, &mut rng);
+        let want = run_kept(&g32, &ref_w, &mut store, 0, &inp).unwrap();
+        let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
+        assert_rel(&runner.run(&vs).unwrap(), &want, 5e-2, tag);
+    }
+    runner.replan(&p4).unwrap();
+    let mix = [(7u32, 18u32), (3, 0), (7, 19), (3, 1)];
+    let acc = common::tri_inputs(ws, &mix, true, &mut rng);
+    common::peek_commit(runner.as_mut(), &acc, 2);
+    let _ = run_kept(&g32, &ref_w, &mut store, 0, &kit::head_rows(&acc, 2)).unwrap();
+    let p1 = common::tri_plan(&g32, 32, 1, false, &dev);
+    runner.replan(&p1).unwrap();
+    let nxt = common::tri_inputs(ws, &[(7, 19)], true, &mut rng);
+    let want = run_kept(&g32, &ref_w, &mut store, 0, &nxt).unwrap();
+    let vs: Vec<_> = nxt.iter().map(Tensor::view).collect();
+    assert_rel(&runner.run(&vs).unwrap(), &want, 5e-2, "compact_commit");
+}

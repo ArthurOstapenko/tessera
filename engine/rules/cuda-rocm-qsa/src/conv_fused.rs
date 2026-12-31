@@ -27,6 +27,8 @@ tessera_lower::knob_table! {
     walk_rows = WALK_ROWS, knob 2..=WALK_MOST;
     min_blocks, knob 1..=16, unset;
     tri = 1, knob 0..=1;
+    compact_slots = 0, knob 0..=1;
+    compact_slots = 1, chip "sm_120";
     fast_math = 0, knob 0..=1;
     fast_math = 1, chip "sm_121";
 }
@@ -458,7 +460,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
         (self.seqs, self.splits), self.rows, self.widths, self.taps, self.dilation,
         self.rms_dims, self.w_form.name(), self.bias_forms.map(bias_mode),
-        self.io_bf16, self.rocm, (self.bound, self.fast_math),
+        self.io_bf16, self.rocm, (self.bound, self.fast_math, self.compact),
     )),
     commit = tri_commit,
     no_spare,
@@ -481,6 +483,7 @@ struct ConvTri {
     rocm: bool,
     bound: Option<usize>,
     fast_math: bool,
+    compact: bool,
 }
 
 fn tri_commit(k: &ConvTri) -> Option<KernelRef> {
@@ -584,10 +587,12 @@ fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
 fn tri_launches(k: &ConvTri, step: &Step) -> Vec<Launch> {
     let b = k.widths.map(|w| w.div_ceil(CHANNELS_PER_CTA));
     let (st, rows) = (tri_state_base(k), k.keeping.rows(k.rows));
-    let shape = Shape::grid(
-        (b[0] + b[1] + b[2], grid_down(k.rows, k.seqs) * k.splits),
-        WARP_THREADS,
-    );
+    let gy = if k.compact {
+        k.rows.most()
+    } else {
+        grid_down(k.rows, k.seqs) * k.splits
+    };
+    let shape = Shape::grid((b[0] + b[1] + b[2], gy), WARP_THREADS);
     let rd = |is: &[usize]| is.iter().map(|&i| step.read(i)).collect::<Vec<_>>();
     let [w0, w1, w2] = k.widths;
     if k.keeping == Keeping::Commits {
@@ -766,6 +771,7 @@ fn find_tri(
     rocm: bool,
     bound: Option<usize>,
     fast_math: bool,
+    compact_slots: bool,
 ) -> Option<Draft> {
     if !matches!(tree.keeping(), Keeping::Stores | Keeping::Peeks) || feeds_post(tree, first.out) {
         return None;
@@ -839,8 +845,15 @@ fn find_tri(
             return None;
         }
     }
+    let splits = if has_bias { 1 } else { first.splits };
+    let compact = !rocm
+        && compact_slots
+        && splits == 1
+        && multi(first.rows)
+        && first.rows.most() < first.seqs
+        && first.rows.most() <= WARP_THREADS;
     let kernel = ConvTri {
-        splits: if has_bias { 1 } else { first.splits },
+        splits,
         seqs: first.seqs,
         rows: first.rows,
         widths: all.map(|s| s.width),
@@ -856,6 +869,7 @@ fn find_tri(
         rocm,
         bound,
         fast_math,
+        compact,
     };
     let mut reads = vec![Read::Node(first.slots), Read::Node(first.positions)];
     reads.extend(all.iter().flat_map(|s| [Read::Node(s.x), Read::Node(s.w)]));
@@ -877,17 +891,23 @@ fn find_tri(
 fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let info = match_info(tree, at, rocm)?;
     let target = plan_target(tree, info.rows.most());
-    let (bound, try_tri, fast_math) = if rocm {
+    let (bound, try_tri, fast_math, compact_slots) = if rocm {
         (
             RocmTune::at(&tree.knobs, target).waves_per_eu(),
             true,
             false,
+            false,
         )
     } else {
         let tune = WalkTune::at(&tree.knobs, target);
-        (tune.min_blocks(), tune.tri() > 0, tune.fast_math() != 0)
+        (
+            tune.min_blocks(),
+            tune.tri() > 0,
+            tune.fast_math() != 0,
+            tune.compact_slots() != 0,
+        )
     };
-    if try_tri && let Some(tri) = find_tri(tree, &info, rocm, bound, fast_math) {
+    if try_tri && let Some(tri) = find_tri(tree, &info, rocm, bound, fast_math, compact_slots) {
         return Some(vec![tri]);
     }
     let kernel = ConvFused {

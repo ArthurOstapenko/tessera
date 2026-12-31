@@ -243,11 +243,23 @@ TESSERA_FN void dense_tile(
     }
 }
 
+#if defined(TESSERA_CUDA)
+// Maps compact CTA y-index to one unique active slot.
+TESSERA_FN u32 compact_slot(const u32* __restrict__ slots, u32 rows) {
+    u32 lane = threadIdx.x, id = lane < rows ? slots[lane] : ~0u;
+    u32 mine = __shfl_sync(0xFFFFFFFFu, id, blockIdx.y);
+    return __ballot_sync(0xFFFFFFFFu, lane < blockIdx.y && id == mine) ? ~0u : mine;
+}
+#endif
+
 // Commits only the final three history rows for slot `s`.
 template <bool IO_BF16>
 TESSERA_FN void commit_fused_impl(
     const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 cta_x, u32 s) {
+#if defined(TESSERA_CUDA)
+    if (gridDim.y < seqs) s = compact_slot(slots, rows);
+#endif
     if (s >= seqs) return;
     u32 lane = threadIdx.x, c = (cta_x * WARP_SZ + lane) << 2u;
     bool on = c < width;
@@ -318,6 +330,9 @@ TESSERA_FN void rows_fused_impl(
             return;
         }
     }
+#if defined(TESSERA_CUDA)
+    if (gridDim.y < seqs) s = compact_slot(slots, rows);
+#endif
     if (s >= seqs) return;
     u32 lane = threadIdx.x, c = (cta_x * WARP_SZ + lane) << 2u, prev = 0u;
     float inv_rms = POST_RMS ? (1.0f / float(rms_dim)) : 0.0f;
