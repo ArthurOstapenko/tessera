@@ -1,5 +1,71 @@
 # Changelog
 
+## [0.8.27](https://github.com/kindlingai/tessera/compare/v0.8.26...v0.8.27) (2026-12-31)
+
+
+### Features
+
+* **ax8860-delta:** add unified conv and gated delta rules ([#5254](https://github.com/kindlingai/tessera/issues/5254)) ([6372b72](https://github.com/kindlingai/tessera/commit/6372b7278cf8c40867aa9b793ba03f375dc08844))
+* **ax8860:** extract shared AX8860P driver into tessera-ax8860-rt and wire feature plumbing ([#5170](https://github.com/kindlingai/tessera/issues/5170)) ([a878977](https://github.com/kindlingai/tessera/commit/a878977cd32e9ace0294279d1c2dc76a145a943b))
+* **ax8860:** lower axis reductions, views, and general gemm ([#5239](https://github.com/kindlingai/tessera/issues/5239)) ([a0bb270](https://github.com/kindlingai/tessera/commit/a0bb270416cc39b4a25504854ec488d5f7e7eb65))
+* **ax8860:** lower KV append, RoPE and attention ([#5209](https://github.com/kindlingai/tessera/issues/5209)) ([d78bddd](https://github.com/kindlingai/tessera/commit/d78bddd6c6d7285524488ce45840f4ded9923c9c))
+* **ax8860:** lower norms, maps, gathers, softmax and argmax ([#5191](https://github.com/kindlingai/tessera/issues/5191)) ([a483124](https://github.com/kindlingai/tessera/commit/a4831244c7cd0114ee94d6bf716fb93a3d9b2e36))
+* **ax8860:** run chains of commands on a resident kernel ([#5247](https://github.com/kindlingai/tessera/issues/5247)) ([7ca0eeb](https://github.com/kindlingai/tessera/commit/7ca0eeb9cf0b37f9cabbaf351e966d825555fb63))
+* **dflash,mistral5:** support tap_mode readout for Mistral 5 sublayer taps ([#5240](https://github.com/kindlingai/tessera/issues/5240)) ([9989144](https://github.com/kindlingai/tessera/commit/9989144748a535c4f58f63780a38c0ad72175df8))
+* **images:** add Klein::edit and POST /v1/images/edits ([#5065](https://github.com/kindlingai/tessera/issues/5065)) ([5354039](https://github.com/kindlingai/tessera/commit/5354039ae5f891c82c3c460dbfa9a1aa083fad36))
+* **metal-trellis-pg:** add Metal 4 picked-group tensor-op and split-NR companion crate ([#5188](https://github.com/kindlingai/tessera/issues/5188)) ([3d95d7e](https://github.com/kindlingai/tessera/commit/3d95d7e3d2abfe768a376d1f91177a20f8c90fb1))
+* **plan:** add AX8860P sim model and skip GPU rules on CPU zones ([#5201](https://github.com/kindlingai/tessera/issues/5201)) ([e0fec75](https://github.com/kindlingai/tessera/commit/e0fec750c1c95c690356a76e3d0ecd3b8da44a00))
+* **platform:** add AX8860P chip specs and .axk extension ([#5200](https://github.com/kindlingai/tessera/issues/5200)) ([efcb661](https://github.com/kindlingai/tessera/commit/efcb6618d65c0cd8f8df0965344aee87b1c5e243))
+* **speculate:** add spec:draft_mode=4 adaptive no-skip mode ([#5230](https://github.com/kindlingai/tessera/issues/5230)) ([90bb951](https://github.com/kindlingai/tessera/commit/90bb95139245cb8a6f028d725eee58d6056b54a9))
+* **tasks:** add --ref, --noise-strength, and --schedule-trunc to image CLI ([#5068](https://github.com/kindlingai/tessera/issues/5068)) ([120d698](https://github.com/kindlingai/tessera/commit/120d698fc615f0e4d4cec6067a0ee4fb2bb43fc9))
+
+
+### Bug Fixes
+
+* **ax8860:** compile output heads with more than 512 MB of weights ([#5219](https://github.com/kindlingai/tessera/issues/5219)) ([b3016fe](https://github.com/kindlingai/tessera/commit/b3016fec5750926bad394b2ea6a5d45bf28136a3))
+* **ax8860:** compute the matmul that the rule accepts ([#5164](https://github.com/kindlingai/tessera/issues/5164)) ([727544b](https://github.com/kindlingai/tessera/commit/727544b4c33970504a49bf3128bf037cd96964bb))
+* **chat:** close thinking block and keep valid effort when Mistral 5 thinking is off ([#5211](https://github.com/kindlingai/tessera/issues/5211)) ([249cb24](https://github.com/kindlingai/tessera/commit/249cb24b2fa0c109d12f6229c4835fee4787e33c))
+* **chat:** derive a named call prefix when the opener has a lookahead ([#5153](https://github.com/kindlingai/tessera/issues/5153)) ([be09209](https://github.com/kindlingai/tessera/commit/be0920952481a80de96af5a09ac4bc97b90cecb1))
+* **cuda-linear:** block decode for all fast_mm_mxfp8 tuning knobs ([#5192](https://github.com/kindlingai/tessera/issues/5192)) ([645d0b8](https://github.com/kindlingai/tessera/commit/645d0b8731d1e58a7c7d0b410841896e22bda5ef))
+* **cuda-relu2:** pin dmix_res_f32 in moe_tc_res_parity ([#5213](https://github.com/kindlingai/tessera/issues/5213)) ([da9bb54](https://github.com/kindlingai/tessera/commit/da9bb5495986a437ecd3a809fdb7906d5b8057cd))
+* **cuda-rocm-bf16:** match grouped_mxfp8 parity to the f32-x exact gate ([#5156](https://github.com/kindlingai/tessera/issues/5156)) ([ecdeb30](https://github.com/kindlingai/tessera/commit/ecdeb303d5cc1d0dbc219a168ece70f567f7069f))
+* **gpukit:** batch 2 gpukit fixes from ArthurOstapenko ([#5147](https://github.com/kindlingai/tessera/issues/5147)) ([a6a8ea7](https://github.com/kindlingai/tessera/commit/a6a8ea7a15c93ca9bfd57c3059b65b85b3949061))
+* **hooks,speculate:** pre-grow dynamic KV pool before evicting retained prefixes ([#5250](https://github.com/kindlingai/tessera/issues/5250)) ([4e19d80](https://github.com/kindlingai/tessera/commit/4e19d8012be2b3680bb69e3800a1b3f54ca295d9))
+* **lower:** refuse generated kernels on ax8860 ([#5166](https://github.com/kindlingai/tessera/issues/5166)) ([08b4a6e](https://github.com/kindlingai/tessera/commit/08b4a6e64abd57b0e101c417f3eb62f6cbfd1c29))
+* **metal-kernels:** run Metal parity tests only on Metal GPUs ([#5210](https://github.com/kindlingai/tessera/issues/5210)) ([0bbf621](https://github.com/kindlingai/tessera/commit/0bbf6217cee954d16984bb349604f6b6f85e2561))
+* **metal-trellis-pg:** fix MSL template params and macro template-arg expansion ([#5206](https://github.com/kindlingai/tessera/issues/5206)) ([f885a21](https://github.com/kindlingai/tessera/commit/f885a21a1b8005dd112558e708d51158ba2a9f26))
+* **plan:** price AX8860P launches and vector work from measurements ([#5215](https://github.com/kindlingai/tessera/issues/5215)) ([af45ce0](https://github.com/kindlingai/tessera/commit/af45ce0433f87a73517bb911219ea2ee46c5890a))
+* **plan:** restore interleaved-AoS compact-scales writer omitted by [#5061](https://github.com/kindlingai/tessera/issues/5061) ([#5173](https://github.com/kindlingai/tessera/issues/5173)) ([2de2c05](https://github.com/kindlingai/tessera/commit/2de2c0562c03d9b94532820627b85f7ecea7ca02))
+
+
+### Performance
+
+* **ax8860:** load full weight rows ahead of the products ([#5189](https://github.com/kindlingai/tessera/issues/5189)) ([fe7e277](https://github.com/kindlingai/tessera/commit/fe7e277f6e2d0349c4758e3ce9622bf1137b1dd1))
+* **cuda-conv:** vectorize BF16 span conv to 128-bit sliding window ([#5235](https://github.com/kindlingai/tessera/issues/5235)) ([c5af972](https://github.com/kindlingai/tessera/commit/c5af9720b0aa14644e7326d9e34de976476bcf48))
+* **cuda-delta-hh:** fuse 32-col WY pass and use FP32 triangular solves ([#5225](https://github.com/kindlingai/tessera/issues/5225)) ([48f28a0](https://github.com/kindlingai/tessera/commit/48f28a0ba1b5be603df1bab1377c241e1a722a63))
+* **cuda-kernels:** vectorize 512-expert biased MoE router ([#5248](https://github.com/kindlingai/tessera/issues/5248)) ([91cd90c](https://github.com/kindlingai/tessera/commit/91cd90cfb7d002d07d92413c0bc20d3b9e173e6e))
+* **cuda-matmul:** unlock Blackwell FastMode and dyn_a4 on sm_120a ([#5229](https://github.com/kindlingai/tessera/issues/5229)) ([23c237f](https://github.com/kindlingai/tessera/commit/23c237fe9c63ae66aedea9c6b6ae4d84a9e43e84))
+* **cuda-mhc:** eliminate wide-residual spills and vectorize to 128-bit ([#5226](https://github.com/kindlingai/tessera/issues/5226)) ([88f79b0](https://github.com/kindlingai/tessera/commit/88f79b04cdb5de153dd64312e1b3c5ede407a5b0))
+* **cuda-mx4:** add async W4A4 up_proj and multi-M-tile expert loop ([#5255](https://github.com/kindlingai/tessera/issues/5255)) ([caf988f](https://github.com/kindlingai/tessera/commit/caf988fb750a2e92d409807483770e9304e8dcbc))
+* **cuda-mx4:** add Blackwell W4A4 FP4-TC prefill for clamped ReLU^2 MoE ([#5224](https://github.com/kindlingai/tessera/issues/5224)) ([0d385aa](https://github.com/kindlingai/tessera/commit/0d385aaf031d675393b1e854ef578b8df8595ae3))
+* **cuda-mx4:** optimize Blackwell W4A8/W4A4 Latent MoE prefill ([#5253](https://github.com/kindlingai/tessera/issues/5253)) ([a10ef49](https://github.com/kindlingai/tessera/commit/a10ef49415ec2bf3cbda4333bad94c2fee92206b))
+* **cuda-relu2:** unlock clamped ReLU^2 zskip and K32 MXFP4 down-mix ([#5238](https://github.com/kindlingai/tessera/issues/5238)) ([36175d4](https://github.com/kindlingai/tessera/commit/36175d4879b75571d8a94bf5b36997933e2ebc52))
+* **engine,gpukit,run-device:** zero-copy async zero_slot for text-only Role::Visual feeds and pinned small-input IoStage ([#5187](https://github.com/kindlingai/tessera/issues/5187)) ([000f4cb](https://github.com/kindlingai/tessera/commit/000f4cbbd097ffb0490c93045968dc656f043bac))
+* **metal-flash:** add zero-smem Metal 4 GQA-16 BF16 prefill kernel ([#5251](https://github.com/kindlingai/tessera/issues/5251)) ([2f4da6d](https://github.com/kindlingai/tessera/commit/2f4da6d27b700431b2b998ff2abaffb648d014f9))
+* **metal-flash:** enable Metal 4 ring BF16/F32 decode in attn_metal ([#5157](https://github.com/kindlingai/tessera/issues/5157)) ([3453e37](https://github.com/kindlingai/tessera/commit/3453e370561af03d0a429d0b5b5c645c90997953))
+* **metal-flash:** extend multi-row decode attention up to 128 rows ([#5222](https://github.com/kindlingai/tessera/issues/5222)) ([2ddff87](https://github.com/kindlingai/tessera/commit/2ddff87b0d57e32c2afc4d41f1c9691f31d6729b))
+* **metal-trellis-pg:** fuse grouped MoE up+gate+down chains ([#5227](https://github.com/kindlingai/tessera/issues/5227)) ([1ed6f3e](https://github.com/kindlingai/tessera/commit/1ed6f3e51d7f07b3769c5ad2dfa71b0beaf3dc8b))
+* **metal-trellis:** add hybrid k4_sg=7 single-simdgroup dense k4 mode ([#5228](https://github.com/kindlingai/tessera/issues/5228)) ([ab3ce9a](https://github.com/kindlingai/tessera/commit/ab3ce9a8354d4d41d5db3d70d1950fbb40a316b4))
+* **metal-trellis:** add INT8 dequant-once prefill, kb&lt;=56 prep, and fix A8 scale pad ([#5221](https://github.com/kindlingai/tessera/issues/5221)) ([21ecbd9](https://github.com/kindlingai/tessera/commit/21ecbd9be36959e22443e1b3d3788af6808798f0))
+* **metal-trellis:** add overlapped Split-K INT8 matmul and BM=48 tile ([#5252](https://github.com/kindlingai/tessera/issues/5252)) ([9042bff](https://github.com/kindlingai/tessera/commit/9042bffa818b15dabb69e79db34efc4698c75da3))
+* **metal-trellis:** extend single-simdgroup tensor-op and fused SwiGLU to k3 ([#5174](https://github.com/kindlingai/tessera/issues/5174)) ([ba7868d](https://github.com/kindlingai/tessera/commit/ba7868d272ebe339e61f99c6c18cbaa36f241092))
+* **speculate,engine:** prune pre-window Role::Taps writes on windowed DFlash prefill ([#5249](https://github.com/kindlingai/tessera/issues/5249)) ([8950c62](https://github.com/kindlingai/tessera/commit/8950c62519f8e579f607d4a179182b1bf4586a59))
+* **speculate:** add O(1) SAM template agreement and progression bypass ([#5186](https://github.com/kindlingai/tessera/issues/5186)) ([c59ccf1](https://github.com/kindlingai/tessera/commit/c59ccf17f5f873ae2e5055c594d09573a6543cdc))
+* **speculate:** unlock paged KV and multi-rank packed prefill in BatchMtp ([#5214](https://github.com/kindlingai/tessera/issues/5214)) ([dabda55](https://github.com/kindlingai/tessera/commit/dabda55589469c1d8da5abde270576ad0c1f60c6))
+* **speculate:** wire ProgVocab from loaded tokenizer into speculative decoders ([#5212](https://github.com/kindlingai/tessera/issues/5212)) ([43a1d53](https://github.com/kindlingai/tessera/commit/43a1d531be8244f8d2f6eb615be09969a4c4cab1))
+* **tree-attn:** add Metal 4 BQ=128 matmul2d tree GQA kernel and 64-split tuning ([#5223](https://github.com/kindlingai/tessera/issues/5223)) ([f12b597](https://github.com/kindlingai/tessera/commit/f12b597801e0700fd63a1f2fe8537cf6f6f82218))
+* **tree-attn:** add native nvfp4_g16 KV support to cuda_tree_gqa_attend ([#5241](https://github.com/kindlingai/tessera/issues/5241)) ([8cdbca8](https://github.com/kindlingai/tessera/commit/8cdbca89fb2e606ba96bf6f166c56cae260effe5))
+
 ## [0.8.26](https://github.com/kindlingai/tessera/compare/v0.8.25...v0.8.26) (2026-12-30)
 
 
