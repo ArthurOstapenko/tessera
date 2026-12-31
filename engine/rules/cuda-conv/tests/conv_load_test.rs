@@ -496,3 +496,189 @@ fn conv_tri_parity() {
     }
     check_tri_gpu(bf);
 }
+
+fn v8_graph(w: u64, max_rows: u64, taps: u64, mode: u8) -> Graph {
+    let dims = vec![
+        Dim::bounded(Seqs, 4),
+        Dim::bounded(Rows, max_rows),
+        Dim::fixed(Hidden, w),
+    ];
+    let (m, r, t, u) = (
+        Model::new(dims),
+        DimExpr::from(Rows),
+        DType::F32,
+        DType::U32,
+    );
+    let (r1, hist) = (vec![r.clone()], taps - 1);
+    let st = TensorType::new(vec![Seqs.into(), hist.into(), Hidden.into()], t);
+    let ps = [
+        port(Role::Tokens, vec![r.clone(), Hidden.into()], t),
+        port(Role::Tokens, vec![Hidden.into(), taps.into()], t),
+        port(Role::Slots, r1.clone(), u),
+        port(Role::Positions, r1.clone(), u),
+        port(Role::Tokens, r1, u),
+    ];
+    let [x, wt, s, p, id] = m.entry(EntryKind::Step, ps);
+    let y = x
+        .scale(1.0)
+        .conv_rows_dynamic(&wt.scale(1.0), 1, &m.kept(st), [&s, &p]);
+    let out = match mode {
+        1 => y.act(Act::Silu).gather(&id),
+        2 => y
+            .act(Act::Silu)
+            .reshape(vec![r, (w / 128).into(), 128u64.into()])
+            .rms(1e-6 / 128.0)
+            .scale(128f32.sqrt().recip())
+            .gather(&id),
+        _ => y.gather(&id),
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+fn v8_feeds(at: &[(u32, u32)], w: usize, taps: usize, d: &mut Noise) -> Vec<Tensor> {
+    let (n, (a, b)): (_, (Vec<_>, Vec<_>)) = (at.len(), at.iter().copied().unzip());
+    vec![
+        noise(vec![n, w], d),
+        noise(vec![w, taps], d),
+        Tensor::u32(vec![n], a),
+        Tensor::u32(vec![n], b),
+        Tensor::u32(vec![n], (0..n as u32).collect()),
+    ]
+}
+
+fn check_v8_gpu(bf: Pins) {
+    let Some(set) = gpu_runs(Backend::Cuda).filter(visible) else {
+        return;
+    };
+    let dev = Device::guess(&set).pinned(bf);
+    let pack = |lens: &[(u32, u32, u32)]| -> Vec<(u32, u32)> {
+        lens.iter()
+            .flat_map(|&(s, p0, n)| run_of(s, p0, n))
+            .collect()
+    };
+    let s1 = pack(&[(0, 0, 137), (1, 0, 199), (2, 0, 95), (3, 0, 81)]);
+    let s2 = pack(&[(0, 137, 128), (1, 199, 128), (2, 95, 128), (3, 81, 128)]);
+    let big = pack(&[(0, 0, 1031), (1, 0, 1017), (2, 0, 1025), (3, 0, 1023)]);
+    type SpanSteps<'a> = &'a [&'a [(u32, u32)]];
+    let cases: &[(u64, u64, u64, u8, SpanSteps<'_>)] = &[
+        (7680, 512, 4, 0, &[&s1, &s2]),
+        (7680, 512, 4, 1, &[&s1, &s2]),
+        (7680, 512, 4, 2, &[&s1, &s2]),
+        (7680, 4096, 4, 1, &[&big]),
+        (384, 512, 4, 2, &[&s1, &s2]),
+        (256, 512, 3, 1, &[&s1, &s2]),
+    ];
+    for &(w, mr, taps, mode, steps) in cases {
+        let g = v8_graph(w, mr, taps, mode);
+        let (mut d, mut st) = (Noise(0xB800_7680 ^ w ^ u64::from(mode)), Store::default());
+        let first = steps[0].len() as u64;
+        let mut r = open(lo(&g, 4, first, false, &dev), &set).unwrap();
+        for (i, at) in steps.iter().enumerate() {
+            let inp = v8_feeds(at, w as usize, taps as usize, &mut d);
+            if i > 0 {
+                r.replan(&lo(&g, 4, at.len() as u64, false, &dev)).unwrap();
+            }
+            let want = run_kept(&g, &[], &mut st, 0, &inp).unwrap();
+            let got = run_t(&mut r, &inp);
+            let off = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            assert!(
+                off < 5e-2,
+                "v8 w={w} taps={taps} mode={mode} step={i} off={off:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conv_v8_span() {
+    let bf = Pins::all(BF16_FORM).activations(BF16_FORM);
+    let dev = spark_dev().pinned(bf.clone());
+    fn find(p: &Plan) -> &Step {
+        p.steps
+            .iter()
+            .find(|s| s.kernel.name() == "conv_span_cuda_bf16")
+            .unwrap()
+    }
+    for (mode, want) in [
+        (0u8, "cc_span64_bf16_s_v8_io"),
+        (1, "cc_span64_bf16_s_v8_io"),
+        (2, "cc_span64_bf16_s_v8_rms_io"),
+    ] {
+        let p = lo(&v8_graph(7680, 4096, 4, mode), 4, 4096, false, &dev);
+        let st = find(&p);
+        let (e, t) = cuda_src(st.kernel.source());
+        assert!(e == want && t.contains("#define CC_VEC8 1"));
+        let ls = st.kernel.launches(st);
+        assert!(ls.len() == 2);
+        assert!(matches!(
+            ls[0].shape,
+            Shape::Grid {
+                across: 960,
+                threads: 64,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ls[1].shape,
+            Shape::Grid {
+                across: 60,
+                threads: 64,
+                ..
+            }
+        ));
+    }
+    // Larger prefill scales macro-tile rows to 128.
+    let p32k = lo(&v8_graph(7680, 32768, 4, 1), 4, 32768, false, &dev);
+    let s32k = find(&p32k);
+    assert!(matches!(
+        s32k.kernel.launches(s32k)[0].shape,
+        Shape::Grid {
+            across: 3840,
+            threads: 64,
+            ..
+        }
+    ));
+    // Custom rtile disables adaptive macro-tile scaling.
+    let mut cd = dev.clone();
+    cd.knobs.parse("conv_span_cuda:rtile=32").unwrap();
+    let pc = lo(&v8_graph(7680, 4096, 4, 1), 4, 4096, false, &cd);
+    let sc = find(&pc);
+    assert_eq!(
+        cuda_src(sc.kernel.source()).0,
+        "cc_span64_bf16_s_w2_r32_v8_io"
+    );
+    assert!(matches!(
+        sc.kernel.launches(sc)[0].shape,
+        Shape::Grid {
+            across: 1920,
+            threads: 64,
+            ..
+        }
+    ));
+    // Non-multiple-of-8 widths fall back cleanly to vec4.
+    let p12 = lo(&v8_graph(12, 512, 4, 1), 4, 80, false, &dev);
+    let (e12, t12) = cuda_src(find(&p12).kernel.source());
+    assert!(e12 == "cc_span64_bf16_s_io" && !t12.contains("#define CC_VEC8 1"));
+    // Peek and commit twins preserve vec8 grid geometry.
+    let pk = lo(&v8_graph(7680, 4096, 4, 1), 4, 4096, true, &dev);
+    let ps = find(&pk);
+    let cs = &pk.steps[pk.commit().start];
+    assert!(pk.promotes == 0);
+    assert!(matches!(
+        ps.kernel.launches(ps)[0].shape,
+        Shape::Grid {
+            across: 960,
+            threads: 64,
+            ..
+        }
+    ));
+    assert!(matches!(
+        cs.kernel.launches(cs)[0].shape,
+        Shape::Grid {
+            across: 60,
+            threads: 64,
+            ..
+        }
+    ));
+    check_v8_gpu(bf);
+}

@@ -16,6 +16,7 @@ const SPAN_ROWS: usize = 65;
 const MAX_HIST: usize = 16;
 const DEFAULT_WARPS: usize = 2;
 const DEFAULT_SPAN_BLK: usize = 8;
+const DEFAULT_V8_BLK: usize = 16;
 const MAX_SM_THREADS: usize = 1024;
 const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
@@ -102,7 +103,14 @@ fn out_entry(span: bool, commit: bool, bf16: bool, dynamic: bool) -> &'static st
         (self.post, self.rms_dim, self.eps.to_bits()),
         self.w_form.name(),
         self.io_flags,
-        (self.warps, self.rtile, self.min_blocks, self.fast_math, self.early),
+        (
+            self.warps,
+            self.rtile,
+            self.rmult,
+            self.min_blocks,
+            self.fast_math,
+            self.early,
+        ),
     )),
     commit = self.keeping.twin(|keeping| CudaConv { keeping, ..*self }),
     no_spare,
@@ -126,6 +134,7 @@ struct CudaConv {
     io_flags: u8,
     warps: usize,
     rtile: usize,
+    rmult: usize,
     min_blocks: Option<u32>,
     fast_math: bool,
     early: bool,
@@ -134,6 +143,23 @@ struct CudaConv {
 impl CudaConv {
     fn bf16(&self, bit: u8) -> bool {
         (self.io_flags & (1 << bit)) != 0
+    }
+
+    fn vec8(&self) -> bool {
+        self.span
+            && !self.dynamic
+            && self.w_form.name() == "bf16"
+            && self.bf16(0)
+            && self.bf16(2)
+            && self.width.is_multiple_of(8)
+    }
+
+    fn elem_vec(&self) -> usize {
+        if self.vec8() { 8 } else { 4 }
+    }
+
+    fn r_step(&self) -> usize {
+        self.rtile * self.rmult
     }
 
     fn threads(&self) -> usize {
@@ -153,19 +179,27 @@ impl CudaConv {
     }
 }
 
-type SpanEntryMap = Mutex<HashMap<(&'static str, usize, usize, bool, bool), &'static str>>;
+type SpanEntryMap = Mutex<HashMap<(&'static str, usize, usize, bool, bool, bool), &'static str>>;
 
-fn custom_entry(base: &'static str, w: usize, r: usize, rms: bool, io: bool) -> &'static str {
+fn custom_entry(
+    base: &'static str,
+    w: usize,
+    r: usize,
+    v8: bool,
+    rms: bool,
+    io: bool,
+) -> &'static str {
     static NAMES: OnceLock<SpanEntryMap> = OnceLock::new();
     let mut map = NAMES.get_or_init(Default::default).lock().unwrap();
-    map.entry((base, w, r, rms, io)).or_insert_with(|| {
+    map.entry((base, w, r, v8, rms, io)).or_insert_with(|| {
         let g = if w != 0 {
             format!("_w{w}_r{r}")
         } else {
             String::new()
         };
         let s = format!(
-            "{base}{g}{}{}",
+            "{base}{g}{}{}{}",
+            if v8 { "_v8" } else { "" },
             if rms { "_rms" } else { "" },
             if io { "_io" } else { "" }
         );
@@ -177,17 +211,19 @@ fn conv_source(k: &CudaConv) -> Source {
     let cm = !k.span && k.keeping == Keeping::Commits;
     let base = out_entry(k.span, cm, k.w_form.name() == "bf16", k.dynamic);
     let cg = k.span && (k.warps != DEFAULT_WARPS || k.rtile != RTILE);
+    let v8 = k.vec8();
     let rms = k.span && k.post == 5;
     let io = if cm {
         k.bf16(0)
     } else {
         k.io_flags != 0 || k.post >= 3
     };
-    let entry = if cg || rms || io {
+    let entry = if cg || v8 || rms || io {
         custom_entry(
             base,
             if cg { k.warps } else { 0 },
             if cg { k.rtile } else { 0 },
+            v8,
             rms,
             io,
         )
@@ -197,6 +233,9 @@ fn conv_source(k: &CudaConv) -> Source {
     let mut defs = Vec::new();
     if io {
         defs.push(("CC_IO_ABI", 1));
+    }
+    if v8 {
+        defs.push(("CC_VEC8", 1));
     }
     if rms {
         defs.push(("CC_POST_RMS", 1));
@@ -232,13 +271,14 @@ fn conv_accepts(k: &CudaConv, input: usize, form: &dyn Stored) -> bool {
 
 fn conv_load(k: &CudaConv, _: usize) -> Option<Load> {
     let (rows, threads, smem) = (k.rows.most().max(1), k.threads(), k.smem());
-    let cb = k.width.div_ceil(threads * 4);
+    let cb = k.width.div_ceil(threads * k.elem_vec());
+    let r_step = k.r_step();
     let (groups, trips, in_rows) = if k.span {
         let h = (k.taps - 1) * k.dilation;
         (
-            rows.div_ceil(k.rtile) * cb,
-            k.rtile as f64,
-            rows + h * rows.div_ceil(k.rtile),
+            rows.div_ceil(r_step) * cb,
+            r_step as f64,
+            rows + h * rows.div_ceil(r_step),
         )
     } else if rows == 1 {
         (cb, 1.0, rows)
@@ -285,7 +325,8 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     let pa = usize::from(k.post)
         | (usize::from(k.io_flags) << 8)
         | (k.rms_dim << 16)
-        | (usize::from(k.early) << 24);
+        | (usize::from(k.early) << 24)
+        | ((k.rmult - 1) << 25);
     let mut base = rd(&[0, 1, 2, 3]);
     base.extend([
         res,
@@ -305,7 +346,7 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
             shape: grid(cb * if rows.most() == 1 { 1 } else { k.seqs }, ROWS_THREADS),
         }];
     }
-    let (threads, cb) = (k.threads(), k.width.div_ceil(k.threads() * 4));
+    let (threads, cb) = (k.threads(), k.width.div_ceil(k.threads() * k.elem_vec()));
     let mut st_args = base.clone();
     base.push(Arg::count(0));
     st_args.push(Arg::count(1));
@@ -315,7 +356,7 @@ fn conv_launches(k: &CudaConv, step: &Step) -> Vec<Launch> {
     }
     let out = Launch {
         args: base,
-        shape: grid(rows.most().div_ceil(k.rtile) * cb, threads),
+        shape: grid(rows.most().div_ceil(k.r_step()) * cb, threads),
     };
     let st = Launch {
         args: st_args,
@@ -685,6 +726,19 @@ fn propose_tri(tree: &Tree, at: T) -> Option<Draft> {
     )
 }
 
+fn span_rmult(rows: usize, cb: usize, rtile: usize, units: usize, custom_rtile: bool) -> usize {
+    if custom_rtile {
+        return 1;
+    }
+    let min_ctas = units.max(1) * 12;
+    for m in [8usize, 4, 2] {
+        if cb.saturating_mul(rows.div_ceil(rtile * m)) >= min_ctas {
+            return m;
+        }
+    }
+    1
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tri = propose_tri(tree, at);
     let Some(site) = match_site(tree, at) else {
@@ -754,9 +808,26 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if req_blk.is_some_and(|mb| mb > max_blk) {
         return None;
     }
+    let fast_math = span_tune.fast_math() != 0;
+    let vec8 = span
+        && !dynamic
+        && w_form.name() == "bf16"
+        && (io_flags & 5) == 5
+        && width.is_multiple_of(8);
+    let def_blk = if vec8 && fast_math {
+        DEFAULT_V8_BLK
+    } else {
+        DEFAULT_SPAN_BLK
+    };
     let min_blocks = req_blk
         .map(|mb| mb as u32)
-        .or_else(|| (span && DEFAULT_SPAN_BLK > max_blk).then_some(max_blk as u32));
+        .or_else(|| (span && def_blk > max_blk).then_some(max_blk as u32));
+    let rmult = if vec8 {
+        let cb = width.div_ceil(warps * 32 * 8);
+        span_rmult(rows.most(), cb, rtile, tree.units, rtile != RTILE)
+    } else {
+        1
+    };
     let k = CudaConv {
         span,
         seqs,
@@ -774,8 +845,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         io_flags,
         warps,
         rtile,
+        rmult,
         min_blocks,
-        fast_math: span_tune.fast_math() != 0,
+        fast_math,
         early: !dynamic && tree.weighed(w),
     };
     let single = Draft::new(k, reads, rows.most() * width);
