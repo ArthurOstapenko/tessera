@@ -1,4 +1,4 @@
-// Exact tree-topology GQA/MHA attention (head_dim <= 256, sinks, split-K, F32/BF16/FP8).
+// Exact tree GQA/MHA attention (head_dim <= 256, F32/BF16/FP8/NVFP4).
 
 #include "tree_common.cuh"
 
@@ -128,5 +128,6 @@ TESSERA_FN void tree_gqa_body(
 DEFINE_TREE_GQA(tree_gqa_attend_fp8, 0u)
 DEFINE_TREE_GQA(tree_gqa_attend_bf16, 1u)
 DEFINE_TREE_GQA(tree_gqa_attend_f32, 2u)
+DEFINE_TREE_GQA(tree_gqa_attend_nvfp4, 4u)
 
 #endif

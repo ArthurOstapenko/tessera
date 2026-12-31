@@ -1,4 +1,4 @@
-//! CUDA tree-topology GQA/MHA attention (head_dim <= 256, sinks, split-K, F32/BF16/FP8).
+//! CUDA tree GQA/MHA attention (head_dim <= 256, F32/BF16/FP8/NVFP4).
 
 use crate::common::{
     AttendSpec, LOCAL, TreeAttendSite, gqa_tile_across, io_match, match_tree_attend, split_count,
@@ -56,10 +56,13 @@ fn gqa_entry(kv_name: &str, dim: usize, mode: GqaMode) -> Option<&'static str> {
         match (kv_name, dim) {
             ("fp8", 64) => Some("tree_gqa_tc_fp8_d64"),
             ("bf16", 64) => Some("tree_gqa_tc_bf16_d64"),
+            ("nvfp4_g16", 64) => Some("tree_gqa_tc_nvfp4_d64"),
             ("fp8", 128) => Some("tree_gqa_tc_fp8_d128"),
             ("bf16", 128) => Some("tree_gqa_tc_bf16_d128"),
+            ("nvfp4_g16", 128) => Some("tree_gqa_tc_nvfp4_d128"),
             ("fp8", 256) => Some("tree_gqa_tc_fp8_d256"),
             ("bf16", 256) => Some("tree_gqa_tc_bf16_d256"),
+            ("nvfp4_g16", 256) => Some("tree_gqa_tc_nvfp4_d256"),
             _ => None,
         }
     } else {
@@ -67,6 +70,7 @@ fn gqa_entry(kv_name: &str, dim: usize, mode: GqaMode) -> Option<&'static str> {
             "fp8" => Some("tree_gqa_attend_fp8"),
             "bf16" => Some("tree_gqa_attend_bf16"),
             "f32" => Some("tree_gqa_attend_f32"),
+            "nvfp4_g16" => Some("tree_gqa_attend_nvfp4"),
             _ => None,
         }
     }
@@ -269,6 +273,11 @@ fn gqa_launches(k: &CudaTreeGqaAttend, step: &Step) -> Vec<Launch> {
 fn check_gqa(tree: &Tree, at: T, mode: GqaMode) -> Option<Result<Vec<Draft>, String>> {
     let s: TreeAttendSite = match_tree_attend(tree, at, false)?;
     if s.k_dim > 256 || s.v_dim > 256 || s.k_form.name() != s.v_form.name() {
+        return None;
+    }
+    if s.k_form.name() == "nvfp4_g16"
+        && (!s.k_dim.is_multiple_of(16) || !s.v_dim.is_multiple_of(16))
+    {
         return None;
     }
     let tune = tree_tune(tree, s.rows);

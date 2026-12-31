@@ -102,13 +102,19 @@ TESSERA_FN void tree_store_f32_or_bf16(void* p, u64 idx, float v, u32 is_bf16) {
     }
 }
 
-// KV_FMT: 0 FP8, 1 BF16, 2 F32, 3 INT4.
+// KV_FMT: 0=FP8 1=BF16 2=F32 3=INT4 4=NVFP4.
 template <u32 KV_FMT>
 TESSERA_FN float tree_load_kv(const void* p, u64 idx) {
     if constexpr (KV_FMT == 0u) {
         return tree_e4m3_to_f32(static_cast<const u8*>(p)[idx]);
     } else if constexpr (KV_FMT == 1u) {
         return tree_bf16_to_f32(static_cast<const u16*>(p)[idx]);
+    } else if constexpr (KV_FMT == 4u) {
+        const u8* g = static_cast<const u8*>(p) + (idx >> 4u) * 9ull;
+        u32 e = u32(idx & 15u);
+        u8 b = g[1u + (e >> 1u)];
+        u32 nib = (e & 1u) ? (u32(b) >> 4u) : (u32(b) & 0xFu);
+        return prim::from_e2m1(nib) * tree_e4m3_to_f32(g[0]);
     } else {
         return static_cast<const float*>(p)[idx];
     }
@@ -336,6 +342,46 @@ TESSERA_FN void tree_mma16(float d[4], const u32 a[4], const u32 b[2]) {
     } else {
         mma::mma_m16n8k16(d, a, b);
     }
+}
+
+TESSERA_FN uint4 tree_nvfp4_f16x8(u32 q, u32 sc_h2, float sc) {
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    (void)sc;
+    u32 h0, h1, h2, h3;
+    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(q));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h0) : "r"(sc_h2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h1) : "r"(sc_h2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h2) : "r"(sc_h2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h3) : "r"(sc_h2));
+    return make_uint4(h0, h1, h2, h3);
+#else
+    (void)sc_h2;
+    auto pair = [&](u32 b) -> u32 {
+        return mma::f32x2_to_f16x2(
+            prim::from_e2m1(b & 0xFu) * sc, prim::from_e2m1((b >> 4u) & 0xFu) * sc);
+    };
+    return make_uint4(pair(q), pair(q >> 8u), pair(q >> 16u), pair(q >> 24u));
+#endif
+}
+
+TESSERA_FN void tree_unpack_nvfp4_f16x16(const u8* g, bool use_ldg, uint4& d0, uint4& d1) {
+    auto rd = [&](u32 i) -> u8 { return use_ldg ? __ldg(g + i) : g[i]; };
+    u8 sb = rd(0u);
+    u32 q0 = u32(rd(1u)) | (u32(rd(2u)) << 8u) | (u32(rd(3u)) << 16u) | (u32(rd(4u)) << 24u);
+    u32 q1 = u32(rd(5u)) | (u32(rd(6u)) << 8u) | (u32(rd(7u)) << 16u) | (u32(rd(8u)) << 24u);
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    u32 sc_h2 = mma::e4m3x2_to_f16x2(u16(sb) | (u16(sb) << 8u));
+    float sc = 0.0f;
+#else
+    u32 sc_h2 = 0u;
+    float sc = tree_e4m3_to_f32(sb);
+#endif
+    d0 = tree_nvfp4_f16x8(q0, sc_h2, sc);
+    d1 = tree_nvfp4_f16x8(q1, sc_h2, sc);
 }
 #endif
 

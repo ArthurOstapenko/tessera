@@ -11,7 +11,9 @@ use tessera_graph::DType::{F32, U32};
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{Act, EntryKind::Step, Graph, Mask, Role, Shape, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored};
+use tessera_lower::form::{
+    BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_G16_FORM,
+};
 use tessera_lower::{Device, Pins, Plan, Platform, Settings, Source, kept, lower};
 use tessera_rule_cases::testing::cuda::with_knobs;
 use tessera_rule_cases::testing::{gpu_runs, has_step, names};
@@ -369,15 +371,22 @@ fn tree_gqa_tc_parity() {
     };
     let on = |forms, paged| kv_dev(Device::default().on(plat.clone()), forms, paged);
     let knobs = |dev: &Device, ks: &[&str]| with_knobs(dev.clone(), "cuda_tree_attn", ks);
-    let tol = |kv: &dyn Stored| if kv.name() == "bf16" { 1e-2 } else { 5e-2 };
+    let tol = |kv: &dyn Stored| match kv.name() {
+        "bf16" | "nvfp4_g16" => 1e-2,
+        _ => 5e-2,
+    };
     let parents: &[i32] = &[-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7];
-    let (bf, fp, mx0) = (BF16_FORM, FP8_FORM, Some("gqa_mx8=0"));
+    let (bf, fp, n4, mx0) = (BF16_FORM, FP8_FORM, NVFP4_G16_FORM, Some("gqa_mx8=0"));
     let mut cases = vec![
         ([16, 2, 64, 64, 11, 1, 0], bf, None),
+        ([16, 2, 64, 64, 11, 1, 0], n4, None),
         ([32, 4, 128, 288, 10, 2, 1], bf, None),
         ([32, 4, 128, 288, 8, 1, 1], fp, mx0),
+        ([32, 4, 128, 288, 10, 2, 1], n4, None),
+        ([16, 2, 128, 96, 8, 0, 65], n4, None),
         ([16, 2, 256, 288, 8, 1, 1], bf, None),
         ([16, 2, 256, 288, 8, 0, 0], fp, mx0),
+        ([16, 2, 256, 288, 8, 1, 1], n4, None),
     ];
     if plat.mxfp8_tile().is_some() {
         cases.push(([8, 8, 64, 288, 12, 0, 1], fp, None));
@@ -392,7 +401,12 @@ fn tree_gqa_tc_parity() {
         let base = on([if sm == 0 { F32_FORM } else { BF16_FORM }, kv_f], paged);
         let [p0, p1] = lp2(&g, pre_n, m, &knobs(&base, knob.as_slice()));
         let ps = lp(&g, m, pre_n + m, &knobs(&base, &["gqa_tc=0"]));
-        let want = format!("tree_gqa_tc_{}_d{d}", kv_f.name());
+        let tag = if kv_f.name() == "nvfp4_g16" {
+            "nvfp4"
+        } else {
+            kv_f.name()
+        };
+        let want = format!("tree_gqa_tc_{tag}_d{d}");
         assert_eq!(fixed(&p1, "cuda_tree_gqa_attend").1, want);
         let mk = |rows, hi, sd| {
             let xs = attn_inputs([h, kvh, d], 2, rows, sm, sd);
@@ -412,7 +426,7 @@ fn tree_gqa_tc_parity() {
     let m1 = vec![8, 1, 0, 8, 1, 0, 8, 3, 0, 8, 3, 0, 8, 7, 0, 8, 5, 0];
     let rows1 = [vec![0, 1, 0, 1, 1, 0], vec![8, 8, 9, 9, 10, 10], m1];
     let dec = attn_inputs([16, 4, 128], 2, rows1, 1, 75);
-    for kv_f in [BF16_FORM, FP8_FORM] {
+    for kv_f in [BF16_FORM, FP8_FORM, NVFP4_G16_FORM] {
         let dtc = on([BF16_FORM, kv_f], false);
         let (p0, p1) = (lp(&gms, 16, 8, &dtc), lp(&gms, 6, 12, &dtc));
         let ps = lp(&gms, 6, 12, &knobs(&dtc, &["gqa_tc=0"]));
@@ -425,6 +439,93 @@ fn tree_gqa_tc_parity() {
     assert_eq!(entry, "tree_gqa_tc_bf16_d64");
     let define = "#define TREE_GQA_TC_MIN_BLOCKS 3";
     assert!(text.iter().any(|s| s.contains(define)));
+}
+
+#[test]
+fn tree_gqa_nvfp4_parity() {
+    let parents: &[i32] = &[-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7];
+    for chip in ["sm_120", "sm_121"] {
+        let plat = Platform::preset("cuda", chip).unwrap();
+        for d in [64usize, 128, 256] {
+            let g = gqa_graph(1, 320, [16, 2, d as u64], Mask::Causal, None, 1);
+            let dev = kv_dev(
+                Device::default().on(plat.clone()),
+                [BF16_FORM, NVFP4_G16_FORM],
+                true,
+            );
+            let p_tc = lp(&g, 8, 288, &dev);
+            assert!(!has_step(&p_tc, "tree_attend_portable"));
+            assert_eq!(
+                fixed(&p_tc, "cuda_tree_gqa_attend").1,
+                format!("tree_gqa_tc_nvfp4_d{d}")
+            );
+            let d_sc = with_knobs(dev, "cuda_tree_attn", &["gqa_tc=0"]);
+            let p_sc = lp(&g, 8, 288, &d_sc);
+            assert!(!has_step(&p_sc, "tree_attend_portable"));
+            assert_eq!(
+                fixed(&p_sc, "cuda_tree_gqa_attend").1,
+                "tree_gqa_attend_nvfp4"
+            );
+        }
+    }
+    let cpu = Settings::default();
+    let g_cpu = gqa_graph(1, 320, [16, 2, 128], Mask::Causal, None, 1);
+    let cdev_chk = kv_dev(Device::guess(&cpu), [F32_FORM, NVFP4_G16_FORM], true);
+    assert!(has_step(
+        &lp(&g_cpu, 8, 288, &cdev_chk),
+        "tree_attend_portable"
+    ));
+    let gp = gqa_graph(1, 320, [16, 2, 128], Mask::Causal, None, 1);
+    let Some((settings, plat)) = cuda_tc(&gp) else {
+        return;
+    };
+    for (d, pre_n, sm, paged) in [
+        (64usize, 64, 1, false),
+        (128, 288, 2, true),
+        (256, 288, 1, true),
+    ] {
+        let m = parents.len();
+        let g = gqa_graph(
+            1,
+            (pre_n + m + 16) as u64,
+            [16, 2, d as u64],
+            Mask::Causal,
+            None,
+            sm,
+        );
+        let cdev = kv_dev(Device::guess(&cpu), [F32_FORM, NVFP4_G16_FORM], paged);
+        let [cp0, cp1] = lp2(&g, pre_n, m, &cdev);
+        assert!(has_step(&cp1, "tree_attend_portable"));
+        let gdev = kv_dev(
+            Device::default().on(plat.clone()),
+            [F32_FORM, NVFP4_G16_FORM],
+            paged,
+        );
+        let [gp0, gp1] = lp2(&g, pre_n, m, &gdev);
+        let gps = lp(
+            &g,
+            m,
+            pre_n + m,
+            &with_knobs(gdev, "cuda_tree_attn", &["gqa_tc=0"]),
+        );
+        assert_eq!(
+            fixed(&gp1, "cuda_tree_gqa_attend").1,
+            format!("tree_gqa_tc_nvfp4_d{d}")
+        );
+        assert_eq!(
+            fixed(&gps, "cuda_tree_gqa_attend").1,
+            "tree_gqa_attend_nvfp4"
+        );
+        let x0 = attn_inputs([16, 2, d], 2, chain(pre_n), sm, 51);
+        let x1 = attn_inputs([16, 2, d], 2, tree(pre_n, parents), sm, 57);
+        let pref = run_seq(&cpu, &[&cp0, &cp1], &[&x0, &x1], paged);
+        let got_tc = run_seq(&settings, &[&gp0, &gp1], &[&x0, &x1], paged);
+        let got_sc = run_seq(&settings, &[&gp0, &gps], &[&x0, &x1], paged);
+        let d_tc = max_diff(fl(&got_tc[1]), fl(&pref[1]));
+        let d_sc = max_diff(fl(&got_sc[1]), fl(&pref[1]));
+        assert!(d_tc <= 1e-2, "d={d} tc vs portable diff {d_tc}");
+        assert!(d_sc <= 1e-2, "d={d} scalar vs portable diff {d_sc}");
+    }
 }
 
 #[test]

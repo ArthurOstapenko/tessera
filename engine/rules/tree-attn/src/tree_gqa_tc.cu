@@ -180,7 +180,7 @@ TESSERA_FN void gqa_build_slots(
     meta.num_slots = ns;
 }
 
-template <u32 BN, u32 N_PTRS, u32 ELEM_BYTES, u32 D>
+template <u32 BN, u32 N_PTRS, u32 ROW_BYTES>
 TESSERA_FN void gqa_resolve_batch(
     const GqaTcArgs& a, u32 kvh, u32 cur_slot, u32 u_lo, u32 row_fixed, u32 p0, u32 p_end, u32 tid,
     GqaSlotMeta<N_PTRS>& meta) {
@@ -204,7 +204,7 @@ TESSERA_FN void gqa_resolve_batch(
                 bool is_host = false;
                 u64 kv_row = tree_kv_row_tier(
                     a.page_table, cur_slot, cand, a.context, a.page_shift, is_host);
-                u64 off = (kv_row * u64(a.kv_heads) + u64(kvh)) * u64(D) * u64(ELEM_BYTES);
+                u64 off = (kv_row * u64(a.kv_heads) + u64(kvh)) * u64(ROW_BYTES);
                 raw = off | u64(is_host);
             }
             meta.kv_off[tid] = raw;
@@ -288,14 +288,23 @@ TESSERA_FN void gqa_stage_b16_one(
                 bool is_host = !DEV_ONLY && ((raw & 1ull) != 0ull);
                 const u8* base = static_cast<const u8*>(
                     DEV_ONLY ? dev_base : tree_tier_ptr(dev_base, host_base, is_host));
-                const uint4* sp = reinterpret_cast<const uint4*>(base + (raw & ~3ull) + (c << 4u));
-                uint4 pb = (is_host && host_base != nullptr) ? *sp : __ldg(sp);
-                *reinterpret_cast<uint4*>(d0) = make_uint4(
-                    mma::e4m3x2_to_f16x2(u16(pb.x)), mma::e4m3x2_to_f16x2(u16(pb.x >> 16u)),
-                    mma::e4m3x2_to_f16x2(u16(pb.y)), mma::e4m3x2_to_f16x2(u16(pb.y >> 16u)));
-                *reinterpret_cast<uint4*>(d1) = make_uint4(
-                    mma::e4m3x2_to_f16x2(u16(pb.z)), mma::e4m3x2_to_f16x2(u16(pb.z >> 16u)),
-                    mma::e4m3x2_to_f16x2(u16(pb.w)), mma::e4m3x2_to_f16x2(u16(pb.w >> 16u)));
+                if constexpr (KV_FMT == 3u) {
+                    const u8* gp = base + (raw & ~3ull) + u64(c) * 9ull;
+                    uint4 v0, v1;
+                    tree_unpack_nvfp4_f16x16(gp, !(is_host && host_base != nullptr), v0, v1);
+                    *reinterpret_cast<uint4*>(d0) = v0;
+                    *reinterpret_cast<uint4*>(d1) = v1;
+                } else {
+                    const uint4* sp =
+                        reinterpret_cast<const uint4*>(base + (raw & ~3ull) + (c << 4u));
+                    uint4 pb = (is_host && host_base != nullptr) ? *sp : __ldg(sp);
+                    *reinterpret_cast<uint4*>(d0) = make_uint4(
+                        mma::e4m3x2_to_f16x2(u16(pb.x)), mma::e4m3x2_to_f16x2(u16(pb.x >> 16u)),
+                        mma::e4m3x2_to_f16x2(u16(pb.y)), mma::e4m3x2_to_f16x2(u16(pb.y >> 16u)));
+                    *reinterpret_cast<uint4*>(d1) = make_uint4(
+                        mma::e4m3x2_to_f16x2(u16(pb.z)), mma::e4m3x2_to_f16x2(u16(pb.z >> 16u)),
+                        mma::e4m3x2_to_f16x2(u16(pb.w)), mma::e4m3x2_to_f16x2(u16(pb.w >> 16u)));
+                }
             } else {
                 *reinterpret_cast<uint4*>(d0) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(d1) = make_uint4(0u, 0u, 0u, 0u);
@@ -460,7 +469,7 @@ TESSERA_FN bool gqa_cta_setup(
 }
 
 template <
-    u32 D, u32 BN, u32 N_BUF, u32 N_PTRS, u32 ELEM_BYTES, bool WAIT_CP, bool INTERLEAVED,
+    u32 D, u32 BN, u32 N_BUF, u32 N_PTRS, u32 ROW_BYTES, bool WAIT_CP, bool INTERLEAVED,
     typename StageK, typename StageV, typename StageKv, typename QkMma, typename PvMma>
 TESSERA_FN void tree_gqa_tc_loop(
     const GqaTcArgs& a, GqaSlotMeta<N_PTRS>& meta, u32 kvh, u32 row_fixed,
@@ -492,7 +501,7 @@ TESSERA_FN void tree_gqa_tc_loop(
         bool warp_act = __any_sync(
             0xFFFFFFFFu, (q0.valid && q0.slot == cur_slot) || (q1.valid && q1.slot == cur_slot));
 
-        gqa_resolve_batch<BN, N_PTRS, ELEM_BYTES, D>(
+        gqa_resolve_batch<BN, N_PTRS, ROW_BYTES>(
             a, kvh, cur_slot, u_lo, row_fixed, p_begin, p_end, tid, meta);
         prim::block_sync();
 
@@ -510,7 +519,7 @@ TESSERA_FN void tree_gqa_tc_loop(
 
                 if (has_next) {
                     if (nbi == 0u) {
-                        gqa_resolve_batch<BN, N_PTRS, ELEM_BYTES, D>(
+                        gqa_resolve_batch<BN, N_PTRS, ROW_BYTES>(
                             a, kvh, cur_slot, u_lo, row_fixed, p0 + BN, p_end, tid, meta);
                         prim::block_sync();
                     }
@@ -571,7 +580,7 @@ TESSERA_FN void tree_gqa_tc_loop(
 
                 if (has_next) {
                     if (nbi == 0u) {
-                        gqa_resolve_batch<BN, N_PTRS, ELEM_BYTES, D>(
+                        gqa_resolve_batch<BN, N_PTRS, ROW_BYTES>(
                             a, kvh, cur_slot, u_lo, row_fixed, p0 + BN, p_end, tid, meta);
                         prim::block_sync();
                     }
@@ -595,7 +604,8 @@ TESSERA_FN void tree_gqa_tc_loop(
 template <u32 KV_FMT, u32 D, u32 BN, bool Q_IN_SMEM>
 TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_SMEM>& sm) {
     constexpr bool USE_BF16 = (KV_FMT == 1u);
-    constexpr u32 ELEM_BYTES = USE_BF16 ? 2u : 1u;
+    constexpr u32 ROW_BYTES = (KV_FMT == 3u) ? ((D >> 4u) * 9u) : (D * (USE_BF16 ? 2u : 1u));
+    static_assert((ROW_BYTES & 3u) == 0u, "gqa kv row bytes must align 4");
     constexpr u32 K_STEPS = D >> 4u;
     constexpr u32 NT_N = BN >> 3u;
     constexpr u32 NT_D = D >> 3u;
@@ -661,7 +671,7 @@ TESSERA_FN void tree_gqa_bf16_body(const GqaTcArgs& a, GqaBf16Smem<D, BN, Q_IN_S
     u32 qrow_ld = warp * 16u + (lane & 15u), qcol_bit = lane >> 4u;
 
     using SM = GqaBf16Smem<D, BN, Q_IN_SMEM>;
-    tree_gqa_tc_loop<D, BN, SM::N_BUF, SM::N_PTRS, ELEM_BYTES, USE_BF16, false>(
+    tree_gqa_tc_loop<D, BN, SM::N_BUF, SM::N_PTRS, ROW_BYTES, USE_BF16, false>(
         a, sm.meta, kvh, row_fixed, q0, q1,
         [&](u32 off_idx) {
             stage_one(a.k, a.k_host, off_idx, sm.k[0]);
@@ -811,7 +821,7 @@ TESSERA_FN void tree_gqa_mx8_body(const GqaTcArgs& a, GqaMx8Smem<D>& sm) {
     u32 krow = ((lane >> 4u) << 3u) + (lane & 7u), kcol_bit = (lane >> 3u) & 1u;
 
     using SM = GqaMx8Smem<D>;
-    tree_gqa_tc_loop<D, 32u, 2u, SM::N_PTRS, 1u, true, true>(
+    tree_gqa_tc_loop<D, 32u, 2u, SM::N_PTRS, D, true, true>(
         a, sm.meta, kvh, row_fixed, q0, q1,
         [&](u32) {},
         [&](u32) {},
@@ -944,9 +954,12 @@ TESSERA_FN void tree_gqa_mx8_body(const GqaTcArgs& a, GqaMx8Smem<D>& sm) {
 
 DEFINE_TREE_GQA_TC(tree_gqa_tc_fp8_d64, 0u, 64u, 32u, false)
 DEFINE_TREE_GQA_TC(tree_gqa_tc_bf16_d64, 1u, 64u, 32u, false)
+DEFINE_TREE_GQA_TC(tree_gqa_tc_nvfp4_d64, 3u, 64u, 32u, false)
 DEFINE_TREE_GQA_TC(tree_gqa_tc_fp8_d128, 0u, 128u, 32u, false)
 DEFINE_TREE_GQA_TC(tree_gqa_tc_bf16_d128, 1u, 128u, 32u, false)
+DEFINE_TREE_GQA_TC(tree_gqa_tc_nvfp4_d128, 3u, 128u, 32u, false)
 DEFINE_TREE_GQA_TC(tree_gqa_tc_fp8_d256, 0u, 256u, 16u, true)
 DEFINE_TREE_GQA_TC(tree_gqa_tc_bf16_d256, 1u, 256u, 16u, true)
+DEFINE_TREE_GQA_TC(tree_gqa_tc_nvfp4_d256, 3u, 256u, 16u, true)
 
 #endif
