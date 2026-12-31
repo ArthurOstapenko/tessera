@@ -11,15 +11,21 @@ const BEAT_BYTES: usize = 32;
 const K_STEP: usize = 16;
 /// Alignment handled by `ax8860_matmul`.
 const CONV_STEP: usize = 16;
+/// Outputs of one `conv.bf16` block.
+const CONV_N: usize = 128;
+/// Maximum inputs of one `conv.bf16` job.
+const CONV_K_MAX: usize = 384;
+/// Output columns per TENG reduction group.
+const N_STEP: usize = 8;
 
 tessera_lower::knob_table! {
     kernel "ax8860_gemm" as GemmTune;
     // Output rows sharing one weight tile per segment.
     tile_m = 16, knob 1..=1024;
     // Output columns accumulated per segment.
-    tile_n = 8, knob 1..=8;
+    tile_n = 512, knob 8..=2048;
     // Inner elements loaded per K pass.
-    tile_k = 256, knob 16..=65536;
+    tile_k = 384, knob 16..=65536;
     // Output rows needed to split across 4 cores.
     core_rows = 4, knob 1..=1024;
     // Maximum Neutron cores for one launch.
@@ -92,16 +98,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         1
     };
-    let tile_n_want = tune.tile_n().min(n).max(1);
+    let use_conv = fx == 0 && fw == 0 && k.is_multiple_of(CONV_STEP);
+    let n_step = if use_conv { CONV_N } else { N_STEP };
+    let tile_n_want = tune
+        .tile_n()
+        .min(n.next_multiple_of(n_step))
+        .next_multiple_of(n_step);
     let max_m = tune.tile_m().min(w_div).min(rows.div_ceil(cores)).max(1);
+    let k_cap = if use_conv {
+        CONV_K_MAX
+    } else {
+        k.next_multiple_of(K_STEP)
+    };
     let mut tile_k = tune
         .tile_k()
         .min(k.next_multiple_of(K_STEP))
+        .min(k_cap)
         .next_multiple_of(K_STEP);
     let (text, tile_m, tile_n) = loop {
         let (hi, lo) = tail_bounds(k, tile_k);
         let consts = [("tail_hi", Const::Words(hi)), ("tail_lo", Const::Words(lo))];
-        let base = [
+        let full = [
             ("n_cores", cores),
             ("rows", rows),
             ("m", m),
@@ -113,16 +130,44 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("fp32_x", fx),
             ("fp32_w", fw),
             ("fp32_out", fo),
+            ("use_conv", usize::from(use_conv)),
             ("tile_k", tile_k),
         ];
-        let mut p1 = base.to_vec();
-        p1.push(("tile_m", 1));
-        if let Some((_, tn)) = KERNEL.largest_with(tree, &p1, &consts, "tile_n", tile_n_want) {
-            let mut pm = base.to_vec();
-            pm.push(("tile_n", tn));
-            if let Some((text, tm)) = KERNEL.largest_with(tree, &pm, &consts, "tile_m", max_m) {
-                break (text, tm, tn);
+        // Size tiles on one batch before compiling all rows.
+        let mut tn = tile_n_want;
+        let mut hit = None;
+        while tn >= n_step {
+            let probe = [
+                ("n_cores", 1),
+                ("rows", max_m),
+                ("m", max_m),
+                ("batches", 1),
+                ("n", tn.min(n)),
+                ("k", tile_k.min(k)),
+                ("x_div", 1),
+                ("w_div", max_m),
+                ("fp32_x", fx),
+                ("fp32_w", fw),
+                ("fp32_out", fo),
+                ("use_conv", usize::from(use_conv)),
+                ("tile_k", tile_k),
+                ("tile_n", tn),
+            ];
+            if let Some((_, tm)) = KERNEL.largest_with(tree, &probe, &consts, "tile_m", max_m) {
+                let mut pm = full.to_vec();
+                pm.push(("tile_n", tn));
+                if let Some((text, tm)) = KERNEL.largest_with(tree, &pm, &consts, "tile_m", tm) {
+                    hit = Some((text, tm, tn));
+                    break;
+                }
             }
+            if tn == n_step {
+                break;
+            }
+            tn = (tn / 2 / n_step).max(1) * n_step;
+        }
+        if let Some(found) = hit {
+            break found;
         }
         if tile_k <= K_STEP {
             return None;
@@ -130,20 +175,44 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tile_k = (tile_k / 2).next_multiple_of(K_STEP);
     };
 
+    let (trip, trips, flight) = if use_conv {
+        let jobs = n.div_ceil(CONV_N) * k.div_ceil(tile_k) * batches * w_div.div_ceil(tile_m);
+        let k_step = tile_k.min(k);
+        let line_bytes = 4 * BEAT_BYTES;
+        // Fixed per-job dispatch overhead plus tensor work.
+        let job_steps = 20_000.0 + (tile_m * CONV_N * k_step) as f64 / 32.0;
+        (
+            Ops {
+                float: job_steps,
+                loads: (2 * CONV_N * k_step / line_bytes) as f64,
+                width: line_bytes as f64,
+                fresh: 1.0,
+                ..Ops::default()
+            },
+            jobs.div_ceil(cores) as f64,
+            (2 * line_bytes) as f64,
+        )
+    } else {
+        (
+            Ops {
+                float: 10.0,
+                loads: 1.0,
+                width: BEAT_BYTES as f64,
+                fresh: 1.0,
+                ..Ops::default()
+            },
+            (rows * n * k).div_ceil(8 * cores) as f64,
+            BEAT_BYTES as f64,
+        )
+    };
     let load = Load {
-        flight: BEAT_BYTES as f64,
+        flight,
         reads: vec![
             xn.form.bytes(m * k) as f64,
             wn.form.bytes(batches * n * k) as f64,
         ],
-        trip: Ops {
-            float: 16.0,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (rows * n * k).div_ceil(8 * cores) as f64,
+        trip,
+        trips,
         group: 1,
         threads: cores,
         written: node.form.bytes(out_len) as f64,

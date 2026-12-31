@@ -119,6 +119,18 @@ fn gemm_multiplies_general() {
             }
         }
     }
+    // Step 2 uses `conv.bf16` for unaligned outputs.
+    for out_n in [11, 136] {
+        let g = chain(&[Dim::bounded(Rows, 8)], out_n, 32, 1);
+        for pins in [bf16_pins(), bf.clone()] {
+            let mut p = Parity::new(&g, pins);
+            p.device.knobs.parse("ax8860_gemm:tile_k=16").unwrap();
+            for rows in [1u64, 5] {
+                let inp = p.inputs(&[(Rows, rows)]);
+                assert!(p.step(&[(Rows, rows)], &inp, &["ax8860_gemm"; 2]) < 1.5e-2);
+            }
+        }
+    }
     let bad = Pins {
         outputs: named("f16").unwrap(),
         ..Pins::default()

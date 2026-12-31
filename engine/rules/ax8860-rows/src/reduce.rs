@@ -100,7 +100,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flight: BEAT_BYTES as f64,
         reads: read_bytes,
         trip: Ops {
-            float: (count * 8) as f64,
+            float: if mode == 0 { 16.0 } else { 8.0 },
             loads: 1.0,
             width: BEAT_BYTES as f64,
             fresh: 1.0,
