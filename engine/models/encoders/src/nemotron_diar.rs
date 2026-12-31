@@ -81,6 +81,10 @@ impl StreamingModes {
                     && pair.len() == 2
                     && let (Some(c), Some(r)) = (pair[0].as_u64(), pair[1].as_u64())
                 {
+                    if c == 0 {
+                        let at = format!("processor_config.json streaming_modes.{k}");
+                        return Err(format!("{at}: chunk length must be positive"));
+                    }
                     parsed.insert(k.clone(), (c as usize, r as usize));
                 }
             }

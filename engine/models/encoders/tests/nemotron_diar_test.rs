@@ -62,6 +62,14 @@ fn config_reads_json() {
     assert_eq!(modes.sizes(DiarStreamMode::VeryLowLatency), (6, 2));
     assert_eq!(modes.sizes(DiarStreamMode::UltraLowLatency), (3, 1));
     assert_eq!(modes.max_chunk_frames(), 13);
+
+    let zero = raw.replace("\"chunk_length\": 340", "\"chunk_length\": 0");
+    let off = [Offered::parse("config.json", &zero).unwrap()];
+    let mut keys = Keys::new(&off);
+    StandaloneConfig::read(&mut keys, 684);
+    assert_eq!(keys.finish().unwrap_err().misfit[0].0, "chunk_length");
+    let modes = r#"{"streaming_modes":{"ultra_low_latency":[0,1]}}"#;
+    assert!(StreamingModes::from_json(Some(modes)).is_err());
 }
 
 #[test]
