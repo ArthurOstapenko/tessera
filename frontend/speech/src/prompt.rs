@@ -1,7 +1,8 @@
 //! Drama-3 prompt construction, validation, text chunking, and turn history.
 
 use std::collections::VecDeque;
-use tessera_tasks::api::Tokens;
+use tessera_engine::qwen3_tts_codec::CodecConfig;
+use tessera_tasks::api::{SpeechInfo, Tokens};
 
 pub(crate) const CODEBOOK_SIZE: i32 = 4096;
 pub(crate) const MAX_SPEAKER_ID: u32 = 15;
@@ -443,10 +444,25 @@ pub(crate) enum PromptSegment {
     Audio(Vec<i32>),
 }
 
+/// True when `info` describes a Qwen3-TTS model.
+pub(crate) fn is_qwen3_tts(info: SpeechInfo) -> bool {
+    info.model == "qwen3-tts"
+}
+
+/// Code bound per codebook for the model behind `info`.
+pub(crate) fn codebook_size(info: SpeechInfo) -> i32 {
+    if is_qwen3_tts(info) {
+        CodecConfig::release().codebook_size as i32
+    } else {
+        CODEBOOK_SIZE
+    }
+}
+
 /// Checks frame-major codes have valid length and value range.
 pub(crate) fn check_codes(
     codes: &[i32],
     codebooks: usize,
+    size: i32,
     location: &str,
 ) -> Result<usize, String> {
     if codebooks == 0 || codes.is_empty() || !codes.len().is_multiple_of(codebooks) {
@@ -456,10 +472,8 @@ pub(crate) fn check_codes(
         ));
     }
     for &c in codes {
-        if !(0..CODEBOOK_SIZE).contains(&c) {
-            return Err(format!(
-                "{location}: codes must be in [0, {CODEBOOK_SIZE}); got {c}"
-            ));
+        if !(0..size).contains(&c) {
+            return Err(format!("{location}: codes must be in [0, {size}); got {c}"));
         }
     }
     Ok(codes.len() / codebooks)
@@ -486,7 +500,7 @@ pub(crate) fn build_segments(
         let index = i + 1;
         let loc = format!("reference {index}");
         validate_text(&r.text, &loc)?;
-        check_codes(&r.codes, codebooks, &loc)?;
+        check_codes(&r.codes, codebooks, CODEBOOK_SIZE, &loc)?;
         let tagged = with_speaker(&r.text);
         let body = lstrip_uws(&tagged);
         let lead = &tagged[..tagged.len() - body.len()];
@@ -504,7 +518,7 @@ pub(crate) fn build_segments(
         let index = i + 1;
         let loc = format!("history {index}");
         validate_text(&h.text, &loc)?;
-        check_codes(&h.codes, codebooks, &loc)?;
+        check_codes(&h.codes, codebooks, CODEBOOK_SIZE, &loc)?;
         turn_segments(&h.text, &mut segs);
         segs.push(PromptSegment::Audio(h.codes.clone()));
         segs.push(PromptSegment::Text(MESSAGE_END.into()));

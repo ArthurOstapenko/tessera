@@ -2,7 +2,7 @@
 
 use crate::prompt::{
     self, CHUNK_BYTES, CHUNK_MAX_FRAMES, CHUNK_MAX_SPEAKERS, Drama3History, HISTORY_RECENT,
-    ReferenceItem,
+    ReferenceItem, is_qwen3_tts,
 };
 use crate::voices::{self, VoiceRecord};
 use crate::{qwen3_tts, wav};
@@ -80,10 +80,6 @@ impl Drop for SpeechSpan {
         }
         REQUEST_SECONDS.observe(self.started.elapsed().as_micros() as u64);
     }
-}
-
-fn is_qwen3_tts(info: SpeechInfo) -> bool {
-    info.model == "qwen3-tts"
 }
 
 fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
@@ -164,7 +160,8 @@ fn require_speech<'a>(model: &'a Model, route: &str) -> Result<&'a Arc<dyn Speec
         .ok_or_else(|| fail(400, format!("this model does not support {route}"), None))
 }
 
-fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i32>, Response> {
+fn parse_codes(v: &Value, info: SpeechInfo, param: &'static str) -> Result<Vec<i32>, Response> {
+    let (codebooks, size) = (info.codebooks, prompt::codebook_size(info));
     let arr = v
         .as_array()
         .ok_or_else(|| bad(format!("`{param}` must be an array of code ints"), param))?;
@@ -226,7 +223,7 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
     } else {
         ints(arr)?
     };
-    prompt::check_codes(&codes, codebooks, param).map_err(|e| bad(e, param))?;
+    prompt::check_codes(&codes, codebooks, size, param).map_err(|e| bad(e, param))?;
     Ok(codes)
 }
 
@@ -257,7 +254,7 @@ fn encode_ref(
     let codes = speech
         .encode_audio(&pcm)
         .map_err(|e| fail(500, e.to_string(), None))?;
-    prompt::check_codes(&codes, info.codebooks, "codes")
+    prompt::check_codes(&codes, info.codebooks, prompt::codebook_size(info), "codes")
         .map_err(|e| fail(500, format!("engine returned invalid codes: {e}"), None))?;
     let speaker = speech
         .extract_speaker(&pcm)
@@ -441,7 +438,7 @@ fn parse_refs(
                 let cval = obj
                     .get("codes")
                     .ok_or_else(|| bad("`vq_codes` item missing `codes`", "vq_codes"))?;
-                let codes = parse_codes(cval, codebooks, "vq_codes")?;
+                let codes = parse_codes(cval, info, "vq_codes")?;
                 frames += codes.len() / codebooks.max(1);
                 refs.push(ReferenceItem {
                     text: text.to_string(),
@@ -459,7 +456,7 @@ fn parse_refs(
                     )
                 })?;
             prompt::validate_text(text, "reference_text").map_err(|e| bad(e, "reference_text"))?;
-            let codes = parse_codes(v, codebooks, "vq_codes")?;
+            let codes = parse_codes(v, info, "vq_codes")?;
             frames += codes.len() / codebooks.max(1);
             refs.push(ReferenceItem {
                 text: text.to_string(),
@@ -502,7 +499,7 @@ fn parse_refs(
                 }
                 // Qwen3-TTS does not read the history.
                 _ if q3 || !history.keeps(i, arr.len()) => continue,
-                (Some(cval), _) => parse_codes(cval, codebooks, "previous_takes")?,
+                (Some(cval), _) => parse_codes(cval, info, "previous_takes")?,
                 (None, Some(ab64)) => encode_ref(speech, knobs, ab64, "previous_takes")?.0,
             };
             history.push(text.to_string(), codes);

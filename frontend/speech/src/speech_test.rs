@@ -638,6 +638,7 @@ fn qwen3_tts_flow() {
         (long.as_str(), 400),
         (&vq(&"a".repeat(8192), 1), 400),
         (&vq("Ref.", 8193), 400),
+        (&vq("Ref.", 1).replace("[0", "[2048"), 400),
         (r#"{"input":"hi","language":42}"#, 400),
         (r#"{"input":"hi","non_streaming_mode":"yes"}"#, 400),
         (r#"{"input":"hi","x_vector_only_mode":1}"#, 400),
