@@ -2687,6 +2687,8 @@ dependencies = [
 name = "tessera-ax8860-rt"
 version = "0.1.0"
 dependencies = [
+ "open-ax8860-client",
+ "open-ax8860-sim",
  "open-ax8860-tinyc",
  "tessera-dl",
 ]

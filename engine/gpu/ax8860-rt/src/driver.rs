@@ -5,8 +5,10 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::{copy, copy_nonoverlapping, null, null_mut, write_bytes};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::session::{Block, Host, Session, Stay, Task};
+use ax_tinyc::compile::{Commands, Source};
 use tessera_dl::Library;
 
 type Ptr = *mut c_void;
@@ -306,9 +308,17 @@ struct State {
     allocs: Mutex<CmmMap>,
     zero: (u64, u64),
     queue: PendingQueue<PendingItem>,
+    /// Cancelled tasks that still run and use memory.
+    stuck: Mutex<Vec<Arc<CompletionToken>>>,
 }
 
 impl State {
+    fn is_stuck(&self) -> bool {
+        let mut stuck = lock(&self.stuck);
+        stuck.retain(|task| task.0.load(Ordering::Acquire) == 0);
+        !stuck.is_empty()
+    }
+
     fn drain(&self, close: bool) -> Result<(), String> {
         self.queue.drain(
             close,
@@ -325,9 +335,108 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         let _ = self.drain(true);
-        if self.zero.0 != 0 {
+        if self.zero.0 != 0 && !self.is_stuck() {
             let _ = unsafe { (self.api.free)(self.zero.1, self.zero.0 as *mut c_void) };
         }
+    }
+}
+
+fn create_task(
+    api: &Api,
+    k: &KernelHandle,
+    bufs: &[AxNpuIoBuf],
+    attr: &AxNpuTaskAttr,
+) -> Result<(u32, Arc<CompletionToken>), String> {
+    let tok = Arc::new(CompletionToken::new());
+    let ud = Arc::into_raw(Arc::clone(&tok)) as *mut c_void;
+    let done = Some(on_task_finish as _);
+    let desc = AxNpuTask(bufs.as_ptr(), bufs.len() as u32, 0, done, ud);
+    let mut tid = 0u32;
+    let rc = unsafe { (api.create_task)(k.0.1, &desc, attr, &mut tid) };
+    if rc != 0 {
+        unsafe { drop(Arc::from_raw(ud.cast::<CompletionToken>())) };
+        return Err(format!("Create_task: {rc:#x}"));
+    }
+    Ok((tid, tok))
+}
+
+fn create_stream(api: &Api) -> Result<AxNpuStreamId, String> {
+    let mut sid = AxNpuStreamId::default();
+    let rc = unsafe { (api.create_stream)(&[0, 0], &mut sid) };
+    check(rc, "Create_stream").map(|()| sid)
+}
+
+/// A resident kernel. It has its own stream.
+struct ResidentKernel {
+    driver: Driver,
+    kernel: KernelHandle,
+    stream: AxNpuStreamId,
+}
+
+impl Drop for ResidentKernel {
+    fn drop(&mut self) {
+        if self.driver.0.is_stuck() {
+            // The device still runs this kernel.
+            std::mem::forget(self.kernel.clone());
+            return;
+        }
+        let _ = unsafe { (self.driver.0.api.destroy_stream)(&self.stream) };
+    }
+}
+
+impl Host for ResidentKernel {
+    fn alloc(&self, words: usize) -> Result<(u64, u64), String> {
+        let host = self.driver.alloc_cmm(words * size_of::<u32>(), false)?;
+        let device = self.driver.phys_addr(host);
+        let device = device.inspect_err(|_| self.driver.free_cmm(host))?;
+        Ok((device, host))
+    }
+
+    fn free(&self, block: Block) {
+        self.driver.free_cmm(block.host);
+    }
+
+    fn launch(&self, inputs: &[Block], outputs: &[Block]) -> Result<Box<dyn Task>, String> {
+        let hosts = |blocks: &[Block]| blocks.iter().map(|b| b.host).collect::<Vec<_>>();
+        let (ins, outs) = (hosts(inputs), hosts(outputs));
+        let bufs = self.driver.resolve_io(&self.kernel, &ins, &outs)?;
+        let attr = AxNpuTaskAttr(0, 0, self.stream, 0);
+        let (id, token) = create_task(self.driver.0.api, &self.kernel, &bufs, &attr)?;
+        Ok(Box::new(ResidentTask {
+            driver: self.driver.clone(),
+            id,
+            token,
+            _bufs: bufs,
+        }))
+    }
+}
+
+/// Time for a cancelled task to end.
+const CANCEL_MS: u64 = 1000;
+
+struct ResidentTask {
+    driver: Driver,
+    id: u32,
+    token: Arc<CompletionToken>,
+    _bufs: Vec<AxNpuIoBuf>,
+}
+
+impl Task for ResidentTask {
+    fn is_done(&self) -> bool {
+        self.token.0.load(Ordering::Acquire) != 0
+    }
+
+    fn wait(&mut self, limit: Duration) -> Result<(), String> {
+        // 0 ms has no limit.
+        let limit = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1);
+        let ended = self.token.wait(0, limit);
+        if !self.is_done() {
+            let _ = unsafe { (self.driver.0.api.cancel_task)(self.id) };
+            if self.token.wait(0, CANCEL_MS).is_err() && !self.is_done() {
+                lock(&self.driver.0.stuck).push(self.token.clone());
+            }
+        }
+        ended
     }
 }
 
@@ -340,22 +449,17 @@ impl Driver {
         need(ordinal == 0, "AX8860P ordinal unavailable")?;
         let api = api()?;
         let (zv, zp, _) = raw_alloc(api, 64, false)?;
-        let (mut sid, aligned) = (AxNpuStreamId::default(), zp != 0 && (zp & 0x1f) == 0);
-        let rc = if aligned {
-            unsafe { (api.create_stream)(&[0, 0], &mut sid) }
-        } else {
-            -1
-        };
-        if rc != 0 {
+        let aligned = need(zp != 0 && (zp & 0x1f) == 0, "zero block is not aligned");
+        let sid = aligned.and_then(|()| create_stream(api)).inspect_err(|_| {
             let _ = unsafe { (api.free)(zp, zv as *mut c_void) };
-            return Err(format!("stream init: {rc:#x}"));
-        }
+        })?;
         unsafe { write_bytes(zv as *mut u8, 0, 64) };
         Ok(Self(Arc::new(State {
             api,
             allocs: Mutex::default(),
             zero: (zv, zp),
             queue: PendingQueue::new(Some(sid), 200, 30_000),
+            stuck: Mutex::default(),
         })))
     }
 
@@ -372,6 +476,9 @@ impl Driver {
 
     pub fn free_cmm(&self, ptr: u64) {
         let _ = self.0.drain(false);
+        if self.0.is_stuck() {
+            return;
+        }
         if let Some(CmmBlock(phy, _, _)) = lock(&self.0.allocs).remove(&ptr) {
             let _ = unsafe { (self.0.api.free)(phy, ptr as *mut c_void) };
         }
@@ -426,6 +533,38 @@ impl Driver {
             shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
         }
         self.load_neu_shaped(&c[s.offset..s.offset + s.len], Some(&shapes))
+    }
+
+    /// Compiles a `.axk` kernel with `name=value` definitions.
+    pub fn compile_axk(&self, kernel: &Source, defines: &[&str]) -> Result<KernelHandle, String> {
+        self.load_module(&kernel.module(defines)?)
+    }
+
+    /// Keeps a kernel with a `resident` block on the device.
+    pub fn resident(
+        &self,
+        source: &Source,
+        defines: &[&str],
+        stay: Stay,
+    ) -> Result<Session, String> {
+        let defines = [defines, &["command_chain=1"]].concat();
+        let module = source.module(&defines)?;
+        self.resident_module(&module, source.commands(&defines)?, stay)
+    }
+
+    /// `module` has a `resident` block with these `commands`.
+    pub fn resident_module(
+        &self,
+        module: &ax_tinyc::asm::Module,
+        commands: Commands,
+        stay: Stay,
+    ) -> Result<Session, String> {
+        let host = ResidentKernel {
+            kernel: self.load_module(module)?,
+            stream: create_stream(self.0.api)?,
+            driver: self.clone(),
+        };
+        Session::new(Arc::new(host), commands, module.cores.len(), stay)
     }
 
     pub fn compile_asm(&self, source: &str) -> Result<KernelHandle, String> {
@@ -513,21 +652,7 @@ impl Driver {
             0,
         );
         for (k, bufs) in steps {
-            let tok = Arc::new(CompletionToken::new());
-            let ud = Arc::into_raw(Arc::clone(&tok)) as *mut c_void;
-            let desc = AxNpuTask(
-                bufs.as_ptr(),
-                bufs.len() as u32,
-                0,
-                Some(on_task_finish as _),
-                ud,
-            );
-            let mut tid = 0u32;
-            let rc = unsafe { (self.0.api.create_task)(k.0.1, &desc, &attr, &mut tid) };
-            if rc != 0 {
-                unsafe { drop(Arc::from_raw(ud.cast::<CompletionToken>())) };
-                return Err(format!("Create_task: {rc:#x}"));
-            }
+            let (tid, tok) = create_task(self.0.api, &k, &bufs, &attr)?;
             q.tasks.push(((k, bufs), tid, tok));
             self.0.queue.pending.fetch_add(1, Ordering::Release);
         }

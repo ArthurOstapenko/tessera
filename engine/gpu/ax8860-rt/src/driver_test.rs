@@ -31,47 +31,31 @@ fn driver_abi_and_cmm() {
 #[test]
 fn concurrent_drain_waits() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-    use std::time::Duration;
+    use std::{thread, time::Duration};
 
     let q = Arc::new(PendingQueue::<()>::new(None, 0, 5_000));
     let tok = Arc::new(CompletionToken::new());
     q.push((), 1, Arc::clone(&tok));
 
-    let done = Arc::new(AtomicBool::new(false));
-    let b_done = Arc::new(AtomicBool::new(false));
-
-    let qa = Arc::clone(&q);
-    let ta = thread::spawn(move || qa.drain(false, |_| {}, |_| {}));
-    thread::sleep(Duration::from_millis(20));
-
-    let (qb, db, bf) = (Arc::clone(&q), Arc::clone(&done), Arc::clone(&b_done));
-    let tb = thread::spawn(move || {
-        qb.drain(false, |_| {}, |_| {}).unwrap();
-        assert!(db.load(Ordering::Acquire));
-        bf.store(true, Ordering::Release);
-    });
-    thread::sleep(Duration::from_millis(20));
-    assert!(!b_done.load(Ordering::Acquire));
-
-    done.store(true, Ordering::Release);
+    let drain = || {
+        let q = Arc::clone(&q);
+        let thread = thread::spawn(move || q.drain(false, |_| {}, |_| {}));
+        thread::sleep(Duration::from_millis(20));
+        thread
+    };
+    let threads = [drain(), drain()];
+    assert!(threads.iter().all(|t| !t.is_finished()));
     tok.complete(0);
-    ta.join().unwrap().unwrap();
-    tb.join().unwrap();
-    assert!(b_done.load(Ordering::Acquire));
+    for thread in threads {
+        thread.join().unwrap().unwrap();
+    }
 
     let bad = Arc::new(CompletionToken::new());
     bad.complete(-5);
     let cancelled = AtomicBool::new(false);
     q.push((), 7, bad);
-    assert!(
-        q.drain(
-            false,
-            |tid| cancelled.store(tid == 7, Ordering::Relaxed),
-            |_| {}
-        )
-        .is_err()
-    );
+    let cancel = |tid| cancelled.store(tid == 7, Ordering::Relaxed);
+    assert!(q.drain(false, cancel, |_| {}).is_err());
     assert!(cancelled.load(Ordering::Relaxed));
     assert_eq!(q.drain_failures(), 1);
     assert!(q.drain(false, |_| {}, |_| {}).is_ok());
