@@ -4,7 +4,11 @@ use crate::lanes::Lanes;
 use crate::slot_snaps_test::keep_tail;
 use tessera_kv::Move;
 fn row(slot: u32, pos: u32) -> Row {
-    crate::ple_test::row(slot, pos, pos)
+    Row {
+        slot,
+        token: pos,
+        position: pos,
+    }
 }
 fn rows(slot: u32, at: std::ops::Range<u32>) -> Vec<Row> {
     at.map(|p| row(slot, p)).collect()

@@ -1,5 +1,6 @@
-use crate::ple::{engram_tables, ple_table_in};
-use crate::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row};
+use crate::{
+    PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row, engram_tables, ple_table_in,
+};
 use std::path::Path;
 use tessera_graph::{Bf16, E4M3};
 use tessera_testkit::Scratch;
@@ -373,7 +374,7 @@ fn ple_sharded_tables() {
 }
 #[test]
 fn ple_shard_and_inv() {
-    use crate::ple::{f32_ne_bytes, scatter_head_shards};
+    use crate::{f32_ne_bytes, scatter_head_shards};
     let dir = Scratch::new("ple-shard-inv");
     let (n_rows, dim) = (64usize, 32usize);
     let mut raw = vec![0u8; n_rows * (dim + 1)];

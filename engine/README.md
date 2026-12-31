@@ -38,6 +38,7 @@ and tokens.
 <tr><td>&emsp;<a href="ir/interp">interp/</a></td><td>tessera-interp</td><td>The CPU reference for every plan: runs a graph op by op</td></tr>
 <tr><td>&emsp;<a href="ir/kv">kv/</a></td><td>tessera-kv</td><td>Pages of kept rows, shared between runs by refcount</td></tr>
 <tr><td>&emsp;<a href="ir/mem">mem/</a></td><td>tessera-mem</td><td>Buffers in zones, typed views onto them, and storage forms</td></tr>
+<tr><td>&emsp;<a href="ir/ple">ple/</a></td><td>tessera-ple</td><td>Host n-gram embedding tables for PLE and Engram inputs</td></tr>
 <tr><td>&emsp;<a href="ir/testkit">testkit/</a></td><td>tessera-testkit</td><td>Helpers that tests share: noise, comparisons and scratch files</td></tr>
 <tr><td>&emsp;<a href="ir/trace">trace/</a></td><td>tessera-trace</td><td>Builds graphs by running model descriptions</td></tr>
 <tr><td>&emsp;<a href="ir/trace-derive">trace-derive/</a></td><td>tessera-trace-derive</td><td>#[derive(Weights)] for model descriptions</td></tr>

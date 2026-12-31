@@ -119,6 +119,7 @@ tessera-rows = { path = "engine/rules/rows" }
 tessera-sites = { path = "engine/rules/sites" }
 tessera-views = { path = "engine/rules/views" }
 tessera-kv = { path = "engine/ir/kv" }
+tessera-ple = { path = "engine/ir/ple" }
 tessera-composites = { path = "engine/rules/composites" }
 tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
@@ -271,6 +272,10 @@ opt-level = 3
 
 # Sampling checks draw hundreds of thousands of tokens here.
 [profile.dev.package.tessera-engine-hooks]
+opt-level = 3
+
+# Engine tests that feed PLE inputs fill every row through this crate.
+[profile.dev.package.tessera-ple]
 opt-level = 3
 
 [profile.dev.package.cranelift-codegen]

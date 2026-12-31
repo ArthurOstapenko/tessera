@@ -821,7 +821,7 @@ impl super::PleStore {
         rows: &[crate::Row],
         filled: usize,
         own: Option<(usize, usize)>,
-    ) -> io::Result<tessera_interp::Tensor> {
+    ) -> io::Result<tessera_mem::Tensor> {
         self.fill_owned_inv(rows, filled, own, None)
     }
 
@@ -861,7 +861,7 @@ impl super::PleStore {
         filled: usize,
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
-    ) -> io::Result<tessera_interp::Tensor> {
+    ) -> io::Result<tessera_mem::Tensor> {
         let out = self
             .fill_out(rows, filled, own, inv, None, false)?
             .into_f32();

@@ -1,11 +1,8 @@
 //! Engine glue for host PLE embedding stores.
 
 use crate::{PleConfig, PleStore, Row, ranks};
-pub(crate) use tessera_engine_hooks::ple::owned_slice;
-use tessera_engine_hooks::ple::{
-    f32_ne_bytes, ple_is_owned, scatter_head_shards, scatter_packed_shards,
-};
-use tessera_graph::{DType, Role};
+use tessera_engine_hooks::ple::{f32_ne_bytes, scatter_head_shards, scatter_packed_shards};
+use tessera_graph::{DType, Graph, NodeId, Op, Role, Stage};
 use tessera_mem::Tensor;
 
 tessera_lower::knob_table! {
@@ -16,6 +13,47 @@ tessera_lower::knob_table! {
     cache_rows = 0, knob 0..=usize::MAX as u64;
     // Total host PLE cache MiB override (0 keeps default).
     cache_mib = 0, knob 0..=usize::MAX as u64;
+}
+
+/// Whether every consumer of `entry`'s `port` slices it with `Stage::OwnRows`.
+fn ple_is_owned(graph: &Graph, entry: usize, port: usize) -> bool {
+    let want = Op::Input {
+        entry: entry as u32,
+        port: port as u32,
+    };
+    let Some(pos) = graph.nodes.iter().position(|n| n.op == want) else {
+        return false;
+    };
+    let id = NodeId(pos as u32);
+    let mut seen = false;
+    for n in &graph.nodes[pos + 1..] {
+        if !n.args.contains(&id) {
+            continue;
+        }
+        seen = true;
+        if !matches!(&n.op, Op::Row(r) if r.0.as_slice() == [Stage::OwnRows]) {
+            return false;
+        }
+    }
+    seen
+}
+
+/// Returns this rank's row range when `ple_feeds` are all owned.
+pub(crate) fn owned_slice(
+    dev: &tessera_lower::Device,
+    graph: &Graph,
+    entry: usize,
+    ple_feeds: &[usize],
+    filled: usize,
+) -> Option<(usize, usize)> {
+    (dev.ranks() > 1
+        && !ple_feeds.is_empty()
+        && ple_feeds.iter().all(|&p| ple_is_owned(graph, entry, p)))
+    .then(|| {
+        let (first, count) = dev.division().rows(filled, dev.rank as usize);
+        (first, first + count)
+    })
+    .filter(|&(lo, hi)| lo > 0 || hi < filled)
 }
 
 /// This rank's rows of an even `nf` split, if partial.

@@ -3,7 +3,6 @@
 use super::format::{pad_tail, table_cache_bytes};
 use super::pool::read_multi;
 use std::io;
-use tessera_graph::{Graph, NodeId, Op, Stage};
 use tessera_mem::Tensor;
 use tessera_mem::ple::{PleRowFormat, fp8_row_form};
 
@@ -176,47 +175,6 @@ pub fn scatter_head_shards(
     })?;
     tessera_kv::ple_io::pad_tail(&mut out, rows.0, rows.1, embed_dim, None);
     Ok(Tensor::f32(vec![rows.1, embed_dim], out))
-}
-
-/// Whether every consumer of `entry`'s `port` slices it with `Stage::OwnRows`.
-pub fn ple_is_owned(graph: &Graph, entry: usize, port: usize) -> bool {
-    let want = Op::Input {
-        entry: entry as u32,
-        port: port as u32,
-    };
-    let Some(pos) = graph.nodes.iter().position(|n| n.op == want) else {
-        return false;
-    };
-    let id = NodeId(pos as u32);
-    let mut seen = false;
-    for n in &graph.nodes[pos + 1..] {
-        if !n.args.contains(&id) {
-            continue;
-        }
-        seen = true;
-        if !matches!(&n.op, Op::Row(r) if r.0.as_slice() == [Stage::OwnRows]) {
-            return false;
-        }
-    }
-    seen
-}
-
-/// Returns this rank's row range when `ple_feeds` are all owned.
-pub fn owned_slice(
-    dev: &tessera_lower::Device,
-    graph: &Graph,
-    entry: usize,
-    ple_feeds: &[usize],
-    filled: usize,
-) -> Option<(usize, usize)> {
-    (dev.ranks() > 1
-        && !ple_feeds.is_empty()
-        && ple_feeds.iter().all(|&p| ple_is_owned(graph, entry, p)))
-    .then(|| {
-        let (first, count) = dev.division().rows(filled, dev.rank as usize);
-        (first, first + count)
-    })
-    .filter(|&(lo, hi)| lo > 0 || hi < filled)
 }
 
 /// Frame target below 1 MiB RDMA inline cap.

@@ -1,16 +1,18 @@
 //! Host-side n-gram embedding tables for layer PLE / Engram inputs.
 
-use crate::Row;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tessera_interp::Tensor;
+use tessera_mem::Tensor;
 
 mod format;
 #[cfg(test)]
 mod format_test;
+#[cfg(test)]
+mod ple_test;
 mod pool;
 #[cfg(test)]
 mod pool_test;
@@ -23,15 +25,21 @@ use format::{
     table_cache_bytes,
 };
 use pool::{BgWorker, HintMode, MultiSpan, ReadPool, StoreState, read_multi};
-pub use shard::{
-    f32_ne_bytes, owned_slice, ple_is_owned, scatter_head_shards, scatter_packed_shards,
-};
+pub use shard::{f32_ne_bytes, scatter_head_shards, scatter_packed_shards};
 use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
 pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
 use tessera_mem::trellis::{self, Codebook};
 
+/// A token at a position, in a slot's sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Row {
+    pub slot: u32,
+    pub token: u32,
+    pub position: u32,
+}
+
 /// Checks that inverse row map is injective and in bounds.
-pub(super) fn valid_inv(rows_len: usize, filled: Option<usize>, inv: Option<&[u32]>) -> bool {
+pub(crate) fn valid_inv(rows_len: usize, filled: Option<usize>, inv: Option<&[u32]>) -> bool {
     let Some(inv) = inv else {
         return true;
     };
@@ -940,14 +948,14 @@ impl PleStore {
     }
 
     #[cfg(test)]
-    pub(super) fn set_direct(&mut self, table: usize, direct: Option<Arc<File>>) {
+    pub(crate) fn set_direct(&mut self, table: usize, direct: Option<Arc<File>>) {
         self.state.reclaim(self.bg.as_ref()).tables[table]
             .direct_files
             .fill(direct);
     }
 
     #[cfg(test)]
-    pub(super) fn multi_span_modes(&mut self) -> Vec<(u64, bool)> {
+    pub(crate) fn multi_span_modes(&mut self) -> Vec<(u64, bool)> {
         self.state
             .reclaim(self.bg.as_ref())
             .multi

@@ -1,7 +1,11 @@
 use crate::kept::Kept;
 use crate::{Lanes, Row};
 fn row(slot: u32, pos: u32) -> Row {
-    crate::ple_test::row(slot, 0, pos)
+    Row {
+        slot,
+        token: 0,
+        position: pos,
+    }
 }
 /// Keeps a 40-row tail with snapshots.
 pub(crate) fn keep_tail(
