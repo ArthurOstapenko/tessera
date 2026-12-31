@@ -64,7 +64,7 @@ fn attends_kept_rows() {
 }
 
 fn mla(dm: [u64; 6], mk: Mask, sv: u64, d: usize, sq: &[(&[u32], &[u32], &[u32])]) {
-    let [mr, cx, rx] = [[4, 24, 24], [16, 131_072, 200]][usize::from(d == 5)];
+    let [mr, cx, rx] = [[12 - 8 * (d & 1) as u64, 24, 24], [16, 131_072, 200]][usize::from(d == 5)];
     let f = |a, b| floats([Rows, a, b]);
     let k4 = |x| floats([Seqs, Context, KvHeads, x]);
     let ds = [Dim::bounded(Rows, mr), Dim::bounded(Context, cx)].into_iter();
@@ -76,7 +76,7 @@ fn mla(dm: [u64; 6], mk: Mask, sv: u64, d: usize, sq: &[(&[u32], &[u32], &[u32])
     let [q, k, v, s0, s1, pk, s] = m.entry(Step, [a, b, c, p0, p1, p2, floats([Heads])]);
     let at = [&s0, &s1];
     let va = if d == 3 { v } else { v.append(&t(Hidden), at) };
-    let (ks, ex) = ((d == 0).then_some(&pk), [(d != 2).then_some(&s), None]);
+    let (ks, ex) = ((d == 0).then_some(&pk), [(d & 1 == 1).then_some(&s), None]);
     let y = m.attend_rows_biased(mk, 0.125, [&q, &k.append(&t(HeadDim), at), &va], at, ks, ex);
     let g = m.finish([(Logits, &if sv > 0 { y.slice(2, 0u64, sv) } else { y })]);
     let mut p = Parity::new(&g, [Pins::default(), bf16_pins()][d & 1].clone());
@@ -89,7 +89,7 @@ fn mla(dm: [u64; 6], mk: Mask, sv: u64, d: usize, sq: &[(&[u32], &[u32], &[u32])
         let mut pl = lower(&g, 0, &sz[..2 + usize::from(pk9)], &p.device).unwrap();
         pl.steps.truncate(pl.commit().start);
         (x[3], x[4]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
-        let _ = (pk.len() > 1).then(|| x[5] = u32t(pk.to_vec()).reshaped(vec![sl.len(), 2]));
+        let _ = (pk.len() > 1).then(|| x[5] = u32t(pk.to_vec()).reshaped(x[5].shape.clone()));
         let o = pl.outputs[0].slot.form.unpack_all(&bd.run(&pl, &[], &x)[0]);
         let k = sl.iter().position(|&s| s == u32::MAX).unwrap_or(sl.len());
         let cut = |t: &Tensor| t.pick([&[k], &t.shape[1..]].concat(), 0..t.len() * k / sl.len());
@@ -109,15 +109,15 @@ fn mla(dm: [u64; 6], mk: Mask, sv: u64, d: usize, sq: &[(&[u32], &[u32], &[u32])
 
 #[test]
 fn attends_mla_rows() {
-    let (z, p, e, m) = (&[0u32; 4][..], &[0, 1, 2, 3][..], &[][..], u32::MAX);
-    let (q, r, u) = (&[4, 5, 6, 7][..], &[2, 0, m, m][..], &[0, 4, 2, 3][..]);
-    let b = [(z, p, e), (z, q, &[9]), (r, u, e), (z, &[5, 6, 7, 8], e)];
-    let c = [(z, p, &[0, m, 0, 1, m, 2, 1, m][..]), (&[0], &[4], &[0, m])];
+    let ps: Vec<Vec<u32>> = (0..10).map(|i| (i * 16..i * 16 + 16).collect()).collect();
+    let (z, w, e, m) = (&[0u32; 4][..], &ps[0][..12], &[][..], u32::MAX);
+    let (q, r, u) = (&w[4..8], &[2, 0, m, m][..], &[0, 4, 2, 3][..]);
+    let b = [(z, &w[..4], e), (z, q, &[9]), (r, u, e), (z, &w[5..9], e)];
+    let c = [(&[0; 12][..], w, &[0; 36][..]), (&[0], &[12], &[m, m, 2])];
     mla([4, 4, 1, 80, 80, 1], Mask::Causal, 64, 2, &b[..2]);
     mla([4, 4, 2, 48, 32, 1], Mask::Back(3), 16, 1, &b);
-    mla([2, 4, 1, 48, 32, 2], Mask::Back(6), 0, 0, &c);
+    mla([2, 4, 1, 48, 32, 3], Mask::Back(6), 0, 0, &c);
     mla([4, 4, 2, 48, 32, 1], Mask::Back(3), 0, 3, &[]);
-    let ps: Vec<Vec<u32>> = (0..10).map(|i| (i * 16..i * 16 + 16).collect()).collect();
     let mut r2: Vec<_> = ps.iter().map(|v| (&[0u32; 16][..], &v[..], e)).collect();
     r2.push((&[0], &[160], e));
     mla([1, 4, 1, 32, 32, 1], Mask::Back(128), 0, 5, &r2);

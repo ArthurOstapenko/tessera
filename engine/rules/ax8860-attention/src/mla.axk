@@ -351,11 +351,13 @@ if picked == 0 {
         let r = row_start + ri
         segment {
             zero = load zero32
+            one32 = load unity32
             keep buffer queries bf16[own, n, k_width]
             keep buffer at_row fp32[16, 1]
             keep buffer best fp32[lines, 1]
             keep buffer weight fp32[lines, 1]
             keep buffer values fp32[lines, out_width]
+            keep buffer any_ok fp32[1, 1]
             for h in 0..own {
                 for dup in 0..n {
                     fetch(queries[h, dup..+1, :], q[r..+1, start + h, :], fp32_q, h % 2)
@@ -369,6 +371,11 @@ if picked == 0 {
             to_values(at_row, ids_b, 16)
             init_sinks(best, weight, n)
             clear(values, zero)
+            if has_sinks == 1 {
+                clear(any_ok, one32)
+            } else {
+                clear(any_ok, zero)
+            }
         }
         for block in 0..div_ceil(picks, span) {
             let first = block * span
@@ -383,6 +390,7 @@ if picked == 0 {
                 factor = load scale
                 one32 = load unity32
                 zero = load zero32
+                least = load lowest
                 slope = load steep
                 ct_f = load ctx_f
                 lk = load last_key
@@ -410,6 +418,13 @@ if picked == 0 {
                     seen_lo[:] = teng.min(seen_lo, zero) on teng[3]
                     seen[:] = teng.mul_add(seen_lo, slope, seen) on teng[3]
                 }
+                buffer valid fp32[2, some]
+                buffer any_valid fp32[2, 1]
+                valid[0..+1, :] = teng.add(seen, one32) on teng[3]
+                valid[0..+1, :] = teng.max(valid[0..+1, :], zero) on teng[3]
+                valid[1..+1, :] = teng.mul(valid[0..+1, :], one32) on teng[3]
+                any_valid[:] = teng.row_max(valid) on teng[3]
+                any_ok[:] = teng.max(any_ok, any_valid[..1, :]) on teng[3]
                 ls = load last_slot
                 buffer slot_safe fp32[1, 1]
                 slot_safe[:] = teng.max(at_row[..1, :], zero) on teng[0]
@@ -461,11 +476,35 @@ if picked == 0 {
                 buffer top fp32[lines, 1]
                 buffer total fp32[lines, 1]
                 softmax_sets(shares, top, total, raw, seen, exp2, to_exp2, factor, lines, lines, 1, some, q_parts)
+                buffer miss fp32[1, 1]
+                miss[:] = teng.sub(one32, any_valid[..1, :]) on teng[3]
+                top[:] = teng.mul_add(miss, least, top) on teng[3]
+                total[:] = teng.mul(total, any_valid[..1, :]) on teng[3]
+                shares[:] = teng.mul(shares, valid[0..+1, :]) on teng[3]
                 sv_merge(best, weight, values, shares, columns, top, total, exp2, to_exp2, one, one32, lines, n, some, parts, wide_v, out_width, most_inputs, start, own, kv_start, kvs, group)
             }
         }
         segment {
-            store_out(out, values, weight, r, 1, n, start, own, out_width, fp32_out)
+            one32 = load unity32
+            buffer miss fp32[1, 1]
+            buffer safe_w fp32[lines, 1]
+            buffer rate fp32[lines, 1]
+            miss[:] = teng.sub(one32, any_ok) on teng[0]
+            safe_w[:] = teng.add(weight, miss) on teng[0]
+            rate[:] = teng.reciprocal(safe_w) on teng[0]
+            rate[:] = teng.mul(rate, any_ok) on teng[0]
+            for h in 0..own {
+                let at = h * n..+1
+                if fp32_out == 1 {
+                    buffer y fp32[1, out_width]
+                    y[:] = teng.mul(values[at, :], rate[at, :]) on teng[h % 4]
+                    out[r..+1, start + h, :] = store y on sdma[h % 2]
+                } else {
+                    buffer y bf16[1, out_width]
+                    y[:] = teng.mul(values[at, :], rate[at, :]) on teng[h % 4]
+                    out[r..+1, start + h, :] = store y on sdma[h % 2]
+                }
+            }
         }
     }
 }
