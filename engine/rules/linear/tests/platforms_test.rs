@@ -189,3 +189,24 @@ fn check_metal(tile: &Option<[usize; 3]>, target: &str, dir: &Path) {
     let (_, archs) = xcrun(&["metal-lipo", "-archs", out]);
     assert!(archs.contains(target), "{target}: no slice in {archs}");
 }
+
+#[test]
+fn tensor_sources_compile() {
+    if !toolkit("metal") {
+        return;
+    }
+    let rules = concat!("-I", env!("CARGO_MANIFEST_DIR"), "/..");
+    let dir = scratch("tensor-sources");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mla = "metal-attention/src/kv metal-attention/src/mla_metal metal-attention/src/mla_metal_tx metal-attention-tx/src/mla_sg";
+    let dual = "metal-ds41/src/dual_tx_metal/dual_tx_metal metal-ds41/src/dual_tx_metal/dual_tx_sg";
+    for files in [mla, dual, "metal-flash/src/pf_tx_metal"] {
+        let lines = files
+            .split(' ')
+            .map(|f| format!("#include \"{f}.metal\"\n"));
+        std::fs::write(dir.join("all.metal"), lines.collect::<String>()).unwrap();
+        let args = "-sdk macosx metal -c -o /dev/null all.metal".split(' ');
+        let (ok, out) = run("xcrun", &args.chain([rules]).collect::<Vec<_>>(), &dir);
+        assert!(ok, "{files}:\n{out}");
+    }
+}

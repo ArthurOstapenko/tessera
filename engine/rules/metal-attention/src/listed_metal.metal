@@ -464,8 +464,8 @@ static inline void lm_share_body(thread const LmShare &c, uint3 tg, uint tid, th
     matmul2d<pv_desc, execution_simdgroup> pv_op;
     auto kb = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto vb = pv_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto o0 = pv_op.template get_destination_cooperative_tensor<TgT, decltype(vb), float>();
-    auto o1 = pv_op.template get_destination_cooperative_tensor<TgT, decltype(vb), float>();
+    auto o0 = pv_op.template get_destination_cooperative_tensor<TgT, TgT, float>();
+    auto o1 = pv_op.template get_destination_cooperative_tensor<TgT, TgT, float>();
     #pragma unroll
     for (uint16_t i = 0; i < 32; i++) { o0[i] = 0.0f; o1[i] = 0.0f; }
 
@@ -473,7 +473,7 @@ static inline void lm_share_body(thread const LmShare &c, uint3 tg, uint tid, th
     uint h = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u), x0 = ((lane & 1u) << 2u) | (lane & 8u);
     float qscale = c.scale * MLA_LOG2E, lg_f = float(32u - clz(max(c.picks, 1u) - 1u));
     float4 m = -INFINITY, l = 0.0f;
-    bool odd = !lm_tiles_known(kb, vb, qk_op.template get_destination_cooperative_tensor<DevT, decltype(kb), float>(), o0, x0, h);
+    bool odd = !lm_tiles_known(kb, vb, qk_op.template get_destination_cooperative_tensor<DevT, DevT, float>(), o0, x0, h);
     for (uint r = odd ? r_end : r_begin; r < r_end; r++) {
         uint b0 = (r * SGS + simd) * 8u, blk = 0u;
         uint4 hit = 0u;
@@ -487,7 +487,7 @@ static inline void lm_share_body(thread const LmShare &c, uint3 tg, uint tid, th
         // Keys no row picked read their block's first row.
         uint4 kv = uint4(simd_shuffle(blk, b), simd_shuffle(blk, ushort(b + 2u)), simd_shuffle(blk, ushort(b + 4u)), simd_shuffle(blk, ushort(b + 6u)));
         kv += select(uint4(0u), uint4(h & 3u), ((uint4(any_hit >> h) >> uint4(0u, 8u, 16u, 24u)) & 1u) != 0u);
-        auto qk = qk_op.template get_destination_cooperative_tensor<DevT, decltype(kb), float>();
+        auto qk = qk_op.template get_destination_cooperative_tensor<DevT, DevT, float>();
         if (any_hit != 0u) {
             #pragma unroll
             for (uint16_t i = 0; i < 32; i++) qk[i] = 0.0f;

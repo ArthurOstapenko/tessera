@@ -179,11 +179,11 @@ static inline void mla_sg_body(
     matmul2d<pv_desc, execution_simdgroup> pv_op;
     auto kb = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto vb = pv_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto o0 = pv_op.template get_destination_cooperative_tensor<TgT, decltype(vb), float>();
-    auto o1 = pv_op.template get_destination_cooperative_tensor<TgT, decltype(vb), float>();
+    auto o0 = pv_op.template get_destination_cooperative_tensor<TgT, TgT, float>();
+    auto o1 = pv_op.template get_destination_cooperative_tensor<TgT, TgT, float>();
     float qscale = c.scale * MLA_LOG2E;
     if (simd == 0u) {
-        auto qk_chk = qk_op.template get_destination_cooperative_tensor<DevT, decltype(kb), float>();
+        auto qk_chk = qk_op.template get_destination_cooperative_tensor<DevT, DevT, float>();
         bool bad = (r.nh < 64u) || (r.q_fmt != KV_BF16) || !mla_sg_tiles_known(kb, vb, qk_chk, o0, x0, h);
         if (lane == 0u && bad) sm.odd_s = 1u;
     }
@@ -221,7 +221,7 @@ static inline void mla_sg_body(
         if (hh == 0u && (lane & 9u) == 0u) sm.kv_s[kg * 8u + h] = kv;
         if (hh == 0u && lane == 0u) sm.tile_ok[kg] = ok_mask;
 
-        auto qk = qk_op.template get_destination_cooperative_tensor<DevT, decltype(kb), float>();
+        auto qk = qk_op.template get_destination_cooperative_tensor<DevT, DevT, float>();
         float4 tmax = float4(-INFINITY);
         if (ok_mask != 0u) {
             #pragma unroll

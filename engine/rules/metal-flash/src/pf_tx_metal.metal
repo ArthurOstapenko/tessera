@@ -1,5 +1,6 @@
 // tessera:metal4
 #include <metal_stdlib>
+#if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
@@ -519,6 +520,7 @@ kernel void am_pf_g16_bf16(ATX_ARGS) {
 
     using DevQ = tensor<device atx_q_t, extents<int32_t, 128, 16>, tensor_inline>;
     using DevKV = tensor<device bfloat, extents<int32_t, 128, 16>, tensor_inline>;
+    using DevW = tensor<device bfloat, extents<int32_t, 16, 16>, tensor_inline>;
     using DynKV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
     constexpr auto qk_d = matmul2d_descriptor(
         16, 16, 128, false, true, true, matmul2d_descriptor::mode::multiply);
@@ -529,8 +531,8 @@ kernel void am_pf_g16_bf16(ATX_ARGS) {
 
     auto ql = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto wl = pv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto o0 = pv_op.template get_destination_cooperative_tensor<decltype(wl), DevKV, float>();
-    auto chk = qk_op.template get_destination_cooperative_tensor<decltype(ql), DevKV, float>();
+    auto o0 = pv_op.template get_destination_cooperative_tensor<DevW, DevKV, float>();
+    auto chk = qk_op.template get_destination_cooperative_tensor<DevKV, DevKV, float>();
     if (!atx_g16_known(chk, wl, o0, x0, h)) {
         if (lane < 16u) {
             atx_slow_row<128u, ATX_BF16>(
@@ -567,7 +569,7 @@ kernel void am_pf_g16_bf16(ATX_ARGS) {
         device bfloat *vp = (device bfloat *)(vb + kv_off);
         uint rem_k = min(BK, sg_to - k0);
 
-        auto qk = qk_op.template get_destination_cooperative_tensor<decltype(ql), DevKV, float>();
+        auto qk = qk_op.template get_destination_cooperative_tensor<DevKV, DevKV, float>();
         if (rem_k == BK) {
             DevKV tk(kp, extents<int32_t, 128, 16>(), kv_stride);
             qk_op.run(ql, tk, qk);
@@ -644,3 +646,4 @@ kernel void am_pf_g16_bf16(ATX_ARGS) {
             atx_out4_t(float4(o0[i1], o0[i1 + 1], o0[i1 + 2], o0[i1 + 3]) * inv[1]);
     }
 }
+#endif
