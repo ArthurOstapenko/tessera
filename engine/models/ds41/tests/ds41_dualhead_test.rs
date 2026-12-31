@@ -10,11 +10,23 @@ use tessera_rules as _;
 
 const SK: &str = "cuda_dh_screen";
 
+/// Flash sizes with one layer of each attention kind.
+fn config() -> Config {
+    let mut c = Config::ds41_flash(16, 2048);
+    let small = Config::ds41_small();
+    c.stack.layers = small.stack.layers;
+    c.compress_ratios = small.compress_ratios;
+    c.kv_sources = small.kv_sources;
+    c.index_sources = small.index_sources;
+    c.index.candidate_source = small.index.candidate_source;
+    c
+}
+
 fn setup(ranks: usize) -> (Graph, Device) {
     let pins = Pins::all(BF)
         .activations(BF)
         .pin("head", named("int4_g32_bf16").unwrap());
-    let fl = stepper::<Moe>(&Config::ds41_flash(16, 2048));
+    let fl = stepper::<Moe>(&config());
     let parts = Parts::even(ranks);
     let sh = shard_with(&fl, &parts, &pins.shares(&fl), MoeShard::Tp, 200_000_000)
         .unwrap()
