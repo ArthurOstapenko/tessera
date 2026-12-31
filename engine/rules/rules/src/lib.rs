@@ -48,6 +48,7 @@ use tessera_metal_linear as _;
 use tessera_metal_linear_tx as _;
 use tessera_metal_mhc as _;
 use tessera_metal_trellis as _;
+use tessera_metal_trellis_pg as _;
 use tessera_rocm_dflash as _;
 use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;
