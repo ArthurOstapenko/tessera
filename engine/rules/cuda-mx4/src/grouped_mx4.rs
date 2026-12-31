@@ -71,6 +71,7 @@ tessera_lower::knob_table! {
     share_prep = 0, knob 0..=1;
     w4a8_wide = 0, knob 0..=3;
     w4a8_wide = 2, chip "sm_121";
+    w4a8_wide = 2, rows 256..=u64::MAX, chip "sm_120";
     w4a4 = 0, knob 0..=6;
 }
 

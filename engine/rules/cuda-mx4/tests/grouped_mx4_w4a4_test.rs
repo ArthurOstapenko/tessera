@@ -331,6 +331,10 @@ fn w4a4_relu2_lowering() {
     assert!(has_entry(&p6, "ds41_mx4_quant_bf16") && has_entry(&p6, "ds41_mx4_r2w256_m128_ml_q4") && has_entry(&p6, "ds41_mx4_dm4_256_ml_sq_bf16"));
     let p_sw5 = lower(&mx4::moe_down_graph(256, [8, 6, 512, 576], 10.0), 0, &[(Rows, 256)], &d5).unwrap();
     assert!(has_entry(&p_sw5, "ds41_mx4_gu4_bn96_cp_ml_q4") && has_entry(&p_sw5, "ds41_mx4_dm4_256_ml_sq_bf16"));
+    let d120 = mx_dev("sm_120", mx4, Compute::Bf16).pinned(mx4::io_pins(mx4, true));
+    let p_255 = lower(&r2_moe(255, [512, 10, 768, 4096], 16.0), 0, &[(Rows, 255)], &d120).unwrap();
+    let p_256 = lower(&r2_moe(256, [512, 10, 768, 4096], 16.0), 0, &[(Rows, 256)], &d120).unwrap();
+    assert!(!has_entry(&p_255, "ds41_mx4_dm256ks_bf16") && has_entry(&p_256, "ds41_mx4_dm256ks_bf16"));
     let d5_dm = mx4::with_knobs(dev_pk, &["cuda_grouped_mx4:w4a4=5", "cuda_grouped_mx4:routed_ffn=0"]);
     let p_dm5 = lower(&mx4::moe_down_graph(256, [8, 6, 512, 576], 10.0), 0, &[(Rows, 256)], &d5_dm).unwrap();
     assert!(has_entry(&p_dm5, "ds41_mx4_dm4_256_ml_bf16"));
