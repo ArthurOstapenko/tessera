@@ -1,6 +1,6 @@
 //! Runs chains of commands on a resident kernel.
 
-use ax_tinyc::compile::{Command, Commands};
+use npu_tinyc::compile::{Command, Commands};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};

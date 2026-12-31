@@ -1629,26 +1629,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "open-ax8860-client"
-version = "0.7.2"
+name = "open-npu-client"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8897d48608f69e956662d1fe3eed5e0df4f50bfa5ce838f81f82287492633c17"
+checksum = "3ba5f9f114c10dc0eb37d568127997abfb646daab77a2d887a5eb7d220f7bae8"
 
 [[package]]
-name = "open-ax8860-sim"
-version = "0.7.2"
+name = "open-npu-sim"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faa71a88fae3fa364d8b4ecb673f9de622cb86c3b6ef603d5eaca9023c86068e"
+checksum = "4908d4c06c4c990fb187d0f5e0bfa65fb5d1ef4f0c1e1ca95299fa3de4eb6b01"
 dependencies = [
- "open-ax8860-client",
- "open-ax8860-tinyc",
+ "open-npu-client",
+ "open-npu-tinyc",
 ]
 
 [[package]]
-name = "open-ax8860-tinyc"
-version = "0.7.2"
+name = "open-npu-tinyc"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11146a664033e0f3188571657a017d3adc082ed74b23336879abac28b5134dec"
+checksum = "784af67458f73f5d4f265934b60d2c6f2839bb6644ddd8ccab14caafb9e73014"
 dependencies = [
  "flatbuffers",
 ]
@@ -2624,7 +2624,7 @@ version = "0.1.0"
 name = "tessera-ax8860"
 version = "0.1.0"
 dependencies = [
- "open-ax8860-tinyc",
+ "open-npu-tinyc",
  "serde_json",
  "tessera-gpukit",
  "tessera-mem",
@@ -2648,8 +2648,8 @@ dependencies = [
 name = "tessera-ax8860-axk"
 version = "0.1.0"
 dependencies = [
- "open-ax8860-sim",
- "open-ax8860-tinyc",
+ "open-npu-sim",
+ "open-npu-tinyc",
  "tessera-ax8860-axk",
  "tessera-gpukit",
  "tessera-graph",
@@ -2689,8 +2689,8 @@ dependencies = [
 name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
- "open-ax8860-sim",
- "open-ax8860-tinyc",
+ "open-npu-sim",
+ "open-npu-tinyc",
  "tessera-ax8860",
  "tessera-ax8860-axk",
  "tessera-graph",
@@ -2716,9 +2716,9 @@ dependencies = [
 name = "tessera-ax8860-rt"
 version = "0.1.0"
 dependencies = [
- "open-ax8860-client",
- "open-ax8860-sim",
- "open-ax8860-tinyc",
+ "open-npu-client",
+ "open-npu-sim",
+ "open-npu-tinyc",
  "tessera-dl",
 ]
 

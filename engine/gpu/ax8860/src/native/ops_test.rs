@@ -1,4 +1,4 @@
-use ax_tinyc::compile::CodeTable;
+use npu_tinyc::compile::CodeTable;
 
 use super::kernel_ir::{CMM_ALIGN, Dtype, EuOp, KernelDesc, QuantFormat, TensorSpec};
 use super::ops::{

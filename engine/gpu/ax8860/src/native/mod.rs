@@ -6,8 +6,8 @@ pub mod ops;
 #[cfg(test)]
 mod ops_test;
 
-use ax_tinyc::asm::{Module, parse, print, write_axmodel};
-use ax_tinyc::compile::{CodeTable, Format, MatMul};
+use npu_tinyc::asm::{Module, parse, print, write_axmodel};
+use npu_tinyc::compile::{CodeTable, Format, MatMul};
 
 use self::kernel_ir::{EuOp, KernelDesc, QuantFormat};
 

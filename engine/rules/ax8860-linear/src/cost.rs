@@ -13,7 +13,7 @@ pub(crate) const OCM_BYTES: usize = 0x70_0000 - 0x65c00;
 /// Main OCM tensor budget leaving margin before probing is needed.
 pub(crate) const OCM_SAFE: usize = 0x6f_8000 - 0x65c00 - 0x1_0000;
 
-/// Simulator-calibrated hardware constants (`open-ax8860-sim 0.7.2`).
+/// Simulator-calibrated hardware constants (`open-npu-sim 0.8.0`).
 #[derive(Clone, Copy)]
 pub(crate) struct SimCost {
     /// Total chip DRAM rate in bytes per cycle.

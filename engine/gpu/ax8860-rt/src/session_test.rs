@@ -1,7 +1,7 @@
 use crate::session::{Block, Entry, Host, Session, Stay, Task};
-use ax_client::protocol::Range;
-use ax_sim::exec::{ADDRESS_UNIT, Chip, Dram, Kernel, Memory};
-use ax_tinyc::{asm::write_axmodel, compile::Source};
+use npu_client::protocol::Range;
+use npu_sim::exec::{ADDRESS_UNIT, Chip, Dram, Kernel, Memory};
+use npu_tinyc::{asm::write_axmodel, compile::Source};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::{sync::Arc, time::Duration};
 

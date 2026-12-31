@@ -1,7 +1,7 @@
 //! Kernel files, compiled once for each set of parameters.
 
 use crate::kernel::LANES;
-use ax_tinyc::{asm::print, compile::Source};
+use npu_tinyc::{asm::print, compile::Source};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tessera_lower::Tree;

@@ -1,6 +1,6 @@
 //! Weight packing for AX8860P W4A8 and Code2 kernels.
 
-use ax_tinyc::compile::CodeTable;
+use npu_tinyc::compile::CodeTable;
 
 /// Packed `W4A8` weight tensor `[outputs, inputs / 2]` and scale.
 #[derive(Clone, Debug)]

@@ -1,7 +1,7 @@
 //! Runs plans on the simulated chip against the reference.
 
-use ax_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
-use ax_tinyc::asm::{parse, write_axmodel};
+use npu_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
+use npu_tinyc::asm::{parse, write_axmodel};
 use std::collections::HashMap;
 use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{DimName, Graph};

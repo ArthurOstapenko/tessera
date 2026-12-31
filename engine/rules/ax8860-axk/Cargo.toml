@@ -8,15 +8,15 @@ description = "Builds AX8860P kernels from .axk files for lowering rules"
 
 [features]
 testutil = [
-    "dep:ax_sim",
+    "dep:npu_sim",
     "dep:tessera-gpukit",
     "dep:tessera-interp",
     "dep:tessera-testkit",
 ]
 
 [dependencies]
-ax_sim = { package = "open-ax8860-sim", version = "0.7.2", optional = true }
-ax_tinyc = { package = "open-ax8860-tinyc", version = "0.7.2" }
+npu_sim = { package = "open-npu-sim", version = "0.8.0", optional = true }
+npu_tinyc = { package = "open-npu-tinyc", version = "0.8.0" }
 tessera-gpukit = { workspace = true, optional = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true, optional = true }

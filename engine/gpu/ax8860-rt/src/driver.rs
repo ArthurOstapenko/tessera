@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::session::{Block, Host, Session, Stay, Task};
-use ax_tinyc::compile::{Commands, Source};
+use npu_tinyc::compile::{Commands, Source};
 use tessera_dl::Library;
 
 type Ptr = *mut c_void;
@@ -205,16 +205,16 @@ fn api() -> Result<&'static Api, String> {
 #[cfg(feature = "testutil")]
 pub fn simulate() {
     API.get_or_init(|| {
-        use ax_client::{interpreter as npu, sys};
+        use npu_client::{interpreter as npu, sys};
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("bind simulator: {e}"))?;
         let addr = listener
             .local_addr()
             .map_err(|e| format!("simulator addr: {e}"))?;
         // SAFETY: set once before the client connects.
-        unsafe { std::env::set_var("AX_SIM_SERVER", addr.to_string()) };
+        unsafe { std::env::set_var("NPU_SIM_SERVER", addr.to_string()) };
         std::thread::spawn(move || {
-            let _ = ax_sim::server::serve(&listener);
+            let _ = npu_sim::server::serve(&listener);
         });
         Api::load(&|name| {
             Some(match name {
@@ -576,13 +576,13 @@ impl Driver {
 
     pub fn load_axmodel(&self, bytes: &[u8]) -> Result<KernelHandle, String> {
         need(!bytes.is_empty(), "axmodel payload empty")?;
-        let s = ax_tinyc::axmodel::find_dot_neu_span(bytes)?;
+        let s = npu_tinyc::axmodel::find_dot_neu_span(bytes)?;
         self.load_neu(&bytes[s.offset..s.offset + s.len])
     }
 
-    fn load_module(&self, module: &ax_tinyc::asm::Module) -> Result<KernelHandle, String> {
-        let c = ax_tinyc::asm::write_axmodel(module)?;
-        let s = ax_tinyc::axmodel::find_dot_neu_span(&c)?;
+    fn load_module(&self, module: &npu_tinyc::asm::Module) -> Result<KernelHandle, String> {
+        let c = npu_tinyc::asm::write_axmodel(module)?;
+        let s = npu_tinyc::axmodel::find_dot_neu_span(&c)?;
         let mut shapes = ShapeMap::new();
         for a in module.inputs.iter().chain(&module.outputs) {
             shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
@@ -610,7 +610,7 @@ impl Driver {
     /// `module` has a `resident` block with these `commands`.
     pub fn resident_module(
         &self,
-        module: &ax_tinyc::asm::Module,
+        module: &npu_tinyc::asm::Module,
         commands: Commands,
         stay: Stay,
     ) -> Result<Session, String> {
@@ -623,7 +623,7 @@ impl Driver {
     }
 
     pub fn compile_asm(&self, source: &str) -> Result<KernelHandle, String> {
-        let m = ax_tinyc::asm::parse(source)?;
+        let m = npu_tinyc::asm::parse(source)?;
         self.load_module(&m)
     }
 

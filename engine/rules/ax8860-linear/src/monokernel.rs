@@ -1,11 +1,11 @@
-//! Multi-stage `.axasm 1` monokernel stitcher on `open-ax8860-tinyc`.
+//! Multi-stage `.axasm 1` monokernel stitcher on `open-npu-tinyc`.
 
-use ax_tinyc::asm::{
+use npu_tinyc::asm::{
     Argument, Code, Copy as AsmCopy, Core, Module, PARAMS, Program, Statement, StreamCode, Symbol,
 };
-use ax_tinyc::compile::MatMul;
-use ax_tinyc::isa::{Decoded, EuId, Inst};
-use ax_tinyc::regs;
+use npu_tinyc::compile::MatMul;
+use npu_tinyc::isa::{Decoded, EuId, Inst};
+use npu_tinyc::regs;
 
 /// One matmul stage inside a fused AX8860P monokernel.
 #[derive(Clone, Debug)]

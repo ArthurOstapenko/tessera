@@ -1,6 +1,6 @@
-use ax_sim::timing::{Costs, simulate};
-use ax_tinyc::asm::{parse, write_axmodel};
-use ax_tinyc::compile::{Format, MatMul};
+use npu_sim::timing::{Costs, simulate};
+use npu_tinyc::asm::{parse, write_axmodel};
+use npu_tinyc::compile::{Format, MatMul};
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
@@ -24,7 +24,7 @@ fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
         panic!("expected fixed ax8860 kernel text");
     };
     let model = write_axmodel(&parse(text[Backend::Ax8860]).unwrap()).unwrap();
-    simulate(&model, &Costs::AX8860P).unwrap().total
+    simulate(&model, &Costs::MAIX2027).unwrap().total
 }
 
 fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
@@ -148,7 +148,7 @@ fn stitches_two_stages() {
         format: Format::S8 { scale: 1.0 },
         codes: Some(table),
     };
-    let run = |m| simulate(&write_axmodel(m).unwrap(), &Costs::AX8860P).unwrap();
+    let run = |m| simulate(&write_axmodel(m).unwrap(), &Costs::MAIX2027).unwrap();
     let stage = |name: &str| StageSpec {
         name: name.into(),
         input: "x".into(),
