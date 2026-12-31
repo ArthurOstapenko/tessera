@@ -15,6 +15,12 @@ using namespace tessera;
 #ifndef TWY_GROUPS
 #define TWY_GROUPS 3
 #endif
+#ifndef TWY_COMMIT_GROUPS
+#define TWY_COMMIT_GROUPS 4
+#endif
+#ifndef TWY_FAST_GROUPS
+#define TWY_FAST_GROUPS 8
+#endif
 #ifndef TWY_WIDE
 #define TWY_WIDE 0
 #endif
@@ -22,7 +28,7 @@ using namespace tessera;
 namespace {
 
 constexpr u32 TWY_DK = 128u, TWY_CHUNK = 32u, TWY_VH = TWY_WIDE ? 2u : 1u, TWY_VTILE = 16u * TWY_VH, TWY_NT = 2u * TWY_VH;
-constexpr u32 TWY_STRIDE_K = 64u, TWY_STRIDE_U = 16u, TWY_FAST_MAX = 16u;
+constexpr u32 TWY_STRIDE_K = 64u, TWY_STRIDE_U = 16u, TWY_FAST_MAX = 16u, TWY_FAST_VTILE = 16u;
 
 TESSERA_FN float twy_f16_f32(u16 bits) { float out; asm("{.reg .b16 tmp; mov.b16 tmp, %1; cvt.f32.f16 %0, tmp;}" : "=f"(out) : "h"(bits)); return out; }
 TESSERA_FN u16 twy_f32_f16(float v) { u16 out; asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(out) : "f"(v)); return out; }
@@ -417,7 +423,8 @@ template <> struct TwyVec<4u> {
     static TESSERA_FN void st_sc(float* p, T v, u32 j, u32 w) { p[0] = v.x; if (j + 1u < w) p[1] = v.y; if (j + 2u < w) p[2] = v.z; if (j + 3u < w) p[3] = v.w; }
     static TESSERA_FN void sc_acc(T& s, float f, float k, T& a) { s.x *= f; s.y *= f; s.z *= f; s.w *= f; a.x = fmaf(s.x, k, a.x); a.y = fmaf(s.y, k, a.y); a.z = fmaf(s.z, k, a.z); a.w = fmaf(s.w, k, a.w); }
     static TESSERA_FN void upd(T& s, float k, T c) { s.x = fmaf(k, c.x, s.x); s.y = fmaf(k, c.y, s.y); s.z = fmaf(k, c.z, s.z); s.w = fmaf(k, c.w, s.w); }
-    static TESSERA_FN void upd_q(T& s, float k, float q, T c, T& o) { upd(s, k, c); o.x = fmaf(s.x, q, o.x); o.y = fmaf(s.y, q, o.y); o.z = fmaf(s.z, q, o.z); o.w = fmaf(s.w, q, o.w); }
+    static TESSERA_FN void acc_q(const T& s, float q, T& o) { o.x = fmaf(s.x, q, o.x); o.y = fmaf(s.y, q, o.y); o.z = fmaf(s.z, q, o.z); o.w = fmaf(s.w, q, o.w); }
+    static TESSERA_FN void upd_q(T& s, float k, float q, T c, T& o) { upd(s, k, c); acc_q(s, q, o); }
     static TESSERA_FN void wred(T& v) { v.x = twy_wred(v.x); v.y = twy_wred(v.y); v.z = twy_wred(v.z); v.w = twy_wred(v.w); }
     static TESSERA_FN T sum4(const T r[4][8], u32 j) { T s = r[0][j]; for (u32 w = 1u; w < 4u; w++) { T t = r[w][j]; s.x += t.x; s.y += t.y; s.z += t.z; s.w += t.w; } return s; }
     static TESSERA_FN T sub_sc(T v, T a, float b) { return make_float4((v.x - a.x) * b, (v.y - a.y) * b, (v.z - a.z) * b, (v.w - a.w) * b); }
@@ -436,7 +443,8 @@ template <> struct TwyVec<2u> {
     static TESSERA_FN void st_sc(float* p, T v, u32 j, u32 w) { p[0] = v.x; if (j + 1u < w) p[1] = v.y; }
     static TESSERA_FN void sc_acc(T& s, float f, float k, T& a) { s.x *= f; s.y *= f; a.x = fmaf(s.x, k, a.x); a.y = fmaf(s.y, k, a.y); }
     static TESSERA_FN void upd(T& s, float k, T c) { s.x = fmaf(k, c.x, s.x); s.y = fmaf(k, c.y, s.y); }
-    static TESSERA_FN void upd_q(T& s, float k, float q, T c, T& o) { upd(s, k, c); o.x = fmaf(s.x, q, o.x); o.y = fmaf(s.y, q, o.y); }
+    static TESSERA_FN void acc_q(const T& s, float q, T& o) { o.x = fmaf(s.x, q, o.x); o.y = fmaf(s.y, q, o.y); }
+    static TESSERA_FN void upd_q(T& s, float k, float q, T c, T& o) { upd(s, k, c); acc_q(s, q, o); }
     static TESSERA_FN void wred(T& v) { v.x = twy_wred(v.x); v.y = twy_wred(v.y); }
     static TESSERA_FN T sum4(const T r[4][8], u32 j) { T s = r[0][j]; for (u32 w = 1u; w < 4u; w++) { T t = r[w][j]; s.x += t.x; s.y += t.y; } return s; }
     static TESSERA_FN T sub_sc(T v, T a, float b) { return make_float2((v.x - a.x) * b, (v.y - a.y) * b); }
@@ -449,26 +457,39 @@ TESSERA_FN u32 twy_fast_row(u32 base, u32 mask, const u32* dst, u32 r) {
     return base + (((ms & (ms + 1u)) == 0u) ? (f + r) : twy_nth_bit(mask, r));
 }
 
-// Coalesced short-chunk recurrence with pipelined warp reductions.
-template <bool COMMIT>
-TESSERA_FN void twy_fast_seq(
+// Compact shared workspaces for dedicated short-chunk fast kernels.
+template <bool COMMIT> struct alignas(16) TwyFastSmem;
+template <> struct alignas(16) TwyFastSmem<false> {
+    float sk[8][TWY_DK], sq[8][TWY_DK], sv[384];
+    float fade[8], rate[8], last_o[16];
+    u32 pos[8], row_dst[8], meta[4];
+};
+template <> struct alignas(16) TwyFastSmem<true> {
+    float sk[TWY_FAST_MAX][TWY_DK], sv[384];
+    float fade[TWY_FAST_MAX], rate[TWY_FAST_MAX];
+    u32 pos[TWY_FAST_MAX], row_dst[TWY_FAST_MAX], meta[4];
+};
+static_assert(sizeof(TwyFastSmem<false>) == 9936u && sizeof(TwyFastSmem<true>) == 10000u, "TwyFastSmem");
+TESSERA_FN float* twy_fast_sq(TwyFastSmem<false>& sm) { return &sm.sq[0][0]; }
+TESSERA_FN float* twy_fast_sq(TwyFastSmem<true>&) { return nullptr; }
+TESSERA_FN float* twy_fast_lo(TwyFastSmem<false>& sm) { return sm.last_o; }
+TESSERA_FN float* twy_fast_lo(TwyFastSmem<true>&) { return nullptr; }
+
+template <bool COMMIT, u32 VTILE>
+TESSERA_FN void twy_fast_load(
     float* sk, float* sq, float* sv, float* s_fade, float* s_rate, u32* s_pos, u32* row_dst,
-    u32 row_base, u32 row_mask, u32 pos_lane, const void* q, const void* k, const void* v,
+    u32 row_base, u32 row_mask, u32 pos_lane, bool have_pl, const void* q, const void* k, const void* v,
     const void* decay, const void* rate, const u32* positions,
-    const float* state, void* out, float* keep, float scale,
-    u32 heads, u32 kv_heads, u32 width, u32 h, u32 kh, u32 v_base, u64 state_base,
-    u32 store, u32 cnt, bool zero_init, u32 io_mask,
-    bool bf16_u4, bool v_bf16_u4, bool o_bf16_u4, u32 tid, u32 warp, u32 lane) {
-    constexpr u32 F_VEC = (TWY_VH == 2u) ? 4u : 2u;
-    using V = TwyVec<F_VEC>; using T = typename V::T;
+    u32 heads, u32 kv_heads, u32 width, u32 h, u32 kh, u32 v_base,
+    u32 cnt, u32 io_mask, bool bf16_u4, bool v_bf16_u4, u32 tid, u32 warp, u32 lane) {
     u32 q_fmt = io_mask & 3u, k_fmt = (io_mask >> 2u) & 3u, v_fmt = (io_mask >> 4u) & 3u;
-    u32 g_fmt = (io_mask >> 6u) & 3u, r_fmt = (io_mask >> 8u) & 3u, o_fmt = (io_mask >> 10u) & 3u;
+    u32 g_fmt = (io_mask >> 6u) & 3u, r_fmt = (io_mask >> 8u) & 3u;
     if (warp == 0u) {
         u32 f = (row_mask != 0u) ? u32(__ffs(row_mask) - 1) : 0u;
         u32 ms = (row_mask != 0u) ? (row_mask >> f) : 0u;
         u32 rel = (lane < cnt && row_mask != 0u) ? (((ms & (ms + 1u)) == 0u) ? (f + lane) : twy_nth_bit(row_mask, lane)) : 0u;
         u32 rr = (lane < cnt) ? ((row_mask != 0u) ? (row_base + rel) : row_dst[lane]) : 0u;
-        u32 pv = (row_mask != 0u) ? __shfl_sync(0xFFFFFFFFu, pos_lane, rel) : ((lane < cnt) ? positions[rr] : 0u);
+        u32 pv = have_pl ? __shfl_sync(0xFFFFFFFFu, pos_lane, rel) : ((lane < cnt) ? positions[rr] : 0u);
         if (lane < cnt) {
             if (row_mask != 0u) row_dst[lane] = rr;
             s_pos[lane] = pv;
@@ -501,26 +522,135 @@ TESSERA_FN void twy_fast_seq(
         }
     }
     if (v_bf16_u4) {
-        u32 vr = (TWY_VH == 2u) ? (tid >> 2u) : (tid >> 1u), vc4 = (TWY_VH == 2u) ? (tid & 3u) : (tid & 1u), vc8 = vc4 << 3u;
+        u32 vr = (VTILE == 32u) ? (tid >> 2u) : (tid >> 1u), vc4 = (VTILE == 32u) ? (tid & 3u) : (tid & 1u), vc8 = vc4 << 3u;
         if (vr < cnt) {
             uint4 vv = (v_base + vc8 < width) ? reinterpret_cast<const uint4*>(v)[((u64(twy_fast_row(row_base, row_mask, row_dst, vr)) * u64(heads) + u64(h)) * u64(width) + u64(v_base + vc8)) >> 3u] : make_uint4(0u, 0u, 0u, 0u);
-            u32 vo = vr * TWY_VTILE + vc8;
+            u32 vo = vr * VTILE + vc8;
             *reinterpret_cast<float4*>(sv + vo) = make_float4(prim::from_bf16(u16(vv.x)), prim::from_bf16(u16(vv.x >> 16u)), prim::from_bf16(u16(vv.y)), prim::from_bf16(u16(vv.y >> 16u)));
             *reinterpret_cast<float4*>(sv + vo + 4u) = make_float4(prim::from_bf16(u16(vv.z)), prim::from_bf16(u16(vv.z >> 16u)), prim::from_bf16(u16(vv.w)), prim::from_bf16(u16(vv.w >> 16u)));
         }
-    } else if (tid < TWY_VTILE) {
-        for (u32 r = 0u; r < cnt; r++) sv[r * TWY_VTILE + tid] = (v_base + tid < width) ? twy_load_io(v, (u64(twy_fast_row(row_base, row_mask, row_dst, r)) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid), v_fmt) : 0.0f;
+    } else if (tid < VTILE) {
+        for (u32 r = 0u; r < cnt; r++) sv[r * VTILE + tid] = (v_base + tid < width) ? twy_load_io(v, (u64(twy_fast_row(row_base, row_mask, row_dst, r)) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid), v_fmt) : 0.0f;
     }
-    u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (warp << 2u) | i_sub, i_base = i_part << 3u;
-    u32 j_off = j_sub * F_VEC, j_col = v_base + j_off;
+}
+
+template <bool COMMIT, u32 F_VEC, u32 VTILE>
+TESSERA_FN void twy_fast_step(
+    typename TwyVec<F_VEC>::T st[8], bool& seen, u32& prev_pos, float* last_o_sm,
+    const float* sk, const float* sq, float* sv, const float* s_fade, const float* s_rate,
+    const u32* s_pos, u32 cnt) {
+    using V = TwyVec<F_VEC>; using T = typename V::T;
+    constexpr u32 RED_OFF = (COMMIT ? TWY_FAST_MAX : 8u) * VTILE, RED_STRIDE = 64u * F_VEC;
+    auto (*red_a)[4][8] = reinterpret_cast<T (*)[4][8]>(sv + RED_OFF);
+    auto (*red_o)[4][8] = reinterpret_cast<T (*)[4][8]>(sv + RED_OFF + RED_STRIDE);
+    u32 tid = threadIdx.x, warp = tid >> 5u, j_sub = tid & 7u, i_sub = (tid >> 3u) & 3u, i_part = tid >> 3u;
+    u32 i_base = i_part << 3u, j_off = j_sub * F_VEC;
+    u32 buf = 0u, o_step = 0u, o_buf = 0u;
+    bool has_o = false;
+#pragma unroll 1
+    for (u32 step = 0u; step < cnt; step++) {
+        u32 pos = s_pos[step];
+        if (seen && pos == prev_pos) {
+            if constexpr (!COMMIT) {
+                if (has_o) {
+                    __syncthreads();
+                    if (i_part == 0u) {
+                        T lv = V::sum4(red_o[o_buf], j_sub);
+                        *reinterpret_cast<T*>(last_o_sm + j_off) = lv;
+                        *reinterpret_cast<T*>(sv + o_step * VTILE + j_off) = lv;
+                    }
+                    has_o = false;
+                }
+                if (i_part == 0u) *reinterpret_cast<T*>(sv + step * VTILE + j_off) = *reinterpret_cast<const T*>(last_o_sm + j_off);
+            }
+            continue;
+        }
+        if (seen && pos == 0u && prev_pos != 0u) {
+#pragma unroll
+            for (u32 u = 0u; u < 8u; u++) st[u] = V::zero();
+        }
+        float fade = s_fade[step];
+        const float* ks_p = sk + (step << 7u) + i_base;
+        T acc = V::zero();
+        float4 k0 = *reinterpret_cast<const float4*>(ks_p), k1 = *reinterpret_cast<const float4*>(ks_p + 4u);
+        V::sc_acc(st[0], fade, k0.x, acc); V::sc_acc(st[1], fade, k0.y, acc); V::sc_acc(st[2], fade, k0.z, acc); V::sc_acc(st[3], fade, k0.w, acc);
+        V::sc_acc(st[4], fade, k1.x, acc); V::sc_acc(st[5], fade, k1.y, acc); V::sc_acc(st[6], fade, k1.z, acc); V::sc_acc(st[7], fade, k1.w, acc);
+        V::wred(acc);
+        if (i_sub == 0u) red_a[buf][warp][j_sub] = acc;
+        __syncthreads();
+        if constexpr (!COMMIT) {
+            if (has_o && i_part == 0u) {
+                T lv = V::sum4(red_o[o_buf], j_sub);
+                *reinterpret_cast<T*>(last_o_sm + j_off) = lv; *reinterpret_cast<T*>(sv + o_step * VTILE + j_off) = lv;
+            }
+            has_o = false;
+        }
+        T dv = V::sub_sc(*reinterpret_cast<const T*>(sv + step * VTILE + j_off), V::sum4(red_a[buf], j_sub), s_rate[step]);
+        const float* ks2 = sk + (step << 7u) + i_base;
+        float4 u0 = *reinterpret_cast<const float4*>(ks2), u1 = *reinterpret_cast<const float4*>(ks2 + 4u);
+        V::upd(st[0], u0.x, dv); V::upd(st[1], u0.y, dv); V::upd(st[2], u0.z, dv); V::upd(st[3], u0.w, dv);
+        V::upd(st[4], u1.x, dv); V::upd(st[5], u1.y, dv); V::upd(st[6], u1.z, dv); V::upd(st[7], u1.w, dv);
+        if constexpr (!COMMIT) {
+            const float* qs_p = sq + (step << 7u) + i_base;
+            T o = V::zero();
+            float4 q0 = *reinterpret_cast<const float4*>(qs_p), q1 = *reinterpret_cast<const float4*>(qs_p + 4u);
+            V::acc_q(st[0], q0.x, o); V::acc_q(st[1], q0.y, o); V::acc_q(st[2], q0.z, o); V::acc_q(st[3], q0.w, o);
+            V::acc_q(st[4], q1.x, o); V::acc_q(st[5], q1.y, o); V::acc_q(st[6], q1.z, o); V::acc_q(st[7], q1.w, o);
+            V::wred(o);
+            if (i_sub == 0u) red_o[buf][warp][j_sub] = o;
+            has_o = true; o_step = step; o_buf = buf;
+        }
+        prev_pos = pos; seen = true; buf ^= 1u;
+    }
+    if constexpr (!COMMIT) {
+        if (has_o) {
+            __syncthreads();
+            if (i_part == 0u) {
+                T lv = V::sum4(red_o[o_buf], j_sub);
+                *reinterpret_cast<T*>(last_o_sm + j_off) = lv;
+                *reinterpret_cast<T*>(sv + o_step * VTILE + j_off) = lv;
+            }
+        }
+    }
+}
+
+template <u32 VTILE>
+TESSERA_FN void twy_fast_flush_out(
+    const float* sv, const u32* row_dst, void* out, float scale,
+    u32 heads, u32 width, u32 h, u32 v_base, u32 cnt, u32 io_mask) {
+    u32 tid = threadIdx.x, o_fmt = (io_mask >> 10u) & 3u;
+    bool bf_u4 = (o_fmt == 1u && (width & 7u) == 0u && (reinterpret_cast<u64>(out) & 15ull) == 0ull);
+    __syncthreads();
+    if (bf_u4) {
+        u32 r = (VTILE == 32u) ? (tid >> 2u) : (tid >> 1u), c4 = (VTILE == 32u) ? (tid & 3u) : (tid & 1u), c8 = c4 << 3u;
+        if (r < cnt && v_base + c8 < width) {
+            const float* sp = sv + r * VTILE + c8;
+            float4 a = *reinterpret_cast<const float4*>(sp), b = *reinterpret_cast<const float4*>(sp + 4u);
+            reinterpret_cast<uint4*>(out)[((u64(row_dst[r]) * u64(heads) + u64(h)) * u64(width) + u64(v_base + c8)) >> 3u] =
+                make_uint4(twy_pack_bf16(a.x * scale, a.y * scale), twy_pack_bf16(a.z * scale, a.w * scale),
+                    twy_pack_bf16(b.x * scale, b.y * scale), twy_pack_bf16(b.z * scale, b.w * scale));
+        }
+    } else {
+        constexpr u32 PAIRS = VTILE >> 1u, PSHIFT = (VTILE == 32u) ? 4u : 3u;
+        u32 r = tid >> PSHIFT, c2 = (tid & (PAIRS - 1u)) << 1u;
+        if (r < cnt && v_base + c2 < width) {
+            const float* sp = sv + r * VTILE + c2;
+            twy_store_pair(out, (u64(row_dst[r]) * u64(heads) + u64(h)) * u64(width) + u64(v_base + c2),
+                sp[0] * scale, sp[1] * scale, o_fmt, v_base + c2 + 1u < width);
+        }
+    }
+}
+
+template <u32 F_VEC>
+TESSERA_FN void twy_fast_ld_s(typename TwyVec<F_VEC>::T st[8], const float* state, u64 state_base, u32 width, u32 i_base, u32 j_off, u32 j_col, bool zero_init) {
+    using V = TwyVec<F_VEC>;
     bool active = (j_col < width);
     bool aligned = ((width & (F_VEC - 1u)) == 0u) && (j_col + F_VEC <= width);
-    u64 pol = twy_evict_pol();
-    T st[8];
     if (zero_init || !active) {
 #pragma unroll
         for (u32 u = 0u; u < 8u; u++) st[u] = V::zero();
     } else if (aligned && ((reinterpret_cast<u64>(state + state_base) & (F_VEC * 4ull - 1ull)) == 0ull)) {
+        u64 pol = twy_evict_pol();
         const float* sb = state + state_base + u64(i_base) * u64(width) + u64(j_off);
 #pragma unroll
         for (u32 u = 0u; u < 8u; u++) st[u] = V::ld(sb + u64(u) * u64(width), pol);
@@ -529,90 +659,233 @@ TESSERA_FN void twy_fast_seq(
 #pragma unroll
         for (u32 u = 0u; u < 8u; u++) st[u] = V::ld_sc(sb + u64(u) * u64(width), j_col, width);
     }
-    __syncthreads();
-    constexpr u32 RED_OFF = (COMMIT ? TWY_FAST_MAX : 8u) * 32u;
-    auto (*red_a)[4][8] = reinterpret_cast<T (*)[4][8]>(sv + RED_OFF);
-    auto (*red_o)[4][8] = reinterpret_cast<T (*)[4][8]>(sv + RED_OFF + 256u);
-    u32 prev_pos = 0xFFFFFFFFu, buf = 0u, o_step = 0u, o_buf = 0u;
-    bool has_o = false;
-    T last_o = V::zero();
-#pragma unroll 1
-    for (u32 step = 0u; step < cnt; step++) {
-        u32 pos = s_pos[step];
-        if (step > 0u && pos == prev_pos) {
-            if constexpr (!COMMIT) {
-                if (has_o) {
-                    __syncthreads();
-                    if (i_part == 0u && active) {
-                        last_o = V::mul(V::sum4(red_o[o_buf], j_sub), scale);
-                        V::emit(out, (u64(row_dst[o_step]) * u64(heads) + u64(h)) * u64(width) + u64(j_col), last_o, j_col, width, o_fmt, o_bf16_u4);
-                    }
-                    has_o = false;
-                }
-                if (i_part == 0u && active) V::emit(out, (u64(row_dst[step]) * u64(heads) + u64(h)) * u64(width) + u64(j_col), last_o, j_col, width, o_fmt, o_bf16_u4);
-            }
-            continue;
-        }
-        if (step > 0u && pos == 0u && prev_pos != 0u) {
-#pragma unroll
-            for (u32 u = 0u; u < 8u; u++) st[u] = V::zero();
-        }
-        float fade = s_fade[step], beta = s_rate[step];
-        const float* ks_p = sk + (step << 7u) + i_base;
-        float4 k0 = *reinterpret_cast<const float4*>(ks_p), k1 = *reinterpret_cast<const float4*>(ks_p + 4u);
-        T acc = V::zero();
-        V::sc_acc(st[0], fade, k0.x, acc); V::sc_acc(st[1], fade, k0.y, acc);
-        V::sc_acc(st[2], fade, k0.z, acc); V::sc_acc(st[3], fade, k0.w, acc);
-        V::sc_acc(st[4], fade, k1.x, acc); V::sc_acc(st[5], fade, k1.y, acc);
-        V::sc_acc(st[6], fade, k1.z, acc); V::sc_acc(st[7], fade, k1.w, acc);
-        V::wred(acc);
-        if (i_sub == 0u) red_a[buf][warp][j_sub] = acc;
-        __syncthreads();
-        if constexpr (!COMMIT) {
-            if (has_o && i_part == 0u && active) {
-                last_o = V::mul(V::sum4(red_o[o_buf], j_sub), scale);
-                V::emit(out, (u64(row_dst[o_step]) * u64(heads) + u64(h)) * u64(width) + u64(j_col), last_o, j_col, width, o_fmt, o_bf16_u4);
-            }
-            has_o = false;
-        }
-        T dv = V::sub_sc(*reinterpret_cast<const T*>(sv + step * TWY_VTILE + j_off), V::sum4(red_a[buf], j_sub), beta);
-        u32 ib2 = i_base; asm("" : "+r"(ib2));
-        const float* ks2 = sk + (step << 7u) + ib2;
-        float4 u0 = *reinterpret_cast<const float4*>(ks2), u1 = *reinterpret_cast<const float4*>(ks2 + 4u);
-        if constexpr (COMMIT) {
-            V::upd(st[0], u0.x, dv); V::upd(st[1], u0.y, dv); V::upd(st[2], u0.z, dv); V::upd(st[3], u0.w, dv);
-            V::upd(st[4], u1.x, dv); V::upd(st[5], u1.y, dv); V::upd(st[6], u1.z, dv); V::upd(st[7], u1.w, dv);
-        } else {
-            const float* qs_p = sq + (step << 7u) + i_base;
-            float4 q0 = *reinterpret_cast<const float4*>(qs_p), q1 = *reinterpret_cast<const float4*>(qs_p + 4u);
-            T o = V::zero();
-            V::upd_q(st[0], u0.x, q0.x, dv, o); V::upd_q(st[1], u0.y, q0.y, dv, o);
-            V::upd_q(st[2], u0.z, q0.z, dv, o); V::upd_q(st[3], u0.w, q0.w, dv, o);
-            V::upd_q(st[4], u1.x, q1.x, dv, o); V::upd_q(st[5], u1.y, q1.y, dv, o);
-            V::upd_q(st[6], u1.z, q1.z, dv, o); V::upd_q(st[7], u1.w, q1.w, dv, o);
-            V::wred(o);
-            if (i_sub == 0u) red_o[buf][warp][j_sub] = o;
-            has_o = true; o_step = step; o_buf = buf;
-        }
-        prev_pos = pos; buf ^= 1u;
-    }
-    if constexpr (!COMMIT) {
-        if (has_o) {
-            __syncthreads();
-            if (i_part == 0u && active) {
-                last_o = V::mul(V::sum4(red_o[o_buf], j_sub), scale);
-                V::emit(out, (u64(row_dst[o_step]) * u64(heads) + u64(h)) * u64(width) + u64(j_col), last_o, j_col, width, o_fmt, o_bf16_u4);
-            }
-        }
-    }
-    if ((!COMMIT && store == 0u) || !active) return;
+}
+
+template <u32 F_VEC>
+TESSERA_FN void twy_fast_st_s(const typename TwyVec<F_VEC>::T st[8], float* keep, u64 state_base, u32 width, u32 i_base, u32 j_off, u32 j_col) {
+    using V = TwyVec<F_VEC>;
+    bool aligned = ((width & (F_VEC - 1u)) == 0u) && (j_col + F_VEC <= width);
     float* kb = keep + state_base + u64(i_base) * u64(width) + u64(j_off);
     if (aligned && ((reinterpret_cast<u64>(keep + state_base) & (F_VEC * 4ull - 1ull)) == 0ull)) {
+        u64 pol = twy_evict_pol();
 #pragma unroll
         for (u32 u = 0u; u < 8u; u++) V::st(kb + u64(u) * u64(width), st[u], pol);
     } else {
 #pragma unroll
         for (u32 u = 0u; u < 8u; u++) V::st_sc(kb + u64(u) * u64(width), st[u], j_col, width);
+    }
+}
+
+// Coalesced short-chunk recurrence with pipelined warp reductions.
+template <bool COMMIT>
+TESSERA_FN void twy_fast_seq(
+    float* sk, float* sq, float* sv, float* s_fade, float* s_rate, u32* s_pos, u32* row_dst,
+    u32 row_base, u32 row_mask, u32 pos_lane, const void* q, const void* k, const void* v,
+    const void* decay, const void* rate, const u32* positions,
+    const float* state, void* out, float* keep, float scale,
+    u32 heads, u32 kv_heads, u32 width, u32 h, u32 kh, u32 v_base, u64 state_base,
+    u32 store, u32 cnt, bool zero_init, u32 io_mask,
+    bool bf16_u4, bool v_bf16_u4, bool, u32 tid, u32 warp, u32 lane) {
+    constexpr u32 F_VEC = (TWY_VH == 2u) ? 4u : 2u;
+    using T = typename TwyVec<F_VEC>::T;
+    twy_fast_load<COMMIT, TWY_VTILE>(sk, sq, sv, s_fade, s_rate, s_pos, row_dst, row_base, row_mask, pos_lane,
+        row_mask != 0u, q, k, v, decay, rate, positions, heads, kv_heads, width, h, kh, v_base,
+        cnt, io_mask, bf16_u4, v_bf16_u4, tid, warp, lane);
+    u32 i_base = (tid >> 3u) << 3u, j_off = (tid & 7u) * F_VEC, j_col = v_base + j_off;
+    T st[8];
+    bool seen = false; u32 prev_pos = 0xFFFFFFFFu;
+    twy_fast_ld_s<F_VEC>(st, state, state_base, width, i_base, j_off, j_col, zero_init);
+    __syncthreads();
+    twy_fast_step<COMMIT, F_VEC, TWY_VTILE>(st, seen, prev_pos, COMMIT ? nullptr : (sv + 768u),
+        sk, sq, sv, s_fade, s_rate, s_pos, cnt);
+    if ((COMMIT || store != 0u) && j_col < width && seen)
+        twy_fast_st_s<F_VEC>(st, keep, state_base, width, i_base, j_off, j_col);
+    if constexpr (!COMMIT)
+        twy_fast_flush_out<TWY_VTILE>(sv, row_dst, out, scale, heads, width, h, v_base, cnt, io_mask);
+}
+
+TESSERA_FN u32 twy_fast_scan(
+    const u32* slots, const u32* positions, u32 s, u32& cursor, u32 end_row,
+    u32 tile_lim, u32* row_dst, u32* meta, u32 warp, u32 lane, bool& zero_first) {
+    if (warp == 0u) {
+        u32 c = 0u, cur = cursor;
+        while (cur < end_row && c < tile_lim) {
+            u32 base = cur, idx = base + lane;
+            bool hit = (idx < end_row) && (slots[idx] == s);
+            u32 mk = __ballot_sync(0xFFFFFFFFu, hit);
+            if (mk == 0u) { cur = (base + 32u < end_row) ? (base + 32u) : end_row; continue; }
+            while (mk != 0u && c < tile_lim) {
+                u32 bit = u32(__ffs(int(mk)) - 1); mk &= mk - 1u;
+                if (lane == 0u) row_dst[c] = base + bit;
+                c++; cur = base + bit + 1u;
+            }
+            if (mk == 0u && c < tile_lim) cur = (base + 32u < end_row) ? (base + 32u) : end_row;
+        }
+        if (lane == 0u) {
+            meta[0] = c; meta[1] = cur;
+            meta[2] = (c > 0u && positions[row_dst[0]] == 0u) ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+    cursor = meta[1];
+    zero_first = (meta[2] != 0u);
+    return meta[0];
+}
+
+template <bool COMMIT>
+TESSERA_FN void twy_fast_slot(
+    TwyFastSmem<COMMIT>& sm, u32 s, u32 row_base, u32 row_mask, u32 pos_lane, u32 cursor, u32 end_row,
+    const void* q, const void* k, const void* v, const void* decay, const void* rate,
+    const u32* slots, const u32* positions, const float* state, void* out, float* keep, float scale,
+    u32 heads, u32 kv_heads, u32 width, u32 h, u32 v_base, u32 store, u32 io_mask) {
+    constexpr u32 TILE = COMMIT ? TWY_FAST_MAX : 8u, F_VEC = 2u;
+    using T = typename TwyVec<F_VEC>::T;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 i_base = (tid >> 3u) << 3u, j_off = (tid & 7u) * F_VEC, j_col = v_base + j_off;
+    u32 kh = h / (heads / kv_heads), q_fmt = io_mask & 3u, k_fmt = (io_mask >> 2u) & 3u, v_fmt = (io_mask >> 4u) & 3u;
+    u64 qk_bits = COMMIT ? reinterpret_cast<u64>(k) : (reinterpret_cast<u64>(k) | reinterpret_cast<u64>(q));
+    bool bf16_u4 = (k_fmt == 1u && (COMMIT || q_fmt == 1u) && (qk_bits & 15ull) == 0ull);
+    bool v_bf16_u4 = (v_fmt == 1u && (width & 7u) == 0u && (reinterpret_cast<u64>(v) & 15ull) == 0ull);
+    u64 sb = (u64(s) * u64(heads) + u64(h)) * u64(TWY_DK) * u64(width) + u64(v_base);
+    bool seen = false;
+    u32 prev_pos = 0xFFFFFFFFu, rem_mask = row_mask;
+    if constexpr (COMMIT) {
+        T st[8];
+        bool first_tile = true;
+        for (;;) {
+            u32 t_mask = 0u, cnt = 0u; bool zero0 = false;
+            if (row_mask != 0u) {
+                if (rem_mask == 0u) break;
+                u32 pc = u32(__popc(rem_mask));
+                if (pc <= TILE) { t_mask = rem_mask; rem_mask = 0u; cnt = pc; }
+                else { u32 cut = twy_nth_bit(rem_mask, TILE); t_mask = rem_mask & ((1u << cut) - 1u); rem_mask &= ~t_mask; cnt = TILE; }
+                if (first_tile) zero0 = (__shfl_sync(0xFFFFFFFFu, pos_lane, u32(__ffs(t_mask) - 1)) == 0u);
+                if (!first_tile) __syncthreads();
+            } else {
+                if (cursor >= end_row) break;
+                if (!first_tile) __syncthreads();
+                cnt = twy_fast_scan(slots, positions, s, cursor, end_row, TILE, sm.row_dst, sm.meta, warp, lane, zero0);
+                if (cnt == 0u) break;
+            }
+            twy_fast_load<true, TWY_FAST_VTILE>(&sm.sk[0][0], nullptr, sm.sv, sm.fade, sm.rate, sm.pos, sm.row_dst,
+                row_base, t_mask, pos_lane, first_tile && t_mask != 0u, q, k, v, decay, rate, positions,
+                heads, kv_heads, width, h, kh, v_base, cnt, io_mask, bf16_u4, v_bf16_u4, tid, warp, lane);
+            if (first_tile) {
+                twy_fast_ld_s<F_VEC>(st, state, sb, width, i_base, j_off, j_col, zero0);
+                first_tile = false;
+            }
+            __syncthreads();
+            twy_fast_step<true, F_VEC, TWY_FAST_VTILE>(st, seen, prev_pos, nullptr,
+                &sm.sk[0][0], nullptr, sm.sv, sm.fade, sm.rate, sm.pos, cnt);
+        }
+        if (j_col < width && seen) twy_fast_st_s<F_VEC>(st, keep, sb, width, i_base, j_off, j_col);
+    } else {
+        u32 t_mask = 0u, cnt = 0u; bool zero0 = false;
+        if (row_mask != 0u) {
+            u32 pc = u32(__popc(rem_mask));
+            if (pc <= TILE) { t_mask = rem_mask; rem_mask = 0u; cnt = pc; }
+            else { u32 cut = twy_nth_bit(rem_mask, TILE); t_mask = rem_mask & ((1u << cut) - 1u); rem_mask &= ~t_mask; cnt = TILE; }
+            zero0 = (__shfl_sync(0xFFFFFFFFu, pos_lane, u32(__ffs(t_mask) - 1)) == 0u);
+        } else {
+            cnt = twy_fast_scan(slots, positions, s, cursor, end_row, TILE, sm.row_dst, sm.meta, warp, lane, zero0);
+            if (cnt == 0u) return;
+        }
+        twy_fast_load<false, TWY_FAST_VTILE>(&sm.sk[0][0], twy_fast_sq(sm), sm.sv, sm.fade, sm.rate, sm.pos, sm.row_dst,
+            row_base, t_mask, pos_lane, t_mask != 0u, q, k, v, decay, rate, positions,
+            heads, kv_heads, width, h, kh, v_base, cnt, io_mask, bf16_u4, v_bf16_u4, tid, warp, lane);
+        T st[8];
+        twy_fast_ld_s<F_VEC>(st, state, sb, width, i_base, j_off, j_col, zero0);
+        __syncthreads();
+        twy_fast_step<false, F_VEC, TWY_FAST_VTILE>(st, seen, prev_pos, twy_fast_lo(sm),
+            &sm.sk[0][0], twy_fast_sq(sm), sm.sv, sm.fade, sm.rate, sm.pos, cnt);
+        bool more = (row_mask != 0u) ? (rem_mask != 0u) : (cursor < end_row);
+        if (!more) {
+            if (store != 0u && j_col < width && seen) twy_fast_st_s<F_VEC>(st, keep, sb, width, i_base, j_off, j_col);
+            twy_fast_flush_out<TWY_FAST_VTILE>(sm.sv, sm.row_dst, out, scale, heads, width, h, v_base, cnt, io_mask);
+            return;
+        }
+        // Skewed rollover tail when one slot owns >8 verify rows.
+        twy_fast_flush_out<TWY_FAST_VTILE>(sm.sv, sm.row_dst, out, scale, heads, width, h, v_base, cnt, io_mask);
+        u32 g_fmt = (io_mask >> 6u) & 3u, r_fmt = (io_mask >> 8u) & 3u, o_fmt = (io_mask >> 10u) & 3u;
+        for (;;) {
+            u32 rr = 0xFFFFFFFFu;
+            if (row_mask != 0u) {
+                if (rem_mask == 0u) break;
+                u32 bit = u32(__ffs(rem_mask) - 1); rem_mask &= rem_mask - 1u; rr = row_base + bit;
+            } else {
+                while (cursor < end_row && slots[cursor] != s) cursor++;
+                if (cursor >= end_row) break;
+                rr = cursor++;
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                sm.row_dst[0] = rr; sm.pos[0] = positions[rr]; u64 rh = u64(rr) * u64(heads) + u64(h);
+                sm.fade[0] = expf(twy_load_io(decay, rh, g_fmt)); sm.rate[0] = twy_load_io(rate, rh, r_fmt);
+            }
+            u64 kq = (u64(rr) * u64(kv_heads) + u64(kh)) * 128ull + u64(tid);
+            sm.sk[0][tid] = twy_load_io(k, kq, k_fmt); sm.sq[0][tid] = twy_load_io(q, kq, q_fmt);
+            if (tid < TWY_FAST_VTILE) sm.sv[tid] = (v_base + tid < width) ? twy_load_io(v, (u64(rr) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid), v_fmt) : 0.0f;
+            __syncthreads();
+            twy_fast_step<false, F_VEC, TWY_FAST_VTILE>(st, seen, prev_pos, twy_fast_lo(sm), &sm.sk[0][0], twy_fast_sq(sm), sm.sv, sm.fade, sm.rate, sm.pos, 1u);
+            __syncthreads();
+            if (tid < TWY_FAST_VTILE && v_base + tid < width) twy_store_io(out, (u64(rr) * u64(heads) + u64(h)) * u64(width) + u64(v_base + tid), sm.sv[tid] * scale, o_fmt);
+        }
+        if (store != 0u && j_col < width && seen) twy_fast_st_s<F_VEC>(st, keep, sb, width, i_base, j_off, j_col);
+    }
+}
+
+// Low-SMEM persistent-slot driver for short-chunk verify and commit.
+template <bool COMMIT>
+TESSERA_FN void twy_fast_run(
+    const void* q, const void* k, const void* v, const void* decay, const void* rate,
+    const u32* slots, const u32* positions, const float* state, void* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, u32 io_mask) {
+    if (rows == 0u) return;
+    __shared__ TwyFastSmem<COMMIT> sm;
+    u32 v_tiles = (width + TWY_FAST_VTILE - 1u) / TWY_FAST_VTILE;
+    u32 v_tile = blockIdx.x % v_tiles, tmp = blockIdx.x / v_tiles;
+    u32 h = tmp % heads, v_base = v_tile * TWY_FAST_VTILE, tid = threadIdx.x, lane = tid & 31u;
+    u32 slot_stride = gridDim.x / (heads * v_tiles);
+    for (u32 rank = tmp / heads;; rank += slot_stride) {
+        u32 s = 0u, row_base = 0u, row_mask = 0u, pl = 0u, cursor = 0u, end_row = rows;
+        if (rows <= 32u) {
+            u32 sl = (lane < rows) ? slots[lane] : 0xFFFFFFFFu;
+            u32 same = __match_any_sync(0xFFFFFFFFu, sl);
+            bool is_first = (lane < rows) && (sl < seqs) && (u32(__ffs(same) - 1) == lane);
+            u32 um = __ballot_sync(0xFFFFFFFFu, is_first);
+            if (rank >= u32(__popc(um))) break;
+            u32 fl = twy_nth_bit(um, rank);
+            s = __shfl_sync(0xFFFFFFFFu, sl, fl);
+            row_mask = __shfl_sync(0xFFFFFFFFu, same, fl);
+            pl = (lane < rows) ? positions[lane] : 0u;
+        } else {
+            if (seqs <= 32u) {
+                u32 am = 0u;
+                for (u32 b = 0u; b < rows; b += 32u) {
+                    u32 r = b + lane, s0 = (r < rows) ? slots[r] : 0xFFFFFFFFu, bit = (s0 < seqs) ? (1u << s0) : 0u, m;
+                    asm("redux.sync.or.b32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(bit));
+                    am |= m;
+                }
+                if (rank >= u32(__popc(am))) break;
+                s = twy_nth_bit(am, rank);
+            } else if (seqs <= rows) {
+                if (rank >= seqs) break;
+                s = rank;
+            } else if (!twy_slot_wide(slots, rows, seqs, rank, lane, s)) {
+                break;
+            }
+            u32 fcnt = 0u; uint4 m;
+            if (rows <= 128u) {
+                if (!twy_slot_128(slots, positions, rows, s, lane, m, cursor, end_row, fcnt, row_base, row_mask, pl)) continue;
+            } else {
+                if (!twy_slot_bounds(slots, rows, s, tid, cursor, end_row)) continue;
+                twy_slot_mask(slots, positions, s, cursor, end_row, lane, row_base, row_mask, pl);
+            }
+        }
+        twy_fast_slot<COMMIT>(sm, s, row_base, row_mask, pl, cursor, end_row,
+            q, k, v, decay, rate, slots, positions, state, out, keep, scale,
+            heads, kv_heads, width, h, v_base, store, io_mask);
+        __syncthreads();
     }
 }
 

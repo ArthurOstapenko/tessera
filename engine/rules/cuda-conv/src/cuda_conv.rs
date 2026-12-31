@@ -36,6 +36,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=16, unset;
     fast_math = 1, knob 0..=1;
     tri = 1, knob 0..=1;
+    tri_min_rows = 4, knob 1..=65;
     tri_walk_rows = 256, knob 0..=65536;
     tri_rtile = TRI_SPAN_RTILE, knob 4..=64;
 }
@@ -667,7 +668,12 @@ fn propose_tri(tree: &Tree, at: T) -> Option<Draft> {
     let first = match_tri_arm(tree, at)?;
     let rows = first.rows.most();
     let tune = SpanTune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
-    if rows < tune.span_rows() || tune.tri() == 0 {
+    let min_rows = if first.seqs > 1 {
+        tune.tri_min_rows()
+    } else {
+        tune.span_rows()
+    };
+    if rows < min_rows || tune.tri() == 0 {
         return None;
     }
     let floor = first.args[2]
@@ -739,11 +745,8 @@ fn span_rmult(rows: usize, cb: usize, rtile: usize, units: usize, custom_rtile: 
     1
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let tri = propose_tri(tree, at);
-    let Some(site) = match_site(tree, at) else {
-        return tri.map(|d| vec![d]);
-    };
+fn propose_single(tree: &Tree, at: T) -> Option<Draft> {
+    let site = match_site(tree, at)?;
     let node = tree.node(site.conv);
     let Term::Op(Op::Conv(c)) = node.term else {
         return None;
@@ -850,11 +853,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fast_math,
         early: !dynamic && tree.weighed(w),
     };
-    let single = Draft::new(k, reads, rows.most() * width);
-    Some(match tri {
-        Some(t) => vec![t, single.choice(1)],
-        None => vec![single],
-    })
+    Some(Draft::new(k, reads, rows.most() * width))
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    match (propose_tri(tree, at), propose_single(tree, at)) {
+        (Some(t), Some(s)) => Some(vec![t, s.choice(1)]),
+        (Some(t), None) => Some(vec![t]),
+        (None, Some(s)) => Some(vec![s]),
+        (None, None) => None,
+    }
 }
 
 cuda_rule!("conv_span_cuda", propose);

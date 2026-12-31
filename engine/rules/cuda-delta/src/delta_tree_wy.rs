@@ -15,6 +15,8 @@ const TWY_VTILE: usize = 16;
 const SSD_VTILE: usize = 32;
 const TWY_SMEM_BYTES: usize = 32_768;
 const TWY_COMMIT_SMEM_BYTES: usize = 21_168;
+const TWY_FAST_SMEM_BYTES: usize = 9_936;
+const TWY_FAST_COMMIT_SMEM_BYTES: usize = 10_000;
 const TWY_VD_SMEM_BYTES: usize = 49_152;
 const TWY_VD_COMMIT_SMEM_BYTES: usize = 37_552;
 const SSD_SMEM_BYTES: usize = 29_360;
@@ -23,6 +25,7 @@ const MIN_ROWS_DEF: usize = 4;
 const SSM_MIN_ROWS_DEF: usize = 17;
 const MIN_SLOT_ROWS_DEF: usize = 4;
 const PREP_MIN_ROWS_DEF: usize = 128;
+const FAST_MAX_ROWS_DEF: usize = 128;
 const STREAM_KERNEL: &str = include_str!("delta_tree_wy_stream.cu");
 const STREAM_LOCAL: &[(&str, &str)] = &[(
     "delta_tree_wy_common.cuh",
@@ -44,6 +47,8 @@ tessera_lower::knob_table! {
     max_rows = 0, knob 0..=65536;
     vd_prefer = 0, knob 0..=1;
     prep_min_rows = PREP_MIN_ROWS_DEF, knob 0..=65536;
+    fast_max_rows = FAST_MAX_ROWS_DEF, knob 0..=128;
+    fast_slots = 0, knob 0..=64;
 }
 
 tessera_lower::knob_table! {
@@ -62,6 +67,7 @@ kernel_file! {
         twy_threads: TWY_THREADS = 128;
         twy_groups: TWY_GROUPS = 3, knob 1..=3;
         twy_commit_groups: TWY_COMMIT_GROUPS = 4, knob 1..=4;
+        twy_fast_groups: TWY_FAST_GROUPS = 8, knob 1..=8;
         twy_wide: TWY_WIDE = 0, knob 0..=1;
     }
     entries {
@@ -143,6 +149,7 @@ struct CudaDeltaTreeWy {
     blocks: usize,
     preferred: bool,
     vd_prefer: bool,
+    fast: bool,
     tune: base::Tune,
     erase: bool,
 }
@@ -158,6 +165,13 @@ fn twy_guess(k: &CudaDeltaTreeWy) -> f64 {
 }
 
 fn twy_smem(k: &CudaDeltaTreeWy) -> usize {
+    if k.fast {
+        return if k.keeping == Keeping::Commits {
+            TWY_FAST_COMMIT_SMEM_BYTES
+        } else {
+            TWY_FAST_SMEM_BYTES
+        };
+    }
     match (k.erase, k.site.vector_decay, k.keeping == Keeping::Commits) {
         (false, _, _) => SSD_SMEM_BYTES,
         (true, false, true) => TWY_COMMIT_SMEM_BYTES,
@@ -167,6 +181,13 @@ fn twy_smem(k: &CudaDeltaTreeWy) -> usize {
     }
 }
 fn twy_entry(k: &CudaDeltaTreeWy) -> &'static str {
+    if k.fast {
+        return if k.keeping == Keeping::Commits {
+            "cuda_delta_tree_wy_128_fast_commit"
+        } else {
+            "cuda_delta_tree_wy_128_fast"
+        };
+    }
     match (k.erase, k.site.vector_decay, k.keeping == Keeping::Commits) {
         (false, _, _) => "cuda_ssm_ssd_128",
         (true, false, true) => "cuda_delta_tree_wy_128_commit",
@@ -178,8 +199,8 @@ fn twy_entry(k: &CudaDeltaTreeWy) -> &'static str {
 
 fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
     let d = &k.site;
-    let shape = (k.erase, d.vector_decay, k.vd_prefer, d.seqs, d.rows);
-    let tail = (d.heads, d.kv_heads, d.width);
+    let shape = (k.erase, d.vector_decay, k.vd_prefer, k.fast, d.seqs, d.rows);
+    let tail = (d.heads, d.kv_heads, d.width, k.blocks);
     let io = (k.keeping as u8, k.io_mask, k.tune);
     load_key((shape, tail, io))
 }
@@ -437,19 +458,30 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     }
 
     let (rows, plan) = (site.rows.most(), plan_target(tree, site.rows.most()));
-    let (min_rows, min_slot_rows, max_rows, vd_prefer, prep_min_rows) = if erase {
-        let c = Tune::at(&tree.knobs, plan);
-        (
-            c.min_rows(),
-            c.min_slot_rows(),
-            c.max_rows(),
-            c.vd_prefer() != 0,
-            c.prep_min_rows(),
-        )
-    } else {
-        let c = SsmWyTune::at(&tree.knobs, plan);
-        (c.min_rows(), c.min_slot_rows(), c.max_rows(), false, 0)
-    };
+    let (min_rows, min_slot_rows, max_rows, vd_prefer, prep_min_rows, fast_max_rows, fast_slots) =
+        if erase {
+            let c = Tune::at(&tree.knobs, plan);
+            (
+                c.min_rows(),
+                c.min_slot_rows(),
+                c.max_rows(),
+                c.vd_prefer() != 0,
+                c.prep_min_rows(),
+                c.fast_max_rows(),
+                c.fast_slots(),
+            )
+        } else {
+            let c = SsmWyTune::at(&tree.knobs, plan);
+            (
+                c.min_rows(),
+                c.min_slot_rows(),
+                c.max_rows(),
+                false,
+                0,
+                0,
+                0,
+            )
+        };
     let tune = port.tune(&tree.knobs, &plan);
     check_twy_bounds(
         site.seqs,
@@ -457,16 +489,6 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
         rows,
         [min_rows, max_rows],
     )?;
-    let vtile = if !erase || tune.twy_wide() != 0 {
-        SSD_VTILE
-    } else {
-        TWY_VTILE
-    };
-    let blocks = site
-        .seqs
-        .min(rows)
-        .checked_mul(site.heads)?
-        .checked_mul(site.width.div_ceil(vtile))?;
     let keeping = tree.keeping();
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
@@ -484,6 +506,36 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
         };
         return Some(vec![Draft::new(kernel, reads, site.out())]);
     }
+    let fast_lim = if keeping == Keeping::Stores {
+        8.min(fast_max_rows)
+    } else {
+        site.seqs.saturating_mul(8).min(fast_max_rows)
+    };
+    let fast = erase && !site.vector_decay && fast_max_rows != 0 && rows <= fast_lim;
+    let vtile = if fast {
+        TWY_VTILE
+    } else if !erase || tune.twy_wide() != 0 {
+        SSD_VTILE
+    } else {
+        TWY_VTILE
+    };
+    let hv = site.heads.checked_mul(site.width.div_ceil(vtile))?;
+    let max_slots = site.seqs.min(rows);
+    let slot_cap = if fast {
+        let target = if fast_slots != 0 {
+            fast_slots
+        } else {
+            tree.units
+                .max(1)
+                .saturating_mul(tune.twy_fast_groups())
+                .div_ceil(hv)
+                .max(4)
+        };
+        max_slots.min(target).max(1)
+    } else {
+        max_slots
+    };
+    let blocks = slot_cap.checked_mul(hv)?;
     let preferred = rows > DEC_FAST_MAX_ROWS
         || keeping == Keeping::Peeks
         || rows >= site.seqs.saturating_mul(min_slot_rows);
@@ -494,6 +546,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
         blocks,
         preferred,
         vd_prefer,
+        fast,
         tune,
         erase,
     };

@@ -4,10 +4,6 @@
 
 #if defined(TESSERA_CUDA)
 
-#ifndef TWY_COMMIT_GROUPS
-#define TWY_COMMIT_GROUPS 4
-#endif
-
 namespace {
 
 constexpr u32 SSD_VTILE = 32u;
@@ -986,6 +982,8 @@ extern "C" __global__ __launch_bounds__(TWY_THREADS, GRP) void NAME( \
 #define TWY_VD_GROUPS ((TWY_GROUPS) < 2 ? (TWY_GROUPS) : 2)
 TWY_ENTRY(cuda_delta_tree_wy_128, TWY_GROUPS, twy_run<false, false>(q, k, v, decay, rate, slots, positions, state, out, keep, scale, seqs, heads, kv_heads, width, rows, store, io_mask))
 TWY_ENTRY(cuda_delta_tree_wy_128_commit, TWY_COMMIT_GROUPS, twy_run<true, false>(q, k, v, decay, rate, slots, positions, state, out, keep, scale, seqs, heads, kv_heads, width, rows, store, io_mask))
+TWY_ENTRY(cuda_delta_tree_wy_128_fast, TWY_FAST_GROUPS, twy_fast_run<false>(q, k, v, decay, rate, slots, positions, state, out, keep, scale, seqs, heads, kv_heads, width, rows, store, io_mask))
+TWY_ENTRY(cuda_delta_tree_wy_128_fast_commit, TWY_FAST_GROUPS, twy_fast_run<true>(q, k, v, decay, rate, slots, positions, state, out, keep, scale, seqs, heads, kv_heads, width, rows, store, io_mask))
 TWY_ENTRY(cuda_delta_tree_wy_128_vd, TWY_VD_GROUPS, twy_run<false, true>(q, k, v, decay, rate, slots, positions, state, out, keep, scale, seqs, heads, kv_heads, width, rows, store, io_mask))
 TWY_ENTRY(cuda_delta_tree_wy_128_vd_commit, TWY_VD_GROUPS, twy_run<true, true>(q, k, v, decay, rate, slots, positions, state, out, keep, scale, seqs, heads, kv_heads, width, rows, store, io_mask))
 TWY_ENTRY(cuda_ssm_ssd_128, TWY_GROUPS, ((void)scale, ssd_run(q, k, v, decay, rate, slots, positions, state, out, keep, seqs, heads, kv_heads, width, rows, store, io_mask)))

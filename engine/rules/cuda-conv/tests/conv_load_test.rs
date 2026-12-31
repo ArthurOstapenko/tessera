@@ -466,20 +466,54 @@ fn check_tri_gpu(bf: Pins) {
     cn.replan(&lo(&g, 64, 64, false, &nt)).unwrap();
     let (ya, yb) = (run_t(&mut ct, &cv2), run_t(&mut cn, &cv2));
     assert!(ya.iter().zip(&yb).all(|(a, b)| eq(a, b, 0.0)));
+    // Multi-slot small verify and commit parity (seqs=4,16, rows=4..24).
+    for (sq, slots_used, per) in [(4u64, &[0u32, 2][..], 4u32), (16, &[0, 3, 7, 12], 6)] {
+        let mut at: Vec<_> = slots_used.iter().flat_map(|&s| run_of(s, 0, per)).collect();
+        let n = at.len();
+        at[2] = at[1];
+        let (inp, mut msk) = (feed(&at), vec![]);
+        for (i, &(s, _)) in at.iter().enumerate() {
+            msk.extend([s, !0][usize::from(i % per as usize >= 3)].to_le_bytes());
+        }
+        let iv: Vec<_> = inp.iter().map(Tensor::view).collect();
+        let (mut st_r, mut sn_r) = (
+            open(lo(&g, sq, n as u64, true, &tri), &set).unwrap(),
+            open(lo(&g, sq, n as u64, true, &nt), &set).unwrap(),
+        );
+        for r in [&mut st_r, &mut sn_r] {
+            let (f, c, sb) = (r.plan().forward(), r.plan().commit(), r.plan().inputs[6]);
+            r.feed(&iv).and_then(|_| r.submit(f)).unwrap();
+            r.held_mut().upload_at(sb, 0, &msk).unwrap();
+            r.bind(COMMIT, n as u32);
+            r.submit(c).unwrap();
+        }
+        let nxt: Vec<_> = slots_used.iter().flat_map(|&s| run_of(s, 3, 4)).collect();
+        let nv = feed(&nxt);
+        st_r.replan(&lo(&g, sq, nxt.len() as u64, false, &tri))
+            .unwrap();
+        sn_r.replan(&lo(&g, sq, nxt.len() as u64, false, &nt))
+            .unwrap();
+        let (ya, yb) = (run_t(&mut st_r, &nv), run_t(&mut sn_r, &nv));
+        assert!(ya.iter().zip(&yb).all(|(a, b)| eq(a, b, 0.0)));
+    }
 }
 
 #[test]
 fn conv_tri_parity() {
     let bf = Pins::all(BF16_FORM).activations(BF16_FORM);
     let dev = spark_dev().pinned(bf.clone());
+    let mut hi = dev.clone();
+    hi.knobs.parse("conv_span_cuda:tri_min_rows=28").unwrap();
     let has = |p: &Plan, k| p.steps.iter().any(|s| s.kernel.name().contains(k));
     for (vf, hs) in [(false, [2, 2, 4]), (true, [2, 2, 4]), (false, [16, 16, 32])] {
         let g = tri_graph(vf, hs);
-        let (p16, p1k) = (lo(&g, 16, 16, true, &dev), lo(&g, 16, 1024, false, &dev));
-        assert!(!has(&p16, "_tri_") && has(&p1k, "_span_tri"));
+        let (p3, p1_16) = (lo(&g, 16, 3, true, &dev), lo(&g, 1, 16, true, &dev));
+        let (p16_hi, p1k) = (lo(&g, 16, 16, true, &hi), lo(&g, 16, 1024, false, &dev));
+        assert!(!has(&p3, "_tri_") && !has(&p1_16, "_tri_") && !has(&p16_hi, "_tri_"));
+        assert!(has(&p1k, "_span_tri"));
         let p4 = lo(&g, 16, 4096, false, &dev);
         assert!(has(&p4, "conv_span") && !has(&p4, "map_") && !has(&p4, "lane_norm"));
-        for r in [32, 64, 128, 256] {
+        for r in [4, 8, 16, 24, 32, 64, 128, 256] {
             let pk = lo(&g, 16, r, true, &dev);
             let exp = [
                 (pk.forward(), "cc_tri_walk_bf16_peek"),

@@ -818,22 +818,29 @@ fn find_tri(
     let [s1, s2] = [sibs.remove(0), sibs.remove(0)];
     let all = [first, &s1, &s2];
     let bias_forms = all.map(|s| s.bias.map(|(_, f)| f));
-    if first.splits > 1 {
-        let target = plan_target(tree, first.rows.most());
-        if let Some(bytes) = RocmTune::at(&tree.knobs, target).tri_bytes() {
-            let elem = if first.io_bf16 { 2 } else { 4 };
-            let width: usize = all.iter().map(|s| s.width).sum();
-            if width > bytes / elem / first.rows.most() {
-                return None;
-            }
+    let has_bias = bias_forms.iter().any(Option::is_some);
+    let target = plan_target(tree, first.rows.most());
+    if !rocm && !has_bias && first.seqs > 1 && first.taps == 4 && first.dilation == 1 {
+        let tri_on = tree.knobs.lookup_at("conv_span_cuda", "tri", &target) != Some(0);
+        let min_r = tree
+            .knobs
+            .lookup_at("conv_span_cuda", "tri_min_rows", &target)
+            .unwrap_or(4);
+        if tri_on && first.rows.most() >= min_r {
+            return None;
+        }
+    }
+    if first.splits > 1
+        && let Some(bytes) = RocmTune::at(&tree.knobs, target).tri_bytes()
+    {
+        let elem = if first.io_bf16 { 2 } else { 4 };
+        let width: usize = all.iter().map(|s| s.width).sum();
+        if width > bytes / elem / first.rows.most() {
+            return None;
         }
     }
     let kernel = ConvTri {
-        splits: if bias_forms.iter().any(Option::is_some) {
-            1
-        } else {
-            first.splits
-        },
+        splits: if has_bias { 1 } else { first.splits },
         seqs: first.seqs,
         rows: first.rows,
         widths: all.map(|s| s.width),
@@ -852,7 +859,7 @@ fn find_tri(
     };
     let mut reads = vec![Read::Node(first.slots), Read::Node(first.positions)];
     reads.extend(all.iter().flat_map(|s| [Read::Node(s.x), Read::Node(s.w)]));
-    if bias_forms.iter().any(Option::is_some) {
+    if has_bias {
         reads.extend(
             all.iter()
                 .map(|s| Read::Node(s.bias.map_or(s.x, |(b, _)| b))),

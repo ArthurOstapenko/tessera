@@ -23,6 +23,8 @@ use tessera_tree_kda as _;
 type T7 = [Tensor; 7];
 const TWY: &str = "cuda_delta_tree_wy_128";
 const TWY_CM: &str = "cuda_delta_tree_wy_128_commit";
+const TWY_F: &str = "cuda_delta_tree_wy_128_fast";
+const TWY_FCM: &str = "cuda_delta_tree_wy_128_fast_commit";
 const TWY_VD: &str = "cuda_delta_tree_wy_128_vd";
 const TWY_VD_CM: &str = "cuda_delta_tree_wy_128_vd_commit";
 const TWY_ST: &str = "cuda_delta_tree_wy_128_stream";
@@ -115,8 +117,35 @@ fn twy_cuda_parity() {
     let hit = |g: &Graph, r, d: &Device, w| {
         lo(g, &[(Rows, r)], d).is_ok_and(|p| p.steps[0].kernel.source().entry() == w)
     };
-    let _ = [4, 16, 32, 64].map(|r| assert!(hit(&q4, r, &s1, TWY) && hit(&q4, r, &s0, TWY)));
-    assert!(!hit(&q4, 1, &s1, TWY) && !hit(&q4, 2, &s1, TWY));
+    assert!(hit(&q4, 4, &s1, TWY_F) && hit(&q4, 4, &s0, TWY_F));
+    let _ = [16, 32, 64].map(|r| assert!(hit(&q4, r, &s1, TWY) && hit(&q4, r, &s0, TWY)));
+    assert!(!hit(&q4, 1, &s1, TWY_F) && !hit(&q4, 2, &s1, TWY_F));
+    // Low-SMEM fast entry fits 12 KB and compacts grids.
+    let q4_16 = dg(16, [32, 16, 128, 128], Bf, Bf);
+    let pk24 = lo(&q4_16, &[(Rows, 24), (PEEK, 1)], &s1).unwrap();
+    let cm24 = pk24.commit().start;
+    assert_eq!(
+        (step_entry(&pk24.steps[0]), step_entry(&pk24.steps[cm24])),
+        (TWY_F, TWY_FCM)
+    );
+    assert_eq!(
+        (grid(&pk24.steps[0]), grid(&pk24.steps[cm24])),
+        ((1024, 1, 128), (1024, 1, 128))
+    );
+    assert!(step_text(&pk24.steps[0]).contains("TWY_FAST_GROUPS 8\n"));
+    let d_f0 = tuned(&s1, &["cuda_delta_tree_wy:fast_max_rows=0"]);
+    let pk24_0 = lo(&q4_16, &[(Rows, 24), (PEEK, 1)], &d_f0).unwrap();
+    assert_eq!(
+        (step_entry(&pk24_0.steps[0]), grid(&pk24_0.steps[0])),
+        (TWY, (2048, 1, 128))
+    );
+    assert_ne!(
+        pk24.steps[0].kernel.load_key(),
+        pk24_0.steps[0].kernel.load_key()
+    );
+    let d10 = dev("sm_121", 10, Cbf, p_bf.clone()).without("fast_delta_rows");
+    let d9 = dev("sm_121", 9, Cbf, p_bf.clone()).without("fast_delta_rows");
+    assert!(hit(&q4, 4, &d10, TWY_F) && !hit(&q4, 4, &d9, TWY_F));
     for r in [128u64, 4096] {
         for d in [&s1, &s0] {
             let p = lo(&q4, &[(Rows, r)], d).unwrap();
@@ -170,7 +199,7 @@ fn twy_cuda_parity() {
     let a0 = "cuda_delta_tree_wy:min_rows=2";
     let all = [a0, "cuda_delta_tree_wy:min_slot_rows=0"];
     let (td, d_all) = (|d, s| tuned(d, &[s]), tuned(&s1, &all));
-    assert!(hit(&q4, 2, &d_all, TWY) && g_of(&q30, &[(Rows, 8)], &d_all) < g20);
+    assert!(hit(&q4, 2, &d_all, TWY_F) && g_of(&q30, &[(Rows, 8)], &d_all) < g20);
     let pk = lo(&q4, &[(Rows, 16), (PEEK, 1)], &s1).unwrap();
     let cm = pk.commit().start;
     let av = |i: usize| pk.steps[i].kernel.launches(&pk.steps[i])[0].args[16].clone();
@@ -214,7 +243,7 @@ fn twy_cuda_parity() {
     }
     let d_m = td(&s1, "cuda_delta_tree_wy:min_rows=8");
     let cap = "cuda_delta_tree_wy:max_rows=16,chip=sm_121";
-    assert!(!hit(&q4, 4, &d_m, TWY) && hit(&q4, 8, &d_m, TWY));
+    assert!(!hit(&q4, 4, &d_m, TWY_F) && hit(&q4, 8, &d_m, TWY_F));
     assert!(!hit(&q4, 32, &td(&s1, cap), TWY) && hit(&q4, 32, &td(&s0, cap), TWY));
     let txt = |d| step_text(&lo(&q4, &[(Rows, 16)], d).unwrap().steps[0]);
     assert!(txt(&s1).contains("TWY_GROUPS 3\n"));
@@ -254,7 +283,7 @@ fn twy_cuda_parity() {
         let mut po: Vec<u32> = (0..n).map(|r| (r / div) as u32 + off).collect();
         (n >= 33 && i < 6).then(|| (po[10], po[12], po[24]) = (po[8], 0, 0));
         let (xy, p) = (batch(dm, &sl, &po, Bf, 100 + i as i64), lp(n));
-        assert_eq!(step_entry(&p.steps[0]), TWY);
+        assert_eq!(step_entry(&p.steps[0]), if n <= 8 { TWY_F } else { TWY });
         run.replan(&p).unwrap();
         rok(run.as_mut(), &g_ref, &mut st, &xy, &format!("ml_{i}_{n}"));
     }
@@ -270,7 +299,7 @@ fn twy_cuda_parity() {
     let y1 = bir(16);
     assert!([64, 128, 256].iter().all(|&n| bir(n)[..y1.len()] == y1[..]));
     let (p4, b4) = (lp(4), |off, sd| batch(dm, &[0; 4], &seq(4, off), Bf, sd));
-    let ok = |g: &[f32], w: &[f32], t| close(g, w, 8e-3, 0.999, t);
+    let ok = |g: &[f32], w: &[f32], t: &str| close(g, w, 8e-3, 0.999, t);
     let (p0, mut p1, p2) = (seq(16, 200), seq(24, 210), seq(16, 235));
     p1[19] = p1[18];
     for (pos, k, sd, tag) in [
@@ -281,7 +310,7 @@ fn twy_cuda_parity() {
         let (n, rs) = (pos.len(), (0..k).collect::<Vec<_>>());
         let bx = batch(dm, &vec![0; n], &pos, Bf, sd);
         let px = lo(&g_bf, &[(Rows, n as u64), (PEEK, 1)], &d_bf).unwrap();
-        assert_eq!(step_entry(&px.steps[px.commit().start]), TWY_CM);
+        assert_eq!(step_entry(&px.steps[px.commit().start]), TWY_FCM);
         run.replan(&px).unwrap();
         run.feed(&bx.0.each_ref().map(Tensor::view)).unwrap();
         run.submit(run.plan().forward()).unwrap();
@@ -296,6 +325,60 @@ fn twy_cuda_parity() {
         let nx = b4(pos[k - 1] + 1, sd + 1);
         run.replan(&p4).unwrap();
         rok(run.as_mut(), &g_ref, &mut st, &nx, tag);
+    }
+    // Multi-slot persistent stride, tile rollover, and static-grid graph safety.
+    let g16_r = ragged_delta(16, d4, 128);
+    let g16 = retyped(g16_r.clone(), Bf, Bf);
+    let d_fs4 = td(&d_bf, "cuda_delta_tree_wy:fast_slots=4");
+    for (n, sls, per, keep, tag) in [
+        (24usize, &[0u32, 3, 7, 12][..], 6u32, 20usize, "ms16_c4"),
+        (64, &(0..16u32).collect::<Vec<_>>()[..], 4, 48, "ms16_c16"),
+    ] {
+        let mut sl = Vec::with_capacity(n);
+        let mut po = Vec::with_capacity(n);
+        for &s in sls {
+            for k in 0..per {
+                sl.push(s);
+                po.push(k);
+            }
+        }
+        po[1] = po[0];
+        let bx = batch(dm, &sl, &po, Bf, 950 + n as i64);
+        let px = lo(&g16, &[(Rows, n as u64), (PEEK, 1)], &d_fs4).unwrap();
+        let cm = px.commit().start;
+        assert_eq!(
+            (step_entry(&px.steps[0]), step_entry(&px.steps[cm])),
+            (TWY_F, TWY_FCM)
+        );
+        let mut r16 = open(px.clone(), &set).unwrap();
+        let mut s16 = Store::default();
+        r16.feed(&bx.0.each_ref().map(Tensor::view)).unwrap();
+        r16.submit(px.forward()).unwrap();
+        let gp = to_f32(&r16.read(px.outputs[0].slot).unwrap());
+        let wp = run_kept(&g16_r, &[], &mut s16.clone(), 0, &bx.1).unwrap();
+        ok(&gp, wp[0].floats().unwrap(), &format!("{tag}_pk"));
+        r16.bind(COMMIT, 0);
+        r16.submit(px.commit()).unwrap();
+        r16.bind(COMMIT, keep as u32);
+        r16.submit(px.commit()).unwrap();
+        run_kept(
+            &g16_r,
+            &[],
+            &mut s16,
+            0,
+            &take(&bx.1, &(0..keep).collect::<Vec<_>>()),
+        )
+        .unwrap();
+        // Replay same static plan with single-slot 24/64 rows (multi-tile rollover).
+        let mut po_s = seq(n, 20);
+        po_s[8] = po_s[7];
+        po_s[12] = 0;
+        let bs = batch(dm, &vec![3; n], &po_s, Bf, 990 + n as i64);
+        r16.feed(&bs.0.each_ref().map(Tensor::view)).unwrap();
+        r16.submit(px.forward()).unwrap();
+        let gs = to_f32(&r16.read(px.outputs[0].slot).unwrap());
+        let ws = run_kept(&g16_r, &[], &mut s16.clone(), 0, &bs.1).unwrap();
+        ok(&gs, ws[0].floats().unwrap(), &format!("{tag}_replay"));
     }
     let (so, po) = ([1, u32::MAX, 2, u32::MAX], [u32::MAX, 0, 0, 0]);
     let oor = batch(dm, &so, &po, Bf, 301);
@@ -329,7 +412,7 @@ fn twy_cuda_parity() {
         let (gi, gr) = (dg(2, d4, dt, odt), ragged_delta(2, d4, 64));
         let xy = batch(d4.map(|x| x as usize), &vec![0; n], &seq(n, 0), dt, sd);
         let p = lo(&gi, &[(Rows, n as u64)], d_u).unwrap();
-        assert_eq!(step_entry(&p.steps[0]), TWY);
+        assert_eq!(step_entry(&p.steps[0]), if n <= 8 { TWY_F } else { TWY });
         let mut r = open(p, &set).unwrap();
         rok(&mut *r, &gr, &mut Store::default(), &xy, tag);
     }

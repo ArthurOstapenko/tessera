@@ -364,19 +364,31 @@ fn tri_selection() {
         let dev = Device::default()
             .on(plat.clone())
             .pinned(io_pins(w_bf, io_bf, false));
-        let plan = lower(&g, 0, &[(Seqs, 2), (Rows, rows)], &dev).unwrap();
+        let plan = lower(&g, 0, &[(Seqs, 1), (Rows, rows)], &dev).unwrap();
         assert_eq!(step_entry(conv_step(&plan)), want);
     }
-    // Kimi PEEK verify lowers via tri peek + commit.
+    // Single-slot PEEK uses ConvTri, multi-slot yields to conv_walk_tri.
     let g_k = common::build_tri_io(2048, 2048, 4096, 128, true, true, false);
     let d_k = Device::default()
         .on(plat)
         .pinned(io_pins(true, true, false));
-    let pk = lower(&g_k, 0, &[(Seqs, 2), (Rows, 6), (PEEK, 1)], &d_k).unwrap();
     let cnt = |sl: &[tessera_lower::Step], e| sl.iter().filter(|s| &*s.kernel.entry() == e).count();
-    let (sk, ck) = (&pk.steps[pk.forward()], &pk.steps[pk.commit()]);
-    assert_eq!(cnt(sk, "cf_rows_tri_bf16_peek_io"), 1);
-    assert_eq!((cnt(ck, "cf_rows_tri_commit_io"), pk.promotes), (1, 0));
+    let pk1 = lower(&g_k, 0, &[(Seqs, 1), (Rows, 6), (PEEK, 1)], &d_k).unwrap();
+    let (sk1, ck1) = (&pk1.steps[pk1.forward()], &pk1.steps[pk1.commit()]);
+    assert_eq!(cnt(sk1, "cf_rows_tri_bf16_peek_io"), 1);
+    assert_eq!((cnt(ck1, "cf_rows_tri_commit_io"), pk1.promotes), (1, 0));
+    for (sq, r) in [(2u64, 4u64), (4, 16), (16, 24)] {
+        let pkm = lower(&g_k, 0, &[(Seqs, sq), (Rows, r), (PEEK, 1)], &d_k).unwrap();
+        let (sk, ck) = (&pkm.steps[pkm.forward()], &pkm.steps[pkm.commit()]);
+        assert_eq!(cnt(sk, "cc_tri_walk_bf16_peek"), 1);
+        assert_eq!((cnt(ck, "cc_tri_walk_commit"), pkm.promotes), (1, 0));
+    }
+    let d_hi = kit::tuned(&d_k, &["conv_span_cuda:tri_min_rows=28"]);
+    let pk_hi = lower(&g_k, 0, &[(Seqs, 2), (Rows, 6), (PEEK, 1)], &d_hi).unwrap();
+    assert_eq!(
+        cnt(&pk_hi.steps[pk_hi.forward()], "cf_rows_tri_bf16_peek_io"),
+        1
+    );
     // CUDA and ROCm fuse 1D bias into tri/single convs.
     let g_b = common::build_tri_io(4096, 1024, 1024, 64, false, false, true);
     let g_b_io = common::build_tri_io(4096, 1024, 1024, 64, true, false, true);
@@ -463,7 +475,12 @@ fn run_tri_batches(
     let (mut store, tol) = (Store::default(), if io_bf { 1e-2 } else { 1e-4 });
     for &batch in batches {
         let (n, p) = (batch.len(), plan_for(batch.len()));
-        let tri = p.steps.iter().any(|st| st.kernel.name().contains(sub));
+        let want = if sub == "conv_silu_tri_cuda" && !bias && seqs > 1 && n >= 4 {
+            "conv_walk_tri_cuda"
+        } else {
+            sub
+        };
+        let tri = p.steps.iter().any(|st| st.kernel.name().contains(want));
         if !tri && sub == "conv_silu_tri_rocm" && seqs == 1 {
             assert_eq!(rule_steps(&p, "conv_silu_rms_rocm").len(), 3);
         } else {
