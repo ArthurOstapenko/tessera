@@ -6,7 +6,7 @@ use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target, sites::Attend};
 
 static KERNEL: Axk = Axk::including(
     include_str!("attention.axk"),
-    &[("ids.axk", include_str!("ids.axk"))],
+    &[("ids.axk", tessera_ax8860_axk::IDS_AXK)],
 );
 /// Keys of one product.
 const PRODUCT_KEYS: usize = 128;

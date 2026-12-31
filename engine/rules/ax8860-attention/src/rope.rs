@@ -9,7 +9,7 @@ use tessera_lower::{Draft, Load, Ops, T, Tree, sites};
 
 static KERNEL: Axk = Axk::including(
     include_str!("rope.axk"),
-    &[("ids.axk", include_str!("ids.axk"))],
+    &[("ids.axk", tessera_ax8860_axk::IDS_AXK)],
 );
 /// The chip multiplies by each byte of a position.
 const DIGIT: f64 = 256.0;

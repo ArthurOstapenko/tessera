@@ -6,7 +6,7 @@ use tessera_lower::{Draft, Load, Ops, T, Term, Tree};
 
 static KERNEL: Axk = Axk::including(
     include_str!("append.axk"),
-    &[("ids.axk", include_str!("ids.axk"))],
+    &[("ids.axk", tessera_ax8860_axk::IDS_AXK)],
 );
 /// Bytes of one OCM beat.
 const BEAT_BYTES: usize = 32;

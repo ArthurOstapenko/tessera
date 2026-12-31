@@ -5,5 +5,8 @@ mod source;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 
-pub use kernel::{AxKernel, LACKS, is_bf16};
+pub use kernel::{AxKernel, KeptKernel, KeptOut, LACKS, fp32_flag, is_bf16, pick_cores};
 pub use source::{Axk, Const};
+
+/// Shared `.axk` integer id helpers (`include "ids.axk"`).
+pub const IDS_AXK: &str = include_str!("ids.axk");
