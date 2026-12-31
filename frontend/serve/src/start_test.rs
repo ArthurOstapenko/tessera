@@ -123,14 +123,14 @@ fn health_progress_during_prepare() {
     use std::net::TcpStream;
     let dir = tessera_testkit::Scratch::new("early-health");
     let port_file = dir.join("port");
-    let (ready, started) = mpsc::channel();
-    let (release, held) = mpsc::channel();
-    let (mut bad, mut probe) = (Options::default(), Options::default());
+    let ((ready, started), (release, held)) = (mpsc::channel(), mpsc::channel());
+    let [mut bad, mut probe, mut two]: [Options; 3] = Default::default();
     (bad.port, bad.port_file) = (0, Some(port_file.clone()));
     (probe.port, probe.port_file) = (0, Some(port_file.clone()));
     assert!(bad.flag("--steering-profile", "missing".into()).is_some());
-    let fail = crate::start::run_preparing(bad, |_, _| Err("invalid profile".into()));
-    assert!(fail.unwrap_err() == "invalid profile" && !port_file.exists());
+    two.also.push(Options::default());
+    let fail = crate::start::run_preparing(bad, |_, _| Ok(two));
+    assert!(fail.unwrap_err().starts_with("two models are served as") && !port_file.exists());
     let name = "model-loader demo: the recipe's weights";
     let handle = std::thread::spawn(move || {
         crate::start::run_preparing(probe, move |_, open| {
