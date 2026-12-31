@@ -5,7 +5,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, ByBackend, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read,
-    Shape, Source, Step, T, Tree, load_key, plan_target, sites,
+    Shape, Source, Step, T, Tree, load_key, plan_target,
 };
 
 const DEC_MAX_ROWS: usize = 32;
@@ -145,7 +145,7 @@ fn dec_source(k: &CudaDeltaDecFast) -> Source {
     pdl,
 )]
 struct CudaDeltaDecFast {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     wide: bool,
     flags: u8,
@@ -265,7 +265,7 @@ fn dec_commit(k: &CudaDeltaDecFast) -> Option<KernelRef> {
 }
 
 fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let s: sites::Delta = tree.site(at)?;
+    let s: tessera_sites::Delta = tree.site(at)?;
     let ok = s.householder == 1
         && s.key_width == 128
         && s.width >= 16

@@ -60,7 +60,7 @@ fn match_relu2(tree: &Tree, at: T) -> Option<(T, bool, bool, u32)> {
         return None;
     }
     let relu_bf16 = is_bf16(rn.form.name())?;
-    let (up, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, rn.args[0]) {
+    let (up, clamp_bits) = match tessera_sites::Coded::softcap(tree, rn.args[0]) {
         Some((x, cap)) => (x, cap.to_bits()),
         None => (rn.args[0], 0),
     };

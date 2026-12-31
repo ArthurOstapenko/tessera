@@ -8,9 +8,9 @@ use tessera_codegen::{Dialect, hash};
 use tessera_graph::{Op, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::kernels::{add_operand_forms, finish, hash_stages, write_stages};
-use tessera_lower::sites;
-use tessera_lower::sites::{After, Near, Picked};
+use tessera_lower::sites::After;
 use tessera_lower::{KeyPart, Launch, Ops, Read, Shape, Source, SourceKey, Step, T, Term, Tree};
+use tessera_sites::{Near, Picked};
 
 /// Fast non-cryptographic 64-bit FNV-1a hasher for cost keys.
 struct FnvHasher(u64);
@@ -216,12 +216,12 @@ impl Product {
     pub(crate) fn find_if(
         tree: &Tree,
         at: T,
-        keep: impl FnOnce(&sites::Matmul) -> bool,
+        keep: impl FnOnce(&tessera_sites::Matmul) -> bool,
     ) -> Option<(Self, Vec<Read>)> {
         if !may_finish_matmul(tree, at) {
             return None;
         }
-        let site: sites::Finished = tree.site(at)?;
+        let site: tessera_sites::Finished = tree.site(at)?;
         if site.product.form.name() == tessera_mem::ec_mxfp8::NAME
             || site.product.form.name() == "mxfp4p"
             || tessera_mem::fitq::is_fitq(site.product.form.name())
@@ -229,7 +229,7 @@ impl Product {
         {
             return None;
         }
-        let sites::Matmul {
+        let tessera_sites::Matmul {
             x,
             m,
             n,

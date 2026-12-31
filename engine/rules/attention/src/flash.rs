@@ -8,7 +8,7 @@ use tessera_graph::{Mask, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Attn, Draft, Kernel, Lanes, Launch, Load, Needs, Read, Source, Step, T, Tree,
-    module::LANES, sites,
+    module::LANES,
 };
 
 pub mod sunk;
@@ -938,7 +938,7 @@ pub(crate) fn check_width(w: usize) -> Result<(), String> {
 }
 
 /// Checks whether `site` satisfies flash attention shape and mask rules.
-fn check_flash(site: &sites::Attend) -> Result<(), String> {
+fn check_flash(site: &tessera_sites::Attend) -> Result<(), String> {
     let w = site.sizes.width;
     check_width(w)?;
     if site.rows.is_some() {
@@ -963,7 +963,7 @@ fn check_flash(site: &sites::Attend) -> Result<(), String> {
 /// Scale the queries, then attend by tiles.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = tree
-        .site::<sites::Attend>(at)
+        .site::<tessera_sites::Attend>(at)
         .filter(|s| s.packed.is_none())?;
     check_flash(&site).ok()?;
     let (a, w) = (&site.sizes, site.sizes.width);
@@ -991,7 +991,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn why_not(tree: &Tree, at: T) -> Option<String> {
     let site = tree
-        .site::<sites::Attend>(at)
+        .site::<tessera_sites::Attend>(at)
         .filter(|s| s.packed.is_none())?;
     check_flash(&site).err()
 }

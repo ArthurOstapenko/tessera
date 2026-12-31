@@ -6,7 +6,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Attn, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Tree, sites,
+    Tree,
 };
 
 mod base {
@@ -191,11 +191,11 @@ fn rf_emits(k: &RocmFlashMma, form: &dyn Stored) -> bool {
 /// Whole or listed 16-bit sequences on ROCm WMMA tiles.
 fn check_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let (site, ids, picks) = if let Some(s) = tree
-        .site::<sites::Attend>(at)
+        .site::<tessera_sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())
     {
         (s, None, 0usize)
-    } else if let Some((s, id_node)) = sites::Attend::listed(tree, at) {
+    } else if let Some((s, id_node)) = tessera_sites::Attend::listed(tree, at) {
         let picks = *tree.node(id_node).shape.last()?;
         if picks == 0 || picks > u32::MAX as usize || tree.node(id_node).form.name() != "u32" {
             return None;

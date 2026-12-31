@@ -12,6 +12,7 @@ tessera-cuda-attention = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 
 [dev-dependencies]
 tessera-cuda-conv = { workspace = true }

@@ -4,9 +4,8 @@ use crate::cast_bf16::{CastSpec, cast_bf16_draft};
 use crate::mm_metal::{EPI_Y_BF16, reduce_post};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, load_key, sites,
-};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, load_key};
+use tessera_sites::Matmul;
 
 const SOURCE: &str = concat!(
     include_str!("metal4.metal"),
@@ -147,7 +146,7 @@ pub(crate) struct Int4Epi {
 
 /// Fast `int4_g32` NAX drafts on `applegpu_g17+`.
 pub(crate) fn int4_nax_drafts(
-    site: &sites::Matmul,
+    site: &Matmul,
     reads: &[Read],
     io: Int4Epi,
     mode: usize,

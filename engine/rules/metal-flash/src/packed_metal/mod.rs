@@ -4,7 +4,7 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Lanes, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, sites,
+    Arg, Draft, Kernel, Lanes, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
 const THREADS: usize = 256;
@@ -183,7 +183,7 @@ fn peel_slice(tree: &Tree, at: T, rows: usize, width: usize) -> (T, usize, usize
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Attend = tree.site(at)?;
+    let site: tessera_sites::Attend = tree.site(at)?;
     let bounds = site.packed?;
     let a = &site.sizes;
     if site.q_form.name() != "f32" || a.out_form.name() != "f32" {

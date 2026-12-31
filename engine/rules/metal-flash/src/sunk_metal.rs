@@ -9,9 +9,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kept::Layout;
 use tessera_lower::module::LANES;
-use tessera_lower::{
-    Arg, Draft, Kernel, Lanes, Launch, Needs, Read, Shape, Source, Step, T, Tree, sites,
-};
+use tessera_lower::{Arg, Draft, Kernel, Lanes, Launch, Needs, Read, Shape, Source, Step, T, Tree};
 
 /// Queries and keys per block.
 const BLOCK: usize = 32;
@@ -159,7 +157,7 @@ pub(crate) fn peel_rel(tree: &Tree, sizes: &Sizes, rel: T) -> Option<(T, T, u32)
     if sizes.rel_win == 0 || tree.root(rel) {
         return None;
     }
-    let m = tree.site::<sites::Matmul>(rel)?;
+    let m = tree.site::<tessera_sites::Matmul>(rel)?;
     if m.picked.is_some()
         || m.k != REL_DIM
         || m.n != sizes.rel_win

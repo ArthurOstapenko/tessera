@@ -252,7 +252,7 @@ fn hy4_owned_group_index() {
     for r in 0..2u32 {
         let dev = base.clone().ranked(vec![0, 1]).as_rank(r);
         let tr = Tree::upto(&ow, 0, Wants::ALL, &sz, &[], &dev.pins, dev.kept, &parts, r).unwrap();
-        let s: tessera_lower::sites::GroupIndex =
+        let s: tessera_sites::GroupIndex =
             (0..tr.len()).find_map(|i| tr.site(T(i as u32))).unwrap();
         assert_eq!(
             (s.rows, s.pool_rows, s.pick_ids.is_some()),

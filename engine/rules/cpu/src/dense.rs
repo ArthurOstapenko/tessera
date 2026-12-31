@@ -5,9 +5,10 @@ use tessera_codegen::ir::{BinOp, Body, Expr, Intrinsic, Stmt, Ty};
 use tessera_codegen::prelude::*;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::{MapStage, finish};
-use tessera_lower::sites::{After, Picked as Pick};
-use tessera_lower::{Draft, Kernel, Launch, Shape, Step, T, Tree, ZoneKind, sites};
+use tessera_lower::sites::After;
+use tessera_lower::{Draft, Kernel, Launch, Shape, Step, T, Tree, ZoneKind};
 use tessera_lower::{GUESS, source};
+use tessera_sites::Picked as Pick;
 
 /// One thread per output: its row dotted with its column.
 #[kernel]
@@ -314,8 +315,8 @@ fn picked_launches(k: &Picked, step: &Step) -> Vec<Launch> {
 
 /// Any finished matmul, dense or picked.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Finished = tree.site(at)?;
-    let sites::Matmul {
+    let site: tessera_sites::Finished = tree.site(at)?;
+    let tessera_sites::Matmul {
         m,
         n,
         k,
@@ -354,8 +355,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 /// Packed blocks, where the shape allows. Cost decides the rest.
 fn tiled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Finished = tree.site(at)?;
-    let sites::Matmul {
+    let site: tessera_sites::Finished = tree.site(at)?;
+    let tessera_sites::Matmul {
         m,
         n,
         k,

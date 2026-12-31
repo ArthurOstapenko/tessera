@@ -11,7 +11,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
     Arg, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, load_key, sites,
+    Term, Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("decode.cu");
@@ -266,7 +266,7 @@ fn peel_rel(tree: &Tree, lists: usize, rel_win: usize, rel: T) -> Option<(T, T, 
     if rel_win == 0 || tree.root(rel) {
         return None;
     }
-    let m = tree.site::<sites::Matmul>(rel)?;
+    let m = tree.site::<tessera_sites::Matmul>(rel)?;
     if m.picked.is_some()
         || m.k != REL_DIM
         || m.n != rel_win

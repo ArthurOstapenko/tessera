@@ -5,7 +5,7 @@ use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
 use tessera_lower::{
     Arg, Attn, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Tree, sites,
+    Tree,
 };
 
 const ENTRY: &str = "tessera_flash_mma";
@@ -205,7 +205,7 @@ pub(super) fn whole_launch(
 }
 
 /// Read nodes for a plain or listed whole-sequence site.
-pub(super) fn whole_reads(site: &sites::Attend, ids: Option<T>) -> Vec<Read> {
+pub(super) fn whole_reads(site: &tessera_sites::Attend, ids: Option<T>) -> Vec<Read> {
     let mut reads = vec![Read::Node(site.q), Read::Node(site.k), Read::Node(site.v)];
     if let Some(id) = ids {
         reads.push(Read::Node(id));
@@ -214,7 +214,7 @@ pub(super) fn whole_reads(site: &sites::Attend, ids: Option<T>) -> Vec<Read> {
 }
 
 /// Checks that query, key and value are all bf16.
-pub(super) fn bf16_qkv(site: &sites::Attend) -> Result<(), String> {
+pub(super) fn bf16_qkv(site: &tessera_sites::Attend) -> Result<(), String> {
     let a = &site.sizes;
     for (what, form) in [
         ("query", site.q_form),
@@ -228,7 +228,7 @@ pub(super) fn bf16_qkv(site: &sites::Attend) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) type WholeSite = (sites::Attend, Option<(T, usize)>);
+pub(super) type WholeSite = (tessera_sites::Attend, Option<(T, usize)>);
 
 /// Validates a whole-sequence or listed bf16 attention site.
 pub(super) fn whole_bf16_site(
@@ -237,7 +237,7 @@ pub(super) fn whole_bf16_site(
     listed: bool,
 ) -> Option<Result<WholeSite, String>> {
     let (site, list) = if listed {
-        let (site, ids) = sites::Attend::listed(tree, at)?;
+        let (site, ids) = tessera_sites::Attend::listed(tree, at)?;
         let picks = *tree.node(ids).shape.last()?;
         if picks == 0 || site.sizes.keys.runtime() {
             return None;
@@ -245,7 +245,7 @@ pub(super) fn whole_bf16_site(
         (site, Some((ids, picks)))
     } else {
         let site = tree
-            .site::<sites::Attend>(at)
+            .site::<tessera_sites::Attend>(at)
             .filter(|s| s.packed.is_none() && s.rows.is_none())?;
         (site, None)
     };

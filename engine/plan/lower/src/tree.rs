@@ -462,7 +462,7 @@ impl<'a> Tree<'a> {
         )
     }
     /// Whether a region rule claims `t` as an output.
-    pub(crate) fn end(&self, t: T) -> bool {
+    pub fn end(&self, t: T) -> bool {
         self.ends[t.0 as usize]
     }
     /// The pattern `P` at `t`, if the node shows it.

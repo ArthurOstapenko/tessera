@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Keeping, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Tree,
-    load_key, sites,
+    load_key,
 };
 
 pub(crate) const WY_SCAN_THREADS: usize = 256;
@@ -15,7 +15,7 @@ pub(crate) const WY_REC_THREADS: usize = 128;
 pub(crate) const WY_REC_SMEM: usize = 5_120;
 
 pub(crate) struct WyReady {
-    pub(crate) site: sites::Delta,
+    pub(crate) site: tessera_sites::Delta,
     pub(crate) io_flags: u8,
     pub(crate) reads: Vec<Read>,
 }
@@ -27,7 +27,7 @@ pub(crate) fn wy_ready(
     min_work: usize,
     wy_ok: impl FnOnce(usize) -> (bool, usize),
 ) -> Option<WyReady> {
-    let site: sites::Delta = tree.site(at)?;
+    let site: tessera_sites::Delta = tree.site(at)?;
     if site.vector_decay != vector_decay
         || site.householder != 1
         || tree.keeping() != Keeping::Stores
@@ -114,7 +114,7 @@ pub(crate) fn wy_rec_emits(io_flags: u8, form: &dyn Stored) -> bool {
 }
 
 pub(crate) fn wy_rec_launches(
-    d: &sites::Delta,
+    d: &tessera_sites::Delta,
     vtile: usize,
     threads: usize,
     extra: usize,
@@ -237,7 +237,7 @@ pub(crate) struct MetalWyScan {
     pub(crate) entry: &'static str,
     pub(crate) key_tag: u8,
     pub(crate) smem: usize,
-    pub(crate) site: sites::Delta,
+    pub(crate) site: tessera_sites::Delta,
     pub(crate) max_toks: usize,
     pub(crate) max_chunks: usize,
 }
@@ -298,7 +298,7 @@ pub(crate) struct MetalWyPrep {
     pub(crate) key_tag: u8,
     pub(crate) chunk: usize,
     pub(crate) smem: usize,
-    pub(crate) site: sites::Delta,
+    pub(crate) site: tessera_sites::Delta,
     pub(crate) max_chunks: usize,
     pub(crate) io_flags: u8,
 }
@@ -365,7 +365,7 @@ pub(crate) struct MetalWyRec {
     pub(crate) vtile: usize,
     pub(crate) threads: usize,
     pub(crate) smem: usize,
-    pub(crate) site: sites::Delta,
+    pub(crate) site: tessera_sites::Delta,
     pub(crate) io_flags: u8,
 }
 

@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops,
-    Read, Shape, Source, Step, T, Tree, load_key, sites,
+    Read, Shape, Source, Step, T, Tree, load_key,
 };
 
 const TWY_THREADS_DEF: usize = 128;
@@ -137,7 +137,7 @@ pub(crate) fn check_twy_bounds(
     no_spare, pdl,
 )]
 struct CudaDeltaTreeWy {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     io_mask: u32,
     blocks: usize,
@@ -336,7 +336,7 @@ const TILE_FLOPS: usize = 2 * 16 * 8 * 16;
     no_spare, pdl,
 )]
 struct CudaDeltaTreeWyStream {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     io_mask: u32,
     wide: bool,

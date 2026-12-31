@@ -113,6 +113,7 @@ tessera-jit = { path = "engine/plan/jit" }
 tessera-kernel-macro = { path = "engine/plan/kernel-macro" }
 tessera-kernels = { path = "engine/rules/kernels" }
 tessera-rows = { path = "engine/rules/rows" }
+tessera-sites = { path = "engine/rules/sites" }
 tessera-views = { path = "engine/rules/views" }
 tessera-kv = { path = "engine/ir/kv" }
 tessera-composites = { path = "engine/rules/composites" }
@@ -259,6 +260,10 @@ opt-level = 3
 
 # Every engine open and new batch shape lowers here.
 [profile.dev.package.tessera-lower]
+opt-level = 3
+
+# Rules match these patterns at each node of every lowering.
+[profile.dev.package.tessera-sites]
 opt-level = 3
 
 # Sampling checks draw hundreds of thousands of tokens here.

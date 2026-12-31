@@ -876,7 +876,7 @@ pub(crate) fn match_clamped_relu2_pick(tree: &Tree, at: T, n_align: usize) -> Op
         return None;
     }
     let &src = rnode.args.first()?;
-    let (mat, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, src) {
+    let (mat, clamp_bits) = match tessera_sites::Coded::softcap(tree, src) {
         Some((x, cap)) => {
             let tanh = tree.node(src).args[0];
             let scale = tree.node(tanh).args[0];

@@ -4,10 +4,10 @@ use crate::{attend_entry, kept_stride, page_shift, plain_io, tune};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::sites::TiledIndexer;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
+use tessera_sites::TiledIndexer;
 
 const IDX_SM_WORDS: usize = 4608;
 const IDX_MAX_HEADS: usize = 128;
@@ -243,7 +243,7 @@ pub fn indexer_site(tree: &Tree, at: T) -> Option<Result<IndexerSite, String>> {
         Term::Op(Op::Matmul) => (None, at),
         _ => return None,
     };
-    let s: sites::Hits = tree.site(cur)?;
+    let s: tessera_sites::Hits = tree.site(cur)?;
     let (q_node, k_node) = (tree.node(s.q), tree.node(s.keys));
     let per_row = |t: T| tree.elements(t) == s.rows && tree.node(t).form.dtype() == DType::U32;
     if tree.elements(at) != s.rows * s.out_keys

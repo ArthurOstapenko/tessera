@@ -8,7 +8,7 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Kernel, KernelRef, Launch, Load, Needs, Source, Step, T, Tree, sites,
+    Arg, ByBackend, Draft, Kernel, KernelRef, Launch, Load, Needs, Source, Step, T, Tree,
 };
 
 const KERNEL_GI: &str = include_str!("group_index.cu");
@@ -311,7 +311,11 @@ pub(super) struct GroupSetup {
 }
 
 /// Validates IO forms, tunes tiling, and builds pool/pick geometry.
-pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Option<GroupSetup> {
+pub(super) fn group_setup(
+    tree: &Tree,
+    site: &tessera_sites::GroupIndex,
+    gk: u32,
+) -> Option<GroupSetup> {
     if site.rows.runtime() || site.pool_rows.runtime() {
         return None;
     }
@@ -370,7 +374,7 @@ pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Opt
 
 /// Lowers ragged `Op::GroupIndex` to Tensor-Core CUDA kernels.
 fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let site: sites::GroupIndex = tree.site(at)?;
+    let site: tessera_sites::GroupIndex = tree.site(at)?;
     if site.cfg.tree {
         return super::group_tree::check_tree(tree, &site);
     }

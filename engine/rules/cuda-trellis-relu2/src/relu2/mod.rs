@@ -9,11 +9,11 @@ use tessera_device::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
 use tessera_device::{cuda_rule, f32_only, flag, sm_arch};
 use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_lower::form::{ActDtype, Load as Stored};
-use tessera_lower::sites::Coded;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
+use tessera_sites::Coded;
 
 mod group;
 mod rows;

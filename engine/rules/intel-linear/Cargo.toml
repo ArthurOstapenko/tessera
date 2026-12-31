@@ -25,6 +25,7 @@ tessera-interp = { workspace = true, optional = true }
 tessera-kernels = { workspace = true, optional = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-run-device = { workspace = true, optional = true }
 tessera-testkit = { workspace = true, optional = true }
 tessera-trace = { workspace = true, optional = true }

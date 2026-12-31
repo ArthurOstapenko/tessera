@@ -19,6 +19,7 @@ tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-mem = { workspace = true, optional = true }
 tessera-run-device = { workspace = true, optional = true }
 tessera-testkit = { workspace = true, optional = true }

@@ -538,9 +538,9 @@ fn thin_launches(t: &ThinMetal, step: &Step) -> Vec<Launch> {
     t.product.launch(step, &[m, k, r], grid1d(across))
 }
 
-/// The underlying matmul node for `at`, matching `sites::Finished`.
+/// The underlying matmul node for `at`, matching `tessera_sites::Finished`.
 pub(crate) fn matmul_node(tree: &Tree, at: T) -> Option<T> {
-    if tree.site::<sites::Matmul>(at).is_some() {
+    if tree.site::<tessera_sites::Matmul>(at).is_some() {
         return Some(at);
     }
     let chain: sites::Chain = tree.site(at)?;
@@ -550,7 +550,7 @@ pub(crate) fn matmul_node(tree: &Tree, at: T) -> Option<T> {
     chain
         .reads
         .into_iter()
-        .find(|&r| !tree.root(r) && tree.site::<sites::Matmul>(r).is_some())
+        .find(|&r| !tree.root(r) && tree.site::<tessera_sites::Matmul>(r).is_some())
 }
 
 /// Peels `Reshape -> Slice(axis, start, len = 1)` row slice.

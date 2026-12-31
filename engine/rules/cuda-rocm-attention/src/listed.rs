@@ -6,10 +6,10 @@ use crate::{
 };
 use tessera_device::{ROCM_LACKS, cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
-use tessera_lower::sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
+use tessera_sites::qsa_unique_ids;
 
 const KERNEL: &str = include_str!("listed.cu");
 const LOCAL: &[(&str, &str)] = &[("rocm_flash.cuh", ROCM_FLASH_CUH)];

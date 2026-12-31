@@ -4,10 +4,10 @@ use tessera_codegen::form::Read;
 use tessera_codegen::prelude::*;
 use tessera_graph::{Act, Op, Stage};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Near;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Shape, Step, T, Term, Tree, ZoneKind, source,
 };
+use tessera_sites::Near;
 
 /// Target task count per launch to keep cores balanced.
 const TARGET_TASKS: usize = 64;

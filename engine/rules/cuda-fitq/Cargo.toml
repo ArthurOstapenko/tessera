@@ -10,6 +10,7 @@ description = "CUDA FITQ 1.0 dense and MoE kernels and lowering rules"
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]

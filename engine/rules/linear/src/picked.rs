@@ -5,8 +5,8 @@ use tessera_codegen::ir::{Body, Expr, Intrinsic, Ty};
 use tessera_codegen::prelude::*;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::finish;
-use tessera_lower::sites::Picked as Pick;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Tree};
+use tessera_sites::Picked as Pick;
 
 /// Each row's product with the matrix `ids` names for it.
 #[derive(Clone, Debug, Kernel)]

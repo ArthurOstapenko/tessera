@@ -19,11 +19,11 @@ use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::global_experts;
 use tessera_linear::{MixSite, match_mix};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 use tessera_mem::trellis::{parse_form_any, parse_mix_half};
+use tessera_sites::{Coded, group_launch};
 
 const PF_SMEM: usize = DTR_SMEM + 128;
 const PREP_SMEM: usize = DTR_SMEM + 512;

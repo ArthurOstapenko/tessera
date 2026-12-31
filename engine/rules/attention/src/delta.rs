@@ -4,7 +4,6 @@ use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
 use tessera_lower::{
     Arg, Draft, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Tree, ZoneKind, load_key,
-    sites,
 };
 use tessera_lower::{GUESS, small, source};
 
@@ -256,7 +255,7 @@ slot_scan!(
     commit = self.keeping.twin(|keeping| Delta { keeping, ..*self }),
 )]
 pub(crate) struct Delta {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     zone: ZoneKind,
     keeping: Keeping,
     threads: usize,
@@ -381,7 +380,7 @@ fn delta_load(k: &Delta, _: usize) -> Option<Load> {
 fn propose_site(
     zone: ZoneKind,
     tree: &Tree,
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     erase: bool,
 ) -> Option<Vec<Draft>> {
     if site.key_width > WIDEST {
@@ -417,9 +416,9 @@ fn propose_site(
     Some(vec![Draft::new(kernel, reads, len)])
 }
 
-fn ssm_site(s: sites::Ssm) -> sites::Delta {
+fn ssm_site(s: tessera_sites::Ssm) -> tessera_sites::Delta {
     let [x, b, c, decay, dt] = s.reads;
-    sites::Delta {
+    tessera_sites::Delta {
         scale: 1.0,
         reads: [c, b, x, decay, dt],
         state: s.state,

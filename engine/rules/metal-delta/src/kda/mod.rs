@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, Backend, Draft, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape, Source,
-    Step, T, Tree, load_key, plan_target, sites,
+    Step, T, Tree, load_key, plan_target,
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -26,7 +26,7 @@ tessera_lower::knob_table! {
     wy_vtile = 16, knob 16..=32;
 }
 
-fn default_v_split(d: &sites::Delta) -> usize {
+fn default_v_split(d: &tessera_sites::Delta) -> usize {
     let want = if d.seqs.saturating_mul(d.heads) <= 64 {
         2
     } else {
@@ -64,7 +64,7 @@ fn default_v_split(d: &sites::Delta) -> usize {
     no_spare,
 )]
 struct MetalKdaRows {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
     entry: &'static str,
@@ -145,7 +145,7 @@ fn kda_launches(k: &MetalKdaRows, step: &Step) -> Vec<Launch> {
 }
 
 fn propose_rows(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Delta = tree.site(at)?;
+    let site: tessera_sites::Delta = tree.site(at)?;
     if !site.vector_decay || site.householder != 1 {
         return None;
     }

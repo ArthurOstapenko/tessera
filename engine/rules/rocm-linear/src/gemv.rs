@@ -7,8 +7,8 @@ use tessera_device_linear::gemv::{gemv_epi, gemv_launch, gemv_load_for};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{rocm_needs, weight_x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::{Matmul, Picked};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree};
+use tessera_sites::{Matmul, Picked};
 
 const ROCM_GEMV_G12: &str = include_str!("gemv.cu");
 

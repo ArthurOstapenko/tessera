@@ -5,7 +5,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops,
-    Read, Shape, Source, Step, T, Tree, load_key, plan_target, sites,
+    Read, Shape, Source, Step, T, Tree, load_key, plan_target,
 };
 
 const KERNEL_DELTA: &str = include_str!("fast_delta.cu");
@@ -51,7 +51,7 @@ struct DecCfg {
 }
 
 impl DecCfg {
-    fn from_site(d: &sites::Delta, v_split: usize, min_blocks: Option<usize>) -> Self {
+    fn from_site(d: &tessera_sites::Delta, v_split: usize, min_blocks: Option<usize>) -> Self {
         let v_cols = d.width.div_ceil(v_split.clamp(1, d.width.max(1)));
         let (warps, vec, max_blk) = match v_cols {
             0..=8 => (1, 1, 8),
@@ -92,7 +92,7 @@ impl DecCfg {
     }
 }
 
-fn default_v_split(d: &sites::Delta, small: usize) -> usize {
+fn default_v_split(d: &tessera_sites::Delta, small: usize) -> usize {
     let want = match d.seqs.saturating_mul(d.heads) {
         0..=32 => small,
         33..=64 => 4,
@@ -143,7 +143,7 @@ fn matches_io(bf16: bool, form: &dyn Stored) -> bool {
     pdl,
 )]
 struct FastDeltaRows {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
     cfg: DecCfg,
@@ -221,7 +221,7 @@ fn delta_load(k: &FastDeltaRows, _: usize) -> Option<Load> {
 
 fn rec_load_key<K: std::hash::Hash>(
     seqs: usize,
-    d: &sites::Delta,
+    d: &tessera_sites::Delta,
     keeping: Keeping,
     mask: u32,
     extra: K,
@@ -244,7 +244,7 @@ fn common_reads(step: &Step) -> Vec<Arg> {
     (0..7).map(|i| step.read(i)).collect()
 }
 
-fn common_dims(d: &sites::Delta, keeping: Keeping) -> Vec<Arg> {
+fn common_dims(d: &tessera_sites::Delta, keeping: Keeping) -> Vec<Arg> {
     let (ds, st) = if d.vector_decay {
         (d.key_width, 1)
     } else {
@@ -263,7 +263,7 @@ fn common_dims(d: &sites::Delta, keeping: Keeping) -> Vec<Arg> {
 }
 
 fn rec_args(
-    d: &sites::Delta,
+    d: &tessera_sites::Delta,
     keeping: Keeping,
     step: &Step,
     scratch: Option<Arg>,
@@ -313,7 +313,7 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     pdl,
 )]
 struct FastDeltaPrep {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
     wy_min_blocks: Option<usize>,
@@ -391,7 +391,7 @@ fn rec_defs(
     pdl,
 )]
 struct FastDeltaRec {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
     v_tile: usize,
@@ -438,7 +438,7 @@ fn rec_launches(k: &FastDeltaRec, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Delta = tree.site(at)?;
+    let site: tessera_sites::Delta = tree.site(at)?;
     let (idx, [slots, positions]) = site.state?;
     if site.householder != 1
         || site.key_width == 0

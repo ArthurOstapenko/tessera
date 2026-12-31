@@ -10,6 +10,7 @@ description = "Metal flash attention kernels, registered as lowering rules"
 tessera-attention = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-metal-attention = { workspace = true }
 
 [dev-dependencies]

@@ -9,7 +9,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Backend, Draft, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source, Step, T,
-    Tree, load_key, plan_target, sites,
+    Tree, load_key, plan_target,
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -126,7 +126,7 @@ impl HhMode {
     no_spare,
 )]
 struct MetalDeltaHh {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     mode: HhMode,
     io_flags: u8,
@@ -239,7 +239,7 @@ fn hh_wy_needs(smem: usize) -> Needs {
     )),
 )]
 struct MetalDeltaHhWyPrep {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     max_chunks: usize,
     io_flags: u8,
     bf_kq: bool,
@@ -302,7 +302,7 @@ fn hh_prep_launches(k: &MetalDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
     )),
 )]
 struct MetalDeltaHhWyRec {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     io_flags: u8,
     bf_kq: bool,
 }
@@ -320,7 +320,7 @@ fn hh_rec_launches(k: &MetalDeltaHhWyRec, step: &Step) -> Vec<Launch> {
     wy_rec_launches(&k.site, WY_VTILE, WY_THREADS, store, step)
 }
 
-fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<Draft>> {
+fn wy_drafts(site: tessera_sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<Draft>> {
     let rows = site.rows.most();
     let max_toks = (64 / site.householder).clamp(2, WY_MAX_TOKS);
     let max_chunks = wy_max_chunks(rows, site.seqs, max_toks);
@@ -366,7 +366,7 @@ fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>) -> Option<Vec<D
     )
 }
 
-fn pick_mode(site: &sites::Delta, tune: Tune, is_m4: bool) -> HhMode {
+fn pick_mode(site: &tessera_sites::Delta, tune: Tune, is_m4: bool) -> HhMode {
     let one = tune.one_row() == 1 && site.rows.most() == 1;
     if !one && site.key_width == 128 && site.householder <= V1_STEPS && tune.rec_v1() != 0 {
         let wide_max = tune.v1_wide_max(|| if is_m4 { 63 } else { 0 });
@@ -385,7 +385,7 @@ fn pick_mode(site: &sites::Delta, tune: Tune, is_m4: bool) -> HhMode {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Delta = tree.site(at)?;
+    let site: tessera_sites::Delta = tree.site(at)?;
     if site.vector_decay || site.householder <= 1 || site.householder > (u32::MAX >> 9) as usize {
         return None;
     }

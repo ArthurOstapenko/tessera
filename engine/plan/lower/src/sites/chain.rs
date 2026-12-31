@@ -1,5 +1,4 @@
 use super::Pattern;
-use super::coded::match_clamp;
 use crate::kernels::MapStage;
 use crate::tree::{T, Term, Tree, map_stage};
 use tessera_graph::Stage;
@@ -100,4 +99,37 @@ fn through(tree: &Tree, n: T) -> Option<usize> {
     let second = *node.args.get(1)?;
     let whole = tree.elements(second) == tree.elements(n);
     (commutes && whole && tree.joins(second)).then_some(1)
+}
+
+/// Elementwise stages a sum runs through before it is stored.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct After {
+    pub stages: Vec<MapStage>,
+    /// Which of the chain's reads the sum stands in for.
+    pub sum: usize,
+}
+
+impl After {
+    /// Operands the stages read besides the sum.
+    pub fn others(&self) -> usize {
+        crate::kernels::operands(&self.stages)
+    }
+}
+
+/// `clamp(x, -hi, hi)` at `at`, as `x` and `hi`.
+pub fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
+    let outer = tree.node(at);
+    let inner_n = *outer.args.first()?;
+    if tree.root(inner_n) {
+        return None;
+    }
+    let (hi, lo) = match (outer.term.clone(), tree.node(inner_n).term.clone()) {
+        (Term::Stage(Stage::Max(lo)), Term::Stage(Stage::Min(hi)))
+        | (Term::Stage(Stage::Min(hi)), Term::Stage(Stage::Max(lo))) => (hi, lo),
+        _ => return None,
+    };
+    if !(hi > 0.0 && hi.is_finite()) || (lo + hi).abs() > 1e-5 {
+        return None;
+    }
+    Some((*tree.node(inner_n).args.first()?, hi))
 }

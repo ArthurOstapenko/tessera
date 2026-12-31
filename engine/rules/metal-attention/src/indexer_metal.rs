@@ -6,7 +6,7 @@ use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
-    load_key, plan_target, sites,
+    load_key, plan_target,
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -606,7 +606,7 @@ fn propose_tree(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let &[cur, tree_meta] = node.args.as_slice() else {
         return None;
     };
-    let h: sites::Hits = tree.site(cur)?;
+    let h: tessera_sites::Hits = tree.site(cur)?;
     let (rows, out_keys, heads, dim) = (h.rows, h.out_keys, h.heads, h.dim);
     let (q, by_head, k_append, ki, slots) = (h.q, h.by_head, h.keys, h.kept, h.slots);
     let (q_node, k_node) = (tree.node(q), tree.node(k_append));

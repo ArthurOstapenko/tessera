@@ -13,6 +13,7 @@ tessera-cuda-trellis-moe = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 
 [dev-dependencies]
 tessera-cuda-linear = { workspace = true }

@@ -7,7 +7,7 @@ use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape, Source,
-    Step, T, Tree, load_key, plan_target, sites,
+    Step, T, Tree, load_key, plan_target,
 };
 
 pub const DEC_MAX_ROWS: usize = 16;
@@ -22,7 +22,12 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn pick(s: &sites::Ssm, dec_max: usize, one_row: usize, one_shift: usize) -> Option<Self> {
+    pub fn pick(
+        s: &tessera_sites::Ssm,
+        dec_max: usize,
+        one_row: usize,
+        one_shift: usize,
+    ) -> Option<Self> {
         if dec_max > DEC_MAX_ROWS {
             return None;
         }
@@ -83,7 +88,7 @@ pub trait SsmBackend: Copy + fmt::Debug + Hash + Send + Sync + 'static {
 pub fn propose<B: SsmBackend>(
     tree: &Tree,
     at: T,
-    pick: impl FnOnce(&sites::Ssm, Target<'_>) -> Option<(Mode, B)>,
+    pick: impl FnOnce(&tessera_sites::Ssm, Target<'_>) -> Option<(Mode, B)>,
 ) -> Option<Vec<Draft>> {
     let (site, reads) = match_site(tree, at)?;
     let target = plan_target(tree, site.rows.most());
@@ -100,7 +105,7 @@ pub fn propose<B: SsmBackend>(
 /// Row-batched SSM recurrence kernel shared across backends.
 #[derive(Clone, Copy, Debug)]
 struct SsmRows<B: SsmBackend> {
-    site: sites::Ssm,
+    site: tessera_sites::Ssm,
     keeping: Keeping,
     mode: Mode,
     backend: B,
@@ -220,7 +225,7 @@ impl<B: SsmBackend> Kernel for SsmRows<B> {
     }
 }
 
-pub fn out_elems(s: &sites::Ssm) -> usize {
+pub fn out_elems(s: &tessera_sites::Ssm) -> usize {
     s.rows.most() * s.heads * s.head_dim
 }
 
@@ -232,7 +237,7 @@ pub fn accepts_form(input: usize, form: &dyn Stored) -> bool {
 }
 
 pub fn launch_with(
-    s: &sites::Ssm,
+    s: &tessera_sites::Ssm,
     keeping: Keeping,
     step: &Step,
     blocks: usize,
@@ -255,8 +260,8 @@ pub fn launch_with(
     }]
 }
 
-pub fn match_site(tree: &Tree, at: T) -> Option<(sites::Ssm, [Read; 8])> {
-    let s: sites::Ssm = tree.site(at)?;
+pub fn match_site(tree: &Tree, at: T) -> Option<(tessera_sites::Ssm, [Read; 8])> {
+    let s: tessera_sites::Ssm = tree.site(at)?;
     if s.head_dim == 0
         || !s.head_dim.is_multiple_of(8)
         || s.groups == 0

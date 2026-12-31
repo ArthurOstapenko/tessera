@@ -182,7 +182,7 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
         return None;
     }
     let (cur, positions) = (causal.args[0], causal.args[1]);
-    let sites::Hits {
+    let tessera_sites::Hits {
         rows: h_rows,
         out_keys,
         heads,

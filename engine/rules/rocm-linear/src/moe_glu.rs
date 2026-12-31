@@ -9,8 +9,8 @@ use crate::{plan_target, reduce_accepts, rocm_source};
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree};
+use tessera_sites::Coded;
 
 const ROCM_GLU: &str = include_str!("moe_glu.cu");
 

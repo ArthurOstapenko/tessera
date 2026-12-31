@@ -3,11 +3,11 @@
 use tessera_device::io::x_accepts;
 use tessera_graph::{Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
 use tessera_lower::{
     Arg, Backend, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
+use tessera_sites::Coded;
 
 use crate::prefill::{PRE_BM, PickedPlan, WT_MAX_K2, picked_drafts};
 use crate::tune::PickedPrefillTune;

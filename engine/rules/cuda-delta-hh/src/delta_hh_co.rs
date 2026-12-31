@@ -6,7 +6,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source, Step, Tree,
-    load_key, sites,
+    load_key,
 };
 
 const CO_KERNEL: &str = include_str!("delta_hh_co.cu");
@@ -90,7 +90,7 @@ impl CoCfg {
     no_spare, pdl,
 )]
 struct CudaDeltaHhCo {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     io_flags: u8,
     cfg: CoCfg,
@@ -176,7 +176,7 @@ fn co_load_key(k: &CudaDeltaHhCo) -> u64 {
 /// Proposes the coalesced multi-Householder decode kernel when enabled.
 pub(crate) fn propose_co(
     tree: &Tree,
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     io_flags: u8,
     reads: &[Read],
     plan: tessera_lower::module::Target<'_>,

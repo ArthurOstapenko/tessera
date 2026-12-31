@@ -1,22 +1,10 @@
-//! Patterns rules recognize at tree nodes, one type each.
+//! Patterns the lowering core matches, and the `Pattern` trait.
 
-mod attend;
 mod chain;
-mod coded;
-mod conv;
-mod gate_norm;
-mod matmul;
-mod near;
 mod stage;
 mod top;
 
-pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm, TiledIndexer, qsa_unique_ids};
-pub use chain::Chain;
-pub use coded::{Coded, group_launch, group_load};
-pub use conv::match_conv_site;
-pub use gate_norm::PostGateNorm;
-pub use matmul::{After, Finished, Matmul, Picked, PreRotated, Rotated, Unscaled};
-pub use near::Near;
+pub use chain::{After, Chain, match_clamp};
 pub use stage::Stage;
 pub use top::Top;
 

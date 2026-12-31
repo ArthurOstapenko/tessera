@@ -112,7 +112,7 @@ fn scalars(tree: &Tree, nodes: Vec<T>) -> Vec<Scalar> {
 }
 
 fn matmul(tree: &Tree, at: T, knobs: &HashSet<String>) -> Option<(Site, Reads)> {
-    let m: sites::Matmul = tree.site(at)?;
+    let m: tessera_sites::Matmul = tree.site(at)?;
     let site = Site::Matmul {
         m: m.m,
         n: m.n,

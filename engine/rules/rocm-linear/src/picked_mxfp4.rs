@@ -7,10 +7,10 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::io::{rocm_needs, x_accepts};
 use tessera_linear::match_mix;
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_lower::sites::{Coded, Matmul};
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree, load_key,
 };
+use tessera_sites::{Coded, Matmul};
 
 const SRC: &str = include_str!("picked_mxfp4.cu");
 const SMEM_U32: usize = 140;

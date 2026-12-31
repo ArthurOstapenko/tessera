@@ -7,11 +7,11 @@ use crate::{LANES, needs, rot_fits, unwrap_rot};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
+use tessera_sites::qsa_unique_ids;
 
 const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
 const ROCM_KERNEL: &str = include_str!("sunk_rocm.cu");

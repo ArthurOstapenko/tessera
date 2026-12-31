@@ -4,11 +4,11 @@ use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
 use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, plain};
-use tessera_lower::sites::match_conv_site;
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term,
     Tree, load_key, source,
 };
+use tessera_sites::match_conv_site;
 
 /// Fewer rows scan as fast per slot.
 const SPAN_ROWS: usize = 32;

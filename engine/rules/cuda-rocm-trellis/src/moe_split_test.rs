@@ -3,7 +3,7 @@ use super::moe_split::{
 };
 use tessera_lower::Kernel;
 use tessera_lower::form::named;
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 
 fn sample_site(turned: bool, post: u32, bf16: [bool; 3]) -> Coded {
     let [x_bf16, y_bf16, o_bf16] = bf16;

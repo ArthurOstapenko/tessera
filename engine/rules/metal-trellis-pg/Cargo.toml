@@ -12,6 +12,7 @@ tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-metal-trellis = { workspace = true }
+tessera-sites = { workspace = true }
 
 [dev-dependencies]
 tessera-codegen = { workspace = true }

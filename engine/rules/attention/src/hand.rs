@@ -4,7 +4,7 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Keeping, Kernel, Lanes, Launch, Load, Needs, Read, Shape, Source,
-    Step, T, Term, Tree, f32_only, load_key, sites,
+    Step, T, Term, Tree, f32_only, load_key,
 };
 
 /// Conv threads per group for prefill, then for decode.
@@ -41,7 +41,7 @@ pub struct DeltaKernels {
     no_spare,
 )]
 struct HandDelta {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     entry: &'static str,
     dec_f4: bool,
@@ -117,7 +117,7 @@ pub fn propose_delta_with(
     tune: impl FnOnce(usize) -> (usize, Option<usize>),
     source_with: Option<fn(&'static str, Option<usize>) -> Source>,
 ) -> Option<Vec<Draft>> {
-    let site: sites::Delta = tree.site(at)?;
+    let site: tessera_sites::Delta = tree.site(at)?;
     let (idx, [slots, positions]) =
         (!site.vector_decay && site.householder == 1).then_some(site.state)??;
     if !matches!(site.key_width, 64 | 128)

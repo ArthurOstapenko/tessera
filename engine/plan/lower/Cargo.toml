@@ -8,7 +8,7 @@ description = "Lowers a graph to a plan of kernel launches"
 
 [features]
 # Helpers for the tests of crates that lower graphs.
-testing = []
+testing = ["dep:tessera-testkit"]
 
 [dependencies]
 thiserror = "2"
@@ -26,6 +26,8 @@ tessera-registry = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-steps = { workspace = true }
+tessera-testkit = { workspace = true, optional = true }
 
 [dev-dependencies]
+tessera-lower = { path = ".", features = ["testing"] }
 tessera-testkit = { workspace = true }

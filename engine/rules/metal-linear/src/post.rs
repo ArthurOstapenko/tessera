@@ -4,8 +4,8 @@ use tessera_graph::{Act, Stage};
 use tessera_linear::Product;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::MapStage;
-use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Launch, Shape, Step, T, Term, Tree};
+use tessera_sites::Coded;
 
 /// A post-op code and two scales for `ml_post`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

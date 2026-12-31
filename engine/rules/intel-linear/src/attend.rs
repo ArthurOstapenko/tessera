@@ -299,7 +299,7 @@ fn reduce_launches(r: &IntelAttnReduce, step: &Step) -> Vec<Launch> {
 }
 
 fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let r = ragged_f32(tree, at, false, false)?;
+    let r = ragged_f32(tree, at)?;
     let (q, k, v, slots, positions) = (r.q, r.k, r.v, r.slots, r.positions);
     let (rows, heads, width, seqs, kv_heads, kv_form) =
         (r.rows, r.heads, r.width, r.seqs, r.kv_heads, r.kv_form);

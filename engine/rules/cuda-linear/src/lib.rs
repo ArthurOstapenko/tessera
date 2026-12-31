@@ -52,7 +52,7 @@ pub fn match_clamped_relu2(tree: &Tree, at: T) -> Option<(T, bool, u32)> {
     }
     let relu_bf16 = plain_bf16(rnode.form)?;
     let &src = rnode.args.first()?;
-    let (mat, clamp_bits) = match tessera_lower::sites::Coded::softcap(tree, src) {
+    let (mat, clamp_bits) = match tessera_sites::Coded::softcap(tree, src) {
         Some((x, cap)) => (x, cap.to_bits()),
         None => (src, 0),
     };

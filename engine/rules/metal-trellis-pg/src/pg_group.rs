@@ -4,9 +4,9 @@ use crate::turn_source;
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::{PickGroup, PickGroupBackend, max_tiles, meta_len};
-use tessera_lower::sites::{Coded, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
 use tessera_metal_trellis::{GROUP_SMEM, GROUP_SRC, GUESS, ScaleForm, group_draft};
+use tessera_sites::{Coded, group_load};
 
 /// Tile grouping dispatch options.
 #[derive(Clone, Copy, Debug)]

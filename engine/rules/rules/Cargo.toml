@@ -10,6 +10,7 @@ description = "Links every lowering rule crate"
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-ax8860-attention = { workspace = true }
 tessera-ax8860-linear = { workspace = true }

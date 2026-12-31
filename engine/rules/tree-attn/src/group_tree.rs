@@ -8,7 +8,6 @@ use tessera_lower::kept;
 use tessera_lower::prelude::*;
 use tessera_lower::{
     Arg, Draft, Keeping, Kernel, KernelRef, Launch, Load, Shape, Source, Step, T, Tree, ZoneKind,
-    sites,
 };
 
 /// Max tree nodes (`u64` ancestor mask width).
@@ -477,7 +476,7 @@ fn tpick_load(k: &TreePickStep, _: usize) -> Option<Load> {
 
 /// Proposes portable tree-verify group indexer drafts for `at`.
 fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::GroupIndex = tree.site(at)?;
+    let site: tessera_sites::GroupIndex = tree.site(at)?;
     if site.cfg.layer_norm
         || site.cfg.rope_leading
         || site.cfg.include_complete_cur

@@ -1,9 +1,7 @@
-use super::{Chain, Pattern};
-use crate::form::Load;
-use crate::kernels::MapStage;
-use crate::rule::Read;
-use crate::tree::{T, Term, Tree};
 use tessera_graph::{Op, Select, Stage, View};
+use tessera_lower::form::Load;
+use tessera_lower::sites::{After, Chain, Pattern};
+use tessera_lower::{Read, T, Term, Tree};
 
 /// Each output row reads one matrix of a stored set.
 #[derive(Clone, Copy, Debug)]
@@ -120,21 +118,6 @@ impl Matmul {
             .into_iter()
             .chain(ids)
             .collect()
-    }
-}
-
-/// Elementwise stages a sum runs through before it is stored.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct After {
-    pub stages: Vec<MapStage>,
-    /// Which of the chain's reads the sum stands in for.
-    pub sum: usize,
-}
-
-impl After {
-    /// Operands the stages read besides the sum.
-    pub fn others(&self) -> usize {
-        crate::kernels::operands(&self.stages)
     }
 }
 

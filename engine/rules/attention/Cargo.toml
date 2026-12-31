@@ -10,6 +10,7 @@ description = "Attention kernels for the CPU and the GPU, registered as lowering
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 
 [dev-dependencies]
 tessera-cuda-conv = { workspace = true }

@@ -1,0 +1,15 @@
+[package]
+name = "tessera-sites"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Patterns that lowering rules match at tree nodes"
+
+[dependencies]
+tessera-graph = { workspace = true }
+tessera-lower = { workspace = true }
+
+[dev-dependencies]
+tessera-lower = { workspace = true, features = ["testing"] }
+tessera-testkit = { workspace = true }

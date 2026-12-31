@@ -16,6 +16,8 @@ mod recipe;
 pub mod rule;
 mod select;
 pub mod sites;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod tree;
 
 pub use assign::{assign, assign_side, assign_waves, router_side, schedule_waves};
@@ -83,12 +85,12 @@ pub mod form {
     }
 
     /// Whether `form` is bf16 if `bf16`, else f32.
-    pub(crate) fn is_plain(bf16: bool, form: &dyn Load) -> bool {
+    pub fn is_plain(bf16: bool, form: &dyn Load) -> bool {
         bf16_flag(form) == Some(bf16)
     }
 
     /// Bytes per element: bf16 if `bf16`, else f32.
-    pub(crate) fn plain_bytes(bf16: bool) -> usize {
+    pub fn plain_bytes(bf16: bool) -> usize {
         if bf16 { 2 } else { 4 }
     }
 

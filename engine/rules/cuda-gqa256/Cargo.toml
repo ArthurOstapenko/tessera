@@ -12,6 +12,7 @@ tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 
 [dev-dependencies]
 tessera-attention = { workspace = true }

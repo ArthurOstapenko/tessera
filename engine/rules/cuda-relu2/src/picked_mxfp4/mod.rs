@@ -6,7 +6,6 @@ use tessera_device::{Backend, cuda_rule, form_bf16 as plain_bf16, io_defs, needs
 use tessera_device_linear::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_lower::sites;
 use tessera_lower::{
     Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key, plan_target,
 };
@@ -385,7 +384,7 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some((m, mid, clamp)) => (m, true, mid, clamp),
         None => (at, false, false, 0),
     };
-    let site: sites::Matmul = tree.site(mat_t)?;
+    let site: tessera_sites::Matmul = tree.site(mat_t)?;
     let pick = site.picked?;
     if site.form.name() != "mxfp4" || tree.node(pick.ids).form.name() != "u32" {
         return None;

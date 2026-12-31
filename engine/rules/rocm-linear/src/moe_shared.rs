@@ -33,7 +33,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Step, T, Term, Tree};
     unproven,
 )]
 struct RocmPickedMixShared {
-    site: tessera_lower::sites::Coded,
+    site: tessera_sites::Coded,
     bits: u32,
     book: u32,
     k_top: usize,

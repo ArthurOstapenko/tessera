@@ -21,5 +21,6 @@ tessera-lower = { workspace = true }
 tessera-models-dense = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run-device = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-steps = { workspace = true }
 tessera-testkit = { workspace = true }

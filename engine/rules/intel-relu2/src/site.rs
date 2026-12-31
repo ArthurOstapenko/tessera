@@ -3,8 +3,8 @@
 use tessera_device::form_bf16;
 use tessera_graph::{Act, Op, Stage};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::{Coded, Matmul};
 use tessera_lower::{T, Term, Tree, plan_target};
+use tessera_sites::{Coded, Matmul};
 
 tessera_lower::knob_table! {
     kernel "intel_picked_mxfp4" as PickedMxfp4Tune;

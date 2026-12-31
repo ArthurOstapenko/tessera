@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use tessera_codegen::prelude::*;
 use tessera_lower::{
-    Arg, Attn, Draft, GUESS, Kernel, Launch, Shape, Source, Step, T, Tree, ZoneKind, sites,
+    Arg, Attn, Draft, GUESS, Kernel, Launch, Shape, Source, Step, T, Tree, ZoneKind,
 };
 
 /// Native CPU entry signature for GEMM-tiled FlashAttention.
@@ -131,7 +131,7 @@ fn tiled_launches(k: &AttendTiled, step: &Step) -> Vec<Launch> {
 fn propose_site(
     tree: &Tree,
     at: T,
-    site: sites::Attend,
+    site: tessera_sites::Attend,
     ids: Option<T>,
     picks: usize,
 ) -> Option<Vec<Draft>> {
@@ -175,12 +175,12 @@ fn propose_site(
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Attend = tree.site(at)?;
+    let site: tessera_sites::Attend = tree.site(at)?;
     propose_site(tree, at, site, None, 0)
 }
 
 fn propose_listed(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, ids) = sites::Attend::listed(tree, at)?;
+    let (site, ids) = tessera_sites::Attend::listed(tree, at)?;
     let picks = *tree.node(ids).shape.last()?;
     if picks == 0 {
         return None;

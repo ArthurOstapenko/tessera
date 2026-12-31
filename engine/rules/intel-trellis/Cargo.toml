@@ -13,6 +13,7 @@ testutil = ["dep:tessera-testkit"]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-testkit = { workspace = true, optional = true }
 

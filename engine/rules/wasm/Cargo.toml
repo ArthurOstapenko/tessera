@@ -11,6 +11,7 @@ tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-guest = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"

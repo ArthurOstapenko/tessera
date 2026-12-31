@@ -10,11 +10,11 @@ use tessera_linear::trellis_form::{
 };
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::sites::{Coded, group_load};
 use tessera_lower::{
     Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 use tessera_mem::trellis::{parse_form, parse_form_half, parse_mix_half};
+use tessera_sites::{Coded, group_load};
 
 /// Parses ROCm-supported picked trellis forms as `(2*k, book)`.
 pub(crate) fn parse_rocm_moe(name: &str) -> Option<(u32, u32)> {

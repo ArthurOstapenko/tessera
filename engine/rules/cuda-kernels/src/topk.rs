@@ -534,7 +534,7 @@ fn plan_drafts(
         && first == 0
         && !tree.output(x)
         && tree.readers_of(x) == [at]
-        && tree.site::<sites::Hits>(src).is_some();
+        && tree.site::<tessera_sites::Hits>(src).is_some();
     let wrap = |st, sp, d: Draft| {
         if can_bf16 {
             d.when_chosen_form((x, "fast_indexer", BF16_FORM, false), stage(st, sp, true))

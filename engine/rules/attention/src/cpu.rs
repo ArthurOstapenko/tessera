@@ -2,7 +2,7 @@
 
 use tessera_codegen::kept;
 use tessera_codegen::prelude::*;
-use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Step, T, Tree, ZoneKind, sites};
+use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Step, T, Tree, ZoneKind};
 use tessera_lower::{GUESS, small, source};
 
 /// One pass per query, over its keys or listed `ids`.
@@ -301,7 +301,7 @@ impl AttendPacked {
 }
 
 /// Whole sequences: all keys, or the `ids` each query lists.
-fn whole(site: &sites::Attend, ids: T, picks: usize) -> Vec<Draft> {
+fn whole(site: &tessera_sites::Attend, ids: T, picks: usize) -> Vec<Draft> {
     let out = site.sizes.seqs * site.out();
     let kernel = Attend {
         scale: site.scale,
@@ -313,7 +313,7 @@ fn whole(site: &sites::Attend, ids: T, picks: usize) -> Vec<Draft> {
 
 /// Whole sequences with fixed keys, or rows over kept keys.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Attend = tree.site(at)?;
+    let site: tessera_sites::Attend = tree.site(at)?;
     if let Some(bounds) = site.packed {
         let kernel = AttendPacked {
             scale: site.scale,
@@ -340,7 +340,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 /// Whole sequences, each query reading its listed keys.
 fn listed(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, ids, picks) = crate::fixed_list(tree, sites::Attend::listed(tree, at)?)?;
+    let (site, ids, picks) = crate::fixed_list(tree, tessera_sites::Attend::listed(tree, at)?)?;
     Some(whole(&site, ids, picks))
 }
 

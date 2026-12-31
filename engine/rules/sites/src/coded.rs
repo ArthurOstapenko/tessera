@@ -1,10 +1,10 @@
 //! A picked matmul on coded matrices, between optional rotations.
 
-use super::Rotated;
-use crate::form::{Load as Stored, bf16_flag, is_plain, plain_bytes};
-use crate::tree::{T, Term, Tree};
-use crate::{Arg, Launch, Load, Read, Shape, Step};
+use crate::Rotated;
 use tessera_graph::{Act, Op, Select, Stage, View};
+use tessera_lower::form::{Load as Stored, bf16_flag, is_plain, plain_bytes};
+use tessera_lower::sites::match_clamp;
+use tessera_lower::{Arg, Launch, Load, Read, Shape, Step, T, Term, Tree};
 
 /// Each output row multiplies by the coded matrix it picks.
 #[derive(Clone, Copy, Debug)]
@@ -42,24 +42,6 @@ fn gather_of(tree: &Tree, t: T) -> Option<(T, T)> {
         return None;
     }
     Some((node.args[0], node.args[1]))
-}
-
-/// `clamp(x, -hi, hi)` at `at`, as `x` and `hi`.
-pub(super) fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
-    let outer = tree.node(at);
-    let inner_n = *outer.args.first()?;
-    if tree.root(inner_n) {
-        return None;
-    }
-    let (hi, lo) = match (outer.term.clone(), tree.node(inner_n).term.clone()) {
-        (Term::Stage(Stage::Max(lo)), Term::Stage(Stage::Min(hi)))
-        | (Term::Stage(Stage::Min(hi)), Term::Stage(Stage::Max(lo))) => (hi, lo),
-        _ => return None,
-    };
-    if !(hi > 0.0 && hi.is_finite()) || (lo + hi).abs() > 1e-5 {
-        return None;
-    }
-    Some((*tree.node(inner_n).args.first()?, hi))
 }
 
 /// `x` and `inv` of an unshared `tanh(x * inv)` at `t`.

@@ -3,7 +3,6 @@
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
-use tessera_lower::sites;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
 };
@@ -53,7 +52,11 @@ pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-fn check_bounds(site: &sites::Matmul, pick: &sites::Picked, w_mxfp8: bool) -> Option<usize> {
+fn check_bounds(
+    site: &tessera_sites::Matmul,
+    pick: &tessera_sites::Picked,
+    w_mxfp8: bool,
+) -> Option<usize> {
     let (rows, n, k) = (site.m, site.n, site.k);
     let first = pick.first.unwrap_or(0);
     let k_align = if w_mxfp8 { 32 } else { 8 };
@@ -318,8 +321,11 @@ fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
     })
 }
 
-fn match_pick(tree: &Tree, at: T) -> Option<(sites::Matmul, sites::Picked, bool, bool)> {
-    let site: sites::Matmul = tree.site(at)?;
+fn match_pick(
+    tree: &Tree,
+    at: T,
+) -> Option<(tessera_sites::Matmul, tessera_sites::Picked, bool, bool)> {
+    let site: tessera_sites::Matmul = tree.site(at)?;
     let pick = site.picked?;
     let w_name = site.form.name();
     if !matches!(w_name, "bf16" | "mxfp8") || tree.node(pick.ids).form.name() != "u32" {
@@ -351,8 +357,8 @@ fn batch_rm(w_mxfp8: bool, kind: PickKind, repeat: usize, rows: usize, n: usize)
 #[allow(clippy::too_many_arguments)]
 fn make_draft(
     tree: &Tree,
-    site: &sites::Matmul,
-    pick: &sites::Picked,
+    site: &tessera_sites::Matmul,
+    pick: &tessera_sites::Picked,
     x_bf16: bool,
     y_bf16: bool,
     g_bf16: bool,

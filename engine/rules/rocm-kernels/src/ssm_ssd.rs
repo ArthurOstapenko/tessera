@@ -9,7 +9,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
     Draft, GUESS, Keeping, Kernel, KernelRef, Lanes, Launch, Load, Needs, Ops, Step, T, Tree,
-    load_key, sites,
+    load_key,
 };
 
 const SSD_THREADS: usize = 256;
@@ -66,12 +66,12 @@ tessera_lower::kernel_module! {
     no_spare,
 )]
 struct RocmSsmSsd {
-    site: sites::Ssm,
+    site: tessera_sites::Ssm,
     keeping: Keeping,
     tune: base::Tune,
 }
 
-fn ssd_out(s: &sites::Ssm) -> usize {
+fn ssd_out(s: &tessera_sites::Ssm) -> usize {
     s.rows.most() * s.heads * s.head_dim
 }
 

@@ -12,7 +12,6 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::Map;
-use tessera_lower::sites;
 use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
 
 type Key = (
@@ -205,7 +204,7 @@ fn packed_launches(k: &FlashPacked, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Attend = tree.site(at)?;
+    let site: tessera_sites::Attend = tree.site(at)?;
     let bounds = site.packed?;
     let w = site.sizes.width;
     check_width(w).ok()?;
@@ -229,7 +228,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn why_not(tree: &Tree, at: T) -> Option<String> {
-    let site: sites::Attend = tree.site(at)?;
+    let site: tessera_sites::Attend = tree.site(at)?;
     site.packed?;
     check_width(site.sizes.width).err()
 }

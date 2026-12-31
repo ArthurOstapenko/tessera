@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
     Arg, Backend, Draft, Kernel, KernelRef, Launch, Load, Needs, Read, Source, Step, T, Tree,
-    load_key, plan_target, sites,
+    load_key, plan_target,
 };
 use tessera_metal_attention_tx::{
     GiMode, gi_auto_rows, gi_auto_tiles, gi_mode, gi_needs, gi_score, gi_source, gi_tx_load,
@@ -208,7 +208,7 @@ fn batch_launches(k: &MetalGroupBatch, step: &Step) -> Vec<Launch> {
 
 /// Lowers ragged `Op::GroupIndex` to native Metal kernels.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::GroupIndex = tree.site(at)?;
+    let site: tessera_sites::GroupIndex = tree.site(at)?;
     if site.cfg.tree {
         return None;
     }

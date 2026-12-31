@@ -9,8 +9,8 @@ use tessera_device::form_bf16;
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::sites::Coded;
 use tessera_lower::{Draft, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree};
+use tessera_sites::Coded;
 
 pub(super) const NAME: &str = "rocm_gemv_bf16_relu2";
 

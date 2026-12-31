@@ -3,9 +3,9 @@
 use crate::form_bf16;
 use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_lower::sites::Rotated;
 use tessera_lower::{Arg, Step, T, Term, Tree};
 use tessera_mem::trellis::{Q7X_BOOK, parse_form, parse_form_any, parse_form_half};
+use tessera_sites::Rotated;
 
 #[derive(Clone, Copy)]
 enum ParseMode {
@@ -100,7 +100,7 @@ impl Dense {
             (r.x, r.w, Some([r.suh, r.svh]), false)
         } else if allow_pre
             && let Some(r) = tree
-                .site::<tessera_lower::sites::PreRotated>(at)
+                .site::<tessera_sites::PreRotated>(at)
                 .filter(|r| r.block as usize == block)
         {
             (r.x, r.w, Some([r.suh, r.svh]), true)

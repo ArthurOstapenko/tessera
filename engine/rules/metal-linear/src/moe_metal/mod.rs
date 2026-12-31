@@ -7,10 +7,10 @@ use tensor::{mxfp4_pf_way, tensor_way};
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::sites::{Matmul, Picked};
 use tessera_lower::{
     Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, load_key, plan_target,
 };
+use tessera_sites::{Matmul, Picked};
 
 pub(crate) const THREADS: usize = 128;
 const COLS_PER_TG: usize = 16;

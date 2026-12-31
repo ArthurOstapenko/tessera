@@ -5,7 +5,6 @@ use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{DimName, Mask, Op, Order, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::sites;
 use tessera_lower::{
     Arg, Attn, Compute, Draft, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term,
     Tree,
@@ -287,7 +286,7 @@ fn peel_row_slice(tree: &Tree, orig: T, rows: usize, row_w: usize) -> (T, usize,
 }
 
 fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
-    let site: sites::Attend = tree.site(at)?;
+    let site: tessera_sites::Attend = tree.site(at)?;
     let a = site.sizes;
     let dense = match site.packed {
         Some(_) => false,

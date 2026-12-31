@@ -5,11 +5,11 @@ pub(crate) use tessera_device::{
 };
 use tessera_lower::form::Load as Stored;
 pub(crate) use tessera_lower::plan_target;
-use tessera_lower::{Arg, Keeping, Step, sites};
+use tessera_lower::{Arg, Keeping, Step};
 
-/// Converts a matched `sites::Ssm` into a shared `sites::Delta` descriptor.
-pub(crate) fn ssm_to_delta(s: sites::Ssm) -> sites::Delta {
-    sites::Delta {
+/// Converts a matched `tessera_sites::Ssm` into a shared `tessera_sites::Delta` descriptor.
+pub(crate) fn ssm_to_delta(s: tessera_sites::Ssm) -> tessera_sites::Delta {
+    tessera_sites::Delta {
         scale: 1.0,
         reads: [s.reads[2], s.reads[1], s.reads[0], s.reads[3], s.reads[4]],
         state: s.state,
@@ -25,7 +25,12 @@ pub(crate) fn ssm_to_delta(s: sites::Ssm) -> sites::Delta {
 }
 
 /// Builds the common 17-argument launch vector for CUDA delta/SSM kernels.
-pub fn delta_args(site: &sites::Delta, keeping: Keeping, step: &Step, store: usize) -> Vec<Arg> {
+pub fn delta_args(
+    site: &tessera_sites::Delta,
+    keeping: Keeping,
+    step: &Step,
+    store: usize,
+) -> Vec<Arg> {
     let mut args: Vec<_> = (0..8).map(|i| step.read(i)).collect();
     args.extend([step.out(), keeping.keep(step), Arg::value(&site.scale)]);
     args.extend([site.seqs, site.heads, site.kv_heads, site.width].map(Arg::count));
@@ -35,7 +40,7 @@ pub fn delta_args(site: &sites::Delta, keeping: Keeping, step: &Step, store: usi
 
 /// Computes SSM byte loads for CUDA kernels.
 pub(crate) fn ssm_io_load(
-    d: &sites::Delta,
+    d: &tessera_sites::Delta,
     keeping: Keeping,
     narrow: u8,
 ) -> (usize, usize, Vec<f64>, f64) {

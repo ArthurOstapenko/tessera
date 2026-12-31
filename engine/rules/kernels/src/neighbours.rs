@@ -3,8 +3,8 @@
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Order, Stage};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
+use tessera_sites::Near;
 
 /// Pixels a 3x3 ported kernel reads.
 const TAPS: u32 = 9;

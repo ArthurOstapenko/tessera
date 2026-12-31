@@ -5,7 +5,7 @@ use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Attn, Compute, Draft, Kernel, Lanes, Launch, Load, Needs, Shape, Step, T, Term, Tree,
-    plan_target, sites,
+    plan_target,
 };
 
 const THREADS: usize = 256;
@@ -226,12 +226,12 @@ fn launches(k: &FlashMetal, step: &Step) -> Vec<Launch> {
 
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let (site, listed) = if let Some(s) = tree
-        .site::<sites::Attend>(at)
+        .site::<tessera_sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())
     {
         (s, None)
     } else {
-        let (s, ids) = sites::Attend::listed(tree, at)?;
+        let (s, ids) = tessera_sites::Attend::listed(tree, at)?;
         let picks = *tree.node(ids).shape.last()?;
         if picks == 0 {
             return None;

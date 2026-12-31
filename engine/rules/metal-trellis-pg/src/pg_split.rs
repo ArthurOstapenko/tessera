@@ -8,9 +8,9 @@ use tessera_graph::Order;
 use tessera_linear::io::BLOCK;
 use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step};
 use tessera_metal_trellis::{GUESS, ScaleForm, grouped_accepts, grouped_load};
+use tessera_sites::Coded;
 
 /// Shared `load_key` for fused gate+up split-K PSOs.
 pub(crate) fn gusk_load_key(

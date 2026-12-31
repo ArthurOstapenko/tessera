@@ -10,7 +10,6 @@ use tessera_device::{Backend, cuda_rule, needs, rocm_rule, sm_arch};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
-use tessera_lower::sites;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, load_key,
 };
@@ -366,7 +365,7 @@ fn pick_moe_splits(rows: usize, n: usize, k: usize, ob: usize, tune: &FitqMoeTun
 
 fn propose(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
-    let site: sites::Matmul = tree.site(at)?;
+    let site: tessera_sites::Matmul = tree.site(at)?;
     let pick = site.picked?;
     if site.form.name() != "fitq_mix" || tree.node(pick.ids).form.name() != "u32" {
         return None;

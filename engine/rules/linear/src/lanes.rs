@@ -5,8 +5,8 @@ use tessera_codegen::ir::{Body, Expr};
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Matmul;
 use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+use tessera_sites::Matmul;
 
 /// Elements one wide load brings a lane.
 const WIDE: u32 = 4;

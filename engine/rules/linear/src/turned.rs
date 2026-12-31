@@ -6,8 +6,8 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_kernels::{BLOCK, spin, spin_inline};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::{PreRotated, Rotated};
 use tessera_lower::{Draft, Kernel, Lanes, Load, Needs, Ops, Shape, Source, T, Tree};
+use tessera_sites::{PreRotated, Rotated};
 
 type TripKey = (usize, usize, bool, &'static str);
 

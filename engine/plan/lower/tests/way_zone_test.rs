@@ -1,20 +1,18 @@
 //! Per-way zone fitness checks for mixed CPU/GPU rules.
 
-use common::{MockOp, add_w, f32t, made as mk_rule, mock, push_entry};
 use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{
     DType, Dim, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Stage, TensorType,
 };
 use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
+use tessera_lower::testing::{MockOp, add_w, f32t, made as mk_rule, mock, push_entry};
 use tessera_lower::{
     ByBackend, Cluster, Device, Draft, Error, Kernel, Limits, Load, Needs, Pins, Platform, Source,
     T, Term, Tree, Uncovered, Unsupported, Wants, ZoneKind, lower,
 };
 use tessera_sim::Tag;
 use tessera_testkit::graphs::{push_input, push_node};
-
-mod common;
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -492,7 +490,7 @@ fn copy_cast_and_mxfp8() {
         role: Role::Logits,
         node: b2,
     });
-    let sh = common::made("sh", |tr, t| {
+    let sh = mk_rule("sh", |tr, t| {
         matches!(tr.node(t).term, Term::Stage(_))
             .then(|| vec![Draft::new(ShBf16, tr.node(t).args.clone(), tr.elements(t))])
     });

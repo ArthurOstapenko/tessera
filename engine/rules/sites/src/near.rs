@@ -1,7 +1,6 @@
-use super::Pattern;
-use crate::select::Home;
-use crate::tree::{T, Term, Tree};
 use tessera_graph::{DimExpr, Op, Select, View};
+use tessera_lower::sites::Pattern;
+use tessera_lower::{Home, T, Term, Tree};
 
 /// A matmul input of each pixel's neighbours, gathered by id.
 #[derive(Clone, Copy, Debug)]

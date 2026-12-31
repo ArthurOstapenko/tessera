@@ -7,7 +7,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Keeping, Kernel, Launch, Load, Needs, Ops, Platform, Read, Shape,
-    Source, Step, T, Tree, load_key, sites,
+    Source, Step, T, Tree, load_key,
 };
 
 const WY_KERNEL: &str = include_str!("delta_hh_wy.cu");
@@ -80,7 +80,7 @@ fn wy_fused_needs() -> Needs {
     }
 }
 
-fn wy_store(site: &sites::Delta, io_flags: u8) -> usize {
+fn wy_store(site: &tessera_sites::Delta, io_flags: u8) -> usize {
     1usize | (usize::from(io_flags) << 1) | (site.householder << 8)
 }
 
@@ -92,7 +92,7 @@ fn wy_prep_work(k: &CudaDeltaHhWyPrep) -> f64 {
     (k.max_chunks as f64) * (k.site.heads as f64) * (k.site.key_width as f64) * 128.0
 }
 
-fn wy_rec_work(d: &sites::Delta) -> f64 {
+fn wy_rec_work(d: &tessera_sites::Delta) -> f64 {
     (d.rows.most() as f64)
         * (d.heads as f64)
         * (d.width as f64)
@@ -118,7 +118,7 @@ fn wy_rec_work(d: &sites::Delta) -> f64 {
     pdl,
 )]
 struct CudaDeltaHhWyScan {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     max_toks: usize,
     max_chunks: usize,
     groups: usize,
@@ -203,7 +203,7 @@ fn wy_scan_launches(k: &CudaDeltaHhWyScan, step: &Step) -> Vec<Launch> {
     pdl,
 )]
 struct CudaDeltaHhWyPrep {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     max_chunks: usize,
     groups: usize,
     threads: usize,
@@ -303,7 +303,7 @@ fn wy_prep_launches(k: &CudaDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
     pdl,
 )]
 struct CudaDeltaHhWyRec {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     v_tile: usize,
     groups: usize,
     threads: usize,
@@ -343,7 +343,7 @@ fn wy_rec_load(k: &CudaDeltaHhWyRec, _: usize) -> Option<Load> {
 }
 
 fn wy_stage_load(
-    d: &sites::Delta,
+    d: &tessera_sites::Delta,
     io_flags: u8,
     [v_tile, threads, smem]: [usize; 3],
     held: f64,
@@ -423,7 +423,7 @@ fn wy_stage_load(
 }
 
 fn wy_stage_launches(
-    d: &sites::Delta,
+    d: &tessera_sites::Delta,
     step: &Step,
     io_flags: u8,
     v_tile: usize,
@@ -474,7 +474,7 @@ fn wy_rec_launches(k: &CudaDeltaHhWyRec, step: &Step) -> Vec<Launch> {
     pdl,
 )]
 struct CudaDeltaHhWyFused {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     io_flags: u8,
 }
 
@@ -507,7 +507,7 @@ fn wy_fused_launches(k: &CudaDeltaHhWyFused, step: &Step) -> Vec<Launch> {
     )
 }
 
-fn wy_auto_v8(site: &sites::Delta, chip: &str) -> bool {
+fn wy_auto_v8(site: &tessera_sites::Delta, chip: &str) -> bool {
     if chip == "sm_70" {
         let tiles = site.width.div_ceil(16);
         return site.width.div_ceil(8) > tiles
@@ -528,7 +528,7 @@ fn wy_auto_v8(site: &sites::Delta, chip: &str) -> bool {
             .is_some_and(|p| site.heads.saturating_mul(tiles) < p.units)
 }
 
-fn wy_auto_fused(site: &sites::Delta, io_flags: u8, chip: &str) -> bool {
+fn wy_auto_fused(site: &tessera_sites::Delta, io_flags: u8, chip: &str) -> bool {
     let Some(p) = Platform::preset("cuda", chip) else {
         return false;
     };
@@ -552,7 +552,13 @@ fn wy_auto_fused(site: &sites::Delta, io_flags: u8, chip: &str) -> bool {
     (q_bytes + k_bytes + prep_bytes) > WY_FUSED_L2_BYTES as f64
 }
 
-fn wy_can_fuse(site: &sites::Delta, io_flags: u8, wy: WyTune, chip: &str, sm70: bool) -> bool {
+fn wy_can_fuse(
+    site: &tessera_sites::Delta,
+    io_flags: u8,
+    wy: WyTune,
+    chip: &str,
+    sm70: bool,
+) -> bool {
     if sm70 || site.width > WY_MAX_FUSED_WIDTH {
         return false;
     }
@@ -575,7 +581,7 @@ fn wy_can_fuse(site: &sites::Delta, io_flags: u8, wy: WyTune, chip: &str, sm70: 
 pub(crate) fn propose_wy(
     tree: &Tree,
     at: T,
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     io_flags: u8,
     reads: &[Read],
     plan: tessera_lower::module::Target<'_>,
@@ -595,7 +601,7 @@ pub(crate) fn propose_wy(
 }
 
 fn wy_drafts(
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     io_flags: u8,
     reads: Vec<Read>,
     wy: WyTune,

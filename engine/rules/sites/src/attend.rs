@@ -1,11 +1,9 @@
-use super::Pattern;
-use crate::form::{Load, is_plain, kv_read, plain, plain_bytes, writable};
-use crate::kept::Layout;
-use crate::kernels::Map;
-use crate::rule::{Attn, Draft, Read};
-use crate::tree::{T, Term, Tree};
-use crate::{Extent, Kernel, Load as WorkLoad, Shape};
 use tessera_graph::{Act, DimName, Op, Select, Stage, View};
+use tessera_lower::form::{Load, is_plain, kv_read, plain, plain_bytes, writable};
+use tessera_lower::kept::Layout;
+use tessera_lower::kernels::Map;
+use tessera_lower::sites::Pattern;
+use tessera_lower::{Attn, Draft, Extent, Kernel, Load as WorkLoad, Read, Shape, T, Term, Tree};
 
 /// Attention with `scale` on the scores.
 #[derive(Clone, Copy, Debug)]

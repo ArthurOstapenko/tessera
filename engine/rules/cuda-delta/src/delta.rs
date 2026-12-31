@@ -8,7 +8,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape, Step,
-    T, Tree, load_key, sites,
+    T, Tree, load_key,
 };
 
 const DEC_MAX_ROWS: usize = 16;
@@ -155,7 +155,7 @@ impl DeltaMode {
     no_spare, pdl,
 )]
 struct CudaDelta {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     mode: DeltaMode,
     tune: base::Tune,
@@ -236,10 +236,10 @@ fn delta_commit(k: &CudaDelta) -> Option<KernelRef> {
 pub fn check_site(
     tree: &Tree,
     at: T,
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     allow_bf16: bool,
     hh_ok: bool,
-) -> Option<(sites::Delta, Vec<Read>, u8)> {
+) -> Option<(tessera_sites::Delta, Vec<Read>, u8)> {
     if !hh_ok
         || site.vector_decay
         || site.width == 0
@@ -262,7 +262,7 @@ pub fn check_site(
     Some((site, reads, io_flags))
 }
 
-fn pick_mode(site: &sites::Delta, dec_max: usize, one_row: usize) -> Option<DeltaMode> {
+fn pick_mode(site: &tessera_sites::Delta, dec_max: usize, one_row: usize) -> Option<DeltaMode> {
     let one = one_row == 1 && site.rows.most() == 1 && dec_max >= 1;
     if dec_max > DEC_MAX_ROWS {
         return None;
@@ -333,7 +333,7 @@ fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let site: sites::Delta = tree.site(at)?;
+    let site: tessera_sites::Delta = tree.site(at)?;
     let hh_ok = site.householder == 1;
     let (site, reads, io_flags) = check_site(tree, at, site, false, hh_ok)?;
     let plan = plan_target(tree, site.rows.most());

@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 use tessera_graph::{Act, Order, Stage};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::{Matmul, Picked};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key, plan_target,
@@ -15,6 +14,7 @@ use tessera_metal_linear::{
     moe_grouped_load, pick_moe_bm, reduce_mode_draft,
 };
 use tessera_metal_trellis::group_draft;
+use tessera_sites::{Matmul, Picked};
 
 const LACKS: &[Backend] = Backend::Metal.others();
 const THREADS: usize = 128;

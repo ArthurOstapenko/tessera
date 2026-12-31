@@ -10,6 +10,7 @@ description = "Metal dense and picked trellis matmuls, registered as lowering ru
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-metal-trellis-a8 = { workspace = true }
 

@@ -5,12 +5,12 @@ use tessera_graph::{Op, Order, View};
 use tessera_linear::io::{BLOCK, THREADS, pick_divisor};
 use tessera_linear::trellis_form::{is_k2_form, is_q7x};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Rotated;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
     load_key, plan_target,
 };
 use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK, parse_form_any};
+use tessera_sites::Rotated;
 
 const KERNEL: &str = include_str!("stacked_trellis.cu");
 

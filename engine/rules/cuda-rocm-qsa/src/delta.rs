@@ -6,7 +6,7 @@ use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
     Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Lanes, Launch, Needs, Read, Shape, Source, Step,
-    T, Term, Tree, plan_target, sites,
+    T, Term, Tree, plan_target,
 };
 
 const KERNEL: &str = include_str!("delta.cu");
@@ -74,7 +74,7 @@ static ROCM_DELTA: DeltaKernels = DeltaKernels {
     no_spare,
 )]
 struct RocmDeltaWy {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     v_tile: usize,
 }
@@ -141,7 +141,7 @@ fn propose_rocm_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn propose_rocm_delta_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Delta = tree.site(at)?;
+    let site: tessera_sites::Delta = tree.site(at)?;
     if site.vector_decay
         || site.householder != 1
         || site.key_width != 128
@@ -210,7 +210,7 @@ struct AbFuse {
     no_spare,
 )]
 struct RocmDeltaNg {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     eps: f32,
     silu: bool,
@@ -419,7 +419,7 @@ fn match_ab(tree: &Tree, decay_t: T, rate_t: T, heads: usize) -> Option<(T, T, T
 }
 
 struct NgHead {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     state: u32,
     slots: T,
     positions: T,
@@ -471,7 +471,7 @@ fn match_ng_head(tree: &Tree, at: T) -> Option<NgHead> {
         if !only_use(tree, delta_t) || tree.node(delta_t).form.name() != "f32" {
             continue;
         }
-        let Some(site) = tree.site::<sites::Delta>(delta_t) else {
+        let Some(site) = tree.site::<tessera_sites::Delta>(delta_t) else {
             continue;
         };
         if site.vector_decay
@@ -686,7 +686,7 @@ fn match_conv_arm(tree: &Tree, at: T, slots: T, pos: T, rms: bool) -> Option<Con
     no_spare,
 )]
 struct RocmDeltaConv {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     eps: f32,
     silu: bool,
     w_bf16: bool,

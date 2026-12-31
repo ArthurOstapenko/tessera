@@ -10,7 +10,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, ByBackend, Draft, Keeping, Kernel, KernelRef, Launch, Load, Needs, Shape, Source, Step,
-    Tree, sites,
+    Tree,
 };
 
 const KERNEL_GT: &str = include_str!("group_tree.cu");
@@ -208,7 +208,7 @@ fn tbatch_launches(k: &FastTreeBatch, step: &Step) -> Vec<Launch> {
 /// Lowers tree-verify `Op::GroupIndex` to CUDA Tensor-Core kernels.
 pub(crate) fn check_tree(
     tree: &Tree,
-    site: &sites::GroupIndex,
+    site: &tessera_sites::GroupIndex,
 ) -> Option<Result<Vec<Draft>, String>> {
     let state @ ([_, gk], _) = site.state?;
     let tree_ids = site.tree?;

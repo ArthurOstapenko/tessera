@@ -6,10 +6,10 @@ use tessera_attention::listed;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kept::Layout;
-use tessera_lower::sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };
+use tessera_sites::qsa_unique_ids;
 
 tessera_lower::knob_table! {
     kernel "listed_metal";
