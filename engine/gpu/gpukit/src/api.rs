@@ -312,6 +312,10 @@ pub trait Api: Sync + Sized + 'static {
     }
     fn copy_d2d(&self, dst: u64, src: u64, size: usize, stream: Handle) -> Result<(), Error>;
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error>;
+    /// Queues an async zero-fill on `stream`.
+    fn zero_async(&self, ptr: u64, size: usize, _stream: Handle) -> Result<(), Error> {
+        self.zero(ptr, size)
+    }
     /// A timing event, recorded on the default stream.
     fn event(&self) -> Result<Handle, Error>;
     /// A non-timing event for cross-stream sync.

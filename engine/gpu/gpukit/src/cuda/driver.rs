@@ -58,7 +58,6 @@ pub(crate) union LaunchAttrValue {
     pub raw: [u64; 8],
     pub stream: StreamAttrValue,
 }
-
 /// `CUlaunchAttribute`: an id, then a 64-byte value.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,7 +66,6 @@ pub(crate) struct LaunchAttribute {
     pub pad: u32,
     pub value: LaunchAttrValue,
 }
-
 /// `CUlaunchConfig`, in the driver's layout.
 #[repr(C)]
 pub(crate) struct LaunchConfig {
@@ -91,7 +89,6 @@ pub(crate) struct AccessPolicyWindow {
     pub miss_prop: c_int,
     pub pad: c_int,
 }
-
 /// `CUstreamAttrValue`, 64 bytes in the driver layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -99,10 +96,8 @@ pub(crate) struct StreamAttrValue {
     pub window: AccessPolicyWindow,
     pub pad: [u64; 4],
 }
-
 /// Other threads may still synchronize while a capture is open.
 pub(crate) const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
-
 type CuDeviceGet = unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult;
 type CuCtxCreate = unsafe extern "C" fn(*mut CUcontext, u32, CUdevice) -> CUresult;
 type CuCtxDestroy = unsafe extern "C" fn(CUcontext) -> CUresult;
@@ -121,6 +116,7 @@ type CuMemcpyDtoHAsync =
 type CuMemcpyDtoDAsync =
     unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult;
 type CuMemsetD8 = unsafe extern "C" fn(CUdeviceptr, u8, usize) -> CUresult;
+type CuMemsetD8Async = unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult;
 type CuFuncSetAttribute = unsafe extern "C" fn(CUfunction, c_int, c_int) -> CUresult;
 type CuLaunchKernelEx = unsafe extern "C" fn(
     *const LaunchConfig,
@@ -187,6 +183,7 @@ tessera_dl::library! {
         pub(crate) cu_memcpy_dtoh_async: CuMemcpyDtoHAsync = "cuMemcpyDtoHAsync_v2",
         pub(crate) cu_memcpy_dtod_async: CuMemcpyDtoDAsync = "cuMemcpyDtoDAsync_v2",
         pub(crate) cu_memset_d8: CuMemsetD8 = "cuMemsetD8_v2",
+        pub(crate) cu_memset_d8_async: CuMemsetD8Async = "cuMemsetD8Async",
         pub(crate) cu_launch_kernel: LaunchFn = "cuLaunchKernel",
         pub(crate) cu_launch_kernel_ex: CuLaunchKernelEx = "cuLaunchKernelEx",
         pub(crate) cu_stream_create: entry::Stream = "cuStreamCreate",
