@@ -98,7 +98,7 @@ fn arch_routing() {
         Some("0")
     );
 
-    // Calibrated sm_120 a4=1 activates large-M, uncalibrated a4=2 does not.
+    // Both calibrated (a4=1) and dyn_a4 (a4=2) activate large-M on sm_120.
     let d120_cal = make_dev("sm_120", pins_cal.clone(), "1", false);
     let p120 = lower(&g_std, 0, &[(Rows, 2048)], &d120_cal).unwrap();
     assert_eq!(
@@ -113,21 +113,35 @@ fn arch_routing() {
 
     let d120_uncal = make_dev("sm_120", pins_uncal.clone(), "2", false);
     let p120_u = lower(&g_std, 0, &[(Rows, 2048)], &d120_uncal).unwrap();
-    assert!(
-        p120_u
-            .steps
-            .iter()
-            .all(|s| s.kernel.name() != "cuda_nvfp4_large_m")
+    assert_eq!(
+        p120_u.steps[0].kernel.source().entry(),
+        "tessera_nvfp4_pack_dyn"
+    );
+    assert_eq!(p120_u.steps[1].kernel.name(), "cuda_nvfp4_large_m");
+    assert_eq!(
+        p120_u.steps[1].kernel.source().entry(),
+        "tessera_nvfp4_large_m"
+    );
+    let p120_tail = lower(&g_std, 0, &[(Rows, 128)], &d120_uncal).unwrap();
+    assert_eq!(
+        p120_tail.steps[0].kernel.source().entry(),
+        "tessera_nvfp4_pack_dyn"
+    );
+    assert_eq!(
+        p120_tail.steps[1].kernel.source().entry(),
+        "tessera_nvfp4_tail_128x64"
     );
 
     // Non-Blackwell (sm_90) never selects cuda_nvfp4_large_m.
-    let d90 = make_dev("sm_90", pins_cal, "1", false);
-    let p90 = lower(&g_std, 0, &[(Rows, 2048)], &d90).unwrap();
-    assert!(
-        p90.steps
-            .iter()
-            .all(|s| s.kernel.name() != "cuda_nvfp4_large_m")
-    );
+    for (pins, a4) in [(pins_cal, "1"), (pins_uncal, "2")] {
+        let d90 = make_dev("sm_90", pins, a4, false);
+        let p90 = lower(&g_std, 0, &[(Rows, 2048)], &d90).unwrap();
+        assert!(
+            p90.steps
+                .iter()
+                .all(|s| s.kernel.name() != "cuda_nvfp4_large_m")
+        );
+    }
 }
 
 fn check_lm_parity(

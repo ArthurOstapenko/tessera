@@ -135,17 +135,17 @@ mod base {
             (tune.0).0[5] = Some(1);
         }
         let route = Route::at(&tree.knobs, target);
-        let sm121 = matches!(target.chip, "sm_121" | "sm_121a");
+        let blackwell = crate::nvfp4_large_m::is_blackwell(target.chip);
         let calibrated = tune.a4() != 0
             && tree.compute_at(at) == Compute::Bf16
             && k.is_multiple_of(64)
-            && matches!(target.chip, "sm_120" | "sm_121" | "sm_120a" | "sm_121a");
+            && blackwell;
         let static_scale = calibrated
             .then(|| tree.input_scale(site.w_t))
             .flatten()
             .filter(|v| v.is_finite() && *v > 0.0);
         let dyn_a4 = static_scale.is_none()
-            && sm121
+            && blackwell
             && tune.a4() == 2
             && tree.compute_at(at) == Compute::Bf16
             && k.is_multiple_of(64)
@@ -153,9 +153,7 @@ mod base {
         let scale = if dyn_a4 { Some(0.0f32) } else { static_scale };
         let mma =
             scale.is_some() || (m >= route.mma_rows() && tree.compute_at(at) == Compute::Bf16);
-        let sm120_a4pf =
-            !sm121 && crate::nvfp4_large_m::use_tiled_align(target.chip, m, k, scale, site.n);
-        let mode = if (sm121 && k.is_multiple_of(64)) || sm120_a4pf {
+        let mode = if blackwell && k.is_multiple_of(64) {
             if scale.is_some() {
                 if m <= 16 {
                     FastMode::A4M16
@@ -321,7 +319,6 @@ mod base {
                     words,
                     out_scale,
                     target.chip,
-                    sm121,
                     tune,
                     &make_mm,
                 )
@@ -344,7 +341,6 @@ fn try_glu_pack_choices(
     out_words: usize,
     out_scale: f32,
     chip: &str,
-    sm121: bool,
     tune: base::Tune,
     make_mm: &impl Fn(Read) -> Draft,
 ) -> Option<Vec<Draft>> {
@@ -414,7 +410,12 @@ fn try_glu_pack_choices(
             let w = m_blk.checked_mul(ns_h)?.checked_mul(2304)?;
             w.checked_mul(4)?;
             (PackMode::Tiled, w, Some(s), s)
-        } else if s_g.is_none() && s_u.is_none() && sm121 && tune.a4() == 2 && m >= 65 {
+        } else if s_g.is_none()
+            && s_u.is_none()
+            && crate::nvfp4_large_m::is_blackwell(chip)
+            && tune.a4() == 2
+            && m >= 65
+        {
             let w = m_blk
                 .checked_mul(ns_h)?
                 .checked_mul(2304)?

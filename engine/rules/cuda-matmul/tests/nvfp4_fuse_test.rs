@@ -225,15 +225,10 @@ fn glu_pack_parity() {
         assert_eq!(plan.steps[0].kernel.name(), want_k);
         assert_eq!(plan.steps.len(), 2, "expected fused pack + nvfp4_mm only");
 
-        if c.a4 == "1" {
-            let d120 = make_dev("sm_120", pins.clone(), c.a4, false);
-            let p120 = lower(&g, 0, &[(Rows, c.m as u64)], &d120).unwrap();
-            assert!(
-                p120.steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "cuda_nvfp4_mm")
-            );
-        }
+        let d120 = make_dev("sm_120", pins.clone(), c.a4, false);
+        let p120 = lower(&g, 0, &[(Rows, c.m as u64)], &d120).unwrap();
+        assert_eq!(p120.steps[0].kernel.name(), want_k);
+        assert_eq!(p120.steps.len(), 2, "expected sm_120 fused pack + nvfp4_mm");
         for small_m in [1u64, 16] {
             let ps = lower(&g, 0, &[(Rows, small_m)], &d).unwrap();
             assert!(ps.steps.iter().all(|s| s.kernel.name() != want_k));
@@ -408,15 +403,10 @@ fn pna_rms_parity() {
         assert_eq!(plan.steps.len(), 2);
         assert_eq!(plan.steps[0].also.len(), usize::from(c.has_post && c.keep));
 
-        if c.a4 == "1" {
-            let d120 = make_dev("sm_120", pins, c.a4, false);
-            let p120 = lower(&g, 0, &[(Rows, c.m as u64)], &d120).unwrap();
-            assert!(
-                p120.steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "cuda_nvfp4_mm")
-            );
-        }
+        let d120 = make_dev("sm_120", pins, c.a4, false);
+        let p120 = lower(&g, 0, &[(Rows, c.m as u64)], &d120).unwrap();
+        assert_eq!(p120.steps[0].kernel.name(), want_k);
+        assert_eq!(p120.steps.len(), 2);
 
         let Some(set) = &live else { continue };
         let unfused_plan = lower(&g, 0, &[(Rows, c.m as u64)], &d.clone().without(want_k)).unwrap();

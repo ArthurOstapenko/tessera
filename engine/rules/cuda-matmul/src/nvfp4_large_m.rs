@@ -98,18 +98,15 @@ pub(crate) fn try_draft(
     scale: f32,
     form: &'static dyn Stored,
 ) -> Option<Draft> {
-    if !is_blackwell(chip) || m < MIN_ROWS || n < MIN_N || !k.is_multiple_of(64) {
+    if !use_tiled_align(chip, m, k, Some(scale), n) {
         return None;
     }
     let tail = use_tail_128x64(m);
-    let (tiles, min_tiles) = if tail {
-        (tail_tile_count(m, n), MIN_TAIL_TILES)
+    let tiles = if tail {
+        tail_tile_count(m, n)
     } else {
-        (tile_count(m, n), MIN_TILES)
+        tile_count(m, n)
     };
-    if tiles < min_tiles {
-        return None;
-    }
     let sms = units.max(1);
     let ctas = if tail {
         tiles.min(sms.saturating_mul(2))
