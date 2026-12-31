@@ -3,7 +3,9 @@
 #include <tessera/1/core>
 #include "delta_hh_wy_sm70.cuh"
 #include "delta_hh_wy_prep.cuh"
+#include "delta_hh_wy_fp32.cuh"
 #include "delta_hh_wy_v8.cuh"
+#include "delta_hh_wy_v32.cuh"
 
 using namespace tessera;
 
@@ -24,98 +26,25 @@ struct alignas(128) RecSmem64 {
         struct {
             union {
                 float rhs[HH_CHUNK][HH_V16_TILE];
+                float u_peak[HH_CHUNK][HH_V16_TILE];
+                float cq_pack[HH_CQ_PACK];
                 struct {
-                    float4 q0[2][32][2];
-                    float4 q1[2][32];
-                } cq_part;
+                    float cq_o[HH_MAX_TOKS_CAP][HH_V16_TILE];
+                    float cq_p[HH_MAX_TOKS_CAP][HH_V16_TILE];
+                } o;
             } ru;
-            float u_f32[HH_CHUNK][HH_V16_TILE];
-            u32 u_hilo[3][HH_V16_TILE][HH_STRIDE_U64];
+            union {
+                float t_pack[32][HH_CHUNK];
+                struct {
+                    float u_f32[HH_CHUNK][HH_V16_TILE];
+                    u32 u_hilo[3][HH_V16_TILE][HH_STRIDE_U64];
+                } u;
+            } tu;
         } s34;
         SeqSmem64T<HH_V16_TILE> seq;
     } w;
 };
 static_assert(sizeof(RecSmem64) == 47104u, "RecSmem64 size");
-
-TESSERA_FN u32 hh_rhs16_col(u32 r, u32 vc) {
-    return vc ^ ((r & 2u) << 2u);
-}
-
-template <bool DO_Q>
-TESSERA_FN void hh_gemm_kq_s_v16(
-    float pk[4], float pq[4], u32 a_k, u32 a_q, u32 a_s_hi, u32 a_s_lo, u32 a_s_rem,
-    u32 mb, u32 nb, u32 lane) {
-#if __CUDA_ARCH__ == 700
-    hh70::gemm_v16<DO_Q>(pk, pq, a_k, a_q, a_s_hi, a_s_lo, a_s_rem, mb, nb, lane);
-#else
-    u32 ar_k = mb + (lane & 15u), br = nb + (lane & 7u);
-    u32 ak_row = a_k + (ar_k << 8u);
-    u32 ar_q = (mb == 16u) ? (16u + (lane & 7u)) : (lane & 15u);
-    u32 aq_row = a_q + (ar_q << 8u);
-    u32 bs_hi = a_s_hi + (br << 8u);
-    u32 bs_lo = a_s_lo + (br << 8u);
-    u32 bs_rem = a_s_rem + (br << 8u);
-    u32 a_sw = lane & 7u, b_sw = br & 7u, a_c0 = lane >> 4u, b_c0 = (lane >> 3u) & 1u;
-#pragma unroll 1
-    for (u32 step = 0u; step < 8u; step++) {
-        u32 fb[2], ka[4];
-        u32 a_off = (((step << 1u) | a_c0) ^ a_sw) << 4u;
-        u32 b_off = (((step << 1u) | b_c0) ^ b_sw) << 4u;
-        hh_ldm4(ka, ak_row + a_off);
-        hh_ldm2(fb, bs_hi + b_off);
-        hh_mma(pk, ka, fb);
-        if constexpr (DO_Q) {
-            u32 qa[4];
-            hh_ldm4(qa, aq_row + a_off);
-            hh_mma(pq, qa, fb);
-            hh_ldm2(fb, bs_lo + b_off);
-            hh_mma(pk, ka, fb);
-            hh_mma(pq, qa, fb);
-            hh_ldm2(fb, bs_rem + b_off);
-            hh_mma(pk, ka, fb);
-            hh_mma(pq, qa, fb);
-        } else {
-            hh_ldm2(fb, bs_lo + b_off);
-            hh_mma(pk, ka, fb);
-            hh_ldm2(fb, bs_rem + b_off);
-            hh_mma(pk, ka, fb);
-        }
-    }
-#endif
-}
-
-TESSERA_FN void hh_state_upd_v16(
-    float s_reg[HH_V16_NT][4], u32 a_k, u32 a_ud_hi, u32 a_ud_lo, u32 a_ud_rem,
-    u32 warp, u32 lane, u32 k_steps) {
-#if __CUDA_ARCH__ == 700
-    hh70::state_upd<HH_V16_NT>(s_reg, a_k, a_ud_hi, a_ud_lo, a_ud_rem, warp, lane, k_steps);
-#else
-    u32 u_loc = ((lane >> 4u) << 3u) | (lane & 7u);
-    u32 k_c4 = (warp << 1u) | ((lane >> 3u) & 1u);
-    u32 k_off = (k_c4 ^ (u_loc & 7u)) << 4u;
-    u32 br = u_loc;
-    u32 b_sw = br & 7u, b_c0 = (lane >> 3u) & 1u;
-    u32 rb_hi = a_ud_hi + (br << 7u);
-    u32 rb_lo = a_ud_lo + (br << 7u);
-    u32 rb_rem = a_ud_rem + (br << 7u);
-#pragma unroll 1
-    for (u32 step = 0u; step < k_steps; step++) {
-        u32 u_row = (step << 4u) + u_loc;
-        u32 ka[4], u0[4];
-        hh_ldm4_trans(ka, a_k + (u_row << 8u) + k_off);
-        u32 b_off = (((step << 1u) | b_c0) ^ b_sw) << 4u;
-        hh_ldm4(u0, rb_hi + b_off);
-        hh_mma(s_reg[0], ka, u0);
-        hh_mma(s_reg[1], ka, u0 + 2u);
-        hh_ldm4(u0, rb_lo + b_off);
-        hh_mma(s_reg[0], ka, u0);
-        hh_mma(s_reg[1], ka, u0 + 2u);
-        hh_ldm4(u0, rb_rem + b_off);
-        hh_mma(s_reg[0], ka, u0);
-        hh_mma(s_reg[1], ka, u0 + 2u);
-    }
-#endif
-}
 
 }  // namespace
 
@@ -276,8 +205,8 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
                 u32 mb = wm << 4u, nb = wn << 3u;
                 if (owns_q) {
                     if constexpr (WY_THREADS == 256) {
-                        hh_gemm_kq_s_v16<true>(
-                            pk, pq_reg, a_k, a_q, a_s_hi, a_s_lo, a_s_rem, mb, nb, lane);
+                        hh_gemm_kq_s<1>(
+                            pk, pq_reg, a_k, a_q, a_s_hi, a_s_lo, a_s_rem, mb, mb, nb, warp, lane);
                     } else {
                         u32 off = nb << 8u;
                         hh_gemm_k128_v8<true>(
@@ -287,8 +216,8 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
                     pq_reg[0] *= e0; pq_reg[1] *= e0;
                     pq_reg[2] *= e1; pq_reg[3] *= e1;
                 } else {
-                    hh_gemm_kq_s_v16<false>(
-                        pk, pq_reg, a_k, 0u, a_s_hi, a_s_lo, a_s_rem, mb, nb, lane);
+                    hh_gemm_kq_s<0>(
+                        pk, pq_reg, a_k, 0u, a_s_hi, a_s_lo, a_s_rem, mb, 0u, nb, warp, lane);
                 }
             }
 
@@ -329,92 +258,32 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
                                   k, kv_heads, kh, hh, nd.cnt * hh, tid);
             }
             if (owns_k) {
-                *reinterpret_cast<float2*>(&sm.w.s34.ru.rhs[r0][hh_rhs16_col(r0, vc)]) = make_float2(rhs00, rhs01);
-                *reinterpret_cast<float2*>(&sm.w.s34.ru.rhs[r0 + 8u][hh_rhs16_col(r0 + 8u, vc)]) = make_float2(rhs10, rhs11);
+                *reinterpret_cast<float2*>(&sm.w.s34.ru.rhs[r0][vc]) = make_float2(rhs00, rhs01);
+                *reinterpret_cast<float2*>(&sm.w.s34.ru.rhs[r0 + 8u][vc]) = make_float2(rhs10, rhs11);
             }
+            hh_load_t_pack(sm.w.s34.tu.t_pack, prep.t_pack, tid);
             __syncthreads();
 
-            float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            bool bad_u = false;
-            float u_peak[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (owns_k) {
-                if ((wm << 4u) < L) {
-                    hh_solve_t_rhs_tf32<HH_V16_TILE>(
-                        u_acc, u_peak, prep.t_frag, sm.w.s34.ru.rhs, wm, wn << 3u, lane);
-                }
-#pragma unroll 1
-                for (u32 half = 0u; half < 2u; half++) {
-                    u32 rr = r0 + (half << 3u);
-                    float u0 = (rr < L) ? ((half == 0u) ? u_acc[0] : u_acc[2]) : 0.0f;
-                    float u1 = (rr < L) ? ((half == 0u) ? u_acc[1] : u_acc[3]) : 0.0f;
-                    if (rr < L && v_base + vc < width) {
-                        float bvx = (half == 0u) ? bv00 : bv10;
-                        float bvy = (half == 0u) ? bv01 : bv11;
-                        float pk0 = (half == 0u) ? u_peak[0] : u_peak[2];
-                        float pk1 = (half == 0u) ? u_peak[1] : u_peak[3];
-                        if (hh_u_bad(proj_exp, half << 1u, u0, pk0, bvx)) bad_u = true;
-                        if (v_base + vc + 1u < width
-                            && hh_u_bad(proj_exp, (half << 1u) | 1u, u1, pk1, bvy))
-                            bad_u = true;
-                    }
-                    *reinterpret_cast<float2*>(&sm.w.s34.u_f32[rr][hh_rhs16_col(rr, vc)]) = make_float2(u0, u1);
-                    u32 tk = ((half == 0u) ? (ts_r01 >> 8u) : (ts_r01 >> 24u)) & 255u;
-                    float ee = (rr < L) ? __ldg(&prep.exp_last[tk]) : 0.0f;
-                    hh_store_planes(
-                        sm.w.s34.u_hilo[0], sm.w.s34.u_hilo[1], sm.w.s34.u_hilo[2], wn * 8u + g, (rr >> 3u) * 4u + t, u0 * ee, u1 * ee);
-                }
-            }
+            hh_fp32_t_rhs_pack<HH_V16_TILE>(
+                sm.w.s34.tu.t_pack, sm.w.s34.ru.rhs,
+                sm.w.s34.tu.u.u_f32, sm.w.s34.ru.u_peak, L, tid);
+
+            bool bad_u = owns_k && hh_check_pack_u<HH_V16_TILE, true>(
+                sm.w.s34.tu.u.u_f32, sm.w.s34.ru.u_peak, sm.w.s34.tu.u.u_hilo,
+                prep.exp_last, r0, vc, wn * 8u + g, t, ts_r01, proj_exp,
+                bv00, bv01, bv10, bv11, L, v_base + vc < width, v_base + vc + 1u < width);
             if (__syncthreads_or(bad_u ? 1 : 0) != 0) use_seq = true;
             if (!use_seq) {
-                bool bad_o = false;
-                float pq0 = pq_reg[0], pq1 = pq_reg[1], pq2 = pq_reg[2], pq3 = pq_reg[3];
-                float op[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if (owns_q && (wm << 4u) < cnt) {
-                    u32 mb = wm << 4u;
-                    u32 r_end = (mb + 16u < cnt) ? (mb + 16u) : cnt;
-                    u32 steps = (r_end * hh + 7u) >> 3u;
-                    u32 mid = (steps + 1u) >> 1u;
-                    hh_solve_cq_u_range<HH_V16_TILE>(
-                        pq_reg, op, prep.cq0_frag, prep.cq1_frag, sm.w.s34.u_f32, wm, wn << 3u, lane, 0u, mid);
-                } else if (warp >= 4u && warp < 8u) {
-                    u32 h_qm = (warp - 4u) >> 1u, h_wn = (warp - 4u) & 1u;
-                    if ((h_qm << 4u) < cnt) {
-                        u32 mb = h_qm << 4u;
-                        u32 r_end = (mb + 16u < cnt) ? (mb + 16u) : cnt;
-                        u32 steps = (r_end * hh + 7u) >> 3u;
-                        u32 mid = (steps + 1u) >> 1u;
-                        if (mid < steps) {
-                            float ho[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                            hh_solve_cq_u_range<HH_V16_TILE>(
-                                ho, op, prep.cq0_frag, prep.cq1_frag, sm.w.s34.u_f32, h_qm, h_wn << 3u, lane, mid, steps);
-                            if (h_qm == 0u) {
-                                sm.w.s34.ru.cq_part.q0[h_wn][lane][0] = make_float4(ho[0], ho[1], ho[2], ho[3]);
-                                sm.w.s34.ru.cq_part.q0[h_wn][lane][1] = make_float4(op[0], op[1], op[2], op[3]);
-                            } else {
-                                sm.w.s34.ru.cq_part.q1[h_wn][lane] = make_float4(ho[0], ho[1], op[0], op[1]);
-                            }
-                        }
-                    }
-                }
+                hh_load_cq_pack(sm.w.s34.ru.cq_pack, prep.cq_pack, tid);
                 __syncthreads();
+                hh_fp32_cq_u_pack<HH_V16_TILE>(
+                    sm.w.s34.ru.cq_pack, sm.w.s34.tu.u.u_f32,
+                    sm.w.s34.ru.o.cq_o, sm.w.s34.ru.o.cq_p, cnt, hh, tid);
+                bool bad_o = false;
                 if (owns_q && (wm << 4u) < cnt) {
-                    u32 mb = wm << 4u;
-                    u32 r_end = (mb + 16u < cnt) ? (mb + 16u) : cnt;
-                    u32 steps = (r_end * hh + 7u) >> 3u;
-                    u32 mid = (steps + 1u) >> 1u;
-                    if (mid < steps) {
-                        if (wm == 0u) {
-                            float4 ho = sm.w.s34.ru.cq_part.q0[wn][lane][0];
-                            float4 hp = sm.w.s34.ru.cq_part.q0[wn][lane][1];
-                            pq_reg[0] += ho.x; pq_reg[1] += ho.y; pq_reg[2] += ho.z; pq_reg[3] += ho.w;
-                            op[0] += hp.x; op[1] += hp.y; op[2] += hp.z; op[3] += hp.w;
-                        } else {
-                            float4 hp = sm.w.s34.ru.cq_part.q1[wn][lane];
-                            pq_reg[0] += hp.x; pq_reg[1] += hp.y; op[0] += hp.z; op[1] += hp.w;
-                        }
-                    }
-                    bad_o = hh_check_cq_bad(pq_reg, op, pq0, pq1, pq2, pq3, wm, g, cnt,
-                                            v_base + vc < width, v_base + vc + 1u < width);
+                    bad_o = hh_add_cq_check<HH_V16_TILE>(
+                        pq_reg, sm.w.s34.ru.o.cq_o, sm.w.s34.ru.o.cq_p,
+                        wm, g, vc, cnt, v_base, width);
                 }
                 if (__syncthreads_or(bad_o ? 1 : 0) != 0) use_seq = true;
             }
@@ -457,9 +326,9 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
             hh_state_upd_v16(
                 s_reg,
                 hh_smem_addr(&sm.buf_k[fl & 1u][0][0]),
-                hh_smem_addr(&sm.w.s34.u_hilo[0][0][0]),
-                hh_smem_addr(&sm.w.s34.u_hilo[1][0][0]),
-                hh_smem_addr(&sm.w.s34.u_hilo[2][0][0]),
+                hh_smem_addr(&sm.w.s34.tu.u.u_hilo[0][0][0]),
+                hh_smem_addr(&sm.w.s34.tu.u.u_hilo[1][0][0]),
+                hh_smem_addr(&sm.w.s34.tu.u.u_hilo[2][0][0]),
                 warp, lane, ks_l);
         }
         if (prefetch_next) {

@@ -55,33 +55,6 @@ TESSERA_FN u32 ld_k2(u32 a_k, u32 u0, u32 cu, u32 odd) {
     return u32(h0) | (u32(h1) << 16u);
 }
 
-TESSERA_FN void tf32_step(
-    float acc[4], float abs_acc[4],
-    float fa0, float fa1, float fa2, float fa3, float fb0, float fb1) {
-    u32 lane = threadIdx.x & 31u, g = lane >> 2u, t = lane & 3u;
-    u32 base_a = g << 2u, base_b = t << 3u;
-#pragma unroll
-    for (u32 kk = 0u; kk < 4u; kk++) {
-        u32 sa = base_a | kk, sb0 = base_b | kk, sb1 = sb0 | 4u;
-        float a0l = __shfl_sync(0xFFFFFFFFu, fa0, sa);
-        float a1l = __shfl_sync(0xFFFFFFFFu, fa1, sa);
-        float a0h = __shfl_sync(0xFFFFFFFFu, fa2, sa);
-        float a1h = __shfl_sync(0xFFFFFFFFu, fa3, sa);
-        float b0l = __shfl_sync(0xFFFFFFFFu, fb0, sb0);
-        float b1l = __shfl_sync(0xFFFFFFFFu, fb0, sb1);
-        float b0h = __shfl_sync(0xFFFFFFFFu, fb1, sb0);
-        float b1h = __shfl_sync(0xFFFFFFFFu, fb1, sb1);
-        acc[0] = fmaf(a0h, b0h, fmaf(a0l, b0l, acc[0]));
-        acc[1] = fmaf(a0h, b1h, fmaf(a0l, b1l, acc[1]));
-        acc[2] = fmaf(a1h, b0h, fmaf(a1l, b0l, acc[2]));
-        acc[3] = fmaf(a1h, b1h, fmaf(a1l, b1l, acc[3]));
-        abs_acc[0] = fmaf(fabsf(a0h), fabsf(b0h), fmaf(fabsf(a0l), fabsf(b0l), abs_acc[0]));
-        abs_acc[1] = fmaf(fabsf(a0h), fabsf(b1h), fmaf(fabsf(a0l), fabsf(b1l), abs_acc[1]));
-        abs_acc[2] = fmaf(fabsf(a1h), fabsf(b0h), fmaf(fabsf(a1l), fabsf(b0l), abs_acc[2]));
-        abs_acc[3] = fmaf(fabsf(a1h), fabsf(b1h), fmaf(fabsf(a1l), fabsf(b1l), abs_acc[3]));
-    }
-}
-
 template <bool DUAL, bool CLAMP_Q>
 TESSERA_FN void gemm_ab(
     float c0[2][4], float c1[2][4], u32 a0, u32 a1, u32 b_base, u32 mb0, u32 mb1, u32 nb) {
