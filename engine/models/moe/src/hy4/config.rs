@@ -383,6 +383,12 @@ impl Config {
         self.swa_pattern.iter().filter(|&&s| s).count() as u64
     }
 
+    /// True for DSA layers with their own standard indexer.
+    pub(super) fn std_full(&self, l: usize) -> bool {
+        let full = matches!(&self.index, Some(IndexKind::Standard(s)) if s.full_layers[l]);
+        full && !self.swa_pattern[l]
+    }
+
     pub fn engram_slot(&self, layer: usize) -> Option<usize> {
         let eng = self.engram.as_ref()?;
         eng.layers.iter().position(|&l| l as usize == layer)

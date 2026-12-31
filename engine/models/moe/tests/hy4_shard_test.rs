@@ -66,6 +66,16 @@ fn hy4_tp2_parity() {
 }
 
 #[test]
+fn swa_skips_index() {
+    let mut c = Config::hy4_small();
+    c.index = Config::hy4_full_small().index;
+    let s = stepper::<PlainLatent>(&c);
+    let has = |p: &str| s.weights.iter().any(|w| PathSeg::dotted(&w.path) == p);
+    assert!(has("indexers.0.wq") && !has("indexers.1.wq") && s.kept.len() == 3);
+    program::<PlainLatent>(&c);
+}
+
+#[test]
 fn hy4_full_tp4_sharding() {
     let g = stepper::<RotatedLatent>(&Config::hy4_full(1, 2048));
     for (name, mode) in [("EP", MoeShard::Ep), ("TP", MoeShard::Tp)] {

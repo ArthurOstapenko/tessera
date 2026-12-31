@@ -345,9 +345,9 @@ impl<E: LatentExperts> Hy4<E> {
                     CompressedIndexer::declare(m, p)
                 }))
             }
-            Some(IndexKind::Standard(ix)) => {
+            Some(IndexKind::Standard(_)) => {
                 let shape = [Q_LATENT.into(), IDX_HEADS.into(), IDX_DIM.into()];
-                let n = ix.full_layers.iter().filter(|&&f| f).count();
+                let n = (0..layers).filter(|&l| c.std_full(l)).count();
                 Indexers::Standard(declare_parts(m, &mut p, "indexers", n, &shape))
             }
         };
@@ -512,7 +512,7 @@ fn run<E: LatentExperts>(
                     .is_some_and(|kc| kc.mode.uses_kv_router());
             let need_kfly_r1 = kfly_need_kv_r1 || kfly_need_hid_r1;
             let want_layer_tap = want_kv || want_router;
-            let std_full = matches!(&c.index, Some(IndexKind::Standard(s)) if s.full_layers[l]);
+            let std_full = c.std_full(l);
             let layer_body = || {
                 let mut h = hyper.clone();
                 if let (Some(slot), Some(ple_t)) = (c.engram_slot(l), ple) {
@@ -751,8 +751,10 @@ pub fn stepper<E: LatentExperts>(c: &Config) -> Graph {
                 Vec::new(),
             )
         }
-        Some(IndexKind::Standard(ix)) => {
-            let n = ix.full_layers.iter().filter(|&&f| f).count();
+        Some(IndexKind::Standard(_)) => {
+            let n = (0..c.stack.layers as usize)
+                .filter(|&l| c.std_full(l))
+                .count();
             let std_ty = TensorType::new(rows([IDX_DIM.into()]), DType::F32);
             (
                 Vec::new(),
