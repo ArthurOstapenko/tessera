@@ -463,26 +463,12 @@ fn lookup<'a>(recipe: &'a Recipe, name: &str) -> Result<&'a Profile, Error> {
 }
 
 fn merge_weights(base: &mut Weights, over: &WeightsOverride) {
-    if over.path.is_some() {
+    // A profile source replaces the whole base source.
+    if over.path.is_some() || over.hf.is_some() || over.magnet.is_some() {
         base.path = over.path.clone();
-        if over.hf.is_none() {
-            base.hf = None;
-        }
-        if over.magnet.is_none() {
-            base.magnet = None;
-        }
-    }
-    if over.hf.is_some() {
         base.hf = over.hf.clone();
-        if over.path.is_none() {
-            base.path = None;
-        }
-    }
-    if over.magnet.is_some() {
         base.magnet = over.magnet.clone();
-        if over.path.is_none() {
-            base.path = None;
-        }
+        base.revision = over.revision.clone();
     }
     if over.revision.is_some() {
         base.revision = over.revision.clone();
@@ -492,6 +478,11 @@ fn merge_weights(base: &mut Weights, over: &WeightsOverride) {
     }
     if over.width.is_some() {
         base.width = over.width;
+    }
+    // A profile extra replaces both base entries of that name.
+    for name in over.extra.keys().chain(over.extra_magnets.keys()) {
+        base.extra.remove(name);
+        base.extra_magnets.remove(name);
     }
     for (k, v) in &over.extra {
         base.extra.insert(k.clone(), v.clone());

@@ -245,9 +245,10 @@ fn profile_p2p_weights() {
     let e2 = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222";
     let hf = "org/m@0123456789abcdef0123456789abcdef01234567";
     let text = format!(
-        "name=\"p\"\n[weights]\nmagnet=\"{m1}\"\nrevision=\"v1\"\nextra_magnets={{clip=\"{e1}\"}}\n\
+        "name=\"p\"\n[weights]\nhf=\"org/full@c1\"\nmagnet=\"{m1}\"\nrevision=\"v1\"\nextra_magnets={{clip=\"{e1}\"}}\n\
          [profile.dual.weights]\nhf=\"{hf}\"\nmagnet=\"{m2}\"\nrevision=\"v2\"\nextra_magnets={{draft=\"{e2}\"}}\n\
-         [profile.local.weights]\npath=\"local/w\"\n"
+         [profile.local.weights]\npath=\"local/w\"\n[profile.swarm.weights]\nmagnet=\"{m2}\"\n\
+         [profile.hub.weights]\nhf=\"{hf}\"\nextra={{clip=\"{hf}\"}}\n"
     );
     let base = Recipe::parse(&text, Path::new("/r/recipe.toml")).unwrap();
     let dual = base.apply_profile("dual").unwrap();
@@ -258,6 +259,9 @@ fn profile_p2p_weights() {
     assert!(w.extra_magnets["clip"] == e1 && w.extra_magnets["draft"] == e2);
     let reparsed = reload(&dual);
     assert_eq!(reparsed.weights, dual.weights);
-    let w = base.apply_profile("local").unwrap().weights;
+    let [w, swarm, hub] = ["local", "swarm", "hub"].map(|p| base.apply_profile(p).unwrap().weights);
     assert!(w.path == Some("local/w".into()) && w.hf.is_none() && w.magnet.is_none());
+    assert_eq!((swarm.hf, swarm.revision), (None, None));
+    assert_eq!((hub.magnet, hub.revision), (None, None));
+    assert!(!hub.extra_magnets.contains_key("clip"));
 }
