@@ -136,8 +136,8 @@ static __device__ __forceinline__ void dec_k4_decode_ab(u32 a, u32 b, u32 fa[4])
 template <u32 OFF = 0u>
 static __device__ __forceinline__ u32 dec_lds_u32(u32 a) {
     u32 v;
-    if constexpr (OFF == 0u) asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
-    else asm("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF));
+    if constexpr (OFF == 0u) asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a) : "memory");
+    else asm volatile("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF) : "memory");
     return v;
 }
 
@@ -145,9 +145,9 @@ template <u32 OFF = 0u>
 static __device__ __forceinline__ uint2 dec_lds_v2_u32(u32 a) {
     uint2 v;
     if constexpr (OFF == 0u) {
-        asm("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a));
+        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a) : "memory");
     } else {
-        asm("ld.shared.v2.u32 {%0,%1}, [%2 + %3];" : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF));
+        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2 + %3];" : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF) : "memory");
     }
     return v;
 }
