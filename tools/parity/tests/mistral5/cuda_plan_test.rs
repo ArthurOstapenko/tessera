@@ -43,7 +43,14 @@ fn tp(g: &Graph, ranks: usize) -> Graph {
     sharded.unwrap().graph.wired(DType::F32)
 }
 
-fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize, ranks: usize) {
+fn check_cuda_plan(
+    cfg: &Config,
+    want_gdp: usize,
+    want_dsa: usize,
+    want_moe: usize,
+    ranks: usize,
+    wy_fused: bool,
+) {
     let g = stepper::<Moe>(cfg);
     let _ = tessera_graph::trim(&g, 0).expect("trim mistral5 stepper");
     let dev = sm_121(Pins::all(BF16_FORM));
@@ -64,15 +71,23 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
         assert_eq!(count("cuda_route"), want_moe, "rows={rows}");
     }
     let pf1 = lower(&g, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &dev).unwrap();
+    let (want_fused, want_split) = if wy_fused {
+        (want_gdp, 0)
+    } else {
+        (0, want_gdp)
+    };
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_scan_v2"), want_gdp);
-    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_prep"), want_gdp);
-    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_v16_v2"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_fused_v32"), want_fused);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_prep"), want_split);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_v16_v2"), want_split);
     assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy"), 0);
     let sh = tp(&g, ranks);
     let coal = coalesce_moe_sums(&sh, ranks);
     let rdev = meshed(dev, ranks).as_rank(0);
     let pf_tp = lower(&sh, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &rdev).unwrap();
+    assert_eq!(entry_count(&pf_tp, "cuda_delta_hh_wy_prep"), want_gdp);
     assert_eq!(entry_count(&pf_tp, "cuda_delta_hh_wy_v8_v2"), want_gdp);
+    assert_eq!(entry_count(&pf_tp, "cuda_delta_hh_wy_fused_v32"), 0);
     let sz = [(Seqs, 1), (Rows, 1), (Context, 4096)];
     let sums = |gr| {
         lower(gr, 0, &sz, &rdev)
@@ -108,8 +123,9 @@ fn sp_wide_residual_plan() {
 
 #[test]
 fn cuda_fast_paths() {
-    check_cuda_plan(&Config::nano(1, 4096), 32, 8, 28, 2);
-    check_cuda_plan(&Config::flash(1, 4096), 40, 12, 36, 4);
+    check_cuda_plan(&Config::nano(1, 4096), 32, 8, 28, 2, false);
+    // Flash exceeds 24 MiB L2 and auto-fuses WY.
+    check_cuda_plan(&Config::flash(1, 4096), 40, 12, 36, 4, true);
 }
 
 #[test]
