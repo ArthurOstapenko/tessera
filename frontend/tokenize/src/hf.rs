@@ -18,13 +18,47 @@ const QWEN2_SPLIT: &str = concat!(
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 );
 
-/// Tokenizer, marked twin, prefix cache, and a Tekken start token.
+/// Tokenizer, marked twin, prefix cache, Tekken start, space marker.
 pub struct Hf(
     tokenizers::Tokenizer,
     Option<Box<tokenizers::Tokenizer>>,
     PrefixCache,
     Option<u32>,
+    Option<char>,
 );
+
+/// The steps of a tokenizer `part`, from its `key` list.
+fn steps(part: impl serde::Serialize, key: &str) -> Option<Vec<Value>> {
+    let part = serde_json::to_value(part).ok()?;
+    Some(match part.get(key).and_then(Value::as_array) {
+        Some(all) => all.clone(),
+        None => vec![part],
+    })
+}
+
+/// The piece marker of a leading space that decoding strips.
+fn space_marker(tok: &tokenizers::Tokenizer) -> Option<char> {
+    let pre = steps(tok.get_pre_tokenizer(), "pretokenizers")?;
+    if let Some(meta) = pre.iter().find(|p| p["type"] == "Metaspace") {
+        return meta["replacement"].as_str()?.chars().next();
+    }
+    // Llama files prepend the marker, then decode strips its space.
+    let norm = steps(tok.get_normalizer(), "normalizers")?;
+    let mark = norm.iter().find(|n| n["type"] == "Prepend")?["prepend"].as_str()?;
+    let dec = steps(tok.get_decoder(), "decoders")?;
+    let (first, rest) = dec.split_first()?;
+    let (last, middle) = rest.split_last()?;
+    let keeps = |d: &Value| d["type"] == "ByteFallback" || d["type"] == "Fuse";
+    let strips = first["type"] == "Replace"
+        && first["pattern"]["String"] == mark
+        && first["content"] == " "
+        && middle.iter().all(keeps)
+        && last["type"] == "Strip"
+        && last["content"] == " "
+        && last["start"].as_u64() >= Some(1);
+    let one = mark.chars().count() == 1;
+    mark.chars().next().filter(|_| strips && one)
+}
 
 impl Hf {
     pub fn open(path: &Path) -> Result<Self, Error> {
@@ -37,7 +71,8 @@ impl Hf {
         tok.with_truncation(None)?;
         tok.with_padding(None);
         let cache = PrefixCache::new(&tok);
-        Ok(Self(tok, None, cache, None))
+        let marker = space_marker(&tok);
+        Ok(Self(tok, None, cache, None, marker))
     }
 
     /// Loads a tokenizer, rank, or vocabulary file.
@@ -237,9 +272,20 @@ impl Hf {
         self.0.decode(ids, false).unwrap_or_default()
     }
 
+    /// `text` of `id` with the leading spaces decoding stripped.
+    fn spaced(&self, id: u32, text: String) -> String {
+        let Some(mark) = self.4 else {
+            return text;
+        };
+        let lead = |p: String| p.chars().take_while(|&c| c == mark).count();
+        let marks = self.piece(id).map_or(0, lead);
+        let kept = text.chars().take_while(|&c| c == ' ').count();
+        " ".repeat(marks.saturating_sub(kept)) + &text
+    }
+
     /// Text and bytes of token `id`. Bytes keep partial characters.
     pub fn token_text(&self, id: u32) -> (String, Vec<u8>) {
-        let text = self.decode_raw(&[id]);
+        let text = self.spaced(id, self.decode_raw(&[id]));
         let Some(piece) = text.contains('\u{fffd}').then(|| self.piece(id)).flatten() else {
             return (text.clone(), text.into_bytes());
         };

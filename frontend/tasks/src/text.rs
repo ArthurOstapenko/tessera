@@ -27,6 +27,20 @@ fn fresh_tail(safe: &str, sent: &str) -> String {
 }
 
 impl Spool {
+    /// A spool whose text follows the last whole prompt token.
+    pub fn after(prompt: &[u32], decode: impl Fn(&[u32]) -> String) -> Self {
+        let whole = |&id: &u32| {
+            let text = decode(&[id]);
+            let clean = !text.is_empty() && !text.ends_with('\u{fffd}');
+            clean.then(|| Self {
+                buf: vec![id],
+                anchor: 1,
+                sent: text,
+            })
+        };
+        prompt.iter().rev().find_map(whole).unwrap_or_default()
+    }
+
     /// Adds `id`. Returns the text it completes, if any.
     pub fn push(&mut self, id: u32, decode: impl Fn(&[u32]) -> String) -> String {
         self.buf.push(id);
