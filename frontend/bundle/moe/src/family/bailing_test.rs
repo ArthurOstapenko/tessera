@@ -27,6 +27,8 @@ fn spot_and_parse() {
         let json = SAMPLE.replace("\"rope_theta\"", &format!("\"{key}\":{bad},\"rope_theta\""));
         assert!(parse_config(&json, [4, 64]).is_err(), "{key}");
     }
+    let deep = SAMPLE.replace(r#"dense_replace":4"#, r#"dense_replace":73"#);
+    assert!(parse_config(&deep, [4, 64]).is_err());
 }
 
 #[test]

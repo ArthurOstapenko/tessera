@@ -132,6 +132,9 @@ fn rotated_names_resolve() {
         r#""index_topk_freq": 1, "indexer_rope_interleave": false"#,
     );
     assert!(!config(&split, 1, 8).unwrap().index.unwrap().rope_interleave);
+    let deep = CONFIG.replace(r#"dense_replace": 1"#, r#"dense_replace": 3"#);
+    let err = config(&deep, 1, 8).err().unwrap().to_string();
+    assert!(err.contains("first_k_dense_replace"), "{err}");
     let g = program::<RotatedMoe>(&c);
     let rules = rules(&c, true);
     let mut slices = Vec::new();
