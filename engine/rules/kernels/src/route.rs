@@ -29,6 +29,8 @@ tessera_lower::kernel_base! {
         wide_block: bool = true;
         // Each lane group lists its own best entries.
         wide_lists: bool = false;
+        // Vectorized 1-warp/row fast path for all width=512 routes.
+        fast512_vec: bool = false;
     }
     concrete {
         // One lane writes each picked entry.
@@ -114,9 +116,10 @@ impl Route {
         self.0.spec.width > cap.max(256) && self.0.spec.width <= 512
     }
 
-    /// Packed-u32 1-warp/row fast path for unbiased BF16 width=512.
+    /// 1-warp/row fast path for width=512.
     fn fast512_eligible(&self) -> bool {
-        self.0.spec.width == 512 && self.0.spec.scores_bf16 && !self.0.spec.has_bias
+        self.0.spec.width == 512
+            && (self.0.port.fast512_vec || (self.0.spec.scores_bf16 && !self.0.spec.has_bias))
     }
 
     /// Small-batch 4-warp single-row path for 512-wide routing.

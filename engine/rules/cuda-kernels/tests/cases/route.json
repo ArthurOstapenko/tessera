@@ -1,5 +1,15 @@
 [
   {
+    "name": "cuda_picked_f32_wave512_k10_bias",
+    "graph": {"route": {"width": 512, "top_k": 10, "max_rows": 2048, "bf16": false, "bias": "weight", "gates": "picked", "scale": 1.0}},
+    "sizes": {"Rows": 8},
+    "platform": "sm_120_188u",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "gain": {"inputs": 2.0, "weights": 0.2},
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wave512"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
     "name": "cuda_picked_wave",
     "graph": {"route": {"width": 128, "top_k": 2, "max_rows": 2048, "bf16": false, "bias": "none", "gates": "picked", "scale": 1.0}},
     "sizes": {"Rows": 6},
@@ -197,6 +207,29 @@
     "tol": {"abs": 0.01, "peak": 0.0}
   },
   {
+    "name": "cuda_sum_bf16_wave512_k10_bias_r1",
+    "graph": {"route": {"width": 512, "top_k": 10, "max_rows": 2048, "bf16": true, "bias": "input", "gates": "sum", "scale": 1.0}},
+    "sizes": {"Rows": 1},
+    "platform": "sm_120_188u",
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "gain": {"inputs": 1.0, "weights": 0.2},
+    "spread": [["input:0", 0.5, 0.4], ["input:1", 0.0, 0.0]],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wave512"}},
+    "tol": {"abs": 0.01, "peak": 0.0}
+  },
+  {
+    "name": "cuda_sum_bf16_wave512_k10_fbias_r1",
+    "graph": {"route": {"width": 512, "top_k": 10, "max_rows": 2048, "bf16": true, "bias": "input", "gates": "sum", "scale": 2.5}},
+    "sizes": {"Rows": 1},
+    "platform": "sm_120_188u",
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": []},
+    "gain": {"inputs": 1.0, "weights": 0.2},
+    "spread": [["input:0", 0.5, 0.4], ["input:1", 0.0, 0.0]],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wave512"}},
+    "tol": {"abs": 0.01, "peak": 0.0}
+  },
+  {
     "name": "cuda_sum_bf16_wave_256_bias",
     "graph": {"route": {"width": 256, "top_k": 8, "max_rows": 2048, "bf16": true, "bias": "input", "gates": "sum", "scale": 2.5}},
     "sizes": {"Rows": 4},
@@ -242,6 +275,17 @@
     "tol": {"abs": 0.01, "peak": 0.0}
   },
   {
+    "name": "cuda_sum_f32_wave512_k10_bf16bias",
+    "graph": {"route": {"width": 512, "top_k": 10, "max_rows": 2048, "bf16": false, "bias": "weight", "gates": "sum", "scale": 2.5}},
+    "sizes": {"Rows": 48},
+    "platform": "sm_120_188u",
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "gain": {"inputs": 1.0, "weights": 0.2},
+    "spread": [["input:0", 0.5, 0.4]],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wave512"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
     "name": "cuda_sum_narrow_declines",
     "graph": {"route": {"width": 128, "top_k": 8, "max_rows": 2048, "bf16": false, "bias": "none", "gates": "sum", "scale": 1.0}},
     "sizes": {"Rows": 4},
@@ -262,6 +306,17 @@
     "spread": [["input:0", 0.5, 0.4]],
     "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wave512"}},
     "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "cuda_sum_wave384_k10_bias",
+    "graph": {"route": {"width": 384, "top_k": 10, "max_rows": 2048, "bf16": true, "bias": "input", "gates": "sum", "scale": 1.0}},
+    "sizes": {"Rows": 4},
+    "platform": "sm_120_188u",
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "gain": {"inputs": 1.0, "weights": 0.2},
+    "spread": [["input:0", 0.5, 0.4], ["input:1", 0.0, 0.0]],
+    "want": {"pick": {"kernel": "cuda_moe_route", "entry": "rocm_route_wave512"}},
+    "tol": {"abs": 0.01, "peak": 0.0}
   },
   {
     "name": "cuda_sum_wave512_bias",

@@ -21,6 +21,7 @@ tessera_lower::kernel_module! {
         "rocm_route_wide",
         "rocm_route_wide_bf16",
     ],
+    fast512_vec = true,
 }
 
 const NOAUX_ENTRY: &str = "cuda_noaux_group_route";

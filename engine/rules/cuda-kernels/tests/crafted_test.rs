@@ -170,6 +170,55 @@ fn misaligned_bf16() {
         }
     }
 }
+/// Launch grid, flags and CUDA parity for biased width-512 routing.
+#[test]
+#[rustfmt::skip]
+fn wave512_bias_route() {
+    use tessera_graph::{Act, Dim, DimName::{Experts, TopK}, EntryKind, Role::Logits};
+    use tessera_trace::{Model, Port, Vector, Weights};
+    let cu = include_str!("../src/route.cu"); assert_eq!((bare_bounds(cu, Backend::Cuda), bare_bounds(cu, Backend::Rocm)), (0, 0));
+    let (st, sm120, rocm) = (Settings::default(), Platform::preset("cuda", "sm_120").unwrap(), Platform::preset("rocm", "gfx1151").unwrap());
+    let arg = |s: &tessera_lower::Step, i| match &s.launches()[0].args[i] { tessera_lower::Arg::Value(b) => u32::from_ne_bytes(b[..4].try_into().unwrap()), _ => panic!("arg {i}") };
+    let ent = |s: &tessera_lower::Step| match s.kernel.source() { Source::Fixed { entry, .. } => entry, Source::Made(_) => "" };
+    let (grid, p_of) = (|n| tessera_lower::Shape::grid((n, 1), 128), |bf, b_bf| (if bf { bf16_io(Pins::all(BF16_FORM)) } else { Pins::default() }).pin("router_bias", if b_bf { BF16_FORM } else { F32_FORM }));
+    let sig_g = |drop: bool| { let m = Model::new(vec![Dim::bounded(Rows, 2048), Dim::fixed(Experts, 512), Dim::fixed(TopK, 10)]); let [x] = m.entry(EntryKind::Step, [Port { role: Role::Tokens, ty: TensorType::new([Rows, Experts], DType::F32) }]); let sc = x.act(Act::Sigmoid); let b = Vector::declare(&m, &mut vec![PathSeg::Field("router_bias".into())], &[Experts.into()]); let ids = sc.add_vector(&b).top_k(TopK); let g = sc.take(&ids).unit_sum().scale(2.5); if drop { m.finish([(Logits, &g)]) } else { m.finish([(Logits, &g), (Role::Positions, &ids)]) } };
+    let cfg = [(false, false, Compute::Exact, Gates::Sum, false), (true, true, Compute::Bf16, Gates::Sum, false), (true, false, Compute::Bf16, Gates::Sum, true), (false, true, Compute::Bf16, Gates::Picked, false)];
+    for plat in [gb10_host(), sm120] {
+        for &(bf, b_bf, _, gates, drop) in &cfg {
+            let dev = Device::guess(&st).on(plat.clone()).pinned(p_of(bf, b_bf)).with_compute(Compute::Bf16);
+            let mut g = if bf && !b_bf { sig_g(drop) } else { route(&Route { width: 512, top_k: 10, max_rows: 2048, bf16: bf, bias: if bf { Bias::Input } else { Bias::Weight }, gates, scale: 2.5 }) };
+            if drop && !(bf && !b_bf) { g.entries[0].outputs.truncate(1); }
+            for rows in [1u64, 8, 48] { let s0 = lower(&g, 0, &[(Rows, rows)], &dev).unwrap().steps.pop().unwrap(); assert_eq!((s0.kernel.name(), ent(&s0), s0.launches()[0].shape, s0.kernel.needs().group_bytes), ("cuda_moe_route", "rocm_route_wave512", grid(rows.div_ceil(4) as usize), 1552)); assert_eq!((arg(&s0, 10), arg(&s0, 11), arg(&s0, 12) & 0xff, (arg(&s0, 12) >> 8) & 1, arg(&s0, 13)), (1, u32::from(b_bf), if gates == Gates::Picked { 2 } else { 1 }, u32::from(bf), u32::from(!drop))); if bf && !b_bf { let pb = lower(&g, 0, &[(Rows, rows)], &dev.clone().without("cuda_moe_route").without("cuda_topk_small")).unwrap(); assert!(pb.steps.len() > 2 && pb.steps.iter().all(|s| s.rule != "cuda_route")); } }
+        }
+        assert_eq!(lower(&route(&spec(384, 10, false, Bias::Weight, Gates::Sum)), 0, &[(Rows, 8)], &Device::guess(&st).on(plat)).unwrap().steps[0].launches()[0].shape, grid(8));
+    }
+    let pr = lower(&route(&spec(512, 10, false, Bias::Weight, Gates::Sum)), 0, &[(Rows, 8)], &Device::guess(&st).on(rocm)).unwrap();
+    assert_eq!((pr.steps[0].kernel.name(), pr.steps[0].launches()[0].shape), ("rocm_moe_route", grid(8)));
+    let Some(s) = cuda() else { return };
+    let mut rng = Noise(20261230);
+    let mk_rows = |w: usize, r: usize, bv: &[f32], rng: &mut Noise| { let mut x: Vec<f32> = (0..r * w).map(|_| 1.0 / (1.0 + (-((rng.draw() - 0.5) * 10.0)).exp())).collect(); if r >= 8 && w >= 512 { x[w..2 * w].fill(0.125); for i in [0usize, 2, 5, 258, 8, 56, 248] { x[w + i] = 0.75 - bv[i]; } for i in 0..w { x[2 * w + i] = 0.5 - bv[i]; } x[3 * w..4 * w].fill(f32::NEG_INFINITY); for i in [3usize, 19, 300] { x[3 * w + i] = 0.25 + (i as f32) * 1e-3; } x[4 * w..5 * w].fill(f32::NEG_INFINITY); (x[5 * w + 7], x[6 * w + 11]) = (f32::NAN, f32::INFINITY); x[7 * w..8 * w].fill(-1.0); (x[7 * w], x[7 * w + 1], x[7 * w + 2]) = (1.0, -0.0, 0.0); } x };
+    for (w, rows) in [(512usize, 1usize), (512, 8), (512, 48), (384, 4), (256, 4)] {
+        let bv: Vec<f32> = (0..w).map(|_| ((rng.draw() - 0.5) * 8.0).round() * 0.0625).collect();
+        let sc = mk_rows(w, rows, &bv, &mut rng);
+        for &(s_bf, b_bf, comp, gates, drop) in &cfg {
+            if w != 512 && (drop || gates == Gates::Picked) { continue; }
+            let dev = Device::guess(&s).pinned(p_of(s_bf, b_bf)).with_compute(comp);
+            let (want, got) = if s_bf && !b_bf { let (g, xt, bt) = (sig_g(drop), Tensor::f32(vec![rows, w], sc.clone()), Tensor::f32(vec![w], bv.clone())); let (pf, pb) = (lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap(), lower(&g, 0, &[(Rows, rows as u64)], &dev.clone().without("cuda_moe_route").without("cuda_topk_small")).unwrap()); (exec(pb, std::slice::from_ref(&bt), std::slice::from_ref(&xt), &s), exec(pf, &[bt], &[xt], &s)) } else { let rs = Route { width: w as u64, top_k: 10, max_rows: 2048, bf16: s_bf, bias: if s_bf { Bias::Input } else { Bias::Weight }, gates, scale: 2.5 }; let (mut g, mut gf) = (route(&rs), route(&Route { bf16: false, ..rs })); if drop { g.entries[0].outputs.truncate(1); gf.entries[0].outputs.truncate(1); } let ((ws, xin), (wb, bin)) = (x_pair_of(vec![rows, w], sc.clone(), s_bf), x_pair_of(vec![w], bv.clone(), b_bf)); let p = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap(); if s_bf { (run(&gf, &[], 0, &[ws, wb]).unwrap(), exec(p, &[], &[xin, bin], &s)) } else { (run(&gf, &[wb], 0, &[ws]).unwrap(), exec(p, &[bin], &[xin], &s)) } };
+            let (tol, gg, wg) = (if s_bf || b_bf { 2e-2 } else { 1e-6 }, to_f32(&got[0]), to_f32(&want[0]));
+            for i in 0..wg.len() { assert!(gg[i].is_nan() == wg[i].is_nan() && (wg[i].is_nan() || (gg[i] - wg[i]).abs() <= tol), "w={w} r={rows} {s_bf}/{b_bf} {i}"); }
+            if !drop { let (gi, wi) = (got[1].indices().unwrap(), want[1].indices().unwrap()); for i in 0..wi.len() { assert!(wg[i] == 0.0 || wg[i].is_nan() || gi[i] == wi[i], "w={w} r={rows} id {i}"); } }
+        }
+    }
+    let sc8 = mk_rows(512, 8, &vec![0.0; 512], &mut rng); check(&s, &spec(512, 10, false, Bias::None, Gates::None), Compute::Exact, &sc8[..512], 0); check(&s, &spec(512, 10, false, Bias::None, Gates::Softmax), Compute::Bf16, &sc8, 0);
+    for shift_b in [false, true] {
+        let bv: Vec<f32> = (0..512).map(|_| ((rng.draw() - 0.5) * 4.0).round() * 0.0625).collect();
+        let (rs, dev) = (spec(512, 10, true, Bias::Input, Gates::Sum), device(&s, true, Compute::Exact));
+        let ((ws, xin), (wb, bin)) = (x_pair_of(vec![4, 512], mk_rows(512, 4, &bv, &mut rng), true), x_pair_of(vec![512], bv, true));
+        let (want, mut plan) = (run(&route(&Route { bf16: false, ..rs }), &[], 0, &[ws, wb]).unwrap(), lower(&route(&rs), 0, &[(Rows, 4)], &dev).unwrap());
+        if shift_b { let buf = plan.buffers.len() as u32; plan.buffers.push(plan.inputs[1].bytes() + 2); if !plan.zones.is_empty() { plan.zones.push(0); } for loc in [&mut plan.inputs[1], &mut plan.steps[0].reads[1]] { (loc.buffer, loc.offset) = (buf, 2); } } else { shift_input(&mut plan, 2); }
+        let got = exec(plan, &[], &[xin, bin], &s); assert_close(&to_f32(&got[0]), want[0].floats().unwrap(), 2e-2, "misaligned bias"); assert_eq!(got[1].indices().unwrap(), want[1].indices().unwrap());
+    }
+}
 /// Gate-down checks on overflow, cancellation and leakage.
 mod gate_down {
     use super::*;
