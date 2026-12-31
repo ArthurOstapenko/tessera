@@ -184,11 +184,11 @@ fn chat_isolation() {
             assert!(excerpt_of(&joined).contains("OMEGA-7"));
         },
     );
-    // A stripped `<think>` part must not shift the split.
-    let mut msg = text_parts(["Why <think>?\n", "Розділ.\n\n".repeat(200).as_str()]);
+    // The split ignores a stripped `<think>` part and keeps indentation.
+    let mut msg = text_parts(["Why <think>?\n", "  Розділ.\n\n".repeat(200).as_str()]);
     let query = strip_recall(&msg.joined_text().unwrap()).into_owned();
     inject_recall(&mut msg, &query, "B", Some(find_split(&query, 2048)));
-    assert!(msg.joined_text().unwrap().contains(".\n\nB\n\nРозділ"));
+    assert!(msg.joined_text().unwrap().contains(".\n\nB\n\n  Розділ"));
 }
 #[test]
 fn centered_mmr_recall() {

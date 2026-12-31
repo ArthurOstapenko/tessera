@@ -328,11 +328,7 @@ impl DiskRecall {
             return Cow::Borrowed(prompt);
         };
         let (prefix, tail) = prompt.split_at(split_at);
-        Cow::Owned(format!(
-            "{}\n\n{block}\n\n{}",
-            prefix.trim_end(),
-            tail.trim_start()
-        ))
+        Cow::Owned(splice(prefix, &block, tail))
     }
 
     /// Snapshot of disk and RAM index telemetry.
@@ -792,7 +788,7 @@ fn inject_recall(msg: &mut Message, query: &str, block: &str, split_at: Option<u
         msg.content = Some(match split_at {
             Some(at) => {
                 let (prefix, tail) = query.split_at(at);
-                format!("{}\n\n{block}\n\n{}", prefix.trim_end(), tail.trim_start())
+                splice(prefix, block, tail)
             }
             None => format!("{block}\n\n{query}"),
         });
@@ -821,7 +817,7 @@ fn inject_recall(msg: &mut Message, query: &str, block: &str, split_at: Option<u
             if at <= end {
                 let local = at - seen;
                 let (prefix, tail) = text.split_at(local);
-                *text = format!("{}\n\n{block}\n\n{}", prefix.trim_end(), tail.trim_start());
+                *text = splice(prefix, block, tail);
                 return;
             }
             seen = end;
@@ -839,6 +835,12 @@ fn inject_recall(msg: &mut Message, query: &str, block: &str, split_at: Option<u
             text: format!("{block}\n\n"),
         },
     );
+}
+
+/// Puts `block` between the halves and keeps the tail indentation.
+fn splice(prefix: &str, block: &str, tail: &str) -> String {
+    let tail = tail.trim_start_matches(['\r', '\n']);
+    format!("{}\n\n{block}\n\n{tail}", prefix.trim_end())
 }
 
 fn find_split(prompt: &str, window_chars: usize) -> usize {
