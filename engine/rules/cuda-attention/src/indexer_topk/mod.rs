@@ -247,6 +247,8 @@ pub(crate) fn indexer_can_skip_tail(
     let readers = tree.readers_of(at);
     let min_w = if tree.chip.starts_with("sm_121") {
         2048
+    } else if tree.chip.starts_with("sm_89") {
+        4096
     } else if tree.chip.starts_with("sm_120") {
         8192
     } else {

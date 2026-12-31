@@ -54,6 +54,12 @@ tessera_lower::knob_table! {
     row_wide_min_width = 16_384, chip "sm_121";
     row_wide_max_rows = 96, chip "sm_121";
     row_full_min_width = 49_152, chip "sm_121";
+    target_splits = 16, rows 3..=8, chip "sm_89";
+    target_ctas = 256, rows 32..=64, chip "sm_89";
+    target_ctas = 512, rows 65..=128, chip "sm_89";
+    target_splits = 4, rows 65..=128, chip "sm_89";
+    min_row_width = 4096, chip "sm_89";
+    min_row_rows = 1, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -618,6 +624,10 @@ tessera_lower::kernel_module! {
     file = "topk.cu",
     base = crate::topk,
     rule = "fast_top_k",
+    over = [
+        row_groups = 2, chip "sm_89";
+        wide_groups = 1, chip "sm_89";
+    ],
     names = [
         "fast_top_k_hist",
         "fast_top_k_filter",
