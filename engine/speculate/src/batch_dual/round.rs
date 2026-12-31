@@ -85,6 +85,14 @@ pub trait SlotDraft<'a>: Sized {
     }
     /// Whether the last prompt row may join a prefill chunk.
     fn fast(p: &Prefill<Self::Pre>) -> bool;
+    /// Whether a guide picks the first answer token of `p`.
+    fn guided(_p: &Prefill<Self::Pre>) -> bool {
+        false
+    }
+    /// Whether `p` takes the next prompt-logprobs step.
+    fn lp_due(p: &Prefill<Self::Pre>) -> bool {
+        p.request.prompt_logprobs.is_some() && !(Self::guided(p) && p.rem() == 1)
+    }
     /// Returns the draft length policy for the batch.
     fn spec_len(&mut self, spec_len: SpecLen) -> SpecLen {
         spec_len

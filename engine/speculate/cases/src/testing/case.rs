@@ -225,6 +225,8 @@ pub struct Ask {
     /// Seeded sampling, one request for each seed.
     #[serde(default)]
     pub sampling: Option<Sampled>,
+    #[serde(default)]
+    pub prompt_logprobs: Option<usize>,
 }
 
 /// Seeded sampling settings and the seeds to run.

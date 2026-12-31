@@ -480,6 +480,9 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     fn fast(p: &Prefill<DFlashPre>) -> bool {
         p.request.fast_greedy() && p.d.guided.is_none()
     }
+    fn guided(p: &Prefill<DFlashPre>) -> bool {
+        p.d.guided.is_some() && p.request.max_tokens > 0
+    }
     fn spec_len(&mut self, spec_len: SpecLen) -> SpecLen {
         let spec_len = spec_len.with_block_size(self.block);
         self.timing = *spec_len.timing();
@@ -510,10 +513,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         r.admit_each(admitted, follower)
     }
     fn prefill(r: &mut Round<'a, Self>) -> Res<usize> {
-        if r.prefilling
-            .iter()
-            .any(|s| s.request.prompt_logprobs.is_some())
-        {
+        if r.prefilling.iter().any(Self::lp_due) {
             return r.prefill_prompt_lp();
         }
         if r.prefilling.iter().any(is_sampled_final) {

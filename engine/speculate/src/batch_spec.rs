@@ -434,6 +434,9 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
     fn fast(p: &Prefill<MtpPre>) -> bool {
         p.request.fast_greedy() && p.d.guided.is_none()
     }
+    fn guided(p: &Prefill<MtpPre>) -> bool {
+        p.d.guided.is_some() && p.request.max_tokens > 0
+    }
     fn ttt(&mut self) -> Option<&mut TttState> {
         self.dual.as_mut().map(|p| &mut p.dflash.ttt)
     }
@@ -474,10 +477,7 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
         r.resume_paused()
     }
     fn prefill(r: &mut BatchMtp<'a>) -> Res<usize> {
-        if r.prefilling
-            .iter()
-            .any(|s| s.request.prompt_logprobs.is_some())
-        {
+        if r.prefilling.iter().any(Self::lp_due) {
             return r.prefill_prompt_lp();
         }
         let phase = &r.prefilling[0].d.phase;

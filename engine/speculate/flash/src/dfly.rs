@@ -234,10 +234,7 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     }
 
     fn prefill(r: &mut BatchDfly<'a>) -> Res<usize> {
-        if r.prefilling
-            .iter()
-            .any(|s| s.request.prompt_logprobs.is_some())
-        {
+        if r.prefilling.iter().any(Self::lp_due) {
             return r.prefill_prompt_lp();
         }
         r.prefill_round()

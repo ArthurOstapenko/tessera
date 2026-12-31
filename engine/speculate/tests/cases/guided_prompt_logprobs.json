@@ -1,0 +1,62 @@
+[
+  {
+    "name": "mtp",
+    "model": {"ffn": 16, "masked": true, "seqs": 2},
+    "seeds": [11, 29],
+    "depths": [3],
+    "modes": ["batch"],
+    "host_only": true,
+    "asks": [
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "penalties", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "stacked", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 0, "guide": "penalties", "prompt_logprobs": 1}
+    ],
+    "want": {"distinct": true}
+  },
+  {
+    "name": "dflash",
+    "model": {"ffn": 16, "masked": true, "seqs": 2},
+    "drafter": {"kind": "dflash"},
+    "seeds": [11, 29],
+    "modes": ["batch"],
+    "host_only": true,
+    "asks": [
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "penalties", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "stacked", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 0, "guide": "penalties", "prompt_logprobs": 1}
+    ],
+    "want": {"distinct": true}
+  },
+  {
+    "name": "mtp_ranked",
+    "model": {"ffn": 16, "masked": true, "seqs": 2},
+    "seeds": [11, 29],
+    "depths": [3],
+    "modes": ["batch"],
+    "ranked": {"moe_tp": false},
+    "asks": [
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "penalties", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "stacked", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 0, "guide": "penalties", "prompt_logprobs": 1}
+    ],
+    "want": {"distinct": true}
+  },
+  {
+    "name": "dflash_ranked",
+    "model": {"ffn": 16, "masked": true, "seqs": 2},
+    "drafter": {"kind": "dflash"},
+    "seeds": [11, 29],
+    "modes": ["batch"],
+    "ranked": {"moe_tp": false},
+    "asks": [
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "penalties", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 12, "guide": "stacked", "prompt_logprobs": 1},
+      {"prompt": [3, 9, 4, 11, 2, 7], "max_tokens": 0, "guide": "penalties", "prompt_logprobs": 1}
+    ],
+    "want": {"distinct": true}
+  }
+]

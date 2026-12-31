@@ -287,6 +287,7 @@ fn greedy(case: &Case, built: &Built, baseline: &mut Engine) -> (Vec<Request>, V
             max_tokens: ask.max_tokens,
             guide: ask.guide.and_then(|g| guide(g, &tokens)),
             sampling: ask.sampling.as_ref().map(|s| s.of()).unwrap_or_default(),
+            prompt_logprobs: ask.prompt_logprobs,
             ..Request::default()
         };
         let mut request = make();
@@ -332,8 +333,22 @@ fn prompt(p: &Prompt, page: usize) -> Vec<u32> {
 fn plain(events: &[Event]) -> Vec<&Event> {
     let mut out = Vec::new();
     for e in events {
-        if !matches!(e, Event::Spec { .. } | Event::Kept(_)) {
+        if !matches!(
+            e,
+            Event::Spec { .. } | Event::Kept(_) | Event::PromptLogprobs(_)
+        ) {
             out.push(e);
+        }
+    }
+    out
+}
+
+/// Prompt tokens an answer scores, in order.
+fn scored(events: &[Event]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in events {
+        if let Event::PromptLogprobs(lps) = e {
+            out.extend(lps.iter().map(|lp| lp.token));
         }
     }
     out
@@ -361,6 +376,9 @@ fn check(case: &Case, mode: Mode, depth: usize, got: &[Got], wants: &[Vec<Event>
         } else {
             assert_eq!(plain(events), plain(want), "{}", at(i));
         }
+        // Speculative runs may also score tokens forced at admission.
+        let (s, w) = (scored(events), scored(want));
+        assert!(s.starts_with(&w), "{}: scored {s:?}, want {w:?}", at(i));
         if let Some(stats) = stats {
             assert_eq!(
                 SpecStats::from_events(events).counts(),

@@ -5,7 +5,9 @@ use super::round::{Prefill, Res, Round, RoundDraft, SlotDraft};
 use tessera_engine_hooks::sample::{
     DEFAULT_PROMPT_LP_MIB, PromptLpPlan, emit_prompt_lps, prompt_lp_chunk, send_done,
 };
-use tessera_engine_hooks::{Error, Reason, Row, TapsBuf, prompt_tail_split, split_len};
+use tessera_engine_hooks::{
+    Error, Reason, Row, TapsBuf, prefill_len, prompt_tail_split, split_len,
+};
 
 /// Hooks customizing `run_prompt_lp` for `RoundDraft` and `BatchMtp`.
 pub(crate) trait PromptLpHost<'a, D: SlotDraft<'a>> {
@@ -44,7 +46,7 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
     let idx = r
         .prefilling
         .iter()
-        .position(|s| s.request.prompt_logprobs.is_some())
+        .position(D::lp_due)
         .expect("prompt logprobs seq");
     let seq = r.prefilling.remove(idx).expect("prompt logprobs seq");
     let top_n = seq.request.prompt_logprobs.unwrap_or(0);
@@ -62,7 +64,9 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
         .bounded_chunk_cap(seq.slot)
         .unwrap_or(usize::MAX);
     let tail = prompt_tail_split(n, seq.start_pos, H::tail_split(r));
-    let len = split_len(n, pos0, (n - pos0).min(cap).min(bcap), tail);
+    // The guided final step takes a guided prompt's last row.
+    let len = prefill_len(n, pos0, cap.min(bcap), !D::guided(&seq));
+    let len = split_len(n, pos0, len, tail);
     let mut rows = Vec::with_capacity(len);
     crate::spec_loop::span(
         &mut rows,

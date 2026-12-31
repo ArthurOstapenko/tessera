@@ -342,6 +342,7 @@ pub fn fresh(r: &Request, ask: &Ask) -> Request {
         stop: r.stop.clone(),
         guide: ask.guide.and_then(|g| super::guide(g, &r.tokens)),
         sampling: r.sampling,
+        prompt_logprobs: r.prompt_logprobs,
         ..Request::default()
     }
 }
