@@ -112,7 +112,7 @@ impl Vocab {
     }
 
     fn matcher(&self, grammar: TopLevelGrammar) -> Result<Matcher, Error> {
-        let parser = self.factory.create_parser(grammar)?;
+        let parser = self.factory.create_parser(grammar).map_err(untraced)?;
         Ok(Matcher {
             inner: llguidance::Matcher::new(Ok(parser)),
             stops: self.stops.clone(),
@@ -198,4 +198,13 @@ impl Matcher {
     pub fn stopped(&self) -> bool {
         self.inner.is_stopped()
     }
+}
+
+/// Drops the backtrace llguidance adds to a caught panic.
+fn untraced(e: impl std::fmt::Display) -> Error {
+    let mut text = e.to_string();
+    if let Some(at) = text.find("\n<backtrace>") {
+        text.truncate(at);
+    }
+    text.into()
 }

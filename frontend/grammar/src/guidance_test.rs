@@ -52,6 +52,10 @@ fn step(m: &mut Matcher, bytes: &[u8]) {
 #[test]
 fn schema_steps() {
     let vocab = Vocab::new(&tokenizer(), &[EOS], ROWS).unwrap();
+    let props = serde_json::Map::from_iter((0..180).map(|i| (format!("p{i}"), json!({}))));
+    let big = json!({ "minProperties": 1, "additionalProperties": false, "properties": props });
+    let err = vocab.schema(big).err().unwrap().to_string();
+    assert!(!err.contains("<backtrace>"), "{err}");
     let schema = json!({ "type": "object", "properties": { "a": { "type": "integer" } },
         "required": ["a"], "additionalProperties": false });
     let mut m = vocab.schema(schema).unwrap();
