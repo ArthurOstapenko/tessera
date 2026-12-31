@@ -121,7 +121,8 @@ static __device__ spans lay_out(const table* t, const sizes& s) {
     p.att = p.q + r * q;
     p.k = p.att + r * q;
     p.v = p.k + r * kv;
-    p.mlp = p.v + r * kv;
+    // The up rows start at att.
+    p.mlp = p.att + r * max(q + 2 * kv, s.ffn);
     return p;
 }
 

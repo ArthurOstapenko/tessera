@@ -68,7 +68,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
     if warps != 32 {
         defines.push(("WARPS".into(), warps.to_string()));
     }
-    let floats = rows * (3 * hidden + 2 * heads + 2 * kv + ffn);
+    let floats = rows * (3 * hidden + heads + (heads + 2 * kv).max(ffn) + ffn);
     let work = (rows * layers * hidden * (heads + 2 * kv + 3 * ffn)) as f64;
     let resident = Resident::grid(threads as u32, floats * 4, Lane::Sum);
     let mut whole = step.resident(NAME, reads, &sizes, &ops, work, resident)?;
