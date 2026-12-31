@@ -28,10 +28,12 @@ pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 2048;
 pub(crate) const UNIFIED_PREPARED_STEPS: usize = (256 * 1024 * 1024) / 2048;
 /// Upper headroom-scaled plan step budget when host RAM permits.
 pub(crate) const MAX_UNIFIED_PLAN_STEPS: usize = 4 * 1024 * 1024;
-/// Max host headroom floor triggering unified-memory cache eviction (2 GiB).
-pub(crate) const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
-/// Critical host headroom floor for full cache wipe (1 GiB).
-pub(crate) const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
+/// Max host headroom floor triggering unified-memory cache eviction (4 GiB).
+pub(crate) const PRESSURE_FLOOR_MAX: u64 = 4 << 30;
+/// Critical host headroom floor for full cache wipe (2 GiB).
+pub(crate) const CRITICAL_FLOOR_MAX: u64 = 2 << 30;
+/// Max host reserve for discrete-GPU plan caches (2 GiB).
+pub(crate) const DISCRETE_FLOOR_MAX: u64 = 2 << 30;
 
 /// Scales unified graph `(cap, max_steps)` proportionally from a byte budget.
 fn unified_graph_budget(bytes: u64) -> (usize, usize) {
@@ -62,9 +64,15 @@ pub fn prepared_budget(unified: bool) -> usize {
     }
 }
 
+/// Host headroom reserve for discrete-GPU plan caches (`min(total/64, 2 GiB)`).
+pub(crate) fn discrete_floor(total: u64) -> u64 {
+    (total / 64).min(DISCRETE_FLOOR_MAX)
+}
+
 /// Host headroom floor triggering unified-memory cache eviction.
 pub(crate) fn pressure_floor(total: u64) -> u64 {
-    (total / 64).min(PRESSURE_FLOOR_MAX)
+    let div = if total >= LARGE_MEM_BYTES { 32 } else { 64 };
+    (total / div).min(PRESSURE_FLOOR_MAX)
 }
 
 /// Unified host headroom above the pressure floor.
@@ -82,7 +90,7 @@ pub fn host_excess(total: u64, avail: Option<u64>, unified: bool) -> Option<u64>
     } else if total == 0 {
         None
     } else {
-        avail.map(|a| unified_excess(total, Some(a)))
+        avail.map(|a| a.saturating_sub(discrete_floor(total)))
     }
 }
 
@@ -91,9 +99,9 @@ pub fn discrete_plan_budget(excess: u64) -> usize {
     ((excess / 4) / 2048).clamp(MAX_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64) as usize
 }
 
-/// Unified `(max_graphs, graph_steps, plan_steps)` scaled from headroom.
+/// Unified `(max_graphs, graph_steps, plan_steps)` split across caches.
 pub fn unified_budget(excess: u64) -> (usize, usize, usize) {
-    let plan_steps = ((excess / 4).saturating_mul(3) / 2048)
+    let plan_steps = ((excess / 8).saturating_mul(3) / 2048)
         .clamp(UNIFIED_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64)
         as usize;
     let (graphs, graph_steps) = unified_graph_budget(excess / 8);
@@ -102,7 +110,7 @@ pub fn unified_budget(excess: u64) -> (usize, usize, usize) {
 
 /// Host headroom floor triggering full unified-memory cache wipe.
 pub(crate) fn critical_floor(total: u64) -> u64 {
-    (total / 128).min(CRITICAL_FLOOR_MAX)
+    (pressure_floor(total) / 2).min(CRITICAL_FLOOR_MAX)
 }
 
 /// Cache eviction scope agreed across ranks under pressure.

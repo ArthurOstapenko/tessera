@@ -53,8 +53,8 @@ fn graph_budget_memory() {
     let (mg, ms) = (MAX_GRAPHS, MAX_GRAPH_STEPS);
     let (lg, ls) = (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS);
     let (up, mp) = (UNIFIED_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS);
-    let pf = PRESSURE_FLOOR_MAX;
-    let (g8, d0) = (8 << 30, MAX_PREPARED_STEPS);
+    let (pf, g8, d0) = (PRESSURE_FLOOR_MAX, 8 << 30, MAX_PREPARED_STEPS);
+    let (k, s5, t) = (1024u64, 524_288, 128 << 30);
     assert_eq!(graph_budget(0, false), (mg, ms));
     assert_eq!(graph_budget(LARGE_MEM_BYTES - 1, false), (mg, ms));
     assert_eq!(graph_budget(LARGE_MEM_BYTES, false), (lg, ls));
@@ -63,51 +63,52 @@ fn graph_budget_memory() {
     // GB10 is integrated without pinned-memory support.
     let gb10 = tessera_gpukit::Platform::preset("cuda", "sm_121").unwrap();
     assert!(gb10.integrated && !gb10.row.as_ref().unwrap().pinned);
-    assert_eq!(graph_budget(128 << 30, gb10.integrated), (lg, 524_288));
+    assert_eq!(graph_budget(t, gb10.integrated), (lg, s5));
     assert_eq!(prepared_budget(gb10.integrated), up);
     // Proportional unified budgets and OOM floors across 16..256 GiB.
-    let ub = |t, a| unified_budget(unified_excess(t, Some(a)));
+    let ub = |tot, av| unified_budget(unified_excess(tot, Some(av)));
     for (gib, init, crit, pres, avail, ample) in [
-        (16u64, (ug, us), 128u64, 256u64, 1024u64, (ug, us, 294_912)),
-        (32, (ug, us), 256, 512, 2560, (ug, us, 786_432)),
-        (64, (mg, ms), 512, 1024, 9 * 1024, (lg, 524_288, 3_145_728)),
-        (128, (lg, 524_288), 1024, 2048, 18 * 1024, (lg, ls, mp)),
-        (256, (lg, ls), 1024, 2048, 66 * 1024, (lg, ls, mp)),
+        (16u64, (ug, us), 128u64, 256u64, k, (ug, us, 147_456)),
+        (32, (ug, us), 256, 512, 2560, (ug, us, 393_216)),
+        (64, (mg, ms), k, 2 * k, 10 * k, (lg, s5, 1_572_864)),
+        (128, (lg, s5), 2 * k, 4 * k, 20 * k, (lg, ls, 3_145_728)),
+        (256, (lg, ls), 2 * k, 4 * k, 68 * k, (lg, ls, mp)),
     ] {
-        let (t, c, p, a) = (gib << 30, (crit << 20) - 1, (pres << 20) - 1, avail << 20);
-        assert_eq!(graph_budget(t, true), init);
-        assert_eq!(CacheTrim::unified(t, Some(c)), CacheTrim::Full);
-        assert_eq!(CacheTrim::unified(t, Some(p)), CacheTrim::Partial);
-        assert_eq!(CacheTrim::unified(t, Some(a)), CacheTrim::None);
-        assert_eq!((ub(t, p), ub(t, a)), ((ug, us, up), ample));
+        let (tot, c, p, a) = (gib << 30, (crit << 20) - 1, (pres << 20) - 1, avail << 20);
+        assert_eq!(graph_budget(tot, true), init);
+        assert_eq!(CacheTrim::unified(tot, Some(c)), CacheTrim::Full);
+        assert_eq!(CacheTrim::unified(tot, Some(p)), CacheTrim::Partial);
+        assert_eq!(CacheTrim::unified(tot, Some(a)), CacheTrim::None);
+        assert_eq!((ub(tot, p), ub(tot, a)), ((ug, us, up), ample));
     }
-    assert_eq!(graph_budget(0, true), (ug, us));
-    assert_eq!(graph_budget(512 << 30, true), (lg, ls));
+    assert!(graph_budget(0, true) == (ug, us) && graph_budget(512 << 30, true) == (lg, ls));
     assert_eq!(graph_budget(u64::MAX, true), (lg, ls));
     // Headroom-scaled unified budget preserves tight floors and caps growth.
-    assert_eq!(unified_excess(0, Some(64 << 30)), 0);
-    assert_eq!(unified_excess(128 << 30, None), 0);
-    assert_eq!(unified_excess(128 << 30, Some(pf)), 0);
-    assert_eq!(unified_excess(128 << 30, Some(pf + g8)), g8);
+    let (ue, he) = (unified_excess, host_excess);
+    assert!(ue(0, Some(64 << 30)) == 0 && ue(t, None) == 0 && ue(t, Some(pf)) == 0);
+    assert_eq!(ue(t, Some(pf + g8)), g8);
     for (ex, want, disc) in [
         (0, (ug, us, up), d0),
         (256 << 20, (ug, us, up), d0),
-        (2 << 30, (ug, us, 786_432), d0),
-        (4 << 30, (mg, ms, 1_572_864), 524_288),
-        (g8, (lg, 524_288, 3_145_728), 1_048_576),
-        (16 << 30, (lg, ls, mp), 2_097_152),
+        (2 << 30, (ug, us, 393_216), d0),
+        (4 << 30, (mg, ms, 786_432), s5),
+        (g8, (lg, s5, 1_572_864), 1_048_576),
+        (16 << 30, (lg, ls, 3_145_728), 2_097_152),
         (32 << 30, (lg, ls, mp), mp),
         (64 << 30, (lg, ls, mp), mp),
         (u64::MAX, (lg, ls, mp), mp),
     ] {
         assert_eq!((unified_budget(ex), discrete_plan_budget(ex)), (want, disc));
+        assert!(ex < (4 << 30) || ex == u64::MAX || (2 * want.2 + want.1) as u64 <= ex / 2048);
     }
-    let t = 128 << 30;
-    assert_eq!(host_excess(0, Some(64 << 30), false), None);
-    assert_eq!(host_excess(t, None, false), None);
-    assert_eq!(host_excess(t, None, true), Some(0));
-    assert_eq!(host_excess(t, Some(pf), false), Some(0));
-    assert_eq!(host_excess(t, Some(pf + g8), false), Some(g8));
+    let db = |g: u64, a: u64| discrete_plan_budget(he(g << 30, Some(a << 30), false).unwrap());
+    assert!(he(0, Some(64 << 30), false).is_none() && he(t, None, false).is_none());
+    assert!(he(t, None, true) == Some(0) && he(t, Some(pf), true) == Some(0));
+    assert!(he(t, Some(6 << 30), true) == Some(2 << 30) && he(t, Some(pf + g8), true) == Some(g8));
+    // Discrete hosts keep min(total/64, 2 GiB) at >= 64 GiB.
+    assert!(db(32, 6) == 720_896 && db(64, 4) == 393_216);
+    assert!(db(128, 6) == 524_288 && db(256, 10) == 1_048_576);
+    assert!(he(t, Some(2 << 30), false) == Some(0) && he(t, Some(4 << 30), false) == Some(2 << 30));
 }
 
 #[test]
@@ -165,8 +166,11 @@ fn pressure_levels() {
         (128 << 30, Some(PRESSURE_FLOOR_MAX - 1), CacheTrim::Partial),
         (128 << 30, Some(CRITICAL_FLOOR_MAX), CacheTrim::Partial),
         (128 << 30, Some(CRITICAL_FLOOR_MAX - 1), CacheTrim::Full),
-        (64 << 30, Some(512 << 20), CacheTrim::Partial),
-        (64 << 30, Some((512 << 20) - 1), CacheTrim::Full),
+        (64 << 30, Some(2 << 30), CacheTrim::None),
+        (64 << 30, Some(1 << 30), CacheTrim::Partial),
+        (64 << 30, Some((1 << 30) - 1), CacheTrim::Full),
+        ((64 << 30) - 1, Some((1 << 30) - 1), CacheTrim::None),
+        ((64 << 30) - 1, Some((1 << 30) - 2), CacheTrim::Partial),
     ] {
         assert_eq!(CacheTrim::unified(tot, avail), want);
     }
