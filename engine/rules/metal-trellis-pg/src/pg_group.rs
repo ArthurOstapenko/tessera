@@ -95,7 +95,9 @@ fn group_ind_entry(order: u8) -> &'static str {
         self.bm,
         self.grid_x,
         usize::from(self.swap),
-        self.turn_x
+        self.turn_x,
+        self.grid_x2,
+        self.grid_x3
     ],
     work = self.rows + self.count,
     guess = GUESS,
@@ -114,6 +116,8 @@ fn group_ind_entry(order: u8) -> &'static str {
         self.grid_x,
         self.swap,
         self.turn_x,
+        self.grid_x2,
+        self.grid_x3,
         self.order,
     )),
     shared,
@@ -126,6 +130,8 @@ struct MetalGroupIndirect {
     grid_x: usize,
     swap: bool,
     turn_x: usize,
+    grid_x2: usize,
+    grid_x3: usize,
     order: u8,
 }
 
@@ -149,8 +155,8 @@ fn group_ind_launches(g: &MetalGroupIndirect, step: &Step) -> Vec<Launch> {
         Arg::count(g.grid_x),
         Arg::count(usize::from(g.swap)),
         Arg::count(g.turn_x),
-        Arg::count(0),
-        Arg::count(0),
+        Arg::count(g.grid_x2),
+        Arg::count(g.grid_x3),
     ];
     vec![Launch {
         args,
@@ -219,6 +225,37 @@ pub(crate) fn group_draft_for(
         grid_x,
         swap,
         turn_x,
+        grid_x2: 0,
+        grid_x3: 0,
+        order,
+    };
+    Draft::new(group, [ids], meta_len(rows, count, bm) + extra)
+}
+
+/// Grouping draft for fused MoE chains with indirect slots.
+pub(crate) fn group_draft_chain(
+    rows: usize,
+    count: usize,
+    first: usize,
+    bm: usize,
+    ids: Read,
+    slots: Option<[usize; 4]>,
+    order: u8,
+) -> Draft {
+    let Some([grid_x, turn_x, grid_x2, grid_x3]) = slots else {
+        return group_draft_for(rows, count, first, bm, ids, None, order);
+    };
+    let extra = if order >= 5 { 18 } else { 12 };
+    let group = MetalGroupIndirect {
+        rows,
+        count,
+        first,
+        bm,
+        grid_x,
+        swap: false,
+        turn_x,
+        grid_x2,
+        grid_x3,
         order,
     };
     Draft::new(group, [ids], meta_len(rows, count, bm) + extra)

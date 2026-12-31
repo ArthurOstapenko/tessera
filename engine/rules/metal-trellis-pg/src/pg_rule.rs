@@ -2,8 +2,8 @@
 
 use crate::pg_group::{GroupMode, group_draft_for, indirect_meta_offset, pick_turn_draft};
 use crate::pg_meta::{
-    pg_bm_for, pg_nax_entry, pg_nax_name, pg_sg_nblk, pg_sg_threads, pg_split_on, pg_split_order,
-    pg_swiz4_on, pg_tx_entry, pg_tx_mode, pg_tx_smem, pg_ws_name, pg_ws32_for,
+    pg_bm_for, pg_nax_entry, pg_nax_name, pg_rot_entry, pg_sg_nblk, pg_sg_threads, pg_split_on,
+    pg_split_order, pg_swiz4_on, pg_tx_entry, pg_tx_mode, pg_tx_smem, pg_ws_name, pg_ws32_for,
 };
 use crate::pg_split::{
     PickedTrellisPfSwizMetal, PickedTrellisSkSwizMetal, pf_swiz_draft, sk_swiz_draft,
@@ -33,6 +33,9 @@ tessera_lower::knob_table! {
     pg_tx_bm = 32, chip "applegpu_g17d";
     pg_tx_s10 = 0, knob 0..=5;
     pg_tx_s10 = 5, chip "applegpu_g17d";
+    pg_chain = 1, knob 0..=1;
+    pg_gu_fuse = 0, knob 0..=3;
+    pg_gu_fuse = 2, chip "applegpu_g17d";
     pg_ws32, knob 0..=11, dynamic;
     pg_ws32_hi, knob 0..=11, unset;
     pg_ws32_max_rows = 240, knob 0..=1024;
@@ -40,6 +43,9 @@ tessera_lower::knob_table! {
     pg_lpt = 1, knob 0..=3;
     pg_swiz4 = 0, knob 0..=1;
     pg_split_nr = 0, knob 0..=1;
+    dn_splits, knob 1..=8, unset;
+    grp_split_gu = 0, knob 0..=1;
+    grp_split_gu = 1, chip "applegpu_g17d";
     group_heavy_first = 0, knob 0..=1;
     group_heavy_first = 1, chip "applegpu_g17d";
     indirect_dispatch = 0, knob 0..=1;
@@ -48,10 +54,10 @@ tessera_lower::knob_table! {
 
 /// Companion knob reader combining base and picked-group tables.
 #[derive(Clone, Copy)]
-struct PgKnobs<'a> {
+pub(crate) struct PgKnobs<'a> {
     tree: &'a Tree<'a>,
     rows: usize,
-    pg: PgTune<'a>,
+    pub(crate) pg: PgTune<'a>,
 }
 
 impl<'a> PgKnobs<'a> {
@@ -88,8 +94,15 @@ impl<'a> PgKnobs<'a> {
     }
 }
 
-/// Chooses the K-split factor for grouped picked expert decode.
-fn split_k_grouped(knobs: PgKnobs<'_>, rows: usize, count: usize, n: usize, k: usize) -> usize {
+/// Chooses grouped picked K-split factor with width multiplier.
+pub(crate) fn split_k_width(
+    knobs: PgKnobs<'_>,
+    rows: usize,
+    count: usize,
+    n: usize,
+    k: usize,
+    width: usize,
+) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 || k < knobs.base("grp_split_min_k", 4096) || n > knobs.grp_split_max_n() {
         return 1;
@@ -105,7 +118,7 @@ fn split_k_grouped(knobs: PgKnobs<'_>, rows: usize, count: usize, n: usize, k: u
     let active = (c * (1.0 - (1.0 - 1.0 / c).powi(rows.min(i32::MAX as usize) as i32)))
         .ceil()
         .max(1.0) as usize;
-    let base = (n / BLOCK) * active;
+    let base = (n / BLOCK) * width * active;
     if base >= goal {
         return 1;
     }
@@ -114,6 +127,47 @@ fn split_k_grouped(knobs: PgKnobs<'_>, rows: usize, count: usize, n: usize, k: u
         .grp_split_cap(|| if rows <= 12 { 8 } else { 4 })
         .min(ibs);
     let want = goal.div_ceil(base.max(1)).clamp(1, cap);
+    (2..=want)
+        .rev()
+        .find(|d| ibs.is_multiple_of(*d))
+        .unwrap_or(want)
+}
+
+/// Chooses the K-split factor for grouped picked expert decode.
+fn split_k_grouped(knobs: PgKnobs<'_>, rows: usize, count: usize, n: usize, k: usize) -> usize {
+    split_k_width(knobs, rows, count, n, k, 1)
+}
+
+/// Chooses the K-split factor for chained grouped `down` projection.
+pub(crate) fn dn_splits_for(knobs: PgKnobs<'_>, tree: &Tree, down: Coded, top_k: usize) -> usize {
+    let ibs = down.k / BLOCK;
+    if ibs <= 1 {
+        return 1;
+    }
+    if let Some(s) = knobs.pg.dn_splits() {
+        return s.clamp(1, ibs);
+    }
+    let base = split_k_grouped(knobs, down.rows, down.count, down.n, down.k);
+    if base > 1 || tree.chip != "applegpu_g17d" || ibs < 4 {
+        return base;
+    }
+    let m = down.rows / top_k.max(1);
+    let want = if down.rows <= 12 {
+        6
+    } else if m <= 8 {
+        3
+    } else if m <= 24 {
+        2
+    } else {
+        1
+    };
+    if want <= 1 {
+        return 1;
+    }
+    let cap = knobs
+        .pg
+        .grp_split_cap(|| if down.rows <= 12 { 8 } else { 4 });
+    let want = want.min(cap).min(ibs);
     (2..=want)
         .rev()
         .find(|d| ibs.is_multiple_of(*d))
@@ -135,6 +189,27 @@ fn pg_kernel_source(split_nr: bool, entry: &'static str) -> Source {
     } else {
         tx_source(entry)
     }
+}
+
+/// Shared `load_key` for grouped split-K NAX and scalar PSOs.
+pub(crate) fn pg_sk_load_key(
+    site: Coded,
+    splits: usize,
+    su: ScaleForm,
+    bm: usize,
+    tag: (u8, u8, bool, bool),
+) -> u64 {
+    tessera_lower::load_key((
+        site.rows,
+        site.n,
+        site.k,
+        site.repeat,
+        splits,
+        su,
+        bm,
+        tag,
+        site.form.name(),
+    ))
 }
 
 /// Shared split-K load model for grouped decode PSOs.
@@ -176,7 +251,13 @@ pub(crate) fn pg_sk_load_for(
 /// Non-split Metal 4 grouped tensor-op decode kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = pg_kernel_name(&self.site, self.split_nr, self.ws32, self.swiz4, 1),
+    name = pg_kernel_name(
+        &self.site,
+        self.split_nr,
+        self.ws32,
+        self.swiz4,
+        if self.rot_out.is_some() { 3 } else { 2 },
+    ),
     sizes = [self.site.rows, self.site.n, self.site.k],
     work = self.site.rows * self.site.n * self.site.k / if self.split_nr { 2 } else { 1 },
     guess = GUESS,
@@ -191,18 +272,21 @@ pub(crate) fn pg_sk_load_for(
     launches = pg_launches,
     load = pg_load,
 )]
-struct PickedTrellisPgMetal {
-    site: Coded,
-    bits: u32,
-    book: u32,
-    bm: usize,
-    scales: [ScaleForm; 2],
-    turned_at: Option<usize>,
-    indirect: bool,
-    s10: u8,
-    ws32: u8,
-    swiz4: bool,
-    split_nr: bool,
+pub(crate) struct PickedTrellisPgMetal {
+    pub(crate) site: Coded,
+    pub(crate) bits: u32,
+    pub(crate) book: u32,
+    pub(crate) bm: usize,
+    pub(crate) scales: [ScaleForm; 2],
+    pub(crate) turned_at: Option<usize>,
+    pub(crate) indirect: bool,
+    pub(crate) s10: u8,
+    pub(crate) xh_off: usize,
+    pub(crate) ind_slot: usize,
+    pub(crate) rot_out: Option<(usize, usize, ScaleForm)>,
+    pub(crate) ws32: u8,
+    pub(crate) swiz4: bool,
+    pub(crate) split_nr: bool,
 }
 
 fn pg_threads(p: &PickedTrellisPgMetal) -> usize {
@@ -214,12 +298,21 @@ fn pg_threads(p: &PickedTrellisPgMetal) -> usize {
 }
 
 fn pg_accepts(p: &PickedTrellisPgMetal, input: usize, form: &dyn Stored) -> bool {
+    if let Some((at, _, su)) = p.rot_out
+        && input == at
+    {
+        return su.matches(form);
+    }
     grouped_accepts(&p.site, p.scales, p.turned_at, input, form)
 }
 
 fn pg_entry(p: &PickedTrellisPgMetal) -> &'static str {
+    let kind = if p.rot_out.is_some() { 3 } else { 2 };
     if p.split_nr {
-        return pg_nax_entry(p.bm, p.ws32, 1);
+        return pg_nax_entry(p.bm, p.ws32, kind);
+    }
+    if p.rot_out.is_some() {
+        return pg_rot_entry(p.bm, p.ws32, p.swiz4);
     }
     pg_tx_entry(p.bm, p.bits, false, p.s10, p.ws32, p.swiz4)
 }
@@ -251,7 +344,7 @@ fn pg_launches(p: &PickedTrellisPgMetal, step: &Step) -> Vec<Launch> {
     let shape = if p.indirect {
         Shape::indirect(
             step.reads[2],
-            indirect_meta_offset(p.site.rows, p.site.count, p.bm, 0),
+            indirect_meta_offset(p.site.rows, p.site.count, p.bm, p.ind_slot),
             th,
         )
     } else {
@@ -263,7 +356,12 @@ fn pg_launches(p: &PickedTrellisPgMetal, step: &Step) -> Vec<Launch> {
     let mut args = picked_scale_args(&p.site, p.scales, step, p.bits, p.book);
     args.push(Arg::value(&p.site.cap));
     if let Some(at) = p.turned_at {
-        args.push(step.read(at));
+        args.push(Arg::at(step.reads[at], p.xh_off));
+    }
+    if let Some((at, su_first, su)) = p.rot_out {
+        args.push(Arg::at(step.reads[at], su_first * p.site.n));
+        let mode = su.code();
+        args.push(Arg::value(&mode));
     }
     vec![Launch { args, shape }]
 }
@@ -271,7 +369,7 @@ fn pg_launches(p: &PickedTrellisPgMetal, step: &Step) -> Vec<Launch> {
 /// Split-K partial product for Metal 4 grouped decode.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = pg_kernel_name(&self.site, self.split_nr, self.ws32, self.swiz4, 0),
+    name = pg_kernel_name(&self.site, self.split_nr, self.ws32, self.swiz4, 1),
     sizes = [self.site.rows, self.site.n, self.site.k, self.splits],
     work = self.site.rows * self.site.n * self.site.k / if self.split_nr { 2 } else { 1 },
     guess = GUESS,
@@ -285,30 +383,28 @@ fn pg_launches(p: &PickedTrellisPgMetal, step: &Step) -> Vec<Launch> {
     source = pg_kernel_source(self.split_nr, pg_sk_entry(self)),
     launches = pg_sk_launches,
     load = pg_sk_load,
-    load_key = tessera_lower::load_key((
-        self.site.rows,
-        self.site.n,
-        self.site.k,
-        self.site.repeat,
+    load_key = pg_sk_load_key(
+        self.site,
         self.splits,
         self.su,
         self.bm,
         (self.s10, self.ws32, self.swiz4, self.split_nr),
-        self.site.form.name(),
-    )),
+    ),
 )]
-struct PickedTrellisPgSkMetal {
-    site: Coded,
-    bits: u32,
-    splits: usize,
-    su: ScaleForm,
-    bm: usize,
-    indirect: bool,
-    s10: u8,
-    turned_at: Option<usize>,
-    ws32: u8,
-    swiz4: bool,
-    split_nr: bool,
+pub(crate) struct PickedTrellisPgSkMetal {
+    pub(crate) site: Coded,
+    pub(crate) bits: u32,
+    pub(crate) splits: usize,
+    pub(crate) su: ScaleForm,
+    pub(crate) bm: usize,
+    pub(crate) indirect: bool,
+    pub(crate) s10: u8,
+    pub(crate) turned_at: Option<usize>,
+    pub(crate) xh_off: usize,
+    pub(crate) ind_slot: usize,
+    pub(crate) ws32: u8,
+    pub(crate) swiz4: bool,
+    pub(crate) split_nr: bool,
 }
 
 fn pg_sk_layout(k: &PickedTrellisPgSkMetal) -> (usize, usize) {
@@ -321,7 +417,7 @@ fn pg_sk_layout(k: &PickedTrellisPgSkMetal) -> (usize, usize) {
 
 fn pg_sk_entry(k: &PickedTrellisPgSkMetal) -> &'static str {
     if k.split_nr {
-        return pg_nax_entry(k.bm, k.ws32, 0);
+        return pg_nax_entry(k.bm, k.ws32, 1);
     }
     pg_tx_entry(k.bm, k.bits, true, k.s10, k.ws32, k.swiz4)
 }
@@ -362,7 +458,7 @@ pub(crate) fn pg_sk_launch_for(
     su: ScaleForm,
     (blk, th): (usize, usize),
     (indirect, slot, shift): (bool, usize, usize),
-    xh: Option<usize>,
+    xh: Option<(usize, usize)>,
     step: &Step,
 ) -> Vec<Launch> {
     let shape = if indirect {
@@ -384,8 +480,8 @@ pub(crate) fn pg_sk_launch_for(
     ];
     args.extend([s.rows, s.n, s.k, s.count, s.repeat, s.first].map(Arg::count));
     args.extend([Arg::value(&bits), Arg::count(splits), Arg::value(&su_code)]);
-    if let Some(at) = xh {
-        args.push(step.read(at));
+    if let Some((at, off)) = xh {
+        args.push(Arg::at(step.reads[at], off));
     }
     vec![Launch { args, shape }]
 }
@@ -396,8 +492,8 @@ fn pg_sk_launches(k: &PickedTrellisPgSkMetal, step: &Step) -> Vec<Launch> {
         (k.splits, k.bm, k.bits),
         k.su,
         pg_sk_layout(k),
-        (k.indirect, 0, 0),
-        k.turned_at,
+        (k.indirect, k.ind_slot, 0),
+        k.turned_at.map(|at| (at, k.xh_off)),
         step,
     )
 }
@@ -455,6 +551,8 @@ fn grp_split_tx(
         indirect: mode.indirect,
         s10,
         turned_at,
+        xh_off: 0,
+        ind_slot: 0,
         ws32,
         swiz4,
         split_nr,
@@ -479,6 +577,7 @@ fn grp_split_tx(
             su: scales[0],
             bm,
             indirect: mode.indirect,
+            xh_off: 0,
             ind_slot: 4,
             ws32,
         };
@@ -551,6 +650,15 @@ fn propose_pg(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         mode
     };
+    if matches!(pg_bm, 16 | 32 | 64)
+        && bits == 6
+        && pg_s10 == 5
+        && tune.pg_chain() != 0
+        && let Some(chained) =
+            crate::chain::try_pg_chain(tree, at, site, scales, &reads, knobs, (pg_mode, pg_bm))
+    {
+        return Some(chained);
+    }
     let splits = split_k_grouped(knobs, site.rows, site.count, site.n, site.k);
     if splits > 1 {
         return Some(grp_split_tx(
@@ -599,6 +707,9 @@ fn propose_pg(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         turned_at: tx_turned,
         indirect: pg_mode.indirect,
         s10: pg_s10,
+        xh_off: 0,
+        ind_slot: 0,
+        rot_out: None,
         ws32: pg_ws32,
         swiz4: pg_swiz4,
         split_nr: pg_split,
@@ -614,7 +725,9 @@ fn propose_pg(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             scales,
             turned_at,
             indirect: pg_mode.indirect,
+            xh_off: 0,
             ind_slot: 4,
+            rot_out: None,
             ws32: pg_ws32,
         };
         drafts.push(pf_swiz_draft(nax_idx, swiz, &tx_reads, site.rows * site.n));

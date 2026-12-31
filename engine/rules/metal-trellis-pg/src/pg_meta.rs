@@ -116,21 +116,21 @@ fn pg_ws_row(ws32: u8, swiz4: bool) -> usize {
 /// Kernel name base for `s10 = 5` `ws32` variants.
 pub(crate) fn pg_ws_name(ws32: u8, swiz4: bool, kind: u8) -> &'static str {
     #[rustfmt::skip]
-    const TABLE: [[&str; 2]; 14] = [
-        ["picked_metal_pgtx_sk_t", "picked_metal_pgtx_t"],
-        ["picked_metal_pgtx_sk_s16_t", "picked_metal_pgtx_s16_t"],
-        ["picked_metal_pgtx_sk_s10_t", "picked_metal_pgtx_s10_t"],
-        ["picked_metal_pgtx_sk_bn64_t", "picked_metal_pgtx_s10_t"],
-        ["picked_metal_pgtx_sk_w40_t", "picked_metal_pgtx_w40_t"],
-        ["picked_metal_pgtx_sk_s16p_t", "picked_metal_pgtx_s16p_t"],
-        ["picked_metal_pgtx_sk_w40p_t", "picked_metal_pgtx_w40p_t"],
-        ["picked_metal_pgtx_sk_bn64p_t", "picked_metal_pgtx_sg4w40_t"],
-        ["picked_metal_pgtx_sk_kc16_t", "picked_metal_pgtx_kc16_t"],
-        ["picked_metal_pgtx_sk_bn64p_t", "picked_metal_pgtx_w40p_t"],
-        ["picked_metal_pgtx_sk_s10p_t", "picked_metal_pgtx_s10p_t"],
-        ["picked_metal_pgtx_sk_bn64r_t", "picked_metal_pgtx_s10p_t"],
-        ["picked_metal_pgtx_sk_s16p4_t", "picked_metal_pgtx_s16p4_t"],
-        ["picked_metal_pgtx_sk_w40p4_t", "picked_metal_pgtx_w40p4_t"],
+    const TABLE: [[&str; 4]; 14] = [
+        ["picked_metal_gusk_t", "picked_metal_pgtx_sk_t", "picked_metal_pgtx_t", "picked_metal_pgtx_rot_t"],
+        ["picked_metal_gusk_s16_t", "picked_metal_pgtx_sk_s16_t", "picked_metal_pgtx_s16_t", "picked_metal_pgtx_rot_s16_t"],
+        ["picked_metal_gusk_s10_t", "picked_metal_pgtx_sk_s10_t", "picked_metal_pgtx_s10_t", "picked_metal_pgtx_rot_s10_t"],
+        ["picked_metal_gusk_bn64_t", "picked_metal_pgtx_sk_bn64_t", "picked_metal_pgtx_s10_t", "picked_metal_pgtx_rot_s10_t"],
+        ["picked_metal_gusk_w40_t", "picked_metal_pgtx_sk_w40_t", "picked_metal_pgtx_w40_t", "picked_metal_pgtx_rot_w40_t"],
+        ["picked_metal_gusk_s16p_t", "picked_metal_pgtx_sk_s16p_t", "picked_metal_pgtx_s16p_t", "picked_metal_pgtx_rot_s16p_t"],
+        ["picked_metal_gusk_w40p_t", "picked_metal_pgtx_sk_w40p_t", "picked_metal_pgtx_w40p_t", "picked_metal_pgtx_rot_w40p_t"],
+        ["picked_metal_gusk_bn64p_t", "picked_metal_pgtx_sk_bn64p_t", "picked_metal_pgtx_sg4w40_t", "picked_metal_pgtx_rot_sg4w40_t"],
+        ["picked_metal_gusk_kc16_t", "picked_metal_pgtx_sk_kc16_t", "picked_metal_pgtx_kc16_t", "picked_metal_pgtx_rot_kc16_t"],
+        ["picked_metal_gusk_bn64p_t", "picked_metal_pgtx_sk_bn64p_t", "picked_metal_pgtx_w40p_t", "picked_metal_pgtx_rot_w40p_t"],
+        ["picked_metal_gusk_s10p_t", "picked_metal_pgtx_sk_s10p_t", "picked_metal_pgtx_s10p_t", "picked_metal_pgtx_rot_s10p_t"],
+        ["picked_metal_gusk_bn64r_t", "picked_metal_pgtx_sk_bn64r_t", "picked_metal_pgtx_s10p_t", "picked_metal_pgtx_rot_s10p_t"],
+        ["picked_metal_gusk_s16p4_t", "picked_metal_pgtx_sk_s16p4_t", "picked_metal_pgtx_s16p4_t", "picked_metal_pgtx_rot_s16p4_t"],
+        ["picked_metal_gusk_w40p4_t", "picked_metal_pgtx_sk_w40p4_t", "picked_metal_pgtx_w40p4_t", "picked_metal_pgtx_rot_w40p4_t"],
     ];
     TABLE[pg_ws_row(ws32, swiz4)][kind as usize]
 }
@@ -161,64 +161,76 @@ pub(crate) fn pg_tx_smem(bm: usize, s10: u8, ws32: u8, split: bool) -> usize {
     }
 }
 
-// Per-variant `s10 = 5` entries: `[sksg, txsg]`.
-#[rustfmt::skip]
-const PG16_K3: [[&str; 2]; 12] = [
-    ["tm_pg16sksg_k3_t", "tm_pg16txsg_k3_t"],
-    ["tm_pg16sksg_s16_k3_t", "tm_pg16txsg_s16_k3_t"],
-    ["tm_pg16sksg_s10_k3_t", "tm_pg16txsg_s10_k3_t"],
-    ["tm_pg16sksg_bn64_k3_t", "tm_pg16txsg_s10_k3_t"],
-    ["tm_pg16sksg_w40_k3_t", "tm_pg16txsg_w40_k3_t"],
-    ["tm_pg16sksg_s16p_k3_t", "tm_pg16txsg_s16p_k3_t"],
-    ["tm_pg16sksg_w40p_k3_t", "tm_pg16txsg_w40p_k3_t"],
-    ["tm_pg16sksg_bn64p_k3_t", "tm_pg16txsg_sg4w40_k3_t"],
-    ["tm_pg16sksg_kc16_k3_t", "tm_pg16txsg_kc16_k3_t"],
-    ["tm_pg16sksg_bn64p_k3_t", "tm_pg16txsg_w40p_k3_t"],
-    ["tm_pg16sksg_s10p_k3_t", "tm_pg16txsg_s10p_k3_t"],
-    ["tm_pg16sksg_bn64r_k3_t", "tm_pg16txsg_s10p_k3_t"],
-];
+macro_rules! pg_row {
+    ($bm:literal, $g:literal, $t:literal, $nax:literal) => {
+        [
+            concat!("tm_pg", $bm, "gusk", $g, $nax, "_k3_t"),
+            concat!("tm_pg", $bm, "sksg", $g, $nax, "_k3_t"),
+            concat!("tm_pg", $bm, "txsg", $t, $nax, "_k3_t"),
+            concat!("tm_pg", $bm, "txrot", $t, $nax, "_k3_t"),
+        ]
+    };
+}
 
-#[rustfmt::skip]
-const PG32_K3: [[&str; 2]; 14] = [
-    ["tm_pg32sksg_k3_t", "tm_pg32txsg_k3_t"],
-    ["tm_pg32sksg_s16_k3_t", "tm_pg32txsg_s16_k3_t"],
-    ["tm_pg32sksg_s10_k3_t", "tm_pg32txsg_s10_k3_t"],
-    ["tm_pg32sksg_bn64_k3_t", "tm_pg32txsg_s10_k3_t"],
-    ["tm_pg32sksg_w40_k3_t", "tm_pg32txsg_w40_k3_t"],
-    ["tm_pg32sksg_s16p_k3_t", "tm_pg32txsg_s16p_k3_t"],
-    ["tm_pg32sksg_w40p_k3_t", "tm_pg32txsg_w40p_k3_t"],
-    ["tm_pg32sksg_bn64p_k3_t", "tm_pg32txsg_sg4w40_k3_t"],
-    ["tm_pg32sksg_kc16_k3_t", "tm_pg32txsg_kc16_k3_t"],
-    ["tm_pg32sksg_bn64p_k3_t", "tm_pg32txsg_w40p_k3_t"],
-    ["tm_pg32sksg_s10p_k3_t", "tm_pg32txsg_s10p_k3_t"],
-    ["tm_pg32sksg_bn64r_k3_t", "tm_pg32txsg_s10p_k3_t"],
-    ["tm_pg32sksg_s16p4_k3_t", "tm_pg32txsg_s16p4_k3_t"],
-    ["tm_pg32sksg_w40p4_k3_t", "tm_pg32txsg_w40p4_k3_t"],
-];
+macro_rules! pg_base_rows {
+    ($bm:literal, $nax:literal, $r11g:literal $(, ($eg:literal, $et:literal))*) => {
+        [
+            pg_row!($bm, "", "", $nax),
+            pg_row!($bm, "_s16", "_s16", $nax),
+            pg_row!($bm, "_s10", "_s10", $nax),
+            pg_row!($bm, "_bn64", "_s10", $nax),
+            pg_row!($bm, "_w40", "_w40", $nax),
+            pg_row!($bm, "_s16p", "_s16p", $nax),
+            pg_row!($bm, "_w40p", "_w40p", $nax),
+            pg_row!($bm, "_bn64p", "_sg4w40", $nax),
+            pg_row!($bm, "_kc16", "_kc16", $nax),
+            pg_row!($bm, "_bn64p", "_w40p", $nax),
+            pg_row!($bm, "_s10p", "_s10p", $nax),
+            pg_row!($bm, $r11g, "_s10p", $nax),
+            $(pg_row!($bm, $eg, $et, $nax),)*
+        ]
+    };
+}
+
+macro_rules! pg64_rows {
+    ($nax:literal, $r5g:literal) => {
+        [
+            pg_row!("64", "_s16p", "_s16p", $nax),
+            pg_row!("64", "_bn64p", "_s16p", $nax),
+            pg_row!("64", "_w40p", "_w40p", $nax),
+            pg_row!("64", "_bn64p", "_w40p", $nax),
+            pg_row!("64", "_s10p", "_s10p", $nax),
+            pg_row!("64", $r5g, "_s10p", $nax),
+        ]
+    };
+}
+
+fn pg64_row(ws32: u8) -> usize {
+    match ws32 {
+        1 | 2 | 5 | 8 => 0,
+        3 | 7 => 1,
+        9 => 3,
+        10 => 4,
+        11 => 5,
+        _ => 2,
+    }
+}
+
+// Per-variant `s10 = 5` entries: `[gusk, sksg, txsg, txrot]`.
+const PG16_K3: [[&str; 4]; 12] = pg_base_rows!("16", "", "_bn64r");
+const PG32_K3: [[&str; 4]; 14] = pg_base_rows!(
+    "32",
+    "",
+    "_bn64r",
+    ("_s16p4", "_s16p4"),
+    ("_w40p4", "_w40p4")
+);
+const PG64_K3: [[&str; 4]; 6] = pg64_rows!("", "_bn64r");
 
 fn pg_s10_k3(bm: usize, ws32: u8, swiz4: bool, kind: usize) -> &'static str {
     match bm {
         16 => PG16_K3[pg_ws_row(ws32, false)][kind],
-        64 => {
-            #[rustfmt::skip]
-            const PG64: [[&str; 2]; 6] = [
-                ["tm_pg64sksg_s16p_k3_t", "tm_pg64txsg_s16p_k3_t"],
-                ["tm_pg64sksg_bn64p_k3_t", "tm_pg64txsg_s16p_k3_t"],
-                ["tm_pg64sksg_w40p_k3_t", "tm_pg64txsg_w40p_k3_t"],
-                ["tm_pg64sksg_bn64p_k3_t", "tm_pg64txsg_w40p_k3_t"],
-                ["tm_pg64sksg_s10p_k3_t", "tm_pg64txsg_s10p_k3_t"],
-                ["tm_pg64sksg_bn64r_k3_t", "tm_pg64txsg_s10p_k3_t"],
-            ];
-            let r = match ws32 {
-                1 | 2 | 5 | 8 => 0,
-                3 | 7 => 1,
-                9 => 3,
-                10 => 4,
-                11 => 5,
-                _ => 2,
-            };
-            PG64[r][kind]
-        }
+        64 => PG64_K3[pg64_row(ws32)][kind],
         _ => PG32_K3[pg_ws_row(ws32, swiz4)][kind],
     }
 }
@@ -226,123 +238,104 @@ fn pg_s10_k3(bm: usize, ws32: u8, swiz4: bool, kind: usize) -> &'static str {
 /// Kernel name base for pure-NAX `nr >= 4` `ws32` variants.
 pub(crate) fn pg_nax_name(ws32: u8, kind: u8) -> &'static str {
     #[rustfmt::skip]
-    const TABLE: [[&str; 2]; 12] = [
-        ["picked_metal_pgtx_sk_nax_t", "picked_metal_pgtx_nax_t"],
-        ["picked_metal_pgtx_sk_s16_nax_t", "picked_metal_pgtx_s16_nax_t"],
-        ["picked_metal_pgtx_sk_s10_nax_t", "picked_metal_pgtx_s10_nax_t"],
-        ["picked_metal_pgtx_sk_bn64_nax_t", "picked_metal_pgtx_s10_nax_t"],
-        ["picked_metal_pgtx_sk_w40_nax_t", "picked_metal_pgtx_w40_nax_t"],
-        ["picked_metal_pgtx_sk_s16p_nax_t", "picked_metal_pgtx_s16p_nax_t"],
-        ["picked_metal_pgtx_sk_w40p_nax_t", "picked_metal_pgtx_w40p_nax_t"],
-        ["picked_metal_pgtx_sk_bn64p_nax_t", "picked_metal_pgtx_sg4w40_nax_t"],
-        ["picked_metal_pgtx_sk_kc16_nax_t", "picked_metal_pgtx_kc16_nax_t"],
-        ["picked_metal_pgtx_sk_bn64p_nax_t", "picked_metal_pgtx_w40p_nax_t"],
-        ["picked_metal_pgtx_sk_s10p_nax_t", "picked_metal_pgtx_s10p_nax_t"],
-        ["picked_metal_pgtx_sk_bn64p_nax_t", "picked_metal_pgtx_s10p_nax_t"],
+    const TABLE: [[&str; 4]; 12] = [
+        ["picked_metal_gusk_nax_t", "picked_metal_pgtx_sk_nax_t", "picked_metal_pgtx_nax_t", "picked_metal_pgtx_rot_nax_t"],
+        ["picked_metal_gusk_s16_nax_t", "picked_metal_pgtx_sk_s16_nax_t", "picked_metal_pgtx_s16_nax_t", "picked_metal_pgtx_rot_s16_nax_t"],
+        ["picked_metal_gusk_s10_nax_t", "picked_metal_pgtx_sk_s10_nax_t", "picked_metal_pgtx_s10_nax_t", "picked_metal_pgtx_rot_s10_nax_t"],
+        ["picked_metal_gusk_bn64_nax_t", "picked_metal_pgtx_sk_bn64_nax_t", "picked_metal_pgtx_s10_nax_t", "picked_metal_pgtx_rot_s10_nax_t"],
+        ["picked_metal_gusk_w40_nax_t", "picked_metal_pgtx_sk_w40_nax_t", "picked_metal_pgtx_w40_nax_t", "picked_metal_pgtx_rot_w40_nax_t"],
+        ["picked_metal_gusk_s16p_nax_t", "picked_metal_pgtx_sk_s16p_nax_t", "picked_metal_pgtx_s16p_nax_t", "picked_metal_pgtx_rot_s16p_nax_t"],
+        ["picked_metal_gusk_w40p_nax_t", "picked_metal_pgtx_sk_w40p_nax_t", "picked_metal_pgtx_w40p_nax_t", "picked_metal_pgtx_rot_w40p_nax_t"],
+        ["picked_metal_gusk_bn64p_nax_t", "picked_metal_pgtx_sk_bn64p_nax_t", "picked_metal_pgtx_sg4w40_nax_t", "picked_metal_pgtx_rot_sg4w40_nax_t"],
+        ["picked_metal_gusk_kc16_nax_t", "picked_metal_pgtx_sk_kc16_nax_t", "picked_metal_pgtx_kc16_nax_t", "picked_metal_pgtx_rot_kc16_nax_t"],
+        ["picked_metal_gusk_bn64p_nax_t", "picked_metal_pgtx_sk_bn64p_nax_t", "picked_metal_pgtx_w40p_nax_t", "picked_metal_pgtx_rot_w40p_nax_t"],
+        ["picked_metal_gusk_s10p_nax_t", "picked_metal_pgtx_sk_s10p_nax_t", "picked_metal_pgtx_s10p_nax_t", "picked_metal_pgtx_rot_s10p_nax_t"],
+        ["picked_metal_gusk_bn64p_nax_t", "picked_metal_pgtx_sk_bn64p_nax_t", "picked_metal_pgtx_s10p_nax_t", "picked_metal_pgtx_rot_s10p_nax_t"],
     ];
     TABLE[pg_ws_row(ws32, false)][kind as usize]
 }
 
 /// Kernel name base for scalar `nr <= 3` split-nr variants.
-pub(crate) fn pg_swiz_name(bm: usize, ws32: u8, split: bool) -> &'static str {
-    if split {
-        if matches!(ws32, 3 | 7 | 9 | 11) {
-            "picked_metal_pgtx_sk_swiz_bn64_t"
-        } else {
-            "picked_metal_pgtx_sk_swiz_t"
-        }
-    } else if ws32 == 7 && bm <= 32 {
-        "picked_metal_pgtx_swiz_sg4_t"
-    } else {
-        "picked_metal_pgtx_swiz_t"
+pub(crate) fn pg_swiz_name(bm: usize, ws32: u8, kind: u8) -> &'static str {
+    match kind {
+        0 if matches!(ws32, 3 | 7 | 9 | 11) => "picked_metal_gusk_swiz_bn64_t",
+        0 => "picked_metal_gusk_swiz_t",
+        1 if matches!(ws32, 3 | 7 | 9 | 11) => "picked_metal_pgtx_sk_swiz_bn64_t",
+        1 => "picked_metal_pgtx_sk_swiz_t",
+        2 if ws32 == 7 && bm <= 32 => "picked_metal_pgtx_swiz_sg4_t",
+        2 => "picked_metal_pgtx_swiz_t",
+        _ if ws32 == 7 && bm <= 32 => "picked_metal_pgtx_rot_swiz_sg4_t",
+        _ => "picked_metal_pgtx_rot_swiz_t",
     }
 }
 
 /// Entry name for pure-NAX `nr >= 4` grouped k3 decode.
 pub(crate) fn pg_nax_entry(bm: usize, ws32: u8, kind: usize) -> &'static str {
-    #[rustfmt::skip]
-    const PG16_NAX: [[&str; 2]; 12] = [
-        ["tm_pg16sksg_nax_k3_t", "tm_pg16txsg_nax_k3_t"],
-        ["tm_pg16sksg_s16_nax_k3_t", "tm_pg16txsg_s16_nax_k3_t"],
-        ["tm_pg16sksg_s10_nax_k3_t", "tm_pg16txsg_s10_nax_k3_t"],
-        ["tm_pg16sksg_bn64_nax_k3_t", "tm_pg16txsg_s10_nax_k3_t"],
-        ["tm_pg16sksg_w40_nax_k3_t", "tm_pg16txsg_w40_nax_k3_t"],
-        ["tm_pg16sksg_s16p_nax_k3_t", "tm_pg16txsg_s16p_nax_k3_t"],
-        ["tm_pg16sksg_w40p_nax_k3_t", "tm_pg16txsg_w40p_nax_k3_t"],
-        ["tm_pg16sksg_bn64p_nax_k3_t", "tm_pg16txsg_sg4w40_nax_k3_t"],
-        ["tm_pg16sksg_kc16_nax_k3_t", "tm_pg16txsg_kc16_nax_k3_t"],
-        ["tm_pg16sksg_bn64p_nax_k3_t", "tm_pg16txsg_w40p_nax_k3_t"],
-        ["tm_pg16sksg_s10p_nax_k3_t", "tm_pg16txsg_s10p_nax_k3_t"],
-        ["tm_pg16sksg_bn64p_nax_k3_t", "tm_pg16txsg_s10p_nax_k3_t"],
-    ];
-    #[rustfmt::skip]
-    const PG32_NAX: [[&str; 2]; 12] = [
-        ["tm_pg32sksg_nax_k3_t", "tm_pg32txsg_nax_k3_t"],
-        ["tm_pg32sksg_s16_nax_k3_t", "tm_pg32txsg_s16_nax_k3_t"],
-        ["tm_pg32sksg_s10_nax_k3_t", "tm_pg32txsg_s10_nax_k3_t"],
-        ["tm_pg32sksg_bn64_nax_k3_t", "tm_pg32txsg_s10_nax_k3_t"],
-        ["tm_pg32sksg_w40_nax_k3_t", "tm_pg32txsg_w40_nax_k3_t"],
-        ["tm_pg32sksg_s16p_nax_k3_t", "tm_pg32txsg_s16p_nax_k3_t"],
-        ["tm_pg32sksg_w40p_nax_k3_t", "tm_pg32txsg_w40p_nax_k3_t"],
-        ["tm_pg32sksg_bn64p_nax_k3_t", "tm_pg32txsg_sg4w40_nax_k3_t"],
-        ["tm_pg32sksg_kc16_nax_k3_t", "tm_pg32txsg_kc16_nax_k3_t"],
-        ["tm_pg32sksg_bn64p_nax_k3_t", "tm_pg32txsg_w40p_nax_k3_t"],
-        ["tm_pg32sksg_s10p_nax_k3_t", "tm_pg32txsg_s10p_nax_k3_t"],
-        ["tm_pg32sksg_bn64p_nax_k3_t", "tm_pg32txsg_s10p_nax_k3_t"],
-    ];
-    #[rustfmt::skip]
-    const PG64_NAX: [[&str; 2]; 6] = [
-        ["tm_pg64sksg_s16p_nax_k3_t", "tm_pg64txsg_s16p_nax_k3_t"],
-        ["tm_pg64sksg_bn64p_nax_k3_t", "tm_pg64txsg_s16p_nax_k3_t"],
-        ["tm_pg64sksg_w40p_nax_k3_t", "tm_pg64txsg_w40p_nax_k3_t"],
-        ["tm_pg64sksg_bn64p_nax_k3_t", "tm_pg64txsg_w40p_nax_k3_t"],
-        ["tm_pg64sksg_s10p_nax_k3_t", "tm_pg64txsg_s10p_nax_k3_t"],
-        ["tm_pg64sksg_bn64p_nax_k3_t", "tm_pg64txsg_s10p_nax_k3_t"],
-    ];
+    const PG16_NAX: [[&str; 4]; 12] = pg_base_rows!("16", "_nax", "_bn64p");
+    const PG32_NAX: [[&str; 4]; 12] = pg_base_rows!("32", "_nax", "_bn64p");
+    const PG64_NAX: [[&str; 4]; 6] = pg64_rows!("_nax", "_bn64p");
     match bm {
         16 => PG16_NAX[pg_ws_row(ws32, false)][kind],
-        64 => {
-            let r = match ws32 {
-                1 | 2 | 5 | 8 => 0,
-                3 | 7 => 1,
-                9 => 3,
-                10 => 4,
-                11 => 5,
-                _ => 2,
-            };
-            PG64_NAX[r][kind]
-        }
+        64 => PG64_NAX[pg64_row(ws32)][kind],
         _ => PG32_NAX[pg_ws_row(ws32, false)][kind],
     }
 }
 
 /// Entry name for scalar `nr <= 3` grouped k3 decode.
-pub(crate) fn pg_swiz_entry(bm: usize, ws32: u8, split: bool) -> &'static str {
-    let narrow = if split {
+pub(crate) fn pg_swiz_entry(bm: usize, ws32: u8, kind: usize) -> &'static str {
+    let narrow = if kind <= 1 {
         matches!(ws32, 3 | 7 | 9 | 11)
     } else {
         ws32 == 7 && bm <= 32
     };
     #[rustfmt::skip]
-    const PG16: [[&str; 2]; 2] = [
-        ["tm_pg16sksg_swiz_k3_t", "tm_pg16txsg_swiz_k3_t"],
-        ["tm_pg16sksg_swiz_bn64_k3_t", "tm_pg16txsg_swiz_sg4_k3_t"],
+    const PG16: [[&str; 4]; 2] = [
+        ["tm_pg16gusk_swiz_k3_t", "tm_pg16sksg_swiz_k3_t", "tm_pg16txsg_swiz_k3_t", "tm_pg16txrot_swiz_k3_t"],
+        ["tm_pg16gusk_swiz_bn64_k3_t", "tm_pg16sksg_swiz_bn64_k3_t", "tm_pg16txsg_swiz_sg4_k3_t", "tm_pg16txrot_swiz_sg4_k3_t"],
     ];
     #[rustfmt::skip]
-    const PG32: [[&str; 2]; 2] = [
-        ["tm_pg32sksg_swiz_k3_t", "tm_pg32txsg_swiz_k3_t"],
-        ["tm_pg32sksg_swiz_bn64_k3_t", "tm_pg32txsg_swiz_sg4_k3_t"],
+    const PG32: [[&str; 4]; 2] = [
+        ["tm_pg32gusk_swiz_k3_t", "tm_pg32sksg_swiz_k3_t", "tm_pg32txsg_swiz_k3_t", "tm_pg32txrot_swiz_k3_t"],
+        ["tm_pg32gusk_swiz_bn64_k3_t", "tm_pg32sksg_swiz_bn64_k3_t", "tm_pg32txsg_swiz_sg4_k3_t", "tm_pg32txrot_swiz_sg4_k3_t"],
     ];
     #[rustfmt::skip]
-    const PG64: [[&str; 2]; 2] = [
-        ["tm_pg64sksg_swiz_k3_t", "tm_pg64txsg_swiz_k3_t"],
-        ["tm_pg64sksg_swiz_bn64_k3_t", "tm_pg64txsg_swiz_k3_t"],
+    const PG64: [[&str; 4]; 2] = [
+        ["tm_pg64gusk_swiz_k3_t", "tm_pg64sksg_swiz_k3_t", "tm_pg64txsg_swiz_k3_t", "tm_pg64txrot_swiz_k3_t"],
+        ["tm_pg64gusk_swiz_bn64_k3_t", "tm_pg64sksg_swiz_bn64_k3_t", "tm_pg64txsg_swiz_k3_t", "tm_pg64txrot_swiz_k3_t"],
     ];
-    let (row, col) = (usize::from(narrow), usize::from(!split));
+    let row = usize::from(narrow);
     match bm {
-        16 => PG16[row][col],
-        64 => PG64[row][col],
-        _ => PG32[row][col],
+        16 => PG16[row][kind],
+        64 => PG64[row][kind],
+        _ => PG32[row][kind],
+    }
+}
+
+/// Entry name for fused gate+up grouped split-K `s10 = 5` decode.
+pub(crate) fn pg_gusk_entry(bm: usize, ws32: u8, swiz4: bool) -> &'static str {
+    pg_s10_k3(bm, ws32, swiz4, 0)
+}
+
+/// Entry name for rotated-output `s10 = 5` decode (`gate` -> `down_xh`).
+pub(crate) fn pg_rot_entry(bm: usize, ws32: u8, swiz4: bool) -> &'static str {
+    pg_s10_k3(bm, ws32, swiz4, 3)
+}
+
+/// Kernel name base for fused inline `ks = 1` gate+up+act decode.
+pub(crate) fn pg_guact_name(ws32: u8) -> &'static str {
+    if ws32 == 4 {
+        "picked_metal_guact_w40_t"
+    } else {
+        "picked_metal_guact_s16_t"
+    }
+}
+
+/// Entry name for fused inline `ks = 1` gate+up+act decode.
+pub(crate) fn pg_guact_entry(ws32: u8) -> &'static str {
+    if ws32 == 4 {
+        "tm_pg32guact_w40_k3_t"
+    } else {
+        "tm_pg32guact_s16_k3_t"
     }
 }
 
@@ -384,7 +377,7 @@ pub(crate) fn pg_tx_entry(
         (8, 6, true, 3) => "tm_pg8sk10_m2p4_k3_t",
         (32, 6, false, 4) => "tm_pg32tx_db_k3_t",
         (32, 6, true, 4) => "tm_pg32sk_db_k3_t",
-        (16 | 32 | 64, 6, sp, 5) => pg_s10_k3(bm, ws32, swiz4, usize::from(!sp)),
+        (16 | 32 | 64, 6, sp, 5) => pg_s10_k3(bm, ws32, swiz4, if sp { 1 } else { 2 }),
         _ => panic!("unsupported pg_tx bm={bm} bits={bits} split={split} s10={s10}"),
     }
 }

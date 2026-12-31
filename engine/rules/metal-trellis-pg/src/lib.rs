@@ -1,5 +1,6 @@
 //! Metal 4 picked-group trellis rules. Linking registers them.
 
+mod chain;
 mod pg_group;
 mod pg_meta;
 mod pg_rule;
@@ -15,15 +16,17 @@ const PG_SG_METAL: &str = include_str!("trellis_pg_sg.metal");
 const PG_EXT_METAL: &str = include_str!("trellis_pg_ext.metal");
 const PG_GU_METAL: &str = include_str!("trellis_pg_gu.metal");
 const PG_SPLIT_METAL: &str = include_str!("trellis_pg_split.metal");
+const PG_CHAIN_METAL: &str = include_str!("trellis_pg_chain.metal");
+const PG_GUACT_METAL: &str = include_str!("trellis_pg_guact.metal");
 
-/// Plain Metal source for compact grouped pre-turn.
+/// Plain Metal source for compact grouped pre-turn and chain auxiliaries.
 pub(crate) fn turn_source(entry: &'static str) -> Source {
     static TEXT: OnceLock<String> = OnceLock::new();
-    let src = TEXT.get_or_init(|| [DECODE_SRC, METAL_SRC, PICKED_SRC].join("\n"));
+    let src = TEXT.get_or_init(|| [DECODE_SRC, METAL_SRC, PICKED_SRC, PG_CHAIN_METAL].join("\n"));
     Source::metal(src, entry)
 }
 
-/// Metal 4 source for picked-group tensor-op decode.
+/// Metal 4 source for picked-group tensor-op and fused chain decode.
 pub(crate) fn tx_source(entry: &'static str) -> Source {
     static TEXT: OnceLock<String> = OnceLock::new();
     let src = TEXT.get_or_init(|| {
@@ -37,6 +40,8 @@ pub(crate) fn tx_source(entry: &'static str) -> Source {
             PG_SG_METAL,
             PG_EXT_METAL,
             PG_GU_METAL,
+            PG_CHAIN_METAL,
+            PG_GUACT_METAL,
         ]
         .join("\n")
     });
