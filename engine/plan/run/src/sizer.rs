@@ -18,6 +18,8 @@ use tessera_mem::View;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sizes {
     pub weights: u64,
+    /// Boot-time FP4 prefill shadow buffers derived from weights.
+    pub shadow: u64,
     pub kept: u64,
     /// Scratch, rounded with the runtime's stepped allocator.
     pub scratch: u64,
@@ -37,6 +39,7 @@ impl Add for Sizes {
     fn add(self, o: Sizes) -> Sizes {
         Sizes {
             weights: self.weights + o.weights,
+            shadow: self.shadow + o.shadow,
             kept: self.kept + o.kept,
             scratch: self.scratch + o.scratch,
             largest: self.largest.max(o.largest),
@@ -49,7 +52,7 @@ impl Add for Sizes {
 
 impl Sizes {
     fn run_total(self) -> u64 {
-        self.weights + self.kept + self.scratch + self.ple
+        self.weights + self.shadow + self.kept + self.scratch + self.ple
     }
 
     /// Peak bytes required on a unified (`integrated`) or discrete device.
@@ -57,7 +60,7 @@ impl Sizes {
         if integrated {
             self.run_total().max(self.load_peak)
         } else {
-            self.weights + self.kept + self.scratch
+            self.weights + self.shadow + self.kept + self.scratch
         }
     }
 }
@@ -109,6 +112,7 @@ impl Tracked {
             let merged = match *entry {
                 Some(prev) => Sizes {
                     weights: sizes.weights.max(prev.sizes.weights),
+                    shadow: sizes.shadow.max(prev.sizes.shadow),
                     kept: sizes.kept.max(prev.sizes.kept),
                     scratch: sizes.scratch,
                     largest: sizes.largest.max(prev.sizes.largest),
@@ -561,6 +565,8 @@ struct Counter {
     scratch: HashMap<(u32, bool), Vec<u64>>,
     /// Held weight bytes across base and staged alternate plans.
     held_weights: u64,
+    /// Peak FP4 prefill shadow bytes across lowered plans.
+    held_shadow: u64,
     /// Largest single weight slot across base and staged plans.
     held_largest: u64,
     held_max_buffer: u64,
@@ -634,6 +640,9 @@ impl Counter {
         }
         self.held_weights = self.held_weights.max(sizes.weights);
         sizes.weights = self.held_weights;
+        let shadow = tessera_steps::fp4_shadow::plan_bytes(plan);
+        self.held_shadow = self.held_shadow.max(shadow);
+        sizes.shadow = self.held_shadow;
         sizes.scratch = self.scratch.values().flatten().sum();
         let stage = if self.staged {
             crate::run::stage_bytes(plan) as u64
@@ -727,7 +736,7 @@ impl Sizer {
                 .live
                 .iter()
                 .flatten()
-                .map(|e| e.sizes.weights + e.sizes.kept + e.sizes.scratch)
+                .map(|e| e.sizes.weights + e.sizes.shadow + e.sizes.kept + e.sizes.scratch)
                 .sum();
             guard.live.push(None);
             (guard.live.len() - 1, other)
@@ -746,6 +755,7 @@ impl Sizer {
             at,
             scratch: HashMap::new(),
             held_weights: 0,
+            held_shadow: 0,
             held_largest: 0,
             held_max_buffer: 0,
             loading: true,

@@ -266,7 +266,7 @@ pub(crate) const fn wide_smem(r2w: bool, dmw: u8, tm: usize) -> usize {
 }
 
 tessera_device::device_module!(
-    pub(crate) mx4_source = Cuda("ds41_grouped_mx4.cu", KERNEL, MX4_LOCAL)
+    pub mx4_source = Cuda("ds41_grouped_mx4.cu", KERNEL, MX4_LOCAL)
 );
 
 pub(crate) fn plain_float(form: &dyn Stored) -> bool {

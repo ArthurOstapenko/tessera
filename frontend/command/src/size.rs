@@ -86,6 +86,9 @@ impl Run<Option<Origin>> for Size {
                 out["kv_cache_tokens"] = to.into();
             }
             out["weights"] = res.sizes.weights.into();
+            if res.sizes.shadow > 0 {
+                out["shadow"] = res.sizes.shadow.into();
+            }
             out["kv"] = res.sizes.kept.into();
             out["scratch"] = res.sizes.scratch.into();
             out["load_copy"] = res.copy.into();
@@ -416,7 +419,7 @@ pub(crate) fn check_plan_mode(
     strict: bool,
 ) -> Result<Option<String>, Stop> {
     check_buffer(plan, specs)?;
-    let held = plan.sizes.weights + plan.sizes.kept;
+    let held = plan.sizes.weights + plan.sizes.shadow + plan.sizes.kept;
     if let Some(installed) = plan.installed
         && held > installed
     {
@@ -601,7 +604,7 @@ fn boot(
         .map(|b| b - lows.device.load(Ordering::Relaxed).min(b));
     let host = before.0 - lows.host.load(Ordering::Relaxed).min(before.0);
     let calibrated = calibrate(dry, integrated, device, host + attic);
-    Ok(json!({
+    let mut out = json!({
         "phases": steps,
         "load_seconds": loaded,
         "first_step_seconds": step,
@@ -613,7 +616,11 @@ fn boot(
         "kv": dry.kept,
         "runtime_overhead_bytes": calibrated.map(|c| c.0),
         "calibrated_device_bytes": calibrated.map(|c| c.1),
-    }))
+    });
+    if dry.shadow > 0 {
+        out["shadow"] = dry.shadow.into();
+    }
+    Ok(out)
 }
 
 /// The kind of model step that ran, or its error.

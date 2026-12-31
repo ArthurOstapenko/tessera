@@ -418,7 +418,13 @@ impl<'a> Cover<'a> {
         let device = self.device;
         let picked =
             |drafts: &[Draft]| pick.is_some_and(|p| drafts.iter().any(|d| d.kernel.name() == p));
-        let favors = |name: &str| device.favors(name) || favor == Some(name);
+        let shadow_favor =
+            device.favored().is_none() && favor.is_none() && !self.tree.prefill_shadow.is_off();
+        let favors = |name: &str| {
+            device.favors(name)
+                || favor == Some(name)
+                || (shadow_favor && name == "cuda_trellis_fp4_shadow")
+        };
         // The winning cover gets a grid check. Tall ones retry.
         let mut skip = Vec::new();
         let mut read_buf = Vec::new();

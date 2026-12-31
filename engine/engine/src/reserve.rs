@@ -102,3 +102,41 @@ pub fn open_target_with_reserve<T>(
     let target = open_target(&tset)?;
     Ok((target, draft_allowance_of(&tset)))
 }
+
+/// Downgrades `prefill_shadow` when boot memory headroom is tight.
+pub(crate) fn admit_shadow(
+    device: &mut tessera_lower::Device,
+    runner: &dyn tessera_run::Run,
+    settings: &Settings,
+) {
+    if device.pins.prefill_shadow.is_off()
+        || tessera_run::sizer::counting_full_pool()
+        || tessera_run::check::active()
+    {
+        return;
+    }
+    let dense = device.pins.prefill_shadow == tessera_lower::form::PrefillShadow::All;
+    let need = tessera_lower::fp4_shadow::estimate_bytes(&runner.base().plan, dense);
+    if need == 0 {
+        return;
+    }
+    let unified = runner.platform().integrated;
+    let base = runner.base();
+    let used = base
+        .live_bytes(0)
+        .saturating_add(base.peer_charge().max(base.live));
+    let ok_budget = usize::try_from(need).is_ok_and(|n| {
+        tessera_run::held::check_repack_alloc(used, n, base.budget(), unified).is_ok()
+    });
+    let ok_free = unified || tessera_run::sizer::free(settings).is_none_or(|f| need <= f);
+    if !ok_budget || !ok_free {
+        if !tessera_run::sizer::counting() {
+            eprintln!(
+                "warning: disabling --prefill-shadow {} ({:.2} GiB): low memory",
+                device.pins.prefill_shadow.name(),
+                need as f64 / (1u64 << 30) as f64,
+            );
+        }
+        device.pins.prefill_shadow = tessera_lower::form::PrefillShadow::Off;
+    }
+}

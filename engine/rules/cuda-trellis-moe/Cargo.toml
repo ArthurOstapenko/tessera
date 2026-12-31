@@ -7,6 +7,7 @@ publish.workspace = true
 description = "CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules"
 
 [dependencies]
+tessera-cuda-mx4 = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }

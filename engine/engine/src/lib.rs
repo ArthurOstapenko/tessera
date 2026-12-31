@@ -388,8 +388,9 @@ impl Engine {
         if unified {
             plans.set_max_steps(lowered_unified_floor());
         }
-        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
+        let mut device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
+        reserve::admit_shadow(&mut device, runner.as_ref(), settings);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let words = most(VocabWords).map(|d| d.size.max() as usize);
         let edit_cap = most(EditWords).map(|d| d.size.max() as usize / 3);

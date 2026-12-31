@@ -303,11 +303,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sum: Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        if !self.mx4_kn.entries.is_empty() && matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
-            let ptr = self.buffer(slot).device_ptr() + slot.start() as u64;
-            let span = self.base.held.span(slot);
-            self.invalidate_mx4_kn(Some((ptr, span)), &mut sum)?;
-        }
+        let span = self.base.held.span(slot);
+        self.invalidate_slot(slot, 0, span, &mut sum)?;
         let plain = slot.form.block() == 1
             && src.dtype() == slot.form.dtype()
             && slot.form.bytes(1) == src.dtype().bytes();
@@ -360,10 +357,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if bytes.is_empty() {
             return Ok(());
         }
-        if !self.mx4_kn.entries.is_empty() && slot.form.name() == "mxfp4" {
-            let ptr = self.buffer(slot).device_ptr() + (slot.start() + offset) as u64;
-            self.invalidate_mx4_kn(Some((ptr, bytes.len())), &mut sum)?;
-        }
+        self.invalidate_slot(slot, offset, bytes.len(), &mut sum)?;
         if !self.ctx.unified()
             && !self.ctx.capturing()
             && self.io_stage.borrow_mut().upload_spans(
@@ -407,10 +401,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(false);
         }
         let ptr = buf.device_ptr() + slot.start() as u64;
-        if !self.mx4_kn.entries.is_empty() && matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
-            let span = self.base.held.span(slot);
-            self.invalidate_mx4_kn(Some((ptr, span)), &mut sum)?;
-        }
+        let span = self.base.held.span(slot);
+        self.invalidate_slot(slot, 0, span, &mut sum)?;
         self.ctx.queue_zero(ptr, bytes)?;
         self.base.held.mark_slot_written(slot);
         self.fence.mark(self.ctx, self.ctx.note_queued());
@@ -468,7 +460,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             "copy_from past slot"
         );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        self.invalidate_mx4_kn(Some((at, bytes)), &mut sum)?;
+        self.invalidate_slot(dst, dst_byte_off, bytes, &mut sum)?;
         self.base.held.mark_slot_written(dst);
         self.ctx.copy_d2d(at, src_addr, bytes)?;
         if bytes > 0 && at != src_addr {

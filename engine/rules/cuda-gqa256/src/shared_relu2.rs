@@ -1,8 +1,8 @@
 //! Fused CUDA shared-expert ReLU^2 K4 trellis kernels and rule.
 
 use tessera_cuda_rocm_trellis::{
-    DtrTune, TrellisPrep, dense_pick, dtr_ks, dtr_needs, dtr_tile, find_matmul, plan_target,
-    pre_sk_splits, resolve_tile,
+    DtrTune, TrellisPrep, dense_pick, dtr_ks, dtr_needs, dtr_tile, find_matmul,
+    nvfp4_shadow_yields, plan_target, pre_sk_splits, resolve_tile,
 };
 use tessera_device::io::{BLOCK, RocmSource, THREADS, weight_x_accepts, x_accepts};
 use tessera_device::{Dense, cuda_rule, io_defs};
@@ -440,6 +440,11 @@ fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         let up_mm = find_matmul(tree, up_t, None, 12).unwrap_or(up_t);
         let dn_mm = find_matmul(tree, at, None, 12).unwrap_or(at);
         if tree.compute_at(up_mm) == Compute::Bf16 && tree.compute_at(dn_mm) == Compute::Bf16 {
+            if nvfp4_shadow_yields(tree, up_t, &up, "trellis_shared_relu2")
+                || nvfp4_shadow_yields(tree, at, &dn, "trellis_shared_relu2")
+            {
+                return None;
+            }
             let r = if up.y_bf16 || r_bf { F_R_RELU } else { 0 };
             let s = if sq_bf { F_R_SQ } else { 0 };
             return dispatch(tree, &up, Some(&dn), (r | s, clamp));
@@ -447,6 +452,9 @@ fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let (up_t, r_bf, sq_bf, clamp) = match_relu2(tree, at)?;
     let up = dense_pick(tree, up_t).filter(is_sr2_k4)?;
+    if nvfp4_shadow_yields(tree, up_t, &up, "trellis_shared_relu2") {
+        return None;
+    }
     let up_mm = find_matmul(tree, up_t, None, 12).unwrap_or(up_t);
     (tree.compute_at(up_mm) == Compute::Bf16).then_some(())?;
     let r = if up.y_bf16 || r_bf { F_R_RELU } else { 0 };

@@ -52,6 +52,7 @@ pub(crate) fn decode_launch(
         let slot_arg = match arg {
             Arg::Buffer(slot, Extent::Fixed(skip)) => Some((slot, *skip)),
             Arg::KeptHost(slot) | Arg::Mx4Kn(slot) | Arg::Mx4Cs(slot) => Some((slot, 0)),
+            Arg::Fp4Shadow(spec) => Some((&spec.weight, 0)),
             _ => None,
         };
         args.push(match (slot_arg, arg, param) {

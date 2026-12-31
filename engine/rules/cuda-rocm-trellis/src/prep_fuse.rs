@@ -798,6 +798,7 @@ fn try_fuse_chain(
         && d_epi.mode == 0
         && bf16;
     if p_epi.bias2.is_some()
+        || (!rocm && crate::shadow::yields(tree, d.x, &p, p_epi, "trellis_mma"))
         || (cfg.a8 == 1 && p_epi.mode == 0)
         || !p.turned()
         || !ok

@@ -9,6 +9,7 @@ mod abi;
 pub mod assign;
 mod body;
 mod extent;
+pub mod fp4_shadow;
 pub mod hazard;
 mod hazard_index;
 mod kernel;
@@ -29,7 +30,10 @@ pub mod strip;
 #[cfg(test)]
 mod strip_test;
 
-pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
+pub use abi::{
+    Arg, Fp4ShadowArg, Launch, ShadowFormat, Shape, SignSide, Source, ToArg, define_prefix,
+    prefixed,
+};
 pub use body::{GUESS, small, source};
 pub use extent::Extent;
 pub use kernel::{

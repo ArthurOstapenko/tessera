@@ -17,6 +17,7 @@ pub mod linear;
 pub mod live;
 pub mod metal;
 pub mod mx4;
+pub mod nvfp4_shadow;
 mod parity;
 pub mod picked;
 pub mod plans;

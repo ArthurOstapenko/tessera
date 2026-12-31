@@ -39,8 +39,8 @@ fn direct_binds() {
         tessera_steps::mx4_kn::Mx4Kind::Kn => (s.buffer as u64 + 1) * 0x9000,
         tessera_steps::mx4_kn::Mx4Kind::Cs => 0,
     };
-    let bound = bind_args(&args, face, scale, base, kn).unwrap();
+    let bound = bind_args(&args, face, scale, base, kn, |_| 0).unwrap();
     let ptrs: Vec<u64> = bound.bound().map(ptr).collect();
     assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32, 0x1_b000, 0]);
-    assert!(bind_args(&[Arg::Mx4Kn(other)], None, scale, base, |_, _| 0).is_err());
+    assert!(bind_args(&[Arg::Mx4Kn(other)], None, scale, base, |_, _| 0, |_| 0).is_err());
 }

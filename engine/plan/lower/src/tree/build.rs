@@ -224,6 +224,7 @@ impl<'a> Tree<'a> {
             kept,
             kept_form: pins.kept,
             act_dtypes: pins.act_dtypes,
+            prefill_shadow: pins.prefill_shadow,
             kept_forms,
             kept_rows: None,
             kept_alloc_rows: None,

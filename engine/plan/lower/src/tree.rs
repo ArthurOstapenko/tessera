@@ -131,6 +131,8 @@ pub struct Tree<'a> {
     pub compute: Compute,
     /// Quantized matmul activation preferences (`dense` and `moe`).
     pub act_dtypes: tessera_kernel_registry::form::ActDtypes,
+    /// Boot-time FP4 prefill shadow mode for trellis weights.
+    pub prefill_shadow: tessera_kernel_registry::form::PrefillShadow,
     /// Spot precision per graph node, when any spot sets one.
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
@@ -563,5 +565,15 @@ impl<'a> Tree<'a> {
     /// Evaluates a dimension expression at this tree's concrete sizes.
     pub fn eval(&self, expr: &tessera_graph::DimExpr) -> Option<u64> {
         expr.value(&self.g.dims, &|name| self.size(name))
+    }
+
+    /// Whether this lowering favors `rule`.
+    pub fn favors(&self, rule: &str) -> bool {
+        self.favored.as_deref() == Some(rule)
+    }
+
+    /// Whether this lowering bars `kernel`.
+    pub fn bars(&self, kernel: &str) -> bool {
+        self.barred.iter().any(|b| b == kernel)
     }
 }

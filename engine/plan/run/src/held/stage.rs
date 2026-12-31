@@ -257,8 +257,35 @@ impl Held {
         added.saturating_sub(freed)
     }
 
+    /// Appends a buffer to `all`, keeping `weight_bufs` aligned.
+    pub(crate) fn push_buf(&mut self, buf: Buffer, is_weight: bool) -> usize {
+        let at = self.all.len();
+        self.all.push(buf);
+        self.weight_bufs.push(is_weight);
+        at
+    }
+
+    /// Whether `slot` lives in a held weight buffer.
+    pub fn is_weight_slot(&self, slot: tessera_lower::Slot) -> bool {
+        self.bound
+            .get(slot.buffer as usize)
+            .and_then(|&at| self.weight_bufs.get(at))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Upload epoch for weight uploads feeding FP4 shadows.
+    pub fn shadow_gen(&self) -> u64 {
+        self.shadow_gen
+    }
+
     /// Removes weight placements pointing at buffers in `drop_bufs`.
     fn drop_weight_bufs(&mut self, drop_bufs: &[usize]) {
+        for &b in drop_bufs {
+            if let Some(flag) = self.weight_bufs.get_mut(b) {
+                *flag = false;
+            }
+        }
         self.weights
             .values_mut()
             .for_each(|l| l.retain(|p| !drop_bufs.contains(&p.buffer)));
@@ -426,8 +453,7 @@ impl Held {
             }
         } else {
             for (ob, fresh, packed) in replacements {
-                let new_id = self.all.len();
-                self.all.push(fresh);
+                let new_id = self.push_buf(fresh, true);
                 self.generation += 1;
                 for (key, dst_off, bytes) in packed {
                     if let Some(list) = self.weights.get_mut(&key) {

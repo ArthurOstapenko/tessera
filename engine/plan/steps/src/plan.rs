@@ -653,6 +653,14 @@ fn hash_arg(h: &mut Digest, arg: &Arg) {
             5u8.hash(h);
             hash_slot(h, slot);
         }
+        Arg::Fp4Shadow(spec) => {
+            6u8.hash(h);
+            (spec.format, spec.su_first, spec.sv_first, spec.sign_side).hash(h);
+            hash_slot(h, &spec.weight);
+            hash_opt(h, spec.su.as_ref());
+            hash_opt(h, spec.sv.as_ref());
+            hash_opt(h, spec.signs.as_ref());
+        }
     }
 }
 

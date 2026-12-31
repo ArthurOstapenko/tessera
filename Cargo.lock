@@ -3589,6 +3589,7 @@ dependencies = [
 name = "tessera-cuda-trellis-moe"
 version = "0.1.0"
 dependencies = [
+ "tessera-cuda-mx4",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-device-linear",

@@ -96,6 +96,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         if matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
             self.invalidate_mx4_kn(None, &mut sum)?;
+        } else if !self.mx4_kn.shadows.is_empty()
+            && tessera_steps::fp4_shadow::source_form(slot.form.name())
+        {
+            self.remove_caches(|_| false, |_, _| true, &mut sum)?;
         }
         self.base.held.mark_weights_loaded();
         if part.is_none() && is_var_weight(slot.form.name()) {
@@ -220,6 +224,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut gone = Vec::new();
         for old in self.plans.insert_weighted(id, saved, weight) {
             gone.push(old.plan.id);
+            self.mx4_kn.forget_plan(old.plan.id);
             if let Some(pager) = &mut self.pager {
                 pager.forget(old.plan.id);
             }
@@ -386,7 +391,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if !self.base.plan.kept.is_empty() {
                 self.kv.bind(&self.base.plan);
             }
-            self.mx4_kn.bind_plan(&self.base.plan);
+            self.mx4_kn.bind_cached_plan(&self.base.plan);
             if stale {
                 self.apply();
                 if self.overrides.is_some() {
@@ -660,7 +665,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                         && !(self.graphs.is_empty()
                             && self.evicted.is_empty()
                             && self.retired.is_empty()
-                            && self.mx4_kn.entries.is_empty()
+                            && self.mx4_kn.is_empty()
                             && self.base.held.scratch_bytes() == 0)) =>
             {
                 // Free scratch or stash before retrying bind.
@@ -711,7 +716,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         if let Some(limit) = avail {
             let over = |r: &Self| r.base.held.total() + extra + reserve(r) > limit;
-            if !self.mx4_kn.entries.is_empty() && over(self) {
+            if !self.mx4_kn.is_empty() && over(self) {
                 self.invalidate_mx4_kn(None, &mut sum)?;
             }
             if (self.stash.alloc_bytes() + self.tap_stage.alloc_bytes() + self.snap_vram() > 0)
@@ -841,6 +846,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             None => self.base.adopt(plan),
         }
         (self.raw_buffers, self.dirty) = (raw_bufs.to_vec(), false);
+        if self.base.held.weights_loaded()
+            && self.pager.is_none()
+            && !self.mx4_kn.shadow_reqs.is_empty()
+        {
+            self.ensure_mx4_kn(None)?;
+        }
         tessera_run::Run::note_cold_event(self);
         if let Some(t0) = compile_start {
             let d = format_args!("plan={} steps={}", plan.id, plan.steps.len());

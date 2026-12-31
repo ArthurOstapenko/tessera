@@ -29,6 +29,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         activations,
         act_mode,
         act_dtypes,
+        prefill_shadow,
         kept: kept_form,
         kept_mode,
         outputs,
@@ -162,6 +163,10 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
     if let Some(ple) = ple {
         out.push(4);
         push_str(&mut out, ple.name());
+    }
+    if !prefill_shadow.is_off() {
+        out.push(5);
+        push_str(&mut out, prefill_shadow.name());
     }
     Some(out)
 }

@@ -14,6 +14,7 @@ mod prep_fuse;
 mod prep_fuse_test;
 mod reduce;
 mod rocm_mma;
+mod shadow;
 mod trellis_geglu;
 mod tune;
 
@@ -28,6 +29,7 @@ pub(crate) use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick_pre};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
 pub use rocm_mma::rocm_trellis_source;
+pub use shadow::nvfp4_shadow_yields;
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm_arch};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
@@ -392,6 +394,9 @@ fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Some((d, epi)) = match_trellis_site(tree, at, dense_pick_cuda_pre) else {
         return Dense::find_cuda_pre(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
+    if shadow::yields(tree, at, &d, epi, "trellis_mma") {
+        return None;
+    }
     trellis_drafts(tree, at, &d, epi)
 }
 

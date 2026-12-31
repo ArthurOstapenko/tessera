@@ -76,6 +76,7 @@ pub(crate) const ENGINE_FLAGS: &[&str] = &[
 pub(crate) const GENERATE_FLAGS: &[&str] = &[
     "[--kv-dtype <f32|bf16|fp8|int4|nvfp4>]",
     "[--act-dtype <auto|fp16|fp8|int8|fp4|moe=...,dense=...>]",
+    "[--prefill-shadow <off|moe|all>]",
     "[--kv-cache-tokens <tokens>]",
     "[--clamp-kv]",
     "[--kv-store <spec>]...",
@@ -128,6 +129,8 @@ pub struct Options {
     pub kv_dtype: Option<String>,
     /// Optional quantized matmul activation dtype (global or moe=/dense=).
     pub act_dtype: Option<tessera_engine::form::ActDtypes>,
+    /// Optional boot-time FP4 prefill shadow mode (`off`, `moe`, `all`).
+    pub prefill_shadow: Option<tessera_engine::form::PrefillShadow>,
     /// Optional lm_head weight form override (for example int4_g32, mxfp8, q8_0).
     pub head_dtype: Option<String>,
     /// Dtype overrides by spot, after the recipe's.
@@ -236,6 +239,7 @@ impl Default for Options {
             max_batch_rows: None,
             kv_dtype: None,
             act_dtype: None,
+            prefill_shadow: None,
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
@@ -378,6 +382,14 @@ impl Options {
         r
     }
 
+    pub(crate) fn apply_target(&self, mut r: tessera_engine::Recipe) -> tessera_engine::Recipe {
+        r = self.apply_act(r);
+        if let Some(ps) = self.prefill_shadow {
+            r.pins = r.pins.with_prefill_shadow(ps);
+        }
+        r
+    }
+
     /// Takes `flag value`. `None` if either is bad.
     pub fn flag(&mut self, flag: &str, value: String) -> Option<()> {
         match flag {
@@ -401,6 +413,9 @@ impl Options {
             }
             "--act-dtype" => {
                 self.act_dtype = Some(tessera_engine::form::ActDtypes::parse(&value).ok()?)
+            }
+            "--prefill-shadow" => {
+                self.prefill_shadow = Some(tessera_engine::form::PrefillShadow::parse(&value).ok()?)
             }
             "--head-dtype" => self.head_dtype = Some(form_name(&value, head_form)?),
             "--draft-head-dtype" => {

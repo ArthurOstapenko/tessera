@@ -170,6 +170,44 @@ impl ActDtypes {
     }
 }
 
+/// Boot-time FP4 prefill shadow mode for trellis weights.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PrefillShadow {
+    #[default]
+    Off,
+    Moe,
+    All,
+}
+
+impl PrefillShadow {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Ok(Self::Off),
+            "moe" => Ok(Self::Moe),
+            "all" => Ok(Self::All),
+            other => Err(format!(
+                "unknown prefill shadow `{other}` (use off, moe, all)"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Moe => "moe",
+            Self::All => "all",
+        }
+    }
+
+    pub fn is_off(self) -> bool {
+        self == Self::Off
+    }
+
+    pub fn overlay(self, over: Self) -> Self {
+        if over != Self::Off { over } else { self }
+    }
+}
+
 /// The form of weights, activations, kept rows and outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pins {
@@ -181,6 +219,8 @@ pub struct Pins {
     pub act_mode: ActMode,
     /// Quantized matmul activation preferences (`dense` and `moe`).
     pub act_dtypes: ActDtypes,
+    /// Boot-time FP4 prefill shadow mode for trellis weights.
+    pub prefill_shadow: PrefillShadow,
     /// The form of kept rows (KV cache).
     pub kept: &'static dyn Load,
     /// How default kept rows resolve on a device.
@@ -226,6 +266,7 @@ impl Pins {
             activations: F32_FORM,
             act_mode: ActMode::Default,
             act_dtypes: ActDtypes::default(),
+            prefill_shadow: PrefillShadow::Off,
             kept: F32_FORM,
             kept_mode: ActMode::Default,
             outputs: F32_FORM,
@@ -373,6 +414,7 @@ impl Pins {
             self = self.site(site, form);
         }
         self.act_dtypes = self.act_dtypes.overlay(over.act_dtypes);
+        self.prefill_shadow = self.prefill_shadow.overlay(over.prefill_shadow);
         self.spots.extend(over.spots);
         self
     }
@@ -380,6 +422,12 @@ impl Pins {
     /// Sets quantized matmul activation preferences (`dense` and `moe`).
     pub fn with_act_dtypes(mut self, act_dtypes: ActDtypes) -> Self {
         self.act_dtypes = self.act_dtypes.overlay(act_dtypes);
+        self
+    }
+
+    /// Sets boot-time FP4 prefill shadow mode.
+    pub fn with_prefill_shadow(mut self, mode: PrefillShadow) -> Self {
+        self.prefill_shadow = mode;
         self
     }
 
@@ -522,6 +570,8 @@ struct PinNames {
     named: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     act_dtypes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefill_shadow: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spots: Vec<SpotNames>,
 }
@@ -560,6 +610,8 @@ impl Serialize for Pins {
             sites: site_map(&self.sites),
             named: self.named.iter().map(named).collect(),
             act_dtypes: (!self.act_dtypes.is_auto()).then(|| self.act_dtypes.format_spec()),
+            prefill_shadow: (!self.prefill_shadow.is_off())
+                .then(|| self.prefill_shadow.name().into()),
             spots: self
                 .spots
                 .iter()
@@ -620,6 +672,9 @@ impl<'de> Deserialize<'de> for Pins {
         }
         if let Some(spec) = text.act_dtypes.as_deref() {
             pins = pins.with_act_dtypes(ActDtypes::parse(spec).map_err(err)?);
+        }
+        if let Some(spec) = text.prefill_shadow.as_deref() {
+            pins = pins.with_prefill_shadow(PrefillShadow::parse(spec).map_err(err)?);
         }
         for (site, name) in text.sites {
             pins = pins.site(site, store(&name)?);

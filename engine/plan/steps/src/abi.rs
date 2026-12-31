@@ -11,6 +11,36 @@ use tessera_codegen::ir::{Body, Param};
 use tessera_graph::DimName;
 use tessera_platform::backend::{Backend, ByBackend};
 
+/// Target FP4 shadow storage format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShadowFormat {
+    /// Per-expert planar MXFP4 (`[codes, scales]` per expert).
+    Mxfp4p,
+    /// Dense NVFP4 (`4B f32` head then `9B` blocks).
+    Nvfp4,
+}
+
+/// Axis multiplied by an external sign vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SignSide {
+    None,
+    Input,
+    Output,
+}
+
+/// Source slots and format for a boot-time FP4 shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fp4ShadowArg {
+    pub format: ShadowFormat,
+    pub weight: Slot,
+    pub su: Option<Slot>,
+    pub sv: Option<Slot>,
+    pub signs: Option<Slot>,
+    pub su_first: usize,
+    pub sv_first: usize,
+    pub sign_side: SignSide,
+}
+
 /// One kernel argument, in the order its source declares.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Arg {
@@ -22,6 +52,8 @@ pub enum Arg {
     Mx4Kn(Slot),
     /// Compact UE8M0 scale table pointer for `Slot`.
     Mx4Cs(Slot),
+    /// Boot-time FP4 shadow buffer derived from source slots.
+    Fp4Shadow(Box<Fp4ShadowArg>),
     /// A plain value by its bytes, any `repr(C)` type.
     Value(Vec<u8>),
     /// A u32 read from a dimension at launch.

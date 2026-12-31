@@ -182,7 +182,7 @@ pub(super) fn draft_recipe(o: &Options, pins: Pins, base: Recipe) -> Recipe {
 
 /// The lowering choices, with the model's pins by default.
 pub(crate) fn lowering(o: &Options, pins: Option<Pins>) -> Recipe {
-    o.apply_act(tessera_engine::lower_recipe(
+    o.apply_target(tessera_engine::lower_recipe(
         o.lower.as_ref(),
         pins,
         o.lower_kept,

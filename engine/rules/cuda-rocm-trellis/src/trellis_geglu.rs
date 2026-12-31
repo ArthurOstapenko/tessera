@@ -234,6 +234,9 @@ fn prep_launches(p: &TrellisPrepGeglu, step: &Step) -> Vec<Launch> {
 
 fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (d, epi): (Dense, Epi) = match_trellis_site(tree, at, dense_pick_cuda)?;
+    if crate::shadow::yields(tree, at, &d, epi, "trellis_geglu") {
+        return None;
+    }
     if epi.mode != 0
         && (tessera_device::epilogue::rot_out(epi.mode)
             || tessera_device::epilogue::per_row_bias2(epi.mode))

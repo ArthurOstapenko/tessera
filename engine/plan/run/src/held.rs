@@ -91,6 +91,8 @@ pub enum Holds {
 pub struct Held {
     /// Every live buffer.
     pub(crate) all: Vec<Buffer>,
+    /// Whether each buffer in `all` holds weights.
+    pub(crate) weight_bufs: Vec<bool>,
     /// Each weight's places in `all`, by `(weight, part)`.
     pub(crate) weights: HashMap<WeightKey, Vec<Place>>,
     /// Exact allocated bytes for uploaded variable-size weights.
@@ -115,6 +117,8 @@ pub struct Held {
     pub(crate) generation: u64,
     /// Bumped on direct `mxfp4` or `mxfp4p` slot uploads.
     mx4_gen: u64,
+    /// Bumped on weight uploads feeding FP4 shadows.
+    pub(crate) shadow_gen: u64,
     /// True once any weight bytes have been uploaded into `all`.
     weights_loaded: bool,
 }
@@ -202,7 +206,7 @@ impl Held {
 
     /// Marks weights loaded when `at` belongs to a weight buffer.
     fn mark_if_weight(&mut self, at: usize) {
-        if !self.weights_loaded && self.weights.values().flatten().any(|p| p.buffer == at) {
+        if !self.weights_loaded && self.weight_bufs.get(at).copied().unwrap_or(false) {
             self.weights_loaded = true;
         }
     }
@@ -284,7 +288,7 @@ impl Held {
         self.upload_at(slot, 0, bytes)
     }
 
-    /// Upload epoch for `mxfp4` and `mxfp4p` weight slots.
+    /// Upload epoch for `mxfp4` and `mxfp4p` slot uploads.
     pub fn mx4_gen(&self) -> u64 {
         self.mx4_gen
     }
@@ -296,8 +300,14 @@ impl Held {
         assert!(ok, "upload_at past slot");
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
-        if matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
+        let name = slot.form.name();
+        if matches!(name, "mxfp4" | "mxfp4p") {
             self.mx4_gen = self.mx4_gen.wrapping_add(1);
+        }
+        if self.weight_bufs.get(at).copied().unwrap_or(false)
+            && tessera_steps::fp4_shadow::source_form(name)
+        {
+            self.shadow_gen = self.shadow_gen.wrapping_add(1);
         }
         let back = self.all[at].backing_mut();
         Ok(back.upload(slot.start() + offset, bytes)?)
@@ -617,6 +627,7 @@ impl Held {
         let want = scratch_size(bytes);
         let at = self.all.len();
         self.all.push(alloc(zone, want, holds)?);
+        self.weight_bufs.push(false);
         self.generation = self.generation.wrapping_add(1);
         slots.push(at);
         Ok(at)
@@ -652,11 +663,13 @@ impl Held {
         }
         self.generation = self.generation.wrapping_add(1);
         let old = std::mem::take(&mut self.all);
+        let old_w = std::mem::take(&mut self.weight_bufs);
         let mut remap = vec![0usize; old.len()];
-        for (at, buf) in old.into_iter().enumerate() {
+        for (at, (buf, is_w)) in old.into_iter().zip(old_w).enumerate() {
             if keep[at] {
                 remap[at] = self.all.len();
                 self.all.push(buf);
+                self.weight_bufs.push(is_w);
             } else {
                 retired.push(buf);
             }
@@ -733,8 +746,7 @@ impl Held {
                 copy_span(&self.all[src.buffer], src.offset, &mut buf, offset, len)?;
             }
         }
-        let at = self.all.len();
-        self.all.push(buf);
+        let at = self.push_buf(buf, true);
         self.generation = self.generation.wrapping_add(1);
         for &(key, offset, bytes) in entries {
             let list = self.weights.entry(key).or_default();
@@ -833,10 +845,7 @@ impl Held {
                 *replaced = true;
                 old.buffer
             }
-            None => {
-                self.all.push(buf);
-                self.all.len() - 1
-            }
+            None => self.push_buf(buf, false),
         };
         self.generation = self.generation.wrapping_add(1);
         for &(index, offset, bytes) in entries {
@@ -859,8 +868,7 @@ impl Held {
         {
             return Ok(at);
         }
-        let at = self.all.len();
-        self.all.push(alloc(zone, need, Holds::Control)?);
+        let at = self.push_buf(alloc(zone, need, Holds::Control)?, false);
         self.generation = self.generation.wrapping_add(1);
         self.table = Some(at);
         Ok(at)
@@ -888,8 +896,7 @@ impl Held {
             retired.push(std::mem::replace(&mut self.all[at], fresh));
             return Ok(at);
         }
-        let at = self.all.len();
-        self.all.push(fresh);
+        let at = self.push_buf(fresh, false);
         self.counters = Some(at);
         Ok(at)
     }

@@ -2,6 +2,7 @@
 
 #![recursion_limit = "256"]
 
+mod fp4_shadow;
 #[cfg(test)]
 mod knobs_test;
 mod moe_decode;

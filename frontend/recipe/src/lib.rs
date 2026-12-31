@@ -497,6 +497,7 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "mtp",
     "no_host_embed",
     "parts",
+    "prefill_shadow",
     "prefix_marks",
     "priority",
     "read_threads",

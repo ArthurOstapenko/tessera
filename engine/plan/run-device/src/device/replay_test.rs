@@ -69,6 +69,18 @@ impl Kernel for OneLaunch {
             .map(|s| {
                 if self.0 == "kn" && req_of(s).is_some() {
                     Arg::Mx4Kn(s)
+                } else if self.0 == "fp4_shadow" && s.buffer == 0 {
+                    use tessera_lower::{Fp4ShadowArg, ShadowFormat, SignSide};
+                    Arg::Fp4Shadow(Box::new(Fp4ShadowArg {
+                        format: ShadowFormat::Mxfp4p,
+                        weight: s,
+                        su: None,
+                        sv: None,
+                        signs: None,
+                        su_first: 0,
+                        sv_first: 0,
+                        sign_side: SignSide::None,
+                    }))
                 } else {
                     Arg::at(s, 0)
                 }
@@ -650,7 +662,6 @@ fn mx4_kn_cache_dirty() {
     r.trim_caches().unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
-
 #[test]
 fn mx4_kn_reuse() {
     let (_guard, ctx) = lock_ctx();
@@ -693,6 +704,68 @@ fn mx4_kn_reuse() {
     r.submit(0..1).unwrap();
     assert_eq!((r.mx4_kn.bytes(), r.graphs.len()), (wb as u64, 1));
     assert_eq!(snap(), (3, 4));
+}
+#[test]
+fn fp4_shadow_lifecycle() {
+    let (_guard, ctx) = lanes_ctx();
+    let mut w = Slot::floats(0, 128 * 128);
+    w.form = tessera_lower::form::named("trellis_k4_pmul1x_f16").unwrap();
+    (w.dims, w.shape) = tessera_steps::pack_shape(&[1, 128, 128], 128 * 128);
+    let (act, mut tiny, mut ex) = (Slot::floats(1, 16), Slot::floats(1, 1), Slot::floats(0, 16));
+    (tiny.form, ex.offset) = (tessera_lower::form::BF16_FORM, w.bytes() / 4);
+    let sh_step = |d| {
+        vec![step_of(
+            0,
+            KernelRef::new(OneLaunch("fp4_shadow")),
+            vec![w],
+            d,
+        )]
+    };
+    let mk = |buffers: Vec<usize>, weights, steps| Plan {
+        zones: vec![0; buffers.len()],
+        buffers,
+        weights,
+        steps,
+        ..Default::default()
+    };
+    let wb = w.bytes();
+    // Non-weight copy_from keeps shadow, retire reclaims it.
+    let plan = mk(vec![wb, act.bytes()], vec![loaded(0, w)], sh_step(act));
+    let mut r = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+    arm(ctx, 0, 0);
+    r.ensure_mx4_kn(None).unwrap();
+    let sh = r.mx4_kn.bytes();
+    assert!(sh > 0 && r.mx4_kn.entries.is_empty() && r.mx4_kn.has_kernels());
+    let ap = r.slot_ptr(act);
+    r.copy_from(act, 0, ap, 16).unwrap();
+    assert_eq!(r.mx4_kn.bytes(), sh);
+    let owned = mk(vec![wb + 64], vec![loaded(0, w), loaded(1, ex)], vec![]);
+    r.base.held.release_subset_weights(&owned, &mut r.retired);
+    r.base.held.drop_scratch(&mut r.retired);
+    r.retire(None, false).unwrap();
+    assert!(r.mx4_kn.is_empty() && r.mx4_kn.has_kernels() && r.base.held.total() == 0);
+    arm(ctx, 0, 0);
+    drop(r);
+    assert_eq!(ctx.state().finishes, 1);
+    // Weight copy_from, OOM retry, and budget pressure evict shadows.
+    let w_only = mk(vec![wb], vec![loaded(0, w)], sh_step(w));
+    let grow = mk(vec![wb, 2], vec![loaded(0, w), loaded(1, tiny)], vec![]);
+    for fail_alloc in [true, false] {
+        let mut r = Runner::<TinyDevice>::new(w_only.clone(), &Settings::default()).unwrap();
+        arm(ctx, 0, 0);
+        r.ensure_mx4_kn(None).unwrap();
+        if fail_alloc {
+            let wp = r.slot_ptr(w);
+            r.copy_from(w, 0, wp, 16).unwrap();
+            assert_eq!(r.mx4_kn.bytes(), 0);
+            r.ensure_mx4_kn(None).unwrap();
+            r.ctx.state().fail_alloc = true;
+        } else {
+            r.base.budget = Some((wb + 2) as u64 + r.base.stage + sh);
+        }
+        r.replan(&grow).unwrap();
+        assert!(!r.ctx.state().fail_alloc && r.mx4_kn.bytes() == 0);
+    }
 }
 /// Plan with `experts` pageable experts and extra scratch.
 fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {

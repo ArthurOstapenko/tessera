@@ -150,6 +150,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             |s| self.buffer(s).device_ptr(),
             |k| self.kv.host_ptr(k),
             |kind, s| self.mx4_ptr(kind, s),
+            |spec| self.shadow_ptr(spec),
         )
     }
 }
@@ -161,6 +162,7 @@ pub(super) fn bind_args(
     dev_ptr: impl Fn(Slot) -> u64,
     host_ptr: impl Fn(Slot) -> u64,
     mx4_ptr: impl Fn(tessera_steps::mx4_kn::Mx4Kind, Slot) -> u64,
+    shadow_ptr: impl Fn(&tessera_lower::Fp4ShadowArg) -> u64,
 ) -> Result<KernelArgs, Error> {
     let mut bound = KernelArgs::new();
     for arg in args {
@@ -184,6 +186,15 @@ pub(super) fn bind_args(
             }
             Arg::Mx4Cs(slot) => {
                 let ptr = mx4_ptr(tessera_steps::mx4_kn::Mx4Kind::Cs, *slot);
+                bound.device_ptr(ptr)
+            }
+            Arg::Fp4Shadow(spec) => {
+                let ptr = shadow_ptr(spec);
+                if ptr == 0 {
+                    return Err(
+                        tessera_gpukit::Error::Gpu("missing fp4 shadow weight buffer").into(),
+                    );
+                }
                 bound.device_ptr(ptr)
             }
             Arg::Value(bytes) => bound.bytes(bytes),
