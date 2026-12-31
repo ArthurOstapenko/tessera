@@ -22,3 +22,5 @@ tessera is brought to you by the following contributors:
 - Yuki (@Yuki638)
 - Coldtensor (@coldtensor)
 - Siarhei Boika (@s-s-boika)
+- Nate Emerson (@nateemerson)
+- johnlockejrr (@johnlockejrr)
