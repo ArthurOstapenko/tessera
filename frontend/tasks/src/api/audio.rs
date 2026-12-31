@@ -3,6 +3,7 @@
 use super::{Finish, Tokens};
 use crate::Error;
 use std::sync::Arc;
+use tessera_engine::Cancel;
 pub use tessera_engine::codec::audio::{
     DiarFrameChunk, Diarization, DiarizeRequest, SpeakerSegment, WordTimestamp,
 };
@@ -10,6 +11,15 @@ pub use tessera_engine::codec::audio::{
 /// Segments audio by speaker, with optional transcription.
 pub trait Diarize: Send + Sync {
     fn diarize(&self, req: &DiarizeRequest) -> Result<Diarization, Error>;
+
+    /// Diarizes, stopping early once `cancel` is set.
+    fn diarize_until(
+        &self,
+        req: &DiarizeRequest,
+        _cancel: Option<&Cancel>,
+    ) -> Result<Diarization, Error> {
+        self.diarize(req)
+    }
 
     /// Diarizer identifier advertised on `/v1/models`, when attached.
     fn diarizer_model(&self) -> Option<&'static str> {
@@ -156,11 +166,13 @@ pub struct StreamAsrInfo {
 }
 
 /// Session configuration for streaming or offline ASR.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamAsrConfig {
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub lookahead: Option<usize>,
+    /// Stops an offline pass between chunks once set.
+    pub cancel: Option<Cancel>,
 }
 
 /// Incremental text emitted by an active ASR stream.

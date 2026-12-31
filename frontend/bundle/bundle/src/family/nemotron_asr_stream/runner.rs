@@ -8,10 +8,10 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_bundle_core::Overrides;
-use tessera_engine::Settings;
 use tessera_engine::nemotron_asr_stream::Config;
 use tessera_engine::nemotron_asr_stream::decode::{PromptDict, pack_stream, stable_prefix_len};
 use tessera_engine::nemotron_asr_stream::mel::{MelExtractor, SILENCE_LOG_MEL, StreamMel};
+use tessera_engine::{Cancel, Settings};
 use tessera_tokenize::hf::Hf;
 
 /// Typed error distinguishing bad caller config from runtime failures.
@@ -201,6 +201,7 @@ impl NemotronAsrStreamRunner {
         &self,
         pcm_16k: &[f32],
         cfg: &AsrSessionConfig,
+        cancel: Option<&Cancel>,
     ) -> Result<OfflineOutput, AsrStreamError> {
         let (prompt_id, lookahead) = self.resolve_session(cfg)?;
         let (mel, valid_mel, total_mel) = self.mel.offline_mel(pcm_16k);
@@ -226,6 +227,9 @@ impl NemotronAsrStreamRunner {
             // Decode the text once at the flush, not per chunk.
             session.buffer_pcm(pcm_16k);
             while let Some((chunk, t_mel)) = session.pop_mel_chunk(false) {
+                if cancel.is_some_and(Cancel::is_set) {
+                    return Err(AsrStreamError::Runtime("transcription cancelled".into()));
+                }
                 session.run_mel_chunk(&chunk, t_mel)?;
             }
             let text = session.flush()?.text;
@@ -275,8 +279,9 @@ impl NemotronAsrStreamRunner {
         &self,
         pcm_16k: &[f32],
         cfg: &AsrSessionConfig,
+        cancel: Option<&Cancel>,
     ) -> Result<String, AsrStreamError> {
-        Ok(self.encode_offline(pcm_16k, cfg)?.text)
+        Ok(self.encode_offline(pcm_16k, cfg, cancel)?.text)
     }
 
     /// Opens an independent stateful streaming session sharing the GPU worker.

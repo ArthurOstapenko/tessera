@@ -21,9 +21,9 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use tessera_engine::Knobs;
 use tessera_engine::metrics::enter_request;
 use tessera_engine::progress::Unit;
+use tessera_engine::{Cancel, Knobs};
 
 pub use diarize::{
     AudioBody, AudioForm, AudioHooks, AudioOutcome, AudioSegment, DiarizeMode, format_clock,
@@ -480,9 +480,12 @@ pub(crate) fn transcribe_pcm(
     let mut detected_lang = forced_lang.map(str::to_string);
     let mut emitted_any = false;
     for (start_sample, chunk) in chunks {
+        if hooks.cancel.as_ref().is_some_and(Cancel::is_set) {
+            return Err(TranscribeError::err(500, "transcription cancelled"));
+        }
         let prep_guard = enter_request(0, true);
         let (expanded, visual) = generator
-            .prepare_audio(prompt_ids.clone(), chunk)
+            .prepare_audio_until(prompt_ids.clone(), chunk, hooks.cancel.as_ref())
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
         drop(prep_guard);
         let rem = model.info.context.saturating_sub(expanded.len());
@@ -504,6 +507,7 @@ pub(crate) fn transcribe_pcm(
                 temperature: form.temperature,
                 ..tessera_engine::Sampling::default()
             },
+            cancel: hooks.cancel.clone(),
             ..crate::api::Params::default()
         };
         let failed = |e: Error| TranscribeError::err(500, e.to_string());
@@ -569,6 +573,7 @@ fn transcribe_stream(
         language: form.language.clone(),
         prompt: form.prompt.clone(),
         lookahead: None,
+        cancel: hooks.cancel.clone(),
     };
     let (text, words) = if hooks.on_text.is_some() {
         let chunk_len = SAMPLE_RATE as usize;
@@ -647,9 +652,14 @@ fn transcribe_stream(
 pub(crate) fn transcribe_audio(
     model: &crate::api::Model,
     form: &AudioForm,
+    cancel: Option<Cancel>,
 ) -> Result<Transcription, TranscribeError> {
     let (pcm, duration) = form.pcm(&model.knobs)?;
-    transcribe_pcm(model, form, &pcm, duration, &mut AudioHooks::default())
+    let mut hooks = AudioHooks {
+        cancel,
+        ..AudioHooks::default()
+    };
+    transcribe_pcm(model, form, &pcm, duration, &mut hooks)
 }
 
 /// Parses, transcribes or diarizes, and formats `/v1/audio/transcriptions`.
@@ -657,15 +667,16 @@ pub fn handle_transcribe(
     model: &crate::api::Model,
     content_type: Option<&str>,
     body: &[u8],
+    cancel: Option<Cancel>,
 ) -> Result<AudioBody, TranscribeError> {
     let ct = content_type.ok_or_else(|| TranscribeError::bad("missing Content-Type", "file"))?;
     let form = parse_form(ct, body)?;
     let wants_diarize = form.diarize || form.response_format.as_deref() == Some("diarized_json");
     if wants_diarize {
         let fmt = form.response_format.as_deref().unwrap_or("diarized_json");
-        return run_diarize(model, &form, fmt);
+        return run_diarize(model, &form, fmt, cancel);
     }
-    let out = transcribe_audio(model, &form)?;
+    let out = transcribe_audio(model, &form, cancel)?;
     let fmt = form.response_format.as_deref().unwrap_or("json");
     format_plain(&out, fmt)
 }

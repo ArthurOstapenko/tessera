@@ -340,6 +340,16 @@ pub trait Generator: Send + Sync {
         Err("this model has no audio encoder".into())
     }
 
+    /// Encodes like `prepare_audio`, stopping once `cancel` is set.
+    fn prepare_audio_until(
+        &self,
+        prompt: Vec<u32>,
+        pcm_16k: &[f32],
+        _cancel: Option<&tessera_engine::Cancel>,
+    ) -> Result<(Vec<u32>, VisualPrompt), Error> {
+        self.prepare_audio(prompt, pcm_16k)
+    }
+
     /// Vision tower identifier advertised on `/v1/models`, when attached.
     fn vision_model(&self) -> Option<&'static str> {
         None

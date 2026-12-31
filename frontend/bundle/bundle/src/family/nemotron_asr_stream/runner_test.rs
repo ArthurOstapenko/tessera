@@ -132,9 +132,9 @@ fn runner_parity() {
 
     let pcm: Vec<f32> = (0..9120).map(|i| (i as f32 * 0.031).sin() * 0.25).collect();
     let scfg = mk(Some("en"), Some(3));
-    let off = r.encode_offline(&pcm, &scfg).unwrap();
+    let off = r.encode_offline(&pcm, &scfg, None).unwrap();
     assert!(off.enc_frames == 9 && off.mel_frames == 58 && off.mel.len() == 58 * 128);
-    assert_eq!(r.transcribe(&pcm, &scfg).unwrap(), off.text);
+    assert_eq!(r.transcribe(&pcm, &scfg, None).unwrap(), off.text);
 
     let mut s1 = r.open_stream(&scfg).unwrap();
     let mut s2 = r.open_stream(&mk(Some("de"), Some(0))).unwrap();

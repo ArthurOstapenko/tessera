@@ -15,8 +15,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{EDGE_MARK, Message, PLAIN_MARK, RenderOptions, ResponseParser, Template};
 use tessera_engine::{
-    Event, PhaseState, Read, Reason, Request, SpecStats, Stacked, ThinkLimit, ThinkPhase, TokenSeq,
-    VisualPrompt,
+    Cancel, Event, PhaseState, Read, Reason, Request, SpecStats, Stacked, ThinkLimit, ThinkPhase,
+    TokenSeq, VisualPrompt,
 };
 use tessera_loopguard::{Action, Ask, LoopGuard, Spec};
 use tessera_tokenize::hf::Hf;
@@ -231,12 +231,21 @@ impl Diarize for Queued {
     }
 
     fn diarize(&self, req: &DiarizeRequest) -> Result<Diarization, Error> {
+        self.diarize_until(req, None)
+    }
+
+    fn diarize_until(
+        &self,
+        req: &DiarizeRequest,
+        cancel: Option<&Cancel>,
+    ) -> Result<Diarization, Error> {
         let aud = self
             .generate
             .audio
             .as_ref()
             .ok_or("the model does not diarize audio")?;
-        aud.diarize_with(&self.generate.tokenizer, req, |prompt, vis, params| {
+        let tok = &self.generate.tokenizer;
+        aud.diarize_with(tok, req, cancel, |prompt, vis, params| {
             let n = prompt.len();
             let (sink, steps) = channel();
             self.generate_visual(prompt, Some(vis), params, sink)?;
@@ -276,9 +285,18 @@ impl Generator for Queued {
         prompt: Vec<u32>,
         pcm: &[f32],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
+        self.prepare_audio_until(prompt, pcm, None)
+    }
+
+    fn prepare_audio_until(
+        &self,
+        prompt: Vec<u32>,
+        pcm: &[f32],
+        cancel: Option<&Cancel>,
+    ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         let aud = self.generate.audio.as_ref();
         aud.ok_or("this model has no audio encoder")?
-            .encode(prompt, pcm)
+            .encode(prompt, pcm, cancel)
     }
 
     fn encode_image(&self, image: &[u8], room: usize) -> Result<EncodedImage, Error> {

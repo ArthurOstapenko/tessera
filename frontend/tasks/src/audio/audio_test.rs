@@ -98,7 +98,7 @@ fn transcribe_dispatch() {
     let wav = make_wav(8_000, 8_000);
     let (ct, body) = multipart(&[("file", Some("a.wav"), &wav), ("language", None, b"en")]);
     let (none, ok) = (stub_model(None), diarizer(None));
-    let status = |ct, body| handle_transcribe(&none, ct, body).unwrap_err().status;
+    let status = |ct, body| handle_transcribe(&none, ct, body, None).unwrap_err().status;
     assert_eq!((status(None, &body), status(Some(&ct), &body)), (400, 400));
     let (dj_ct, dj_body) = multipart(&[
         ("file", Some("a.wav"), &wav),
@@ -106,11 +106,11 @@ fn transcribe_dispatch() {
         ("chunking_strategy", None, br#"{"type":"server_vad"}"#),
     ]);
     assert_eq!(status(Some(&dj_ct), &dj_body), 404);
-    let oai = parsed(handle_transcribe(&ok, Some(&dj_ct), &dj_body));
+    let oai = parsed(handle_transcribe(&ok, Some(&dj_ct), &dj_body, None));
     assert!(oai["task"] == "transcribe" && oai["text"] == "hi");
     assert_eq!(oai["segments"][0]["type"], "transcript.text.segment");
     let (d_ct, d_body) = multipart(&[("file", Some("a.wav"), &wav), ("diarize", None, b"true")]);
-    let dt = parsed(handle_transcribe(&ok, Some(&d_ct), &d_body));
+    let dt = parsed(handle_transcribe(&ok, Some(&d_ct), &d_body, None));
     assert_eq!(dt["segments"][0]["id"], "seg_001");
 }
 

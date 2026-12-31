@@ -7,9 +7,9 @@ use super::{
 use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
 use std::time::Instant;
-use tessera_engine::Knobs;
 use tessera_engine::metrics::enter_request;
 use tessera_engine::progress::{Progress, Unit};
+use tessera_engine::{Cancel, Knobs};
 use tessera_http::form::{multipart_parts, trim_field};
 
 /// Parsed audio transcription or diarization request fields.
@@ -69,6 +69,8 @@ pub struct AudioHooks<'a> {
     pub on_decode: Option<&'a mut dyn FnMut(f64)>,
     pub on_text: Option<&'a mut dyn FnMut(&str)>,
     pub on_segment: Option<&'a mut dyn FnMut(&AudioSegment)>,
+    /// Set when the caller leaves, to stop the run.
+    pub cancel: Option<Cancel>,
 }
 
 /// Output from [`run_audio`], either diarized or plain text.
@@ -358,7 +360,8 @@ fn diarize_pcm(
         timestamps: form.timestamps,
     };
     let _running = enter_request(0, model.generator.is_none());
-    let res = diarizer.diarize(&req).map_err(TranscribeError::model);
+    let res = diarizer.diarize_until(&req, hooks.cancel.as_ref());
+    let res = res.map_err(TranscribeError::model);
     drop(_running);
     let out = res?;
     step.finish();
@@ -377,6 +380,7 @@ pub(crate) fn diarize_audio(
     model: &Model,
     form: &AudioForm,
     format: &str,
+    cancel: Option<Cancel>,
 ) -> Result<Diarization, TranscribeError> {
     if model.diarize.is_none() {
         return Err(TranscribeError::err(
@@ -385,14 +389,11 @@ pub(crate) fn diarize_audio(
         ));
     }
     let (pcm_16k, duration) = form.pcm(&model.knobs)?;
-    diarize_pcm(
-        model,
-        form,
-        pcm_16k,
-        duration,
-        format,
-        &mut AudioHooks::default(),
-    )
+    let mut hooks = AudioHooks {
+        cancel,
+        ..AudioHooks::default()
+    };
+    diarize_pcm(model, form, pcm_16k, duration, format, &mut hooks)
 }
 
 /// Decodes, diarizes, and formats an audio request.
@@ -400,9 +401,10 @@ pub(crate) fn run_diarize(
     model: &Model,
     form: &AudioForm,
     format: &str,
+    cancel: Option<Cancel>,
 ) -> Result<AudioBody, TranscribeError> {
     check_format(format)?;
-    let out = diarize_audio(model, form, format)?;
+    let out = diarize_audio(model, form, format, cancel)?;
     format_diarize(&out, format, &model.info.name, form.filename.as_deref())
 }
 
@@ -656,6 +658,7 @@ pub fn handle_diarize(
     model: &Model,
     content_type: Option<&str>,
     body: &[u8],
+    cancel: Option<Cancel>,
 ) -> Result<AudioBody, TranscribeError> {
     if model.diarize.is_none() {
         return Err(TranscribeError::err(
@@ -666,5 +669,5 @@ pub fn handle_diarize(
     let ct = content_type.ok_or_else(|| TranscribeError::bad("missing Content-Type", "file"))?;
     let form = parse_form(ct, body)?;
     let fmt = form.response_format.as_deref().unwrap_or("json");
-    run_diarize(model, &form, fmt)
+    run_diarize(model, &form, fmt, cancel)
 }

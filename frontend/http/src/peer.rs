@@ -1,6 +1,8 @@
 //! Client socket disconnect probing for HTTP requests.
 
 use std::net::TcpStream;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::Duration;
 use tessera_engine::Cancel;
 
@@ -86,5 +88,25 @@ impl Peer {
             return true;
         }
         false
+    }
+
+    /// Runs `work` while a thread marks `cancel` on a disconnect.
+    pub fn watch<T>(&self, work: impl FnOnce() -> T) -> std::io::Result<T> {
+        let (done, wait) = mpsc::channel::<()>();
+        thread::scope(|s| {
+            let poll = move || {
+                while wait.recv_timeout(DISCONNECT_POLL) == Err(RecvTimeoutError::Timeout) {
+                    if self.disconnected() {
+                        break;
+                    }
+                }
+            };
+            thread::Builder::new()
+                .name("peer-watch".into())
+                .spawn_scoped(s, poll)?;
+            let out = work();
+            drop(done);
+            Ok(out)
+        })
     }
 }

@@ -362,10 +362,12 @@ fn http_metrics() {
             let cancel = r.peer.cancel();
             let _ = hit.lock().unwrap().send(cancel.clone());
             if r.path == "/whole" {
-                while !r.peer.disconnected() {
-                    std::thread::yield_now();
-                }
-                let _ = w_tx.lock().unwrap().send(cancel.is_set());
+                let watched = r.peer.watch(|| {
+                    while !cancel.is_set() {
+                        std::thread::yield_now();
+                    }
+                });
+                let _ = w_tx.lock().unwrap().send(watched.is_ok());
                 return Response::json(200, &json!({}));
             }
             let (_keep, rx) = mpsc::channel::<String>();

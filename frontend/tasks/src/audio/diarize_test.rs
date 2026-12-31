@@ -104,7 +104,7 @@ fn diarize_dispatch() {
     let (ct, body) = multipart(&[("file", Some("a.wav"), &wav), ("language", None, b"en")]);
     let (none, ok) = (stub_model(None), diarizer(None));
     let fail = |model: &Model, ct: Option<&str>, body: &[u8]| {
-        let e = handle_diarize(model, ct, body).unwrap_err();
+        let e = handle_diarize(model, ct, body, None).unwrap_err();
         (e.status, e.field)
     };
     assert_eq!(fail(&none, Some(&ct), &body).0, 404);
@@ -114,7 +114,7 @@ fn diarize_dispatch() {
     assert_eq!(fail(&ok, Some(&nf_ct), &nf_body).1, Some("file"));
     let (bad_ct, bad_body) = multipart(&[("file", Some("a.wav"), b"not-wav")]);
     assert_eq!(fail(&ok, Some(&bad_ct), &bad_body), (400, Some("file")));
-    let got = handle_diarize(&ok, Some(&ct), &body);
+    let got = handle_diarize(&ok, Some(&ct), &body, None);
     assert_eq!(got.as_ref().unwrap().content_type, "application/json");
     assert_eq!(parsed(got)["duration"].as_f64(), Some(1.0));
     let refused = fail(&diarizer(Some("refuse")), Some(&ct), &body);

@@ -14,7 +14,7 @@ use tessera_bundle::family::silero_vad::{SileroVad, SileroVadState};
 use tessera_engine::codec::audio::push_word;
 use tessera_engine::nemotron_transcribe::align::DiarSpan;
 use tessera_engine::progress::Progress;
-use tessera_engine::{Settings, note};
+use tessera_engine::{Cancel, Settings, note};
 use tessera_recipe::{Files, fetch_hf};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
@@ -197,7 +197,7 @@ impl StreamAsr for NemotronStreamAsr {
 
     fn transcribe(&self, pcm_16k: &[f32], cfg: &StreamAsrConfig) -> Result<String, Error> {
         self.runner
-            .transcribe(pcm_16k, &map_config(cfg))
+            .transcribe(pcm_16k, &map_config(cfg), cfg.cancel.as_ref())
             .map_err(map_error)
     }
 
@@ -208,7 +208,7 @@ impl StreamAsr for NemotronStreamAsr {
     ) -> Result<(String, Vec<WordTimestamp>), Error> {
         let out = self
             .runner
-            .encode_offline(pcm_16k, &map_config(cfg))
+            .encode_offline(pcm_16k, &map_config(cfg), cfg.cancel.as_ref())
             .map_err(map_error)?;
         Ok((out.text, map_words(out.words)))
     }
@@ -328,9 +328,17 @@ struct StandaloneDiarizer {
 
 impl Diarize for StandaloneDiarizer {
     fn diarize(&self, req: &DiarizeRequest) -> Result<Diarization, Error> {
+        self.diarize_until(req, None)
+    }
+
+    fn diarize_until(
+        &self,
+        req: &DiarizeRequest,
+        cancel: Option<&Cancel>,
+    ) -> Result<Diarization, Error> {
         let out = self
             .diar
-            .diarize_offline(&req.pcm_16k)
+            .diarize_offline(&req.pcm_16k, cancel)
             .map_err(map_diar_error)?;
         let keep = allowed_speakers(&out.probs, out.frames, out.num_speakers, req.max_speakers);
         Ok(spans_to_diarization(
@@ -396,9 +404,17 @@ struct TranscribedDiarizer {
 
 impl Diarize for TranscribedDiarizer {
     fn diarize(&self, req: &DiarizeRequest) -> Result<Diarization, Error> {
+        self.diarize_until(req, None)
+    }
+
+    fn diarize_until(
+        &self,
+        req: &DiarizeRequest,
+        cancel: Option<&Cancel>,
+    ) -> Result<Diarization, Error> {
         let diar = self
             .diar
-            .diarize_offline(&req.pcm_16k)
+            .diarize_offline(&req.pcm_16k, cancel)
             .map_err(map_diar_error)?;
         let asr_cfg = AsrSessionConfig {
             language: req.language.clone(),
@@ -406,7 +422,7 @@ impl Diarize for TranscribedDiarizer {
         };
         let asr = self
             .asr
-            .encode_offline(&req.pcm_16k, &asr_cfg)
+            .encode_offline(&req.pcm_16k, &asr_cfg, cancel)
             .map_err(map_error)?;
         Ok(assemble_diarization(&diar, asr.text, asr.words, req))
     }

@@ -7,7 +7,7 @@ use std::fs;
 use tessera_bundle_core::pull;
 use tessera_checkpoint::File;
 use tessera_engine::nemotron_diar::{StandaloneConfig, program};
-use tessera_engine::{Linear, Settings};
+use tessera_engine::{Cancel, Linear, Settings};
 use tessera_testkit::Scratch;
 
 const CFG: &str = r#"{"architectures":["Nemotron3DiarizationForAudioFrameClassification"],"model_type":"nemotron3_diarization","audio_config":{"hidden_act":"gelu","hidden_size":32,"intermediate_size":64,"num_attention_heads":4,"num_hidden_layers":2,"num_mel_bins":128,"rope_parameters":{"partial_rotary_factor":1.0,"rope_theta":10000.0},"subsampling_factor":8},"chunk_length":16,"chunk_right_context":4,"fifo_length":8,"head_config":{"audio_hidden_size":32,"hidden_size":16,"num_speakers":4,"subsampling_factor":8},"speaker_cache_update_period":12,"streaming_config":{"fifo_length":12,"speaker_cache_length":16,"speaker_cache_silence_frames_per_speaker":1,"speaker_cache_update_period":8,"prediction_score_threshold":0.25,"latest_frames_score_boost":0.05,"strong_boost_rate":0.75,"weak_boost_rate":1.5,"min_positive_scores_rate":0.5}}"#;
@@ -92,13 +92,16 @@ fn diar_runner_streams() {
     assert_eq!(runner.config().diar.num_speakers, 4);
     assert!(!runner.device().is_empty());
     let pcm: Vec<f32> = (0..16_000).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
-    let off = runner.diarize_offline(&pcm).unwrap();
+    let off = runner.diarize_offline(&pcm, None).unwrap();
     assert_eq!((off.frames, off.probs.len()), (100, 400));
     assert!(
         off.probs
             .iter()
             .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
     );
+    let stop = Cancel::default();
+    stop.set();
+    assert!(runner.diarize_offline(&pcm, Some(&stop)).is_err());
     let mut sess = runner.open_stream(DiarStreamMode::UltraLowLatency).unwrap();
     let mut streamed = 0usize;
     for chunk in pcm.chunks(3200) {
