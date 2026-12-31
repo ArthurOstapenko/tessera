@@ -11,6 +11,7 @@ pub use tessera_steps::guards::bare_bounds;
 
 use crate::Knobs;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 #[doc(hidden)]
@@ -122,7 +123,7 @@ pub struct Base {
 }
 
 /// One backend's source file for a base.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Module {
     /// The crate's directory name.
     pub krate: &'static str,
@@ -354,6 +355,13 @@ impl Base {
     /// The name knobs use for this kernel, such as `attn_res`.
     pub const fn kernel(&self) -> &'static str {
         stem(self.file)
+    }
+}
+
+/// The registry key, without the source text.
+impl fmt::Debug for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Module({}/{})", self.krate, self.file)
     }
 }
 
