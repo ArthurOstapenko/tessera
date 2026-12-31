@@ -215,6 +215,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="engine/registry">registry/</a></td><td>tessera-registry</td><td>Link-time registries: declaration, selection and faults</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/rules"><b>rules/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-attention">ax8860-attention/</a></td><td>tessera-ax8860-attention</td><td>AX8860P rules for kept rows, rotary positions and attention</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-axk">ax8860-axk/</a></td><td>tessera-ax8860-axk</td><td>Builds AX8860P kernels from .axk files for lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-rows">ax8860-rows/</a></td><td>tessera-ax8860-rows</td><td>AX8860P row norm, elementwise, gather and argmax rules</td></tr>

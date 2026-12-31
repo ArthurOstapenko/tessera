@@ -1,0 +1,214 @@
+# Turns the pairs (i, i + width / 2) of each head by the angle of its row:
+#
+#   y = x * weight / sqrt(mean(x^2) + epsilon), or y = x
+#   out = y * cos + turned y * sin
+kernel rope
+
+param n_cores = 4 in [1, 4]
+param batch = 4
+param heads = 16
+param width = 128
+param fp32_rows = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+param norm = 0 in [0, 1]
+param weighted = 0 in [0, 1]
+param fp32_weight = 0 in [0, 1]
+# Rows of one segment on a core.
+param rows = 16
+
+cores n_cores
+
+let half = width / 2
+assert batch >= cores, "each core must have a row"
+assert norm == 0 || width % 8 == 0, "a sum must have full beats"
+assert norm == 0 || heads > 1 || width % 16 == 0, "half of a single line must have full beats"
+
+if fp32_rows == 1 {
+    input x fp32[batch * heads, width]
+} else {
+    input x bf16[batch * heads, width]
+}
+input position s32[batch]
+if weighted == 1 {
+    if fp32_weight == 1 {
+        input weight fp32[width]
+    } else {
+        input weight bf16[width]
+    }
+}
+if fp32_results == 1 {
+    output out fp32[batch * heads, width]
+} else {
+    output out bf16[batch * heads, width]
+}
+
+include "ids.axk"
+# Turns of each digit and pair. The norm also has `mean` and `epsilon`.
+include "constants"
+const whole = teng.fp32(12582912.0)
+const unity32 = teng.fp32(1.0)
+const minus_two = teng.fp32(-2.0)
+# Terms of sin(pi * t) / t and cos(pi * t) for powers of t^2.
+const s0 = teng.fp32(3.1415927)
+const s1 = teng.fp32(-5.1677127)
+const s2 = teng.fp32(2.550164)
+const s3 = teng.fp32(-0.5992645)
+const s4 = teng.fp32(0.08214589)
+const s5 = teng.fp32(-0.0073704309)
+const s6 = teng.fp32(0.00046630281)
+const c1 = teng.fp32(-4.934802)
+const c2 = teng.fp32(4.058712)
+const c3 = teng.fp32(-1.3352628)
+const c4 = teng.fp32(0.23533063)
+const c5 = teng.fp32(-0.025806891)
+const c6 = teng.fp32(0.0019295743)
+const c7 = teng.fp32(-0.00010463810)
+
+def next_term(y, square, term, unit) {
+    value = load term
+    y[:] = teng.mul_add(y, square, value) on teng[unit]
+}
+
+# The cosine and the negative sine of each row and pair.
+def angles(cosine, minus_sine, first, count) {
+    base = load whole
+    one32 = load unity32
+    down = load minus_two
+    words = load turn_words
+    ids = load position[first..+count]
+    buffer digits bf16[count, 4]
+    to_digits(digits, ids, count)
+    let turns = fp32[6, half] of words
+    buffer t[2] fp32[count, half]
+    # The first sum is exact, so its whole turns go away.
+    for part in 0..2 {
+        t[part][:] = teng.mul(digits[:, ..1], turns[3 * part, :]) on teng[part]
+        for k in 1..3 {
+            t[part][:] = teng.mul_add(digits[:, k..k + 1], turns[3 * part + k, :], t[part]) on teng[part]
+        }
+    }
+    buffer full fp32[count, half]
+    full[:] = teng.add(t[0], base) on teng[0]
+    full[:] = teng.sub(full, base) on teng[0]
+    t[0][:] = teng.sub(t[0], full) on teng[0]
+    t[0][:] = teng.add(t[0], t[1]) on teng[0]
+    buffer square fp32[count, half]
+    square[:] = teng.mul(t[0], t[0]) on teng[0]
+    buffer s fp32[count, half]
+    buffer c fp32[count, half]
+    top = load s6
+    low = load c7
+    s[:] = teng.mul(square, top) on teng[0]
+    c[:] = teng.mul(square, low) on teng[1]
+    value = load s5
+    s[:] = teng.add(s, value) on teng[0]
+    value = load c6
+    c[:] = teng.add(c, value) on teng[1]
+    next_term(s, square, s4, 0)
+    next_term(s, square, s3, 0)
+    next_term(s, square, s2, 0)
+    next_term(s, square, s1, 0)
+    next_term(s, square, s0, 0)
+    s[:] = teng.mul(s, t[0]) on teng[0]
+    next_term(c, square, c5, 1)
+    next_term(c, square, c4, 1)
+    next_term(c, square, c3, 1)
+    next_term(c, square, c2, 1)
+    next_term(c, square, c1, 1)
+    next_term(c, square, unity32, 1)
+    # From half of the angle to the angle.
+    square[:] = teng.mul(s, down) on teng[0]
+    cosine[:] = teng.mul_add(square, s, one32) on teng[0]
+    minus_sine[:] = teng.mul(square, c) on teng[1]
+}
+
+# `cosine` and `minus_sine` have the factors of the first half, then those of the second.
+def turn(y, z, cosine, minus_sine, last, count) {
+    for r in 0..count {
+        let at = r * heads..+heads
+        let a = z[at, ..half]
+        let b = z[at, half..]
+        buffer part fp32[heads, half]
+        part[:] = teng.mul(b, minus_sine[last][r..+1, :]) on teng[r % 4]
+        y[at, ..half] = teng.mul_add(a, cosine[0][r..+1, :], part) on teng[r % 4]
+        part[:] = teng.mul(a, minus_sine[0][r..+1, :]) on teng[r % 4]
+        y[at, half..] = teng.mul_sub(b, cosine[last][r..+1, :], part) on teng[r % 4]
+    }
+}
+
+# level = in / sqrt(mean(in^2) + epsilon)
+def normalize(level, in, lines) {
+    share = load mean
+    eps = load epsilon
+    one32 = load unity32
+    buffer long fp32[lines, width]
+    buffer sums fp32[max(lines, 2), 1]
+    buffer root fp32[lines, 1]
+    for g in 0..div_ceil(lines, 8) {
+        # A sum needs two lines, so the last ones can occur again.
+        let begin = max(0, min(8 * g, lines - 2))
+        let at = begin..min(8 * g + 8, lines)
+        # Two groups that have the same line use one unit.
+        let unit = (g + begin - 8 * g) % 4
+        long[at, :] = teng.mul(in[at, :], one32) on teng[unit]
+        if lines > 1 {
+            sums[at, :] = teng.sum_squares(long[at, :]) on teng[unit]
+        }
+    }
+    if lines == 1 {
+        # The two halves of a single line are two lines.
+        buffer parts fp32[2, 1]
+        parts[:] = teng.sum_squares(fp32[2, half] of long) on teng[0]
+        sums[..1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
+    }
+    root[:] = teng.mul_add(sums[..lines, :], share, eps) on teng[0]
+    root[:] = teng.sqrt(root) on teng[0]
+    root[:] = teng.reciprocal(root) on teng[0]
+    for unit in 0..min(4, lines) {
+        let at = unit * lines / min(4, lines)..(unit + 1) * lines / min(4, lines)
+        level[at, :] = teng.mul(long[at, :], root[at, :]) on teng[unit]
+    }
+}
+
+def results(y, first, count) {
+    xs = load x[first * heads..+count * heads, :]
+    buffer cosine[1] fp32[count, half]
+    buffer minus_sine[1] fp32[count, half]
+    angles(cosine[0], minus_sine[0], first, count)
+    if norm == 0 {
+        turn(y, xs, cosine, minus_sine, 0, count)
+    } else {
+        buffer level fp32[count * heads, width]
+        normalize(level, xs, count * heads)
+        if weighted == 0 {
+            turn(y, level, cosine, minus_sine, 0, count)
+        } else {
+            w = load weight
+            buffer c[2] fp32[count, half]
+            buffer s[2] fp32[count, half]
+            for k in 0..2 {
+                c[k][:] = teng.mul(cosine[0], w[k * half..+half]) on teng[k]
+                s[k][:] = teng.mul(minus_sine[0], w[k * half..+half]) on teng[k]
+            }
+            turn(y, level, c, s, 1, count)
+        }
+    }
+}
+
+let start = core * batch / cores
+let own = (core + 1) * batch / cores - start
+for block in 0..div_ceil(own, rows) {
+    segment {
+        let first = start + block * rows
+        let count = min(rows, own - block * rows)
+        if fp32_results == 1 {
+            buffer y fp32[count * heads, width]
+            results(y, first, count)
+            out[first * heads..+count * heads, :] = store y
+        } else {
+            buffer y bf16[count * heads, width]
+            results(y, first, count)
+            out[first * heads..+count * heads, :] = store y
+        }
+    }
+}

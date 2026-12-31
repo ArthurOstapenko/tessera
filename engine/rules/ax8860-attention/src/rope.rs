@@ -1,0 +1,135 @@
+//! Rotary positions, alone or after an RMS norm.
+
+use std::f64::consts::TAU;
+use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
+use tessera_graph::{Pairs, Stage};
+use tessera_kernels::rope::fused_norm;
+use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::{Draft, Load, Ops, T, Tree, sites};
+
+static KERNEL: Axk = Axk::including(
+    include_str!("rope.axk"),
+    &[("ids.axk", include_str!("ids.axk"))],
+);
+/// The chip multiplies by each byte of a position.
+const DIGIT: f64 = 256.0;
+const DIGITS: usize = 3;
+/// Fraction bits of turns with exact digit products.
+const EXACT_BITS: i32 = 14;
+/// Words are exact in fp32 without these bits.
+const LOW_BITS: u32 = (1 << 9) - 1;
+/// Bytes of one OCM beat.
+const BEAT_BYTES: usize = 32;
+
+/// Turns of each digit: exact parts, then rests.
+fn turn_words(theta: f32, width: usize, turned: usize) -> Vec<i32> {
+    let pairs = width / 2;
+    let mut words = vec![0; 2 * DIGITS * pairs];
+    for digit in 0..DIGITS {
+        for pair in 0..pairs.min(turned) {
+            let rate = 1.0 / theta.powf((2 * pair) as f32 / width as f32);
+            let turns = f64::from(rate) / TAU * DIGIT.powi(digit as i32);
+            let turns = turns - turns.round();
+            let scale = f64::from(EXACT_BITS).exp2();
+            let exact = (turns * scale).round() / scale;
+            let rest = ((turns - exact) as f32).to_bits();
+            let at = digit * pairs + pair;
+            words[at] = (exact as f32).to_bits() as i32;
+            words[DIGITS * pairs + at] = ((rest + LOW_BITS / 2) & !LOW_BITS) as i32;
+        }
+    }
+    words
+}
+
+/// The norm before a rotation: its weight and epsilon.
+type Norm = (Option<T>, f32);
+
+/// The rotation of `x`, after `norm` if there is one.
+fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> Option<Draft> {
+    let Stage::Rope {
+        theta,
+        pairs: Pairs::Halves,
+        turned,
+    } = site.stage
+    else {
+        return None;
+    };
+    let ((position, batch), width) = (site.operand?, site.width);
+    let heads = site.len.checked_div(batch * width)?;
+    let ids = tree.node(position).form;
+    if ids.name() != "u32" || !width.is_multiple_of(2) || heads * batch * width != site.len {
+        return None;
+    }
+    let turned = turned.map_or(width / 2, |t| t as usize);
+    let mut consts = vec![("turn_words", Const::Words(turn_words(theta, width, turned)))];
+    let (x_form, form) = (tree.node(x).form, tree.node(at).form);
+    let mut from = vec![x, position];
+    let mut reads: Vec<&'static dyn Stored> = vec![x_form, ids];
+    let mut fp32_weight = 0;
+    if let Some((weight, epsilon)) = norm {
+        consts.push(("mean", Const::Value(1.0 / width as f32)));
+        consts.push(("epsilon", Const::Value(epsilon)));
+        if let Some(weight) = weight {
+            let w_form = plain(tree.node(weight).form);
+            fp32_weight = usize::from(!is_bf16(w_form)?);
+            from.push(weight);
+            reads.push(w_form);
+        }
+    }
+    let cores = if batch < 4 { 1 } else { 4 };
+    let params = [
+        ("n_cores", cores),
+        ("batch", batch),
+        ("heads", heads),
+        ("width", width),
+        ("fp32_rows", usize::from(!is_bf16(x_form)?)),
+        ("fp32_results", usize::from(!is_bf16(form)?)),
+        ("norm", usize::from(norm.is_some())),
+        ("weighted", from.len() - 2),
+        ("fp32_weight", fp32_weight),
+    ];
+    let (text, _) = KERNEL.largest_with(tree, &params, &consts, "rows", batch.div_ceil(cores))?;
+    let beats = (4 * site.len).div_ceil(BEAT_BYTES);
+    let load = Load {
+        flight: BEAT_BYTES as f64,
+        reads: vec![x_form.bytes(site.len) as f64, (4 * batch) as f64],
+        trip: Ops {
+            float: (6 * BEAT_BYTES / 4) as f64,
+            loads: 1.0,
+            width: BEAT_BYTES as f64,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        trips: beats.div_ceil(cores) as f64,
+        group: 1,
+        threads: cores,
+        written: form.bytes(site.len) as f64,
+        ..Load::default()
+    };
+    let kernel = AxKernel {
+        name: if norm.is_some() {
+            "ax8860_norm_rope"
+        } else {
+            "ax8860_rope"
+        },
+        text,
+        sizes: vec![batch, heads, width],
+        work: site.len,
+        reads,
+        writes: vec![form],
+        load,
+    };
+    Some(Draft::new(kernel, from, site.len))
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let site: sites::Stage = tree.site(at)?;
+    let mut drafts = vec![draft(tree, at, &site, site.x, None)?];
+    if let Some((x, weight, epsilon)) = fused_norm(tree, site.x, site.width) {
+        let fused = draft(tree, at, &site, x, Some((weight, epsilon)));
+        drafts.extend(fused.map(|d| d.choice(1)));
+    }
+    Some(drafts)
+}
+
+tessera_lower::rule!("ax8860_rope", propose, lacks = LACKS);

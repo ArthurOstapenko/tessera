@@ -4,6 +4,7 @@
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
 <tr><td><a href="attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td><a href="ax8860-attention">ax8860-attention/</a></td><td>tessera-ax8860-attention</td><td>AX8860P rules for kept rows, rotary positions and attention</td></tr>
 <tr><td><a href="ax8860-axk">ax8860-axk/</a></td><td>tessera-ax8860-axk</td><td>Builds AX8860P kernels from .axk files for lowering rules</td></tr>
 <tr><td><a href="ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
 <tr><td><a href="ax8860-rows">ax8860-rows/</a></td><td>tessera-ax8860-rows</td><td>AX8860P row norm, elementwise, gather and argmax rules</td></tr>

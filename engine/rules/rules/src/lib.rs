@@ -1,6 +1,7 @@
 //! Links every rule crate. Use `use rules as _;`.
 
 use tessera_attention as _;
+use tessera_ax8860_attention as _;
 use tessera_ax8860_linear as _;
 use tessera_ax8860_rows as _;
 use tessera_cpu as _;

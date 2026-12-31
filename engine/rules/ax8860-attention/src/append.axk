@@ -1,0 +1,104 @@
+# kept[slots[r] * context + positions[r]] = x[r]. The last of equal rows stays.
+kernel append
+
+param batch = 1
+param width = 1024
+param slots = 8
+param context = 4096
+param fp32_rows = 0 in [0, 1]
+param fp32_kept = 0 in [0, 1]
+# Rows of one segment.
+param rows = 64
+
+let total = slots * context
+assert total <= 1 << 23, "a row number must be exact in fp32"
+
+if fp32_rows == 1 {
+    input x fp32[batch, width]
+} else {
+    input x bf16[batch, width]
+}
+input slot s32[batch]
+input position s32[batch]
+if fp32_kept == 1 {
+    output kept fp32[total, width]
+} else {
+    output kept bf16[total, width]
+}
+
+include "ids.axk"
+const slot_rows = teng.fp32(context)
+const unity32 = teng.fp32(1.0)
+# The low 16 bits of `whole + n` are `n`.
+const whole = teng.fp32(12582912.0)
+const middle = teng.fp32(-32767.5)
+const down_16 = teng.fp32(1.0 / 65536)
+const up_16 = teng.fp32(-65536.0)
+
+def join(list, halves) {
+    list[:] = dau.pack(halves[:, ..1])
+}
+
+def fill(data, first, count, all) {
+    data[..count, :] = load x[first..+count, :] on sdma[0]
+    for i in count..all {
+        data[i, :] = load x[first + count - 1, :] on sdma[0]
+    }
+}
+
+for block in 0..div_ceil(batch, rows) {
+    segment {
+        let first = block * rows
+        let count = min(rows, batch - first)
+        # A list has a multiple of 8 rows. The last row fills it.
+        let all = div_ceil(count, 8) * 8
+        buffer ids s32[2, all]
+        ids[0, ..count] = load slot[first..+count] on sdma[0]
+        ids[1, ..count] = load position[first..+count] on sdma[1]
+        for i in count..all {
+            ids[0, i..+1] = load slot[first + count - 1..+1] on sdma[0]
+            ids[1, i..+1] = load position[first + count - 1..+1] on sdma[1]
+        }
+        buffer values fp32[2 * all, 1]
+        to_values(values, ids, 2 * all)
+        one = load unity32
+        stride = load slot_rows
+        base = load whole
+        center = load middle
+        down = load down_16
+        up = load up_16
+        buffer number fp32[all, 1]
+        buffer high fp32[all, 1]
+        buffer low fp32[all, 1]
+        buffer parts fp32[all, 2]
+        number[:] = teng.mul_add(values[..all, :], stride, values[all.., :]) on teng[0]
+        high[:] = teng.add(number, center) on teng[0]
+        parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
+        high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
+        low[:] = teng.mul_add(high, up, number) on teng[0]
+        parts[:, ..1] = teng.add(low, base) on teng[0]
+        buffer list s32[all]
+        join(bf16[2 * all] of list, bf16[2 * all, 2] of parts)
+        if fp32_rows == 1 {
+            buffer data fp32[all, width]
+            fill(data, first, count, all)
+            if fp32_kept == 1 {
+                kept[list, :] = store data on sdma[1]
+            } else {
+                buffer other bf16[all, width]
+                other[:] = teng.mul(data, one) on teng[1]
+                kept[list, :] = store other on sdma[1]
+            }
+        } else {
+            buffer data bf16[all, width]
+            fill(data, first, count, all)
+            if fp32_kept == 0 {
+                kept[list, :] = store data on sdma[1]
+            } else {
+                buffer other fp32[all, width]
+                other[:] = teng.mul(data, one) on teng[1]
+                kept[list, :] = store other on sdma[1]
+            }
+        }
+    }
+}

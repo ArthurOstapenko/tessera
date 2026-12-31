@@ -124,7 +124,7 @@ impl Board {
 pub struct Parity<'a> {
     graph: &'a Graph,
     weights: Vec<Tensor>,
-    device: Device,
+    pub device: Device,
     board: Board,
     store: Store,
     noise: Noise,

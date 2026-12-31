@@ -6,4 +6,4 @@ mod source;
 pub mod testutil;
 
 pub use kernel::{AxKernel, LACKS, is_bf16};
-pub use source::Axk;
+pub use source::{Axk, Const};

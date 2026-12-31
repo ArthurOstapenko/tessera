@@ -1,0 +1,44 @@
+# Values of ids below 2^24.
+const one_scale = conv.scale(1.0)
+const running = conv.running_sum(128)
+const one_value = teng.value(1.0)
+const minus_one = teng.fp32(-1.0)
+const plus_127 = teng.fp32(127.0)
+const byte_1 = teng.fp32(256.0)
+const byte_2 = teng.fp32(65536.0)
+
+def look_up(out, table, codes) {
+    out[:] = teng.lookup(table, codes) on teng[0]
+}
+
+# steps[i] = i + 1
+def count_steps(steps) {
+    scale = load one_scale
+    sums = load running
+    v = load one_value
+    buffer ones bf16[1, 128]
+    ones[:] = teng.mul(v, v) on teng[0]
+    steps[:] = conv.bf16(ones, sums, scale) on conv[0]
+}
+
+# digits[i, k] = byte k of ids[i]
+def to_digits(digits, ids, count) {
+    low = load minus_one
+    high = load plus_127
+    buffer steps bf16[1, 128]
+    buffer table bf16[2, 128]
+    count_steps(steps)
+    table[0, :] = teng.add(steps, low) on teng[0]
+    table[1, :] = teng.add(steps, high) on teng[0]
+    look_up(fp4[16 * count] of digits, u8[512] of table, u8[4 * count] of ids)
+}
+
+# values[i] = ids[i]
+def to_values(values, ids, count) {
+    buffer digits bf16[count, 4]
+    to_digits(digits, ids, count)
+    f1 = load byte_1
+    f2 = load byte_2
+    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
+    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[0]
+}
