@@ -78,6 +78,10 @@ mod bf16_tune {
         share_mode = 1, rows 64..=511, chip "sm_121";
         share_mode = 3, rows 512..=u64::MAX, chip "sm_120";
         share_mode = 3, rows 512..=u64::MAX, chip "sm_121";
+        split_wave = 384, rows 16..=128, chip "sm_89";
+        split_min_keys = 128, rows 65..=128, chip "sm_89";
+        bf16_min_blocks = 4, rows 256..=u64::MAX, chip "sm_89";
+        bf16_kv_l1 = 1, chip "sm_89";
     }
 }
 use bf16_tune::Bf16Tune;
@@ -88,6 +92,7 @@ tessera_lower::knob_table! {
     min_groups = GQA256_F32_MIN_GROUPS, knob 1..=2048;
     fp8_predecode = 0, knob 0..=1;
     fp8_predecode = 1, chip "sm_70";
+    fp8_predecode = 1, rows 1..=256, chip "sm_89";
 }
 
 #[derive(Clone, Copy)]

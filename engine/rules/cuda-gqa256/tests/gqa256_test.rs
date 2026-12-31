@@ -55,6 +55,41 @@ fn gqa256_sm120_defaults() {
     assert!(!has(64, NVFP4_FORM, "#define GQA256_NVFP4_MIN_BLOCKS 2"));
 }
 
+#[test]
+fn gqa256_sm89_defaults() {
+    let plat = test_platform("cuda", "sm_89", 96 << 10);
+    let gl = ragged_gqa256_graph(1, 4096, 512, 24, 2, 4096, false);
+    let gs = ragged_gqa256_graph(1, 4096, 512, 24, 2, 256, false);
+    let run = |g, r, kv| {
+        let p = Pins::default().kept(kv).activations(BF16_FORM);
+        let d = Device::default().on(plat.clone());
+        let d = d.with_compute(Compute::Bf16).pinned(p.outputs(BF16_FORM));
+        let sz = [(Seqs, 1), (Context, 4096), (Rows, r)];
+        let pl = lower(g, 0, &sz, &d).unwrap();
+        let st = find_step(&pl, "fast_gqa256_attend");
+        (st.kernel.sizes()[5], step_text(st))
+    };
+    for (g, r, sp) in [(&gl, 1, 16), (&gl, 32, 6), (&gl, 128, 3), (&gs, 128, 1)] {
+        assert_eq!(run(g, r, BF16_FORM).0, sp);
+    }
+    let t1 = run(&gl, 1, BF16_FORM).1;
+    let t256 = run(&gl, 256, BF16_FORM).1;
+    let tf8 = run(&gl, 256, FP8_FORM).1;
+    assert!(t1.contains("ATTN_CP_CA 1") && !t1.contains("GQA256_MIN_BLOCKS 4"));
+    assert!(t256.contains("GQA256_MIN_BLOCKS 4") && t256.contains("ATTN_CP_CA 1"));
+    assert!(!tf8.contains("GQA256_FP8_MMA 1") && !tf8.contains("ATTN_CP_CA 1"));
+    assert!(!run(&gl, 32, NVFP4_FORM).1.contains("NVFP4_MIN_BLOCKS 2"));
+    let ex_pins = Pins::all(F32_FORM).kept(FP8_FORM);
+    let ex = Device::default().on(plat).with_compute(Compute::Exact);
+    let ex = ex.pinned(ex_pins);
+    for (r, want) in [(64, true), (512, false)] {
+        let sz = [(Seqs, 1), (Context, 4096), (Rows, r)];
+        let pl = lower(&gl, 0, &sz, &ex).unwrap();
+        let txt = step_text(find_step(&pl, "fast_gqa256_f32_attend"));
+        assert_eq!(txt.contains("FP8_PREDECODE 1"), want);
+    }
+}
+
 /// Live CUDA on crafted holes, sinks and range.
 #[test]
 fn gqa256_crafted_parity() {

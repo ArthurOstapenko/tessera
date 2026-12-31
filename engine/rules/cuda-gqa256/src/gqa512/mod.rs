@@ -33,11 +33,14 @@ tessera_lower::knob_table! {
     split_cap = 32, knob 1..=256;
     split_cap = 188, chip "sm_120";
     split_cap = 48, chip "sm_121";
+    split_cap = 256, chip "sm_89";
     split_wave, knob 1..=512, unset;
     split_wave = 376, chip "sm_120";
     split_wave = 192, chip "sm_121";
+    split_wave = 256, chip "sm_89";
     split_min_keys = 64, knob 16..=256;
     split_min_keys = 40, chip "sm_121";
+    split_min_keys = 128, chip "sm_89";
     max_rows = 16, knob 1..=65;
     min_blocks, knob 1..=4, unset;
     merge_min_blocks, knob 1..=8, unset;
