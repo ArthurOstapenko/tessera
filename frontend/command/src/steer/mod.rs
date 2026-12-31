@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use tessera_engine::{Graph, PleStore, Role, Row, StepRunner, Steps, Tensor, Wants, steer};
+use tessera_engine::{Graph, PleStore, Role, Row, Steps, Tensor, Wants, steer};
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Sink, Task};
 
@@ -24,6 +24,9 @@ pub(crate) struct SteerDump {
     /// Weight overlay to apply before capture. Repeats.
     #[arg(value = "<spec>")]
     pub overlay: Vec<String>,
+    /// Extra model or multi-rank flags (`--rank`, `--peers`, `--verbs`, `--moe`, `--manifest`).
+    #[arg(extra)]
+    pub flags: Vec<String>,
 }
 crate::task::cli_entry!("steer-dump":SteerDump,crate::task::OnSource,false);
 
@@ -179,7 +182,9 @@ impl Run<Source> for SteerDump {
             .map(|s| s.read(&base))
             .collect::<Result<Vec<_>, _>>()?;
         let n = tokens.iter().map(Vec::len).max().ok_or("empty sequences")?;
-        let mut o = source.options(&[])?;
+        let mut ranks = tessera_serve::ranks::Ranks::default();
+        let rest = ranks.parse_flags(&self.flags)?;
+        let mut o = source.options(&rest)?;
         o.overlays.extend(self.overlay);
         let overlays = o.overlay_config()?.overlays;
         if tessera_bundle::overlays_touch_embed(&overlays) {
@@ -197,15 +202,20 @@ impl Run<Source> for SteerDump {
         let (h, l) = steer::dimensions(&bundle.graph)?;
         let (entry, mut sums) = steer::capture(&mut bundle.graph)?;
         let recipe = o.lowering(bundle.pins);
-        let mut runner =
-            StepRunner::open(bundle.graph, n, &recipe, &tessera_frontend_settings::read())?;
+        let settings = tessera_frontend_settings::read();
+        let mut runner = ranks.open_step_runner(bundle.graph, n, (&recipe, &settings))?;
         bundle.weights.each(|at, w| runner.load_one(at, w))?;
         let mut ple = bundle.ple.map(PleStore::open).transpose()?;
         for (spec, ids) in specs.iter().zip(tokens) {
             let feeds = inputs(runner.graph(), entry, &ids, &mut ple)?;
             let outputs =
                 runner.run_step(entry, &feeds, ids.len(), ids.len() - 1, 1, Wants::ALL)?;
-            sums.add(&outputs, spec.label, spec.start..spec.end)?;
+            if ranks.rank() == 0 {
+                sums.add(&outputs, spec.label, spec.start..spec.end)?;
+            }
+        }
+        if ranks.rank() != 0 {
+            return Ok(());
         }
         let chat = bundle
             .chat

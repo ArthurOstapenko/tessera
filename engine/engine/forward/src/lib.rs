@@ -221,6 +221,35 @@ impl StepRunner {
         recipe: &Recipe,
         settings: &Settings,
     ) -> Result<Self, Error> {
+        Self::open_with(graph, context, recipe, settings, None, |plan| {
+            Ok(open(plan, settings)?)
+        })
+    }
+
+    /// Opens one rank of a sharded step graph.
+    pub fn open_ranked<T: tessera_engine_comm::Transport + 'static>(
+        graph: Graph,
+        context: usize,
+        (recipe, settings): (&Recipe, &Settings),
+        mut place: tessera_engine_hooks::Place,
+        sums: T,
+    ) -> Result<Self, Error> {
+        place.rank = sums.rank();
+        let grid = place.grid.take();
+        place.settle(grid.as_deref(), &recipe.pins);
+        Self::open_with(graph, context, recipe, settings, Some(&place), |plan| {
+            tessera_engine_hooks::open_rank(plan, settings, sums, grid)
+        })
+    }
+
+    fn open_with(
+        mut graph: Graph,
+        context: usize,
+        recipe: &Recipe,
+        settings: &Settings,
+        place: Option<&tessera_engine_hooks::Place>,
+        make: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
+    ) -> Result<Self, Error> {
         tessera_run::configure(settings);
         let slots = graph
             .dims
@@ -233,7 +262,12 @@ impl StepRunner {
             .find(|d| d.name == Rows)
             .map_or(context, |d| (d.size.max() as usize).min(context))
             .max(1);
-        let device = Device::guess(settings).with(recipe);
+        let mut device = Device::guess(settings).with(recipe);
+        if let Some(place) = place {
+            let split_g = place.split(&graph, (&recipe.pins, &recipe.sums, &device.knobs))?;
+            device = place.device(device);
+            graph = tessera_graph_passes::coalesce_moe_sums(&split_g, place.parts.ranks());
+        }
         let (alloc_rows, min_pool_pages, max_pool_pages) = match slots {
             1 => lanes::dynamic_kv_bounds(recipe, slots, context, &device, settings),
             _ => (None, 0, 0),
@@ -256,8 +290,8 @@ impl StepRunner {
         let lanes = plan.table.zip(recipe.kept.page()).map(|(t, page)| {
             lanes::Lanes::new(page, t.len, slots, if pool > 0 { pool } else { t.len })
         });
-        let mut runner = open((*plan).clone(), settings)?;
-        let device = stored_device(runner.as_mut(), recipe, settings, None, true)?
+        let mut runner = make((*plan).clone())?;
+        let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
         let device = resolve_engine(&device, &graph, 0, &probe)?;
         Ok(Self {

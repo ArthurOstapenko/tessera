@@ -5,6 +5,7 @@ pub(crate) mod auth;
 mod loading_test;
 pub(crate) mod lower;
 pub mod ranks;
+mod ranks_config;
 #[cfg(test)]
 mod ranks_test;
 pub(crate) mod recall;
