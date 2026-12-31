@@ -23,6 +23,7 @@ const WARPS: u32 = 8;
 tessera_lower::knob_table! {
     kernel "listed_fused";
     warps = WARPS as usize, knob 1..=32;
+    warps = 16, rows 1..=11, chip "sm_120";
     reg_slots = MAX_SLOTS, knob 4..=MAX_SLOTS as u64;
 }
 
@@ -677,7 +678,20 @@ fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let target = crate::plan_target(tree, sizes.lists() / sizes.heads);
     let tune = Tune::at(&tree.knobs, target);
     sizes.check_fused_cap(tree.lanes, tune.reg_slots()).ok()?;
-    let warps = tune.warps() as u32;
+    let explicit = tree
+        .knobs
+        .lookup_at("listed_fused", "warps", &target)
+        .is_some();
+    let raw = tune.warps() as u32;
+    let smem = (raw as usize) * (sizes.width + 2) * 4;
+    let warps = if !explicit
+        && raw > WARPS
+        && (sizes.width > 256 || sizes.lists() > tree.units || smem > tree.group_bytes)
+    {
+        WARPS
+    } else {
+        raw
+    };
     Some(vec![Draft::new(
         ListedAttend(sizes, warps, 1, tree.lanes),
         reads,

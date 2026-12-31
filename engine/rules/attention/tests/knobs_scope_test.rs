@@ -125,20 +125,24 @@ fn delta_knobs_scope() {
 }
 
 #[test]
+#[rustfmt::skip]
 fn listed_knobs_scope() {
     let fg = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 64)], [2, 1, 160], 32, 4);
-    let h = [(Seqs, 4), (Context, 32), (Rows, 6)];
-    let m = [(Seqs, 4), (Context, 32), (Rows, 4)];
+    let (h, m) = ([(Seqs, 4), (Context, 32), (Rows, 6)], [(Seqs, 4), (Context, 32), (Rows, 4)]);
     let fp = Probe(&fg, CUDA, "listed_fused/listed_attend");
     fp.check(&h, &m, "listed_fused:warps=4,rows=6..6,chip=sm_120");
     fp.gate(&h, &m, "listed_fused:reg_slots=4,rows=6..6,chip=sm_120");
-
     let sg = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 64)], [2, 1, 64], 512, 4);
-    let h = [(Seqs, 4), (Context, 512), (Rows, 8)];
-    let m = [(Seqs, 4), (Context, 512), (Rows, 4)];
+    let (h, m) = ([(Seqs, 4), (Context, 512), (Rows, 8)], [(Seqs, 4), (Context, 512), (Rows, 4)]);
     let sp = Probe(&sg, METAL, "listed_split");
     sp.check(&h, &m, "listed_split:splits=8,rows=8..8,chip=apple9");
     sp.gate(&h, &m, "listed_split:row_cap=4,rows=8..8,chip=apple9");
+    let d = Device::guess(&tessera_run_device::testing::host())
+        .on(tessera_lower::Platform::preset("cuda", "sm_120").unwrap()).favoring("listed_fused");
+    for (hd, w, want) in [(16, 256, 512), (16, 384, 256), (64, 256, 256)] {
+        let p = lower(&graphs::gqa_attend_rows(&[Dim::bounded(Rows, 64)], [hd, 1, w], 32, 4), 0, &m, &d).unwrap();
+        assert_eq!(p.steps.iter().find(|s| s.kernel.name() == "listed_attend").unwrap().kernel.needs().group_threads, want);
+    }
 }
 
 #[test]
