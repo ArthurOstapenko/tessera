@@ -683,7 +683,7 @@ impl<E: ExpertSet> Run<'_, E> {
                 let gated = ctrl[i].apply(side(i), &m4[i], &self.lead, c.eps);
                 normed(i, &gated)
             }),
-            _ if x.len() == 1 => {
+            _ if x.len() == 1 && w.norms.len() == 1 => {
                 let one = normed(0, &x[0].get(&self.lead));
                 [one.clone(), one.clone(), one]
             }
