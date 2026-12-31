@@ -1,10 +1,11 @@
 use ax_sim::timing::{Costs, simulate};
 use ax_tinyc::asm::write_axmodel;
 use ax_tinyc::compile::{Format, MatMul};
-use tessera_ax8860_axk::testutil::{Parity, bf16_pins};
+use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{Dim, DimName::Rows};
-use tessera_testkit::graphs::chain;
+use tessera_lower::lower;
+use tessera_testkit::graphs::{chain, dense};
 
 fn noise(n: usize, mut seed: u32) -> Vec<f32> {
     let mut out = Vec::with_capacity(n);
@@ -25,6 +26,9 @@ fn lowered_kernels_multiply() {
         let error = parity.step(&[(Rows, m)], &x, &["ax8860_matmul"; 2]);
         assert!(error < 4e-3, "{m}x{k}x{n}: {error}");
     }
+    // An output head with more than 512 MB of weights.
+    let head = dense(64, 2560, 151_936, 0);
+    assert!(lower(&head, 0, &[(Rows, 1)], &device(bf16_pins())).is_ok());
 }
 
 #[test]

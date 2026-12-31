@@ -1630,15 +1630,15 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-ax8860-client"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc8a3ea5ed63728c39d1b299db0aff4563cd14758e6cf1a5d75fecc6e4e13b07"
+checksum = "8897d48608f69e956662d1fe3eed5e0df4f50bfa5ce838f81f82287492633c17"
 
 [[package]]
 name = "open-ax8860-sim"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc657281d459690913a9a4f5af057f8e4adb510735bb8f0fdf60fef5c3e1e6c0"
+checksum = "faa71a88fae3fa364d8b4ecb673f9de622cb86c3b6ef603d5eaca9023c86068e"
 dependencies = [
  "open-ax8860-client",
  "open-ax8860-tinyc",
@@ -1646,9 +1646,9 @@ dependencies = [
 
 [[package]]
 name = "open-ax8860-tinyc"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd967a19207e4bf22054f4f7c1ab1ceec4ecee0a1bcf6e6e14a8c6180c17d217"
+checksum = "11146a664033e0f3188571657a017d3adc082ed74b23336879abac28b5134dec"
 dependencies = [
  "flatbuffers",
 ]
