@@ -55,6 +55,8 @@ pub enum KeptOut {
     None,
     /// Output 0 is regular and output 1 is kept.
     Single(Keeping),
+    /// Output 1 is kept spare, output 2 updates in place.
+    Pair(Keeping),
 }
 
 /// An [`AxKernel`] with kept outputs, commit twin, and tail skipping.
@@ -123,6 +125,10 @@ fn kept_launches(k: &KeptKernel, step: &Step) -> Vec<Launch> {
             }
         }
         KeptOut::Single(kp) => args.push(kp.keep(step)),
+        KeptOut::Pair(kp) => {
+            args.push(kp.keep(step));
+            args.push(step.read(used - 2));
+        }
     }
     vec![Launch {
         args,
@@ -144,6 +150,7 @@ fn kept_commit(k: &KeptKernel) -> Option<KernelRef> {
     match k.kept_out {
         KeptOut::None => None,
         KeptOut::Single(kp) => kp.twin(|next| rebuild(KeptOut::Single(next))),
+        KeptOut::Pair(kp) => kp.twin(|next| rebuild(KeptOut::Pair(next))),
     }
 }
 

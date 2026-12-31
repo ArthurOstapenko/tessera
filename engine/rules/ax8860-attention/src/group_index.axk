@@ -1,0 +1,670 @@
+# Compressed group indexer: pool `ratio` keys, norm, adjacent RoPE, ReLU MQA pick.
+kernel group_index
+
+param n_cores = 1 in [1, 4]
+param ragged = 1 in [0, 1]
+param slots = 1
+param pick_rows = 1
+param pool_rows = 1
+param ctx = 16
+param heads = 4
+param dim = 32
+param ratio = 2
+param rope = 16
+param rope_leading = 0 in [0, 1]
+param layer_norm = 0 in [0, 1]
+param has_norm = 1 in [0, 1]
+param inc_cur = 0 in [0, 1]
+param group_topk = 4
+param cand_topk = 8
+param has_pick_ids = 0 in [0, 1]
+param fp32_q = 1 in [0, 1]
+param fp32_hw = 1 in [0, 1]
+param fp32_kv = 1 in [0, 1]
+param fp32_kg = 1 in [0, 1]
+param fp32_ape = 1 in [0, 1]
+param fp32_kn = 1 in [0, 1]
+param fp32_grp = 1 in [0, 1]
+param products = 2
+param seg_groups = 32
+param seg_picks = 8
+param seg_expand = 8
+
+cores n_cores
+
+let max_groups = ctx / ratio
+let total_pick = pick_rows * (ragged == 1) + slots * ctx * (ragged == 0)
+let total_pool = pool_rows * (ragged == 1) + slots * ctx * (ragged == 0)
+let kn_rows = 1 + (layer_norm == 1)
+let grp_pad = div_ceil(max(max_groups, 1), 128) * 128
+let span = min(grp_pad, products * 128)
+let most_inputs = 384
+let q_parts = div_ceil(dim, most_inputs)
+let cand_pad = div_ceil(cand_topk, 8) * 8
+let h_pad = max(16, div_ceil(heads, 16) * 16)
+let rope_start = 0 * (rope_leading == 1) + (dim - rope) * (rope_leading == 0)
+
+let r_start = core * total_pick / cores
+let r_own = (core + 1) * total_pick / cores - r_start
+let s_first = r_start / ctx
+let s_last = (r_start + r_own - 1) / ctx
+let s_own = s_last - s_first + 1
+
+assert r_own > 0, "each core must own pick rows"
+assert dim % 16 == 0, "group_index dim must be a multiple of 16"
+assert ratio >= 1 && ctx % ratio == 0, "ctx must divide by ratio"
+assert rope == 0 || (rope <= 128 && rope % 16 == 0), "rope must be 0 or multiple of 16 <= 128"
+
+if fp32_q == 1 {
+    input q fp32[total_pick, heads, dim]
+} else {
+    input q bf16[total_pick, heads, dim]
+}
+if fp32_hw == 1 {
+    input hw fp32[total_pick, heads]
+} else {
+    input hw bf16[total_pick, heads]
+}
+if fp32_kv == 1 {
+    input kv fp32[total_pool, dim]
+} else {
+    input kv bf16[total_pool, dim]
+}
+if fp32_kg == 1 {
+    input kg fp32[total_pool, dim]
+} else {
+    input kg bf16[total_pool, dim]
+}
+if fp32_ape == 1 {
+    input ape fp32[ratio, dim]
+} else {
+    input ape bf16[ratio, dim]
+}
+if fp32_kn == 1 {
+    input kn fp32[kn_rows, dim]
+} else {
+    input kn bf16[kn_rows, dim]
+}
+if ragged == 1 {
+    input slot s32[pool_rows]
+    input position s32[pool_rows]
+    if has_pick_ids == 1 {
+        input pick_slot s32[pick_rows]
+        input pick_pos s32[pick_rows]
+    }
+    if fp32_grp == 1 {
+        input grp_in fp32[slots, max_groups, dim]
+    } else {
+        input grp_in bf16[slots, max_groups, dim]
+    }
+    input raw_in fp32[slots, ratio, 2 * dim]
+} else {
+    input position s32[total_pick]
+}
+output out s32[total_pick, cand_topk]
+if ragged == 1 {
+    output raw_out fp32[slots, ratio, 2 * dim]
+    if fp32_grp == 1 {
+        output grp_out fp32[slots, max_groups, dim]
+    } else {
+        output grp_out bf16[slots, max_groups, dim]
+    }
+}
+
+include "ids.axk"
+include "int_math.axk"
+include "attend_common.axk"
+include "rope_common.axk"
+include "constants"
+const tiny32 = teng.fp32(0.000000000000000000000000000001)
+const huge_val = teng.fp32(85070591730234615865843651857942052864.0)
+const neg_huge = teng.fp32(-85070591730234615865843651857942052864.0)
+const twice_val = teng.fp32(170141183460469231731687303715884105728.0)
+const g_bound = teng.fp32(1.0 * (max_groups + 16))
+const ratio_f = teng.fp32(1.0 * ratio)
+const ratio_m1 = teng.fp32(1.0 * (ratio - 1))
+const inv_ratio = teng.fp32(1.0 / ratio)
+const div_shift = teng.fp32(0.5 - 0.5 / ratio)
+const max_g_f = teng.fp32(1.0 * max_groups)
+const g_keep_f = teng.fp32(1.0 * group_topk)
+const ctx_f = teng.fp32(1.0 * ctx)
+const ctx_m1 = teng.fp32(1.0 * (ctx - 1))
+const inv_ctx = teng.fp32(1.0 / ctx)
+const ctx_shift = teng.fp32(0.5 - 0.5 / ctx)
+
+def fold_sum(buf, n) {
+    if n > 1 {
+        let half = n / 2
+        buf[..half, :] = teng.add(buf[..half, :], buf[n - half..n, :]) on teng[0]
+        fold_sum(buf, n - half)
+    }
+}
+
+# Softmax-gated pooling + optional norm + optional adjacent RoPE into `dst[1, dim]`.
+def pool_one(dst, kv_b, kg_b, ape_b, kn_b, g_pos, exp2, to_exp2, one32, zero) {
+    buffer gsum[ratio] fp32[1, dim]
+    for k in 0..ratio {
+        gsum[k][:] = teng.add(kg_b[k..+1, :], ape_b[k..+1, :]) on teng[0]
+    }
+    buffer mg fp32[1, dim]
+    mg[:] = teng.mul(gsum[0], one32) on teng[0]
+    for k in 1..ratio {
+        mg[:] = teng.max(mg, gsum[k]) on teng[0]
+    }
+    buffer sw fp32[1, dim]
+    buffer acc fp32[1, dim]
+    buffer diff fp32[1, dim]
+    buffer ex fp32[1, dim]
+    clear(sw, zero)
+    clear(acc, zero)
+    for k in 0..ratio {
+        diff[:] = teng.sub(gsum[k], mg) on teng[0]
+        ex[:] = teng.exp2(exp2, diff, to_exp2) on teng[0]
+        sw[:] = teng.add(sw, ex) on teng[0]
+        acc[:] = teng.mul_add(ex, kv_b[k..+1, :], acc) on teng[0]
+    }
+    sw[:] = teng.reciprocal(sw) on teng[0]
+    acc[:] = teng.mul(acc, sw) on teng[0]
+    if has_norm == 1 {
+        inv_d = load inv_dim
+        eps_v = load eps_val
+        t_min = load tiny32
+        buffer parts fp32[2, 1]
+        buffer root fp32[1, 1]
+        if layer_norm == 1 {
+            parts[:] = teng.sum(fp32[2, dim / 2] of acc) on teng[0]
+            root[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
+            root[:] = teng.mul(root, inv_d) on teng[0]
+            acc[:] = teng.sub(acc, root) on teng[0]
+        }
+        parts[:] = teng.sum_squares(fp32[2, dim / 2] of acc) on teng[0]
+        root[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
+        root[:] = teng.mul_add(root, inv_d, eps_v) on teng[0]
+        root[:] = teng.max(root, t_min) on teng[0]
+        root[:] = teng.sqrt(root) on teng[0]
+        root[:] = teng.reciprocal(root) on teng[0]
+        acc[:] = teng.mul(acc, root) on teng[0]
+        acc[:] = teng.mul(acc, kn_b[..1, :]) on teng[0]
+        if layer_norm == 1 {
+            acc[:] = teng.add(acc, kn_b[1..2, :]) on teng[0]
+        }
+    }
+    if rope > 0 {
+        one = load one_scale
+        words = load turn_words
+        let turns = fp32[6, rope] of words
+        sw_w = load swap_words
+        let swap_m = bf16[128, rope] of sw_w
+        buffer pos_arr fp32[8, 1]
+        pos_arr[:] = teng.mul(g_pos, one32) on teng[0]
+        buffer pos_s32 s32[8]
+        to_s32(pos_s32, pos_arr, 8)
+        buffer digits bf16[8, 4]
+        to_digits(digits, pos_s32, 8)
+        buffer cos_v fp32[1, rope]
+        buffer sin_v fp32[1, rope]
+        sincos_digits(cos_v, sin_v, digits, turns, 1, rope, one32, zero)
+        let sub = acc[:, rope_start..+rope]
+        rot_swap(acc[:, rope_start..+rope], sub, cos_v, sin_v, swap_m, 1, rope, one, one32)
+    }
+    dst[:] = teng.mul(acc, one32) on teng[0]
+}
+
+let ramp_len = div_ceil(max(max(max(grp_pad, total_pick), max(slots, ratio)), cand_pad), 128) * 128
+let ga_s = max(1, s_own * (ragged == 0))
+let ga_g = max(1, max_groups * (ragged == 0))
+segment {
+    one32 = load unity32
+    zero = load zero32
+    keep buffer ramp fp32[1, ramp_len]
+    keep buffer ape_b fp32[ratio, dim]
+    keep buffer kn_b fp32[kn_rows, dim]
+    keep buffer grp_all bf16[ga_s, ga_g, dim]
+    fill_ramp(ramp, ramp_len)
+    clear(grp_all, zero)
+    if fp32_ape == 1 {
+        ape_b[:] = load ape[:] on sdma[0]
+    } else {
+        na = load ape[:] on sdma[0]
+        ape_b[:] = teng.mul(na, one32) on teng[0]
+    }
+    if fp32_kn == 1 {
+        kn_b[:] = load kn[:] on sdma[1]
+    } else {
+        nk = load kn[:] on sdma[1]
+        kn_b[:] = teng.mul(nk, one32) on teng[1]
+    }
+}
+
+# Step 1: Pool compressed group keys.
+if ragged == 0 {
+    for si in 0..s_own {
+        let s = s_first + si
+        for g in 0..max_groups {
+            segment {
+                exp2 = load exp2_table
+                to_exp2 = load log2e
+                one32 = load unity32
+                zero = load zero32
+                rf = load ratio_f
+                buffer kv_b fp32[ratio, dim]
+                buffer kg_b fp32[ratio, dim]
+                let row0 = s * ctx + g * ratio
+                if fp32_kv == 1 {
+                    kv_b[:] = load kv[row0..+ratio, :] on sdma[0]
+                } else {
+                    nk = load kv[row0..+ratio, :] on sdma[0]
+                    kv_b[:] = teng.mul(nk, one32) on teng[0]
+                }
+                if fp32_kg == 1 {
+                    kg_b[:] = load kg[row0..+ratio, :] on sdma[1]
+                } else {
+                    ng = load kg[row0..+ratio, :] on sdma[1]
+                    kg_b[:] = teng.mul(ng, one32) on teng[1]
+                }
+                buffer g_pos fp32[1, 8]
+                g_pos[:] = teng.mul(ramp[:, g..+1], rf) on teng[0]
+                buffer out_g fp32[1, dim]
+                pool_one(out_g, kv_b, kg_b, ape_b, kn_b, g_pos[:, ..1], exp2, to_exp2, one32, zero)
+                grp_all[si, g..+1, :] = teng.mul(out_g, one32) on teng[0]
+            }
+        }
+    }
+} else {
+    let all_p = div_ceil(pool_rows, 8) * 8
+    segment {
+        keep buffer pool_at fp32[2 * all_p, 1]
+        buffer ids_b s32[2, all_p]
+        ids_b[0, ..pool_rows] = load slot[..pool_rows]
+        ids_b[1, ..pool_rows] = load position[..pool_rows]
+        for r in pool_rows..all_p {
+            ids_b[0, r..+1] = load slot[..1]
+            ids_b[1, r..+1] = load position[..1]
+        }
+        to_values_u32(pool_at, ids_b, 2 * all_p)
+    }
+    for s in 0..slots {
+        segment {
+            keep buffer raw_s fp32[ratio, 2 * dim]
+            raw_s[:] = load raw_in[s, :, :] on sdma[0]
+        }
+        for r in 0..pool_rows {
+            segment {
+                exp2 = load exp2_table
+                to_exp2 = load log2e
+                one32 = load unity32
+                zero = load zero32
+                m_one = load minus_one
+                rf = load ratio_f
+                rm1 = load ratio_m1
+                inv_r = load inv_ratio
+                sh_r = load div_shift
+                mgf = load max_g_f
+                cf = load ctx_f
+                keep buffer g_v fp32[1, 8]
+                keep buffer fire fp32[1, 8]
+                keep buffer pooled fp32[1, dim]
+                buffer kv_r fp32[1, dim]
+                buffer kg_r fp32[1, dim]
+                buffer hit_s fp32[1, 8]
+                buffer safe_p fp32[1, 8]
+                buffer sub_v fp32[1, 8]
+                buffer rem_tmp fp32[1, 8]
+                buffer wk fp32[1, 8]
+                buffer not_wk fp32[1, 8]
+                buffer ok_g fp32[1, 8]
+                buffer g_pos fp32[1, 8]
+                eq_flag(hit_s, pool_at[r..+1, :], ramp[:, s..+1], one32, zero)
+                safe_p[:] = teng.min(pool_at[all_p + r..+1, :], cf) on teng[0]
+                safe_p[:] = teng.mul(safe_p, hit_s) on teng[0]
+                div_floor(g_v, safe_p[:, ..1], inv_r, sh_r, rf, rm1, one32, zero, m_one)
+                rem_tmp[:] = teng.mul_sub(g_v, rf, safe_p) on teng[0]
+                sub_v[:] = teng.sub(zero, rem_tmp) on teng[0]
+                if fp32_kv == 1 {
+                    kv_r[:] = load kv[r..+1, :] on sdma[0]
+                } else {
+                    nk = load kv[r..+1, :] on sdma[0]
+                    kv_r[:] = teng.mul(nk, one32) on teng[0]
+                }
+                if fp32_kg == 1 {
+                    kg_r[:] = load kg[r..+1, :] on sdma[1]
+                } else {
+                    nk2 = load kg[r..+1, :] on sdma[1]
+                    kg_r[:] = teng.mul(nk2, one32) on teng[1]
+                }
+                for k in 0..ratio {
+                    eq_flag(wk, sub_v[:, ..1], ramp[:, k..+1], one32, zero)
+                    wk[:] = teng.mul(wk, hit_s) on teng[0]
+                    not_wk[:] = teng.sub(one32, wk) on teng[0]
+                    raw_s[k..+1, ..dim] = teng.mul(raw_s[k..+1, ..dim], not_wk[:, ..1]) on teng[0]
+                    raw_s[k..+1, ..dim] = teng.mul_add(kv_r, wk[:, ..1], raw_s[k..+1, ..dim]) on teng[0]
+                    raw_s[k..+1, dim..] = teng.mul(raw_s[k..+1, dim..], not_wk[:, ..1]) on teng[0]
+                    raw_s[k..+1, dim..] = teng.mul_add(kg_r, wk[:, ..1], raw_s[k..+1, dim..]) on teng[0]
+                }
+                eq_flag(fire, sub_v[:, ..1], rm1, one32, zero)
+                lt_flag(ok_g, g_v[:, ..1], mgf, one32, zero)
+                fire[:] = teng.mul(fire, hit_s) on teng[0]
+                fire[:] = teng.mul(fire, ok_g) on teng[0]
+                g_pos[:] = teng.mul(g_v, rf) on teng[0]
+                pool_one(pooled, raw_s[:, ..dim], raw_s[:, dim..], ape_b, kn_b, g_pos[:, ..1], exp2, to_exp2, one32, zero)
+            }
+            for g0 in 0..div_ceil(max_groups, seg_groups) {
+                let gs = g0 * seg_groups
+                let gl = min(seg_groups, max_groups - gs)
+                segment {
+                    one32 = load unity32
+                    zero = load zero32
+                    buffer grp_c fp32[gl, dim]
+                    buffer eq_g fp32[1, 8]
+                    buffer not_eg fp32[1, 8]
+                    if r == 0 {
+                        if fp32_grp == 1 {
+                            grp_c[:] = load grp_in[s, gs..+gl, :] on sdma[0]
+                        } else {
+                            ng = load grp_in[s, gs..+gl, :] on sdma[0]
+                            grp_c[:] = teng.mul(ng, one32) on teng[0]
+                        }
+                    } else {
+                        if fp32_grp == 1 {
+                            grp_c[:] = load grp_out[s, gs..+gl, :] on sdma[0]
+                        } else {
+                            ng = load grp_out[s, gs..+gl, :] on sdma[0]
+                            grp_c[:] = teng.mul(ng, one32) on teng[0]
+                        }
+                    }
+                    for lg in 0..gl {
+                        eq_flag(eq_g, g_v[:, ..1], ramp[:, gs + lg..+1], one32, zero)
+                        eq_g[:] = teng.mul(eq_g, fire) on teng[0]
+                        not_eg[:] = teng.sub(one32, eq_g) on teng[0]
+                        grp_c[lg..+1, :] = teng.mul(grp_c[lg..+1, :], not_eg[:, ..1]) on teng[0]
+                        grp_c[lg..+1, :] = teng.mul_add(pooled, eq_g[:, ..1], grp_c[lg..+1, :]) on teng[0]
+                    }
+                    if fp32_grp == 1 {
+                        grp_out[s, gs..+gl, :] = store grp_c on sdma[1]
+                    } else {
+                        buffer narrow bf16[gl, dim]
+                        narrow[:] = teng.mul(grp_c, one32) on teng[0]
+                        grp_out[s, gs..+gl, :] = store narrow on sdma[1]
+                    }
+                }
+            }
+        }
+        segment {
+            raw_out[s, :, :] = store raw_s on sdma[0]
+        }
+    }
+}
+
+# Step 2: Score complete groups and emit candidate token indices per query row.
+for ri in 0..r_own {
+    let r = r_start + ri
+    segment {
+        one32 = load unity32
+        zero = load zero32
+        m_one = load minus_one
+        nhuge = load neg_huge
+        rf = load ratio_f
+        rm1 = load ratio_m1
+        inv_r = load inv_ratio
+        sh_r = load div_shift
+        mgf = load max_g_f
+        gkf = load g_keep_f
+        cf = load ctx_f
+        keep buffer q_r bf16[heads, dim]
+        keep buffer hw_r fp32[heads, 1]
+        keep buffer row_s fp32[1, 8]
+        keep buffer cur_g fp32[1, 8]
+        keep buffer comp_g fp32[1, 8]
+        keep buffer tail_v fp32[1, 8]
+        keep buffer all_fit fp32[1, 8]
+        keep buffer not_fit fp32[1, 8]
+        keep buffer scores fp32[2, grp_pad]
+        keep buffer tie_neg fp32[2, grp_pad]
+        keep buffer chosen fp32[group_topk + 1, 8]
+        keep buffer ch_lim fp32[group_topk + 1, 8]
+        if fp32_q == 1 {
+            lq = load q[r, :, :] on sdma[0]
+            q_r[:] = teng.mul(lq, one32) on teng[0]
+        } else {
+            q_r[:] = load q[r, :, :] on sdma[0]
+        }
+        if fp32_hw == 1 {
+            buffer hf fp32[h_pad]
+            hf[..heads] = load hw[r, ..heads] on sdma[1]
+            hw_r[:] = teng.mul(fp32[heads, 1] of hf[..heads], one32) on teng[0]
+        } else {
+            buffer hb bf16[h_pad]
+            buffer hf fp32[h_pad]
+            hb[..heads] = load hw[r, ..heads] on sdma[1]
+            for hi in heads..h_pad {
+                hb[hi..+1] = load hw[r, ..1] on sdma[1]
+            }
+            hf[:] = teng.mul(hb, one32) on teng[0]
+            hw_r[:] = teng.mul(fp32[heads, 1] of hf[..heads], one32) on teng[0]
+        }
+        buffer row_p fp32[1, 8]
+        if ragged == 1 {
+            buffer ids_b s32[2, 8]
+            if has_pick_ids == 1 {
+                for i in 0..8 {
+                    ids_b[0, i..+1] = load pick_slot[r..+1]
+                    ids_b[1, i..+1] = load pick_pos[r..+1]
+                }
+            } else {
+                for i in 0..8 {
+                    ids_b[0, i..+1] = load slot[r..+1]
+                    ids_b[1, i..+1] = load position[r..+1]
+                }
+            }
+            buffer at_r fp32[16, 1]
+            to_values_u32(at_r, ids_b, 16)
+            row_s[:] = teng.mul(at_r[..1, :], one32) on teng[0]
+            row_p[:] = teng.min(at_r[8..+1, :], cf) on teng[0]
+        } else {
+            ic = load inv_ctx
+            cs = load ctx_shift
+            cm1 = load ctx_m1
+            div_floor(row_s, ramp[:, r..+1], ic, cs, cf, cm1, one32, zero, m_one)
+            buffer pids s32[8]
+            for i in 0..8 {
+                pids[i..+1] = load position[r..+1]
+            }
+            buffer pv fp32[8, 1]
+            to_values_u32(pv, pids, 8)
+            row_p[:] = teng.min(pv[..1, :], cf) on teng[0]
+        }
+        buffer p1 fp32[1, 8]
+        buffer p1_div fp32[1, 8]
+        div_floor(cur_g, row_p[:, ..1], inv_r, sh_r, rf, rm1, one32, zero, m_one)
+        p1[:] = teng.add(row_p, one32) on teng[0]
+        div_floor(p1_div, p1[:, ..1], inv_r, sh_r, rf, rm1, one32, zero, m_one)
+        if inc_cur == 1 {
+            comp_g[:] = teng.min(p1_div, mgf) on teng[0]
+            buffer rt fp32[1, 8]
+            rt[:] = teng.mul_sub(p1_div, rf, p1) on teng[0]
+            tail_v[:] = teng.sub(zero, rt) on teng[0]
+        } else {
+            comp_g[:] = teng.min(cur_g, mgf) on teng[0]
+            tail_v[:] = teng.mul(rf, one32) on teng[0]
+        }
+        if inc_cur == 1 {
+            buffer gk_p1 fp32[1, 8]
+            gk_p1[:] = teng.add(gkf, one32) on teng[0]
+            lt_flag(all_fit, comp_g[:, ..1], gk_p1[:, ..1], one32, zero)
+        } else {
+            lt_flag(all_fit, comp_g[:, ..1], gkf, one32, zero)
+        }
+        not_fit[:] = teng.sub(one32, all_fit) on teng[0]
+        clear(scores, nhuge)
+        bound = load g_bound
+        for dup in 0..2 {
+            tie_neg[dup..+1, :] = teng.sub(ramp[:, ..grp_pad], bound) on teng[0]
+        }
+        clear(chosen, m_one)
+        clear(ch_lim, zero)
+    }
+    for blk in 0..div_ceil(grp_pad, span) {
+        let g0 = blk * span
+        let tile_g = min(span, grp_pad - g0)
+        let live_g = max(0, min(max_groups, g0 + tile_g) - g0)
+        segment {
+            one = load one_scale
+            one32 = load unity32
+            zero = load zero32
+            nhuge = load neg_huge
+            buffer grp_bf bf16[tile_g, dim]
+            clear(grp_bf, zero)
+            if live_g > 0 {
+                buffer hit_s fp32[1, 8]
+                buffer acc_g fp32[live_g, dim]
+                clear(acc_g, zero)
+                if ragged == 0 {
+                    for si in 0..s_own {
+                        let s = s_first + si
+                        eq_flag(hit_s, row_s[:, ..1], ramp[:, s..+1], one32, zero)
+                        acc_g[:] = teng.mul_add(grp_all[si, g0..+live_g, :], hit_s[:, ..1], acc_g) on teng[0]
+                    }
+                } else {
+                    for s in 0..slots {
+                        eq_flag(hit_s, row_s[:, ..1], ramp[:, s..+1], one32, zero)
+                        lg = load grp_out[s, g0..+live_g, :] on sdma[0]
+                        acc_g[:] = teng.mul_add(lg, hit_s[:, ..1], acc_g) on teng[0]
+                    }
+                }
+                grp_bf[..live_g, :] = teng.mul(acc_g, one32) on teng[0]
+            }
+            for t in 0..tile_g / 128 {
+                let to = t * 128..+128
+                let dst_to = g0 + t * 128..+128
+                buffer raw[q_parts] fp32[heads, 128]
+                for part in 0..q_parts {
+                    let of = most_inputs * part..min(most_inputs * part + most_inputs, dim)
+                    raw[part][:] = conv.bf16(q_r[:, of], grp_bf[to, of], one) on conv[(t + part) % 4]
+                }
+                for part in 1..q_parts {
+                    raw[0][:] = teng.add(raw[0], raw[part]) on teng[0]
+                }
+                raw[0][:] = teng.max(raw[0], zero) on teng[0]
+                raw[0][:] = teng.mul(raw[0], hw_r) on teng[0]
+                fold_sum(raw[0], heads)
+                buffer valid_g fp32[1, 128]
+                buffer not_vg fp32[1, 128]
+                valid_g[:] = teng.sub(comp_g[:, ..1], ramp[:, dst_to]) on teng[0]
+                valid_g[:] = teng.max(valid_g, zero) on teng[0]
+                valid_g[:] = teng.min(valid_g, one32) on teng[0]
+                not_vg[:] = teng.sub(one32, valid_g) on teng[0]
+                raw[0][..1, :] = teng.mul(raw[0][..1, :], valid_g) on teng[0]
+                raw[0][..1, :] = teng.mul_add(nhuge, not_vg, raw[0][..1, :]) on teng[0]
+                for dup in 0..2 {
+                    scores[dup..+1, dst_to] = teng.mul(raw[0][..1, :], one32) on teng[0]
+                }
+            }
+        }
+    }
+    let take = group_topk * (inc_cur == 1) + max(0, group_topk - 1) * (inc_cur == 0)
+    for i0 in 0..div_ceil(group_topk, seg_picks) {
+        let i_lo = i0 * seg_picks
+        let i_hi = min(group_topk, i_lo + seg_picks)
+        segment {
+            one32 = load unity32
+            zero = load zero32
+            m_one = load minus_one
+            huge = load huge_val
+            twice = load twice_val
+            bound = load g_bound
+            rf = load ratio_f
+            buffer d fp32[2, grp_pad]
+            buffer key fp32[2, grp_pad]
+            buffer top fp32[2, 1]
+            buffer low fp32[2, 1]
+            buffer some fp32[2, 1]
+            buffer pid fp32[2, 1]
+            buffer fit_ok fp32[1, 8]
+            buffer pick_ok fp32[1, 8]
+            buffer use_id fp32[1, 8]
+            buffer use_v fp32[1, 8]
+            buffer not_uv fp32[1, 8]
+            for i in i_lo..i_hi {
+                lt_flag(fit_ok, ramp[:, i..+1], comp_g[:, ..1], one32, zero)
+                if i < take {
+                    top[:] = teng.row_max(scores) on teng[0]
+                    d[:] = teng.sub(top, scores) on teng[0]
+                    d[:] = teng.mul_min(d, huge, one32) on teng[0]
+                    key[:] = teng.mul_add(d, bound, tie_neg) on teng[0]
+                    low[:] = teng.row_min(key) on teng[0]
+                    some[:] = teng.add(top, huge) on teng[0]
+                    some[:] = teng.min(some, one32) on teng[0]
+                    some[:] = teng.max(some, zero) on teng[0]
+                    pid[:] = teng.mul_add(low, some, bound) on teng[0]
+                    if i < take - 1 {
+                        d[:] = teng.sub(key, low) on teng[0]
+                        d[:] = teng.mul_sub(d, twice, huge) on teng[0]
+                        scores[:] = teng.min(scores, d) on teng[0]
+                    }
+                    pick_ok[:] = teng.mul(some[..1, :], one32) on teng[0]
+                    use_v[:] = teng.mul(all_fit, fit_ok) on teng[0]
+                    use_v[:] = teng.mul_add(not_fit, pick_ok, use_v) on teng[0]
+                    use_id[:] = teng.mul(all_fit, ramp[:, i..+1]) on teng[0]
+                    use_id[:] = teng.mul_add(not_fit, pid[..1, :], use_id) on teng[0]
+                } else {
+                    use_v[:] = teng.mul(all_fit, fit_ok) on teng[0]
+                    use_id[:] = teng.mul(all_fit, ramp[:, i..+1]) on teng[0]
+                }
+                not_uv[:] = teng.sub(one32, use_v) on teng[0]
+                chosen[i..+1, :] = teng.mul(use_id, use_v) on teng[0]
+                chosen[i..+1, :] = teng.mul_add(m_one, not_uv, chosen[i..+1, :]) on teng[0]
+                ch_lim[i..+1, :] = teng.mul(rf, use_v) on teng[0]
+            }
+        }
+    }
+    segment {
+        one32 = load unity32
+        zero = load zero32
+        m_one = load minus_one
+        keep buffer out_f fp32[1, cand_pad]
+        keep buffer w_pos fp32[1, 8]
+        buffer has_tail fp32[1, 8]
+        buffer not_t fp32[1, 8]
+        has_tail[:] = teng.min(tail_v, one32) on teng[0]
+        has_tail[:] = teng.max(has_tail, zero) on teng[0]
+        not_t[:] = teng.sub(one32, has_tail) on teng[0]
+        chosen[group_topk..+1, :] = teng.mul(cur_g, has_tail) on teng[0]
+        chosen[group_topk..+1, :] = teng.mul_add(m_one, not_t, chosen[group_topk..+1, :]) on teng[0]
+        ch_lim[group_topk..+1, :] = teng.mul(tail_v, has_tail) on teng[0]
+        clear(out_f, m_one)
+        clear(w_pos, zero)
+    }
+    for g0 in 0..div_ceil(group_topk + 1, seg_expand) {
+        let g_lo = g0 * seg_expand
+        let g_hi = min(group_topk + 1, g_lo + seg_expand)
+        segment {
+            one32 = load unity32
+            zero = load zero32
+            rf = load ratio_f
+            buffer tok fp32[1, 8]
+            buffer sub_ok fp32[1, 8]
+            buffer eq_w fp32[1, cand_pad]
+            buffer not_ew fp32[1, cand_pad]
+            for gi in g_lo..g_hi {
+                for sub in 0..ratio {
+                    lt_flag(sub_ok, ramp[:, sub..+1], ch_lim[gi..+1, ..1], one32, zero)
+                    tok[:] = teng.mul_add(chosen[gi..+1, :], rf, ramp[:, sub..+1]) on teng[0]
+                    eq_w[:] = teng.sub(ramp[:, ..cand_pad], w_pos[:, ..1]) on teng[0]
+                    eq_w[:] = teng.mul(eq_w, eq_w) on teng[0]
+                    eq_w[:] = teng.sub(one32, eq_w) on teng[0]
+                    eq_w[:] = teng.max(eq_w, zero) on teng[0]
+                    eq_w[:] = teng.mul(eq_w, sub_ok[:, ..1]) on teng[0]
+                    not_ew[:] = teng.sub(one32, eq_w) on teng[0]
+                    out_f[:] = teng.mul(out_f, not_ew) on teng[0]
+                    out_f[:] = teng.mul_add(tok[:, ..1], eq_w, out_f) on teng[0]
+                    w_pos[:] = teng.add(w_pos, sub_ok) on teng[0]
+                }
+            }
+        }
+    }
+    segment {
+        buffer packed s32[cand_pad]
+        to_s32(packed, fp32[cand_pad, 1] of out_f, cand_pad)
+        out[r, :] = store packed[..cand_topk] on sdma[0]
+    }
+}

@@ -50,7 +50,7 @@ fn kept_kernel_bindings() {
     assert_eq!(args, vec![buf(1), buf(2), buf(10), buf(11)]);
 
     let single = KeptKernel {
-        base,
+        base: base.clone(),
         kept_out: KeptOut::Single(Keeping::Peeks),
         skip_tail: 0,
         commit_text: Some("commit"),
@@ -60,4 +60,24 @@ fn kept_kernel_bindings() {
     let c_args = step(twin).launches()[0].args.clone();
     assert_eq!(p_args, vec![buf(1), buf(2), buf(3), buf(10), buf(11)]);
     assert_eq!(c_args, vec![buf(1), buf(2), buf(3), buf(10), buf(3)]);
+
+    let mut pair_base = base;
+    pair_base.writes.push(F32_FORM);
+    let pair = KeptKernel {
+        base: pair_base,
+        kept_out: KeptOut::Pair(Keeping::Peeks),
+        skip_tail: 0,
+        commit_text: Some("commit"),
+    };
+    let pair_twin = pair.commit().unwrap();
+    let pp_args = step(KernelRef::new(pair)).launches()[0].args.clone();
+    let pc_args = step(pair_twin).launches()[0].args.clone();
+    assert_eq!(
+        pp_args,
+        vec![buf(1), buf(2), buf(3), buf(10), buf(11), buf(2)]
+    );
+    assert_eq!(
+        pc_args,
+        vec![buf(1), buf(2), buf(3), buf(10), buf(3), buf(2)]
+    );
 }

@@ -2,6 +2,7 @@
 
 mod allow;
 mod argmax;
+mod extra_row;
 mod gather;
 mod program;
 mod reduce;

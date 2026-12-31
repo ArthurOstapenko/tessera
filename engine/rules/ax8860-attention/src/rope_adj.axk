@@ -1,0 +1,79 @@
+# Adjacent-pair RoPE: rotates pairs (2p, 2p+1) for each head and row.
+kernel rope_adj
+
+param n_cores = 1 in [1, 4]
+param batch = 1
+param heads = 1
+param width = 16
+param fp32_rows = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+param row_tile = 1
+
+cores n_cores
+
+let r_start = core * batch / cores
+let r_own = (core + 1) * batch / cores - r_start
+assert r_own > 0, "each core must own rows"
+assert width % 16 == 0 && width <= 128, "width must be a multiple of 16 up to 128"
+
+if fp32_rows == 1 {
+    input x fp32[batch * heads, width]
+} else {
+    input x bf16[batch * heads, width]
+}
+input position s32[batch]
+if fp32_results == 1 {
+    output out fp32[batch * heads, width]
+} else {
+    output out bf16[batch * heads, width]
+}
+
+include "ids.axk"
+include "int_math.axk"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+include "rope_common.axk"
+include "constants"
+
+for ri in 0..r_own {
+    let r = r_start + ri
+    segment {
+        one = load one_scale
+        one32 = load unity32
+        z0 = load zero32
+        words = load turn_words
+        let turns = fp32[6, width] of words
+        sw_w = load swap_words
+        let swap_m = bf16[128, width] of sw_w
+        buffer raw_pos s32[8]
+        for i in 0..8 {
+            raw_pos[i..+1] = load position[r..+1] on sdma[0]
+        }
+        buffer digits bf16[8, 4]
+        to_digits(digits, raw_pos, 8)
+        buffer cos_v fp32[1, width]
+        buffer sin_v fp32[1, width]
+        sincos_digits(cos_v, sin_v, digits, turns, 1, width, one32, z0)
+
+        for h in 0..heads {
+            let row = r * heads + h
+            buffer xv fp32[1, width]
+            buffer yv fp32[1, width]
+            if fp32_rows == 1 {
+                xv[:] = load x[row..+1, :] on sdma[0]
+            } else {
+                buffer n_in bf16[1, width]
+                n_in[:] = load x[row..+1, :] on sdma[0]
+                xv[:] = teng.mul(n_in, one32) on teng[0]
+            }
+            rot_swap(yv, xv, cos_v, sin_v, swap_m, 1, width, one, one32)
+            if fp32_results == 1 {
+                out[row..+1, :] = store yv[:] on sdma[1]
+            } else {
+                buffer n_out bf16[1, width]
+                n_out[:] = teng.mul(yv, one32) on teng[0]
+                out[row..+1, :] = store n_out[:] on sdma[1]
+            }
+        }
+    }
+}

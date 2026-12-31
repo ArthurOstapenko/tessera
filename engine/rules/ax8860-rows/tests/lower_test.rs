@@ -1,11 +1,11 @@
 use DimName::{Candidates, EditWords, Heads, Hidden, Rows, Vocab, VocabWords};
-use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
+use tessera_ax8860_axk::testutil::{Board, Parity, bf16_pins, device};
 use tessera_ax8860_rows as _;
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Port, Role, TensorType};
-use tessera_interp::Tensor as Values;
+use tessera_interp::{Store, Tensor as Values, run_kept};
 use tessera_lower::{Pins, form::named, lower};
 use tessera_testkit::graphs::{floats, ids, residual_norm};
-use tessera_trace::{Embed, Model, Tensor, Weights, declare, mask_port};
+use tessera_trace::{Embed, Model, Norm, Tensor, Weights, declare, mask_port};
 
 /// `f` of two inputs with rows of `width`.
 fn binary(width: u64, f: impl Fn(&Tensor, &Tensor) -> Tensor) -> Graph {
@@ -51,6 +51,8 @@ fn maps_match_reference() {
         Act::Sigmoid,
         Act::Exp,
         Act::Tanh,
+        Act::Softplus,
+        Act::SignedSqrt,
     ];
     for act in acts {
         let g = binary(100, |x, y| x.scale(3.0).add(y).act(act).max(0.1).shift(0.5));
@@ -256,4 +258,82 @@ fn copies_views() {
         // Permute splits d1 below 4, outer at 4+.
         rv(one(d4, a4, |x| x.permute(&[0, 2, 1, 3])), &v1);
     }
+}
+
+#[test]
+fn runs_extra_rows() {
+    let (er, ni) = ("ax8860_extra_row", f32::NEG_INFINITY);
+    let m = model(&[(Hidden, 10)]);
+    let norm = Norm::declare(&m, &mut Vec::new(), &[Hidden.into()]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
+    let y = x.center().rms(1e-6).rms_norm(&norm, 1e-6);
+    let g = m.finish([(Role::Logits, &y.max(0.0).unit_sum())]);
+    let mut p = Parity::new(&g, Pins::default());
+    let mut xs = p.inputs(&[(Rows, 4)]);
+    let mut vals = xs[0].floats().unwrap().to_vec();
+    vals[..10].fill(0.0);
+    xs[0] = Values::f32(vec![4, 10], vals);
+    let r = [er, er, er, "ax8860_map", er];
+    assert!(p.step(&[(Rows, 4)], &xs, &r) < 1e-4);
+    let mc = model(&[(Hidden, 12)]);
+    let [xc, pc] = mc.entry(EntryKind::Forward, [floats([Rows, Hidden]), ids([Rows])]);
+    let gc = mc.finish([(Role::Logits, &xc.causal(&pc).softmax())]);
+    let mut p = Parity::new(&gc, bf16_pins());
+    let mut xc_in = p.inputs(&[(Rows, 4)]);
+    let mut cv = xc_in[0].floats().unwrap().to_vec();
+    (0..4).for_each(|r| (cv[r * 12 + 1], cv[r * 12 + 5]) = (ni, ni));
+    xc_in[0] = Values::f32(vec![4, 12], cv);
+    xc_in[1] = Values::u32(vec![4], vec![0, 5, 11, 3]);
+    assert!(p.step(&[(Rows, 4)], &xc_in, &[er, "ax8860_softmax"]) < 6e-3);
+    let mt = model(&[(Hidden, 20), (DimName::Picks, 3)]);
+    let pt = [floats([Rows, Hidden]), ids([Rows, DimName::Picks])];
+    let [xt, it] = mt.entry(EntryKind::Forward, pt);
+    let gt = mt.finish([(Role::Logits, &xt.take(&it))]);
+    let mut p = Parity::new(&gt, Pins::default());
+    let mut xt_in = p.inputs(&[(Rows, 4)]);
+    let mut tv = xt_in[0].floats().unwrap().to_vec();
+    (tv[1], tv[5], tv[23]) = (ni, ni, ni);
+    xt_in[0] = Values::f32(vec![4, 20], tv);
+    let tk = vec![0, 19, u32::MAX, 5, 2, 18, 1, 0, 10, 19, 15, 7];
+    xt_in[1] = Values::u32(vec![4, 3], tk);
+    assert!(p.step(&[(Rows, 4)], &xt_in, &[er]) < 1e-5);
+    let mg = model(&[(Vocab, 6), (Hidden, 6)]);
+    let [tbl, ig] = mg.entry(EntryKind::Forward, [floats([Vocab, Hidden]), ids([Rows])]);
+    let gg = mg.finish([(Role::Logits, &tbl.gather(&ig))]);
+    for pins in [Pins::default(), bf16_pins()] {
+        let mut p = Parity::new(&gg, pins);
+        let mut xg = p.inputs(&[(Rows, 4)]);
+        let mut gv = xg[0].floats().unwrap().to_vec();
+        gv[6..12].fill(ni);
+        xg[0] = Values::f32(vec![6, 6], gv);
+        xg[1] = Values::u32(vec![4], vec![5, 0, 3, u32::MAX]);
+        assert!(p.step(&[(Rows, 4)], &xg, &[er]) < 6e-3);
+    }
+    let mcast = model(&[(Hidden, 10)]);
+    let pcast = [ids([Rows, Hidden]), floats([Rows, Hidden])];
+    let [iu, xf] = mcast.entry(EntryKind::Forward, pcast);
+    let gcast = mcast.finish([
+        (Role::Tokens, &iu.cast(DType::F32).cast(DType::U32)),
+        (Role::Tokens, &xf.cast(DType::U32)),
+    ]);
+    let mut fv = [0.5, 0.7, 1.5, 1.7, 2.5, 2.99, 100.6, 0.0, 1.0, 12.7].repeat(2);
+    let u0 = Values::u32(vec![2, 10], (0..20).collect());
+    for (pins, big) in [(bf16_pins(), false), (Pins::default(), true)] {
+        let _ = big.then(|| (fv[8], fv[9]) = (8_388_609.0, 16_777_216.0));
+        let plan = lower(&gcast, 0, &[(Rows, 2)], &device(pins)).unwrap();
+        let x_u = [u0.clone(), Values::f32(vec![2, 10], fv.clone())];
+        let got = Board::default().run(&plan, &[], &x_u);
+        let want = run_kept(&gcast, &[], &mut Store::default(), 0, &x_u).unwrap();
+        let to_u = |&b: &[u8; 4]| u32::from_le_bytes(b) as usize;
+        for i in 0..2 {
+            let gu: Vec<usize> = got[i].as_chunks::<4>().0.iter().map(to_u).collect();
+            assert_eq!(gu, want[i].indices().unwrap());
+        }
+    }
+    let f16 = named("f16").unwrap();
+    let p16 = Pins {
+        activations: f16,
+        ..Pins::all(f16)
+    };
+    assert!(lower(&g, 0, &[(Rows, 2)], &device(p16)).is_err());
 }

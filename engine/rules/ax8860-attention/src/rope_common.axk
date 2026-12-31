@@ -1,0 +1,84 @@
+# Shared RoPE trigonometric polynomial and bf16 swap-rotation helpers.
+const minus_two = teng.fp32(-2.0)
+const s0 = teng.fp32(3.1415927)
+const s1 = teng.fp32(-5.1677127)
+const s2 = teng.fp32(2.550164)
+const s3 = teng.fp32(-0.5992645)
+const s4 = teng.fp32(0.08214589)
+const s5 = teng.fp32(-0.0073704309)
+const s6 = teng.fp32(0.00046630281)
+const c1 = teng.fp32(-4.934802)
+const c2 = teng.fp32(4.058712)
+const c3 = teng.fp32(-1.3352628)
+const c4 = teng.fp32(0.23533063)
+const c5 = teng.fp32(-0.025806891)
+const c6 = teng.fp32(0.0019295743)
+const c7 = teng.fp32(-0.00010463810)
+
+def poly_step(y, sq, term, unit) {
+    v = load term
+    y[:] = teng.mul_add(y, sq, v) on teng[unit]
+}
+
+# Computes cos_v[rows_n, rot_w] and sin_v[rows_n, rot_w] from base-256 digits and turns.
+def sincos_digits(cos_v, sin_v, digits, turns, rows_n, rot_w, one32, z0) {
+    base = load whole
+    down = load minus_two
+    buffer t[2] fp32[rows_n, rot_w]
+    for part in 0..2 {
+        t[part][:] = teng.mul(digits[..rows_n, ..1], turns[3 * part..+1, :]) on teng[part]
+        for k in 1..3 {
+            t[part][:] = teng.mul_add(digits[..rows_n, k..k + 1], turns[3 * part + k..+1, :], t[part]) on teng[part]
+        }
+    }
+    buffer full fp32[rows_n, rot_w]
+    full[:] = teng.add(t[0], base) on teng[0]
+    full[:] = teng.sub(full, base) on teng[0]
+    t[0][:] = teng.sub(t[0], full) on teng[0]
+    t[0][:] = teng.add(t[0], t[1]) on teng[0]
+    buffer sq fp32[rows_n, rot_w]
+    sq[:] = teng.mul(t[0], t[0]) on teng[0]
+    buffer sv fp32[rows_n, rot_w]
+    buffer cv fp32[rows_n, rot_w]
+    ts = load s6
+    lc = load c7
+    sv[:] = teng.mul(sq, ts) on teng[0]
+    cv[:] = teng.mul(sq, lc) on teng[1]
+    vs5 = load s5
+    vc6 = load c6
+    sv[:] = teng.add(sv, vs5) on teng[0]
+    cv[:] = teng.add(cv, vc6) on teng[1]
+    poly_step(sv, sq, s4, 0)
+    poly_step(sv, sq, s3, 0)
+    poly_step(sv, sq, s2, 0)
+    poly_step(sv, sq, s1, 0)
+    poly_step(sv, sq, s0, 0)
+    sv[:] = teng.mul(sv, t[0]) on teng[0]
+    poly_step(cv, sq, c5, 1)
+    poly_step(cv, sq, c4, 1)
+    poly_step(cv, sq, c3, 1)
+    poly_step(cv, sq, c2, 1)
+    poly_step(cv, sq, c1, 1)
+    poly_step(cv, sq, unity32, 1)
+    sq[:] = teng.mul(sv, down) on teng[0]
+    cos_v[:] = teng.mul_add(sq, sv, one32) on teng[0]
+    sin_v[:] = teng.mul(sq, cv) on teng[1]
+    sin_v[:] = teng.sub(z0, sin_v) on teng[1]
+}
+
+# Applies fp32-split bf16 swap matrix rotation: dst = src * cos_v + swap(src) * sin_v.
+def rot_swap(dst, src, cos_v, sin_v, swap_m, rows_n, rot_w, one, one32) {
+    buffer x_hi bf16[rows_n, rot_w]
+    buffer x_lo bf16[rows_n, rot_w]
+    buffer resid fp32[rows_n, rot_w]
+    buffer rot_hi fp32[rows_n, 128]
+    buffer rot_lo fp32[rows_n, 128]
+    x_hi[:] = teng.mul(src, one32) on teng[0]
+    resid[:] = teng.sub(src, x_hi) on teng[0]
+    x_lo[:] = teng.mul(resid, one32) on teng[0]
+    rot_hi[:] = conv.bf16(x_hi, swap_m, one) on conv[0]
+    rot_lo[:] = conv.bf16(x_lo, swap_m, one) on conv[1]
+    resid[:] = teng.add(rot_hi[:, ..rot_w], rot_lo[:, ..rot_w]) on teng[0]
+    resid[:] = teng.mul(resid, sin_v) on teng[0]
+    dst[:] = teng.mul_add(src, cos_v, resid) on teng[0]
+}

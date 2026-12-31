@@ -10,3 +10,6 @@ pub use source::{Axk, Const};
 
 /// Shared `.axk` integer id helpers (`include "ids.axk"`).
 pub const IDS_AXK: &str = include_str!("ids.axk");
+
+/// Shared `.axk` u32/s32 conversion, flag, and floor-division helpers (`include "int_math.axk"`).
+pub const INT_MATH_AXK: &str = include_str!("int_math.axk");

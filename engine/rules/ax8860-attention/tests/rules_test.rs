@@ -4,8 +4,8 @@ use tessera_ax8860_axk::testutil::{Board, Parity, bf16_pins, device};
 use tessera_graph::{DimName::*, *};
 use tessera_interp::{Store, Tensor, run_kept as rk};
 use tessera_lower::{Backend::Ax8860, Device, PEEK, Pins, Source::Fixed as F, kept, lower};
-use tessera_testkit::{graphs::*, group_index::u32t, max_abs_diff as diff};
-use tessera_trace::{EntryKind::*, Model, Norm, Role::Logits, Weights};
+use tessera_testkit::{graphs::*, group_index::*, max_abs_diff as diff};
+use tessera_trace::{EntryKind::*, Model, Norm, Role, Role::Logits, Weights};
 
 fn steps(mut p: Parity, first: Vec<[u32; 2]>, st: [u32; 3], at: [usize; 2], r: &[&str]) {
     let row = |i: usize| [i as u32 % 3, st[i % 3] + i as u32 / 3];
@@ -229,4 +229,133 @@ fn runs_dual_pool_comp() {
     assert!(lower(&dual_graph(2, 16, 24, 3), 0, &sz[..1], &pk.device).is_err());
     pk.device.kept = kept::named("paged").unwrap();
     assert!(lower(&dual_graph(2, 16, 32, 1), 0, &sz, &pk.device).is_err());
+}
+
+type Sz = [(DimName, u64)];
+type Run = (Board, Store);
+
+fn pre(mut g: Graph, q: u32, p: u32) -> Graph {
+    let (n, ty) = (g.nodes.len() - 1, g.nodes[q as usize].ty.clone());
+    let mut gr = partial_rope(&[Dim::bounded(Seqs, 1), Dim::bounded(Rows, 4)], 64);
+    let op = gr.nodes.pop().unwrap().op;
+    let r = push_node(&mut g, op, vec![NodeId(q), NodeId(p)], ty);
+    g.nodes.swap(n, r.0 as usize);
+    (g.entries[0].outputs[0].node, g.nodes[r.0 as usize].args[0]) = (r, NodeId(n as u32));
+    g
+}
+
+fn run_chk(g: &Graph, s: &Sz, d: &Device, w: &[Tensor], b: &mut Run, x: &[Tensor], k: [usize; 3]) {
+    let extra = &[(PEEK, 1)][..usize::from(k[0] > 0)];
+    let mut pl = lower(g, 0, &[s, extra].concat(), d).unwrap();
+    let (cm, mut cl) = (pl.commit(), x.to_vec());
+    let tail: Vec<_> = pl.steps.drain(cm.start..).take(cm.len()).collect();
+    let raw = b.0.run(&pl, w, x);
+    if k[0] > 0 {
+        let ([acc, si, kp], mut xc) = (k, x.to_vec());
+        assert!(!tail.is_empty());
+        pl.steps = tail;
+        xc[si] = u32t([vec![0; acc], vec![u32::MAX; x[si].shape[0] - acc]].concat());
+        b.0.run(&pl, w, &xc);
+        for i in (0..kp).chain([si, si + 1]) {
+            let sh = [&[acc], &cl[i].shape[1..]].concat();
+            cl[i] = cl[i].pick(sh, 0..cl[i].len() * acc / x[si].shape[0]);
+        }
+    }
+    let want = &rk(g, w, &mut b.1, 0, &cl).unwrap()[0];
+    assert_eq!(&raw[0][..want.bytes().len()], want.bytes());
+}
+
+#[test]
+fn runs_rope_qsa_group() {
+    let (mut dev, dbf, d) = (device(Pins::default()), device(bf16_pins()), Dim::fixed);
+    let s3 = |a, b, c| [(Seqs, a), (Rows, b), (Context, c)];
+    let pq = floats([Seqs, Context, Heads, HeadDim]);
+    let lo = |g: &Graph, s: &Sz, d: &Device| lower(g, 0, s, d).is_ok();
+    for (fwd, w) in [(false, 32), (true, 16), (false, 24)] {
+        let r0 = [d(Rows, 4), d(Seqs, 1), d(Context, 4)];
+        let md = Model::new([&r0[..], &[d(Heads, 2), d(HeadDim, w)]].concat());
+        let g = if fwd {
+            let [x, p] = md.entry(Forward, [pq.clone(), ids([Seqs, Context])]);
+            md.finish([(Logits, &x.rope(&p, 1e4, Pairs::Adjacent))])
+        } else {
+            let [x, p] = md.entry(Step, [floats([Rows, Heads, HeadDim]), ids([Rows])]);
+            md.finish([(Logits, &x.rope_part(&p, 1e4, Pairs::Adjacent, 8))])
+        };
+        if w == 24 {
+            assert!(!lo(&g, &[], &dev));
+            continue;
+        }
+        let mut pa = Parity::new(&g, if fwd { Pins::default() } else { bf16_pins() });
+        let mut x = pa.inputs(&[]);
+        x[1] = Tensor::u32(if fwd { vec![1, 4] } else { vec![4] }, vec![0, 7, 128, 300]);
+        assert!(pa.step(&[], &x, &["ax8860_rope_adj"]) < 5e-3);
+    }
+    let mut q = QsaIndex {
+        seqs: 2,
+        context: 16,
+        max_rows: Some(16),
+        row_scale: 1,
+        heads: 2,
+        dim: 24,
+        compress: 4,
+        budget: 8,
+        rotary: 8,
+        theta: 1e4,
+        eps: 1e-6,
+        mrope: None,
+        block_cache: true,
+    };
+    let gq = pre(qsa_index(&q), 1, 4);
+    let wq = [Tensor::f32(vec![24], vec![0.25; 24])];
+    let (mut sq, mut bq) = (Parity::new(&gq, Pins::default()), Run::default());
+    let (mut x4, mut x2) = (sq.inputs(&s3(2, 4, 16)), sq.inputs(&s3(2, 2, 16)));
+    (x4[2], x4[3]) = (u32t(vec![0; 4]), u32t(vec![0, 1, 2, 3]));
+    run_chk(&gq, &s3(2, 4, 16), &dev, &wq, &mut bq, &x4, [2, 2, 2]);
+    for (sl, ps) in [([0, 0], [2, 3]), ([1, 0], [0, 4])] {
+        (x2[2], x2[3]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
+        run_chk(&gq, &s3(2, 2, 16), &dev, &wq, &mut bq, &x2, [0; 3]);
+    }
+    (q.context, q.max_rows, q.budget, q.block_cache) = (12, None, 4, false);
+    let (gqf, szf) = (qsa_index(&q), [(Seqs, 2), (Context, 12)]);
+    let xf = Parity::new(&gqf, bf16_pins()).inputs(&szf);
+    run_chk(&gqf, &szf, &dbf, &wq, &mut Run::default(), &xf, [0; 3]);
+    (q.seqs, q.context, q.max_rows, q.heads) = (1, 256, Some(16), 8);
+    (q.dim, q.compress, q.budget, q.block_cache) = (64, 8, 200, true);
+    assert!(lo(&qsa_index(&q), &s3(1, 16, 256), &dev));
+    let mut gs = GroupStep {
+        heads: 2,
+        dim: 32,
+        seqs: 2,
+        max_rows: 16,
+        context: 16,
+        ratio: 4,
+        rope: 16,
+        group_topk: 2,
+        cand_topk: 8,
+    };
+    let ggi = pre(group_step(&gs), 0, 7);
+    let (mut sgi, mut bg) = (Parity::new(&ggi, Pins::default()), Run::default());
+    for (ps, acc) in [(0..6u32, 0), (6..10, 1), (7..9, 0)] {
+        let s = s3(2, ps.len() as u64, 16);
+        let mut x = sgi.inputs(&s);
+        (x[6], x[7]) = (u32t(vec![0; ps.len()]), u32t(ps.collect()));
+        run_chk(&ggi, &s, &dev, &[], &mut bg, &x, [acc, 6, 4]);
+    }
+    let ds = [d(Seqs, 2), d(Context, 16), d(Heads, 2), d(HeadDim, 32)];
+    let mf = Model::new([&ds[..], &[d(KvHeads, 4), d(Picks, 2)]].concat());
+    let (mut c, pk) = (csa_config(), || floats([Seqs, Context, HeadDim]));
+    (c.rope, c.group_topk, c.candidate_topk) = (16, 2, 8);
+    c.include_complete_cur = false;
+    let ph = floats([Seqs, Context, Heads]);
+    let (pa, pn) = (floats([KvHeads, HeadDim]), floats([Picks, HeadDim]));
+    let ps = mf.entry(Forward, [pq, ph, pk(), pk(), pa, pn, ids([Seqs, Context])]);
+    let ggif = mf.finish([(Role::Tokens, &mf.group_index(c, ps.each_ref()))]);
+    let mut xgf = Parity::new(&ggif, bf16_pins()).inputs(&[]);
+    xgf[6] = Tensor::u32(vec![2, 16], (0..16u32).chain(0..16u32).collect());
+    run_chk(&ggif, &[], &dbf, &[], &mut Run::default(), &xgf, [0; 3]);
+    (gs.heads, gs.dim, gs.seqs, gs.context) = (16, 64, 1, 1024);
+    (gs.ratio, gs.group_topk, gs.cand_topk) = (8, 8, 64);
+    assert!(lo(&group_step(&gs), &s3(1, 1, 1024), &dev));
+    dev.kept = kept::named("paged").unwrap();
+    assert!(!lo(&ggi, &s3(2, 2, 16), &dev) && !lo(&gq, &s3(2, 2, 16), &dev));
 }

@@ -197,7 +197,37 @@ impl Program {
                 self.one_plus_exp(t, t, -1.595_769_2);
                 self.set(Op::Div, [v, t]);
             }
-            Act::Softplus | Act::SignedSqrt => return None,
+            Act::Softplus => {
+                // max(v, 0) + ln1p(exp(-|v|)) via rational log approximation.
+                let [low, u, z, poly] = [1, 2, 3, 4].map(|i| self.temp(i));
+                let [minus, rate, zero] = [-1.0, LOG2_E, 0.0].map(|k| self.constant(k));
+                let [c1, c3, c5, c7, c9] =
+                    [2.0, 2.0 / 3.0, 2.0 / 5.0, 2.0 / 7.0, 2.0 / 9.0].map(|k| self.constant(k));
+                self.push(Op::MulMin, low, [v, minus, v]);
+                self.push(Op::Exp2, u, [low, rate]);
+                self.push(Op::Add, poly, [u, c1]);
+                self.push(Op::Div, z, [u, poly]);
+                self.push(Op::Mul, u, [z, z]);
+                self.push(Op::MulAdd, poly, [u, c9, c7]);
+                for c in [c5, c3, c1] {
+                    self.push(Op::MulAdd, poly, [poly, u, c]);
+                }
+                self.push(Op::Max, low, [v, zero]);
+                self.set(Op::MulAdd, [z, poly, low]);
+            }
+            Act::SignedSqrt => {
+                // sign(v) * sqrt(max(|v|, 1e-6)), exact 0 -> 0.
+                let [ax, d, sgn] = [1, 2, 3].map(|i| self.temp(i));
+                let [minus, tiny, floor] =
+                    [-1.0, f32::MIN_POSITIVE, 1e-6].map(|k| self.constant(k));
+                self.push(Op::MulMin, ax, [v, minus, v]);
+                self.push(Op::Mul, ax, [ax, minus]);
+                self.push(Op::Max, d, [ax, tiny]);
+                self.push(Op::Div, sgn, [v, d]);
+                self.push(Op::Max, d, [ax, floor]);
+                self.push(Op::Sqrt, d, [d]);
+                self.set(Op::Mul, [sgn, d]);
+            }
         }
         Some(())
     }
