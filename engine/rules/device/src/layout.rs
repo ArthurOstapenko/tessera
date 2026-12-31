@@ -238,6 +238,8 @@ const PLANAR_KINDS: &[Kind] = &[
     ("FORM_MXFP8P", &tessera_mem::mxfp8::MXFP8P, 39),
     ("FORM_MXFP4P", &tessera_mem::mxfp4p::MXFP4P, 69),
     ("FORM_B128_F16", &tessera_mem::form::Block128F16, 70),
+    ("FORM_NVFP4P", &tessera_mem::nvfp4p::NVFP4P, 79),
+    ("FORM_W4A8P", &tessera_mem::w4a8p::W4A8P, 80),
 ];
 const PLE_KINDS: &[Kind] = &[
     ("FORM_FP8_ROW4_BF16", &tessera_mem::ple::FP8_ROW4_BF16, 75),

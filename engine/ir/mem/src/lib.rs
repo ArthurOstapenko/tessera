@@ -70,6 +70,7 @@ mod mxfp8_test;
 pub mod mxint8_soa;
 #[cfg(test)]
 mod mxint8_soa_test;
+pub mod nvfp4p;
 pub mod ops;
 pub mod ple;
 #[cfg(test)]
@@ -86,6 +87,7 @@ pub mod trellis;
 #[cfg(test)]
 mod trellis_test;
 mod view;
+pub mod w4a8p;
 mod words;
 
 pub use buffer::{Backing, Buffer, Host};

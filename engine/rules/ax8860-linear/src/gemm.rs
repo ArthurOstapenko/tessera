@@ -81,11 +81,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (x_div, w_div) = (rows / m, rows / batches);
-    // Defer 2D aligned BF16 leaf weights to `ax8860_matmul`.
+    // Defer BF16 leaf weights covered by `ax8860_matmul`.
     if tree.leaf(w)
-        && wn.shape.len() == 2
+        && matches!(wn.shape.len(), 2 | 3)
+        && x_div == 1
+        && m.is_multiple_of(batches)
         && is_bf16(wn.form) == Some(true)
-        && n.is_multiple_of(CONV_STEP)
         && k.is_multiple_of(CONV_STEP)
     {
         return None;

@@ -1,39 +1,131 @@
 use ax_sim::timing::{Costs, simulate};
-use ax_tinyc::asm::write_axmodel;
+use ax_tinyc::asm::{parse, write_axmodel};
 use ax_tinyc::compile::{Format, MatMul};
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
-    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port,
-    Role, TensorType,
+    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg,
+    Port, Role, TensorType, Weight,
 };
-use tessera_lower::{Pins, form::named, lower};
+use tessera_lower::{Backend, Pins, Source, form::BF16_FORM, form::named, lower};
 use tessera_testkit::graphs::{chain, dense};
+
+fn check(g: &Graph, pins: Pins, m: u64, rules: &[&str], lim: f64) {
+    let mut p = Parity::new(g, pins);
+    let x = p.inputs(&[(Rows, m)]);
+    assert!(p.step(&[(Rows, m)], &x, rules) < lim);
+}
+
+fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
+    let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
+    let dev = device(Pins::all(named(form).unwrap()).activations(BF16_FORM));
+    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+    let Source::Fixed { text, .. } = plan.steps[0].kernel.source() else {
+        panic!("expected fixed ax8860 kernel text");
+    };
+    let model = write_axmodel(&parse(text[Backend::Ax8860]).unwrap()).unwrap();
+    simulate(&model, &Costs::AX8860P).unwrap().total
+}
+
+fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
+    let ty = |s: &[u64]| {
+        let d = s
+            .iter()
+            .map(|&n| if n == 0 { Rows.into() } else { n.into() });
+        TensorType::new(d.collect::<Vec<DimExpr>>(), DType::F32)
+    };
+    let (xt, wt, yt, role, numerics) = (ty(xs), ty(ws), ty(ys), Role::Logits, None);
+    let nd = |op, args, ty| Node {
+        op,
+        args,
+        ty,
+        numerics,
+    };
+    let port = |ty| Port { role, ty };
+    let mut inputs = vec![port(xt.clone())];
+    let w_op = if weight {
+        let (path, ty) = (vec![PathSeg::Field("w".into())], wt.clone());
+        g.weights.push(Weight { path, ty });
+        Op::Weight(0)
+    } else {
+        inputs.push(port(wt.clone()));
+        Op::Input { entry: 0, port: 1 }
+    };
+    g.nodes.extend([
+        nd(Op::Input { entry: 0, port: 0 }, vec![], xt),
+        nd(w_op, vec![], wt),
+        nd(Op::Matmul, vec![NodeId(0), NodeId(1)], yt),
+    ]);
+    let outputs = vec![Output {
+        role,
+        node: NodeId(2),
+    }];
+    let kind = EntryKind::Forward;
+    g.entries.push(Entry {
+        kind,
+        inputs,
+        outputs,
+    });
+    g
+}
 
 #[test]
 fn lowered_kernels_multiply() {
-    // The second product goes back to `k` outputs.
     for (m, k, n) in [(1, 2048, 1024), (5, 528, 400), (48, 8192, 144)] {
         let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
-        let mut parity = Parity::new(&g, bf16_pins());
-        let x = parity.inputs(&[(Rows, m)]);
-        let error = parity.step(&[(Rows, m)], &x, &["ax8860_matmul"; 2]);
-        assert!(error < 4e-3, "{m}x{k}x{n}: {error}");
+        check(&g, bf16_pins(), m, &["ax8860_matmul"; 2], 4e-3);
+    }
+    for (m, n) in [(1, 4), (9, 8), (5, 12)] {
+        let g = dense(64, 256, n, 0);
+        check(&g, bf16_pins(), m, &["ax8860_matmul"], 4e-3);
     }
     // An output head with more than 512 MB of weights.
     let head = dense(64, 2560, 151_936, 0);
     assert!(lower(&head, 0, &[(Rows, 1)], &device(bf16_pins())).is_ok());
+    assert!(named("nvfp4p").is_some() && named("w4a8p") == named("w4a8_g128p"));
+    let cg = chain(&[Dim::bounded(Rows, 64)], 2048, 512, 1);
+    for (f, lim) in [
+        ("mxfp4p", 5e-3),
+        ("mxfp8p", 5e-3),
+        ("nvfp4p", 5e-3),
+        ("w4a8p", 2.5e-2),
+    ] {
+        let pins = Pins::all(named(f).unwrap()).activations(BF16_FORM);
+        for m in [1u64, 9] {
+            check(&cg, pins.clone(), m, &["ax8860_matmul"; 2], lim);
+        }
+        for n in [4u64, 144] {
+            let g = dense(64, 512, n, 0);
+            check(&g, pins.clone(), 9, &["ax8860_matmul"], lim);
+        }
+    }
+    let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], &[3, 0, 144], true);
+    let ks = "most=256 joined=2 bf16_buffers=2 bf16_ahead=1 buffers=2 ahead=1 \
+              fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256";
+    for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p", "w4a8p"] {
+        let mut p = Parity::new(&bg, Pins::all(named(form).unwrap()).activations(BF16_FORM));
+        for k in ks.split_whitespace() {
+            p.device.knobs.parse(&format!("ax8860_matmul:{k}")).unwrap();
+        }
+        let inp = p.inputs(&[(Rows, 4)]);
+        assert!(p.step(&[(Rows, 4)], &inp, &["ax8860_matmul"]) < 2.5e-2);
+    }
+    for m in [1u64, 64] {
+        let bf = sim_cycles("bf16", m, 4096, 4096);
+        for f in ["mxfp8p", "mxfp4p", "nvfp4p", "w4a8p"] {
+            assert!(sim_cycles(f, m, 4096, 4096) < bf);
+        }
+    }
 }
 
 #[test]
 fn stitches_two_stages() {
-    let mut s = 3u32;
-    let w: Vec<f32> = (0..128)
-        .map(|_| {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (s >> 8) as f32 / (1 << 23) as f32 - 1.0
-        })
-        .collect();
+    let (mut s, mut w) = (3u32, vec![0.0f32; 128]);
+    for v in &mut w {
+        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *v = (s >> 8) as f32 / (1 << 23) as f32 - 1.0;
+    }
     assert!(sqnr_db(&w, &unpack_w4_s4(&pack_w4_s4(&w, 4, 32).unwrap())) > 18.0);
     let (_, table, _) = pack_code2(&w, 4, 32, [-3, -1, 1, 3]).unwrap();
     let matmul = MatMul {
@@ -49,63 +141,25 @@ fn stitches_two_stages() {
             .unwrap()
             .total
     };
-    let stages = ["gate", "up"].map(|name| StageSpec {
+    let stage = |name: &str| StageSpec {
         name: name.into(),
         input: "x".into(),
         weight: format!("w_{name}"),
         output: format!("y_{name}"),
         matmul,
-    });
-    let both = stitch_monokernel("gate_up", &stages).unwrap();
-    // One launch, not two.
+    };
+    let both = stitch_monokernel("gate_up", &["gate", "up"].map(stage)).unwrap();
     assert!(total(&both) < 2.0 * total(&matmul.module().unwrap()) - 80_000.0);
     assert_eq!(split_batches(130, 2048, 4096, 1).unwrap().len(), 4);
 }
 
-fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64]) -> Graph {
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 8)]);
-    let ty = |s: &[u64]| {
-        let d = s
-            .iter()
-            .map(|&n| if n == 0 { Rows.into() } else { n.into() });
-        TensorType::new(d.collect::<Vec<DimExpr>>(), DType::F32)
-    };
-    let (xt, wt, yt, role) = (ty(xs), ty(ws), ty(ys), Role::Logits);
-    let nd = |op, args, ty| Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    };
-    g.nodes.extend([
-        nd(Op::Input { entry: 0, port: 0 }, vec![], xt.clone()),
-        nd(Op::Input { entry: 0, port: 1 }, vec![], wt.clone()),
-        nd(Op::Matmul, vec![NodeId(0), NodeId(1)], yt),
-    ]);
-    let inputs = vec![Port { role, ty: xt }, Port { role, ty: wt }];
-    let (kind, outputs) = (
-        EntryKind::Forward,
-        vec![Output {
-            role,
-            node: NodeId(2),
-        }],
-    );
-    g.entries.push(Entry {
-        kind,
-        inputs,
-        outputs,
-    });
-    g
-}
-
 #[test]
 fn gemm_multiplies_general() {
-    // Leaf 1-row, dynamic multi-tile N/K, 3D batch, prefix x.
     let graphs = [
         dense(8, 21, 1, 0),
-        matmul_graph(&[0, 40], &[11, 40], &[0, 11]),
-        matmul_graph(&[3, 0, 21], &[3, 11, 21], &[3, 0, 11]),
-        matmul_graph(&[0, 21], &[0, 3, 5, 21], &[0, 3, 5]),
+        matmul_graph(&[0, 40], &[11, 40], &[0, 11], false),
+        matmul_graph(&[3, 0, 21], &[3, 11, 21], &[3, 0, 11], false),
+        matmul_graph(&[0, 21], &[0, 3, 5, 21], &[0, 3, 5], false),
     ];
     let mut bf = bf16_pins();
     bf.outputs = named("bf16").unwrap();

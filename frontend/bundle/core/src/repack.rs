@@ -5,7 +5,9 @@ mod stream;
 
 use crate::names::Rule;
 use crate::{Bundle, Failure, Stream, apply_overlays};
-use source::Source;
+#[cfg(test)]
+pub(crate) use source::run_chunks;
+use source::{Source, repack_nvfp4_3d};
 use stream::{RepackStream, repack_at};
 pub use stream::{Streamed, stream};
 use tessera_checkpoint::Offer;
@@ -122,6 +124,7 @@ fn is_repackable_into(name: &str, target: &str) -> bool {
     matches!(name, "bf16" | "f32" | "f16" | "fp8_g128")
         || (name == "mxfp8" && matches!(target, "ec_mxfp8" | "mxfp8p"))
         || (name == "mxint8" && target == "mxint8_soa")
+        || (matches!(name, "nvfp4" | "nvfp4_g16") && target == "nvfp4p")
 }
 
 /// Resolves checkpoint pins, upgrading selected float weights.
@@ -180,24 +183,22 @@ pub fn is_head(path: &[PathSeg]) -> bool {
 }
 
 fn weight_repack(form: &str) -> Result<Repack, Failure> {
-    match form {
-        "mxfp8" | "mxint8" | "q8_0" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2" => {
-            Repack::body(form).ok_or(format!("{form} form unavailable").into())
+    let policy = match form {
+        "mxfp8" | "mxint8" | "q8_0" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2" => Repack::body(form),
+        "mxint8_soa" => Repack::named("mxint8_soa", [16, 64], 64),
+        "ec_mxfp8" | "mxfp8p" => Repack::chunked(form),
+        "int4_g32" => Repack::int4_g32(),
+        "mxfp4p" => Repack::named("mxfp4p", [96, 512], 512),
+        "nvfp4p" => Repack::named("nvfp4p", [1, 64], 64),
+        "w4a8p" | "w4a8_g128p" => Repack::named("w4a8p", [1, 128], 128),
+        other => {
+            return Err(format!(
+                "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p, mxint8, mxint8_soa, q8_0, ec_mxfp8, int4_g32, mxfp4p, nvfp4p, w4a8p, rocmfp4, rocmfp4_fast, or rocmfp2)"
+            )
+            .into());
         }
-        "mxint8_soa" => Repack::named("mxint8_soa", [16, 64], 64)
-            .ok_or("mxint8_soa form unavailable".into()),
-        "ec_mxfp8" | "mxfp8p" => {
-            Repack::chunked(form).ok_or(format!("{form} weight form unavailable").into())
-        }
-        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
-        "mxfp4p" => {
-            Repack::named("mxfp4p", [96, 512], 512).ok_or("mxfp4p weight form unavailable".into())
-        }
-        other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p, mxint8, mxint8_soa, q8_0, ec_mxfp8, int4_g32, mxfp4p, rocmfp4, rocmfp4_fast, or rocmfp2)"
-        )
-        .into()),
-    }
+    };
+    policy.ok_or_else(|| format!("{form} weight form unavailable").into())
 }
 
 fn router_repack(form: &str) -> Result<Repack, Failure> {
@@ -260,7 +261,15 @@ fn axis_fits(
         .all(|n| n > 0 && n <= cap && n.is_multiple_of(align) && target.form.shares(shape, axis, n))
 }
 
-const REPACK_3D: &[&str] = &["mxfp8", "mxfp4p", "rocmfp4", "rocmfp4_fast", "rocmfp2"];
+const REPACK_3D: &[&str] = &[
+    "mxfp8",
+    "mxfp4p",
+    "nvfp4p",
+    "w4a8p",
+    "rocmfp4",
+    "rocmfp4_fast",
+    "rocmfp2",
+];
 
 /// Whether EP outer slices fit `target` alignment and shares.
 fn ep_ok(
@@ -590,15 +599,17 @@ fn repack_matching(
 
 /// Splits single or comma-separated `--weight-dtype` forms into `(dense, planar4)`.
 fn parse_weight_repacks(spec: &str) -> Result<(Option<Repack>, Option<Repack>), Failure> {
-    let (mut dense, mut planar4) = (None, None);
-    for raw in spec.split(',') {
-        let r = weight_repack(raw.trim())?;
-        let slot = if r.form.name() == "mxfp4p" {
-            &mut planar4
-        } else {
-            &mut dense
-        };
-        if slot.replace(r).is_some() {
+    let items: Vec<Repack> = spec
+        .split(',')
+        .map(|s| weight_repack(s.trim()))
+        .collect::<Result<_, _>>()?;
+    let (mut dense, mut planar4, dual) = (None, None, items.len() > 1);
+    for r in items {
+        let p4 = r.form.name() == "mxfp4p" || (dual && r.form.name() == "nvfp4p");
+        if (if p4 { &mut planar4 } else { &mut dense })
+            .replace(r)
+            .is_some()
+        {
             return Err(format!("duplicate --weight-dtype category `{spec}`").into());
         }
     }
@@ -647,6 +658,7 @@ fn repack_graph(
     let packed = match dense.map(|w| w.form.name()) {
         Some("mxfp8p") => Some("mxfp8"),
         Some("int4_g32") => Some("q8_0"),
+        Some("nvfp4p") => Some("nvfp4"),
         _ => None,
     };
     if let Some((p, packed)) = pins.as_ref().zip(packed) {
@@ -666,6 +678,9 @@ fn repack_graph(
         if let Some(p4) = planar4
             && let Some((Some(_), _)) = fixed_shape(graph, &graph.weights[idx].ty.shape.0)
         {
+            if p4.form.name() == "nvfp4p" {
+                return [Repack::named("nvfp4p", [16, 64], 512), None];
+            }
             return match path.last() {
                 Some(PathSeg::Field(f)) if f == "gate" || f == "up" => [Some(p4), p4_128],
                 Some(PathSeg::Field(f)) if f == "down" => [p4_dn, None],
@@ -815,45 +830,35 @@ pub(crate) fn repack_weight(
         Weight::Filed(..) => unreachable!("filed weights materialized above"),
     };
     // Pre-sliced shares already hold only `[e_cnt, r_cnt, c_cnt]`.
+    let shape3 = outer.map(|_| e_cnt);
     let packed = if share.is_some() && len_elems == e_cnt * r_cnt * c_cnt {
-        repack_2d(src, c_cnt, [0, e_cnt * r_cnt, 0, c_cnt], target)
+        repack_2d(src, c_cnt, [0, e_cnt * r_cnt, 0, c_cnt], shape3, target)?
     } else if e_cnt == 1 || (r0 == 0 && r_cnt == rows) {
-        repack_2d(
-            src,
-            cols,
-            [e0 * rows + r0, e_cnt * r_cnt, c0, c_cnt],
-            target,
-        )
+        let win = [e0 * rows + r0, e_cnt * r_cnt, c0, c_cnt];
+        repack_2d(src, cols, win, shape3, target)?
+    } else if target.bytes(0) != 0 {
+        if e_cnt == 0 || r_cnt == 0 || c_cnt == 0 {
+            Vec::new()
+        } else if target.name() == "nvfp4p"
+            && let Some(res) = repack_nvfp4_3d(src, rows, cols, [e0, e_cnt, r0, r_cnt, c0, c_cnt])
+        {
+            res?
+        } else {
+            let mut all = vec![0.0f32; e_cnt * r_cnt * c_cnt];
+            for (i, dst) in all.chunks_exact_mut(c_cnt).enumerate() {
+                src.row((e0 + i / r_cnt) * rows + r0 + i % r_cnt, c0, cols, dst);
+            }
+            target.pack_shape(&[e_cnt, r_cnt, c_cnt], &all)
+        }
     } else {
-        (e0..e0 + e_cnt)
-            .flat_map(|ei| repack_2d(src, cols, [ei * rows + r0, r_cnt, c0, c_cnt], target))
-            .collect()
+        let mut out = Vec::new();
+        for ei in e0..e0 + e_cnt {
+            let win = [ei * rows + r0, r_cnt, c0, c_cnt];
+            out.extend_from_slice(&repack_2d(src, cols, win, None, target)?);
+        }
+        out
     };
     Ok(Weight::Packed(target, packed))
-}
-
-/// Dispatches `out` in `chunk_bytes` slices across `threads` workers.
-pub(crate) fn run_chunks<S: Send>(
-    out: &mut [u8],
-    chunk_bytes: usize,
-    threads: usize,
-    mut init: impl FnMut() -> S,
-    work: impl Fn(&mut S, usize, &mut [u8]) + Sync,
-) {
-    let queue = std::sync::Mutex::new(out.chunks_mut(chunk_bytes).enumerate());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let mut state = init();
-            let (queue, work) = (&queue, &work);
-            scope.spawn(move || {
-                loop {
-                    let next = queue.lock().unwrap().next();
-                    let Some((ci, chunk)) = next else { break };
-                    work(&mut state, ci, chunk);
-                }
-            });
-        }
-    });
 }
 
 /// Packs a `[r_cnt, c_cnt]` window into `target` in parallel.
@@ -861,46 +866,59 @@ fn repack_2d(
     src: Source<'_>,
     stride: usize,
     [r0, r_cnt, c0, c_cnt]: [usize; 4],
+    experts: Option<usize>,
     target: &'static dyn Load,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Failure> {
     if r_cnt == 0 || c_cnt == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let ec = target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK);
     if ec || (target.name() == "mxint8_soa" && c_cnt.is_multiple_of(32)) {
-        let base = if ec { "mxfp8" } else { "mxint8" };
-        let win = [r0, r_cnt, c0, c_cnt];
-        let raw = src.slice_mx33(base, stride, win).unwrap_or_else(|| {
-            std::borrow::Cow::Owned(repack_2d(src, stride, win, named(base).expect(base)))
-        });
-        return if ec {
+        let (base, win) = (if ec { "mxfp8" } else { "mxint8" }, [r0, r_cnt, c0, c_cnt]);
+        let raw = match src.slice_mx33(base, stride, win) {
+            Some(b) => b,
+            None => repack_2d(src, stride, win, None, named(base).expect(base))?.into(),
+        };
+        return Ok(if ec {
             tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt)
         } else {
             tessera_engine::mxint8_soa::pack_mxint8(&raw, r_cnt, c_cnt)
-        };
+        });
     }
     if target.name() == "mxfp8p"
         && let Some(mx) = named("mxfp8")
     {
         let win = [r0, r_cnt, c0, c_cnt];
-        let raw = src
-            .slice_mx33("mxfp8", stride, win)
-            .unwrap_or_else(|| std::borrow::Cow::Owned(repack_2d(src, stride, win, mx)));
-        return to_planar(&raw, r_cnt * c_cnt);
+        let raw = match src.slice_mx33("mxfp8", stride, win) {
+            Some(b) => b,
+            None => repack_2d(src, stride, win, None, mx)?.into(),
+        };
+        return Ok(to_planar(&raw, r_cnt * c_cnt));
+    }
+    if target.name() == "nvfp4p"
+        && let Some(sliced) = src.slice_nvfp4(stride, [r0, r_cnt, c0, c_cnt])
+    {
+        let (ts, raw) = sliced?;
+        return tessera_engine::nvfp4p::from_blocks(&raw, ts).map_err(Into::into);
     }
     if target.name() == tessera_engine::screen::NAME
         && c_cnt.is_multiple_of(tessera_engine::screen::RECORD)
     {
-        return tessera_engine::screen::Int4Bf16::pack_rows(r_cnt, c_cnt, |dr, dst| {
-            src.row(r0 + dr, c0, stride, dst);
-        });
+        return Ok(tessera_engine::screen::Int4Bf16::pack_rows(
+            r_cnt,
+            c_cnt,
+            |dr, dst| src.row(r0 + dr, c0, stride, dst),
+        ));
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];
         for r in 0..r_cnt {
             src.row(r0 + r, c0, stride, &mut all[r * c_cnt..(r + 1) * c_cnt]);
         }
-        return target.pack(&all);
+        return Ok(match experts {
+            Some(e) => target.pack_shape(&[e, r_cnt / e, c_cnt], &all),
+            None => target.pack_shape(&[r_cnt, c_cnt], &all),
+        });
     }
     let row_out = target.bytes(c_cnt);
     let mut out = vec![0u8; r_cnt * row_out];
@@ -910,7 +928,7 @@ fn repack_2d(
     let direct_mxfp8 = target.name() == "mxfp8" && c_cnt.is_multiple_of(32);
     // Dynamic row chunks keep fast and slow cores balanced.
     let tile = (r_cnt / (threads * 4)).clamp(1, 64);
-    run_chunks(
+    source::run_chunks(
         &mut out,
         tile * row_out,
         threads,
@@ -936,7 +954,7 @@ fn repack_2d(
             }
         },
     );
-    out
+    Ok(out)
 }
 
 /// Repacks 3D `mxfp4` weights to planar `mxfp4p`.

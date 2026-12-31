@@ -1,0 +1,209 @@
+# W4A8 matmul via native conv.s8_g128_fp8 with dynamic per-row S8 activation quantization
+kernel matmul_w4a8
+
+param n_cores = 4 in [1, 4]
+param batches = 1
+param batch = 1
+param inputs = 4096
+param outputs = 4096
+param stored_outputs = 4096
+param fp32_inputs = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+param rows = 64 in 1..=1024
+param each = 8
+param buffers = 6
+param pass_in = 1024
+param joined = 1
+param ahead = 4
+
+cores n_cores
+
+let header = 128
+let products = div_ceil(outputs, 128)
+let tiles = div_ceil(stored_outputs, 128)
+let groups = inputs / 128
+let max_pass = min(pass_in, inputs)
+let parts = div_ceil(inputs, pass_in)
+let loads = div_ceil(parts, joined)
+let load_in = min(pass_in * joined, inputs)
+
+assert inputs % 128 == 0 && outputs >= 1, "inputs must align to 128 and outputs must be positive"
+assert pass_in % 128 == 0 && pass_in >= 128 && pass_in <= 1536, "pass_in must align to 128"
+assert products >= cores, "each core must have a product"
+assert ahead < buffers, "ahead needs buffers"
+
+if fp32_inputs == 1 {
+    input a fp32[batches * batch, inputs]
+} else {
+    input a bf16[batches * batch, inputs]
+}
+let code_bytes = batches * stored_outputs * (inputs / 2)
+let scale_bytes = batches * tiles * groups * 128
+input w u8[header + code_bytes + scale_bytes]
+if fp32_results == 1 {
+    output out fp32[batches * batch, outputs]
+} else {
+    output out bf16[batches * batch, outputs]
+}
+
+const unity32 = teng.fp32(1.0)
+const neg_one = teng.fp32(-1.0)
+const tiny = teng.fp32(0.00000001)
+const max_q = teng.fp32(126.5)
+const magic = teng.fp32(12582912.0)
+
+def quantize_rows(x_s8, row_scale, first, count) {
+    one32 = load unity32
+    neg1 = load neg_one
+    eps = load tiny
+    qmax = load max_q
+    bias = load magic
+    let q_cap = min(count, 8)
+    let slots = 1 + (count > 8)
+    buffer xf[slots] fp32[q_cap, inputs]
+    buffer tmp[slots] fp32[q_cap, inputs]
+    buffer amax[slots] fp32[q_cap, 1]
+    buffer inv_s[slots] fp32[q_cap, 1]
+    buffer xb[slots] bf16[q_cap, inputs]
+    let x_u8 = u8[count, inputs] of x_s8
+    for qg in 0..div_ceil(count, 8) {
+        let qr = qg * 8
+        let qn = min(8, count - qr)
+        let s = qg % slots
+        let u = qg % 4
+        if fp32_inputs == 1 {
+            xf[s][..qn, :] = load a[first + qr..+qn, :] on sdma[qg % 2]
+        } else {
+            xb[s][..qn, :] = load a[first + qr..+qn, :] on sdma[qg % 2]
+            xf[s][..qn, :] = teng.mul(xb[s][..qn, :], one32) on teng[u]
+        }
+        tmp[s][..qn, :] = teng.mul(xf[s][..qn, :], neg1) on teng[u]
+        tmp[s][..qn, :] = teng.max(xf[s][..qn, :], tmp[s][..qn, :]) on teng[u]
+        if qn > 1 {
+            amax[s][..qn, :] = teng.row_max(tmp[s][..qn, :]) on teng[u]
+        } else {
+            buffer halves fp32[2, 1]
+            halves[:] = teng.row_max(fp32[2, inputs / 2] of tmp[s][..1, :]) on teng[u]
+            amax[s][..1, :] = teng.max(halves[..1, :], halves[1.., :]) on teng[u]
+        }
+        amax[s][..qn, :] = teng.max(amax[s][..qn, :], eps) on teng[u]
+        row_scale[qr..+qn, :] = teng.div(amax[s][..qn, :], qmax) on teng[u]
+        inv_s[s][..qn, :] = teng.reciprocal(row_scale[qr..+qn, :]) on teng[u]
+        tmp[s][..qn, :] = teng.mul_add(xf[s][..qn, :], inv_s[s][..qn, :], bias) on teng[u]
+        let qbytes = u8[q_cap, inputs, 4] of tmp[s]
+        if qn == 1 {
+            let chunk = inputs / 4
+            for d in 0..4 {
+                let col = d * chunk
+                x_u8[qr, col..+chunk] = dau.pack(qbytes[0, col..+chunk, ..1]) on dau[d]
+            }
+        } else {
+            for r in 0..qn {
+                x_u8[qr + r, :] = dau.pack(qbytes[r, :, ..1]) on dau[r % 4]
+            }
+        }
+    }
+}
+
+def run_conv(dst, xs, wf, prms, part, p, unit) {
+    if parts == 1 {
+        dst[:] = conv.s8_g128_fp8(xs, wf, prms) on conv[unit]
+    } else {
+        if p == 0 {
+            part[:] = conv.s8_g128_fp8.first(xs, wf, prms) on conv[unit]
+        }
+        if p > 0 && p < parts - 1 {
+            part[:] = conv.s8_g128_fp8.middle(xs, wf, prms) on conv[unit]
+        }
+        if p == parts - 1 {
+            dst[:] = conv.s8_g128_fp8.last(xs, wf, prms, part) on conv[unit]
+        }
+    }
+}
+
+def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from, to) {
+    let c_dram = s4[batches, stored_outputs, inputs] of w[header..+code_bytes]
+    let s_dram = fp8[batches, tiles, groups, 128] of w[header + code_bytes..+scale_bytes]
+    buffer weights[buffers] s4[128, load_in]
+    buffer scales[buffers] fp8[load_in / 128, 128]
+    buffer params[buffers] u8[512 + max_pass]
+    for step in from..to + ahead {
+        if step < to {
+            let of = pass_in * joined * (step % loads)
+            let line = min(pass_in * joined, inputs - of)
+            let g0 = of / 128
+            let gn = line / 128
+            let tile = step / loads * cores + core
+            let row = 128 * tile
+            let width = min(128, outputs - row)
+            let buf = step % buffers
+            weights[buf][..width, ..line] = load c_dram[b, row..+width, of..+line] on sdma[step % 2]
+            scales[buf][..gn, :] = load s_dram[b, tile, g0..+gn, :] on sdma[step % 2]
+        }
+        if step >= from + ahead {
+            let now = step - ahead
+            let i = now / loads
+            let buf = now % buffers
+            let unit = i % 4
+            let row = 128 * (i * cores + core)
+            let width = min(128, outputs - row)
+            let part_from = (now % loads) * joined
+            for p in part_from..min(parts, part_from + joined) {
+                let local_p = p - part_from
+                let of = pass_in * p
+                let line = min(pass_in, inputs - of)
+                let local_of = pass_in * local_p
+                let g_local = local_of / 128
+                let gn = line / 128
+                params[buf][..512 + line] = dau.add_zeros(u8[line] of scales[buf][g_local..+gn, :]) on dau[unit]
+                run_conv(raw[i % each], x_s8[:, of..+line], weights[buf][:, local_of..+line], params[buf][..512 + line], partial[i % each], p, unit)
+                if p == parts - 1 {
+                    out_tile[i % each][:] = teng.mul(raw[i % each], row_scale) on teng[unit]
+                    out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                }
+            }
+        }
+    }
+}
+
+def run_turn(b, first, count, x_s8, row_scale, from, to) {
+    let p_rows = div_ceil(count, 8) * 8 * (parts > 1) + (parts == 1)
+    buffer partial[each] fp32[p_rows, 128]
+    buffer raw[each] fp32[count, 128]
+    if fp32_results == 1 {
+        buffer out_tile[each] fp32[count, 128]
+        compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from, to)
+    } else {
+        buffer out_tile[each] bf16[count, 128]
+        compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from, to)
+    }
+}
+
+let own = div_ceil(products - core, cores)
+for b in 0..batches {
+    for block in 0..div_ceil(batch, rows) {
+        let first = b * batch + block * rows
+        let count = min(rows, batch - block * rows)
+        if own > each {
+            segment {
+                keep buffer x_s8 s8[count, inputs]
+                keep buffer row_scale fp32[count, 1]
+                quantize_rows(x_s8, row_scale, first, count)
+            }
+            for turn in 0..div_ceil(own, each) {
+                segment {
+                    let from = turn * each * loads
+                    let to = min(own, (turn + 1) * each) * loads
+                    run_turn(b, first, count, x_s8, row_scale, from, to)
+                }
+            }
+        } else {
+            segment {
+                buffer x_s8 s8[count, inputs]
+                buffer row_scale fp32[count, 1]
+                quantize_rows(x_s8, row_scale, first, count)
+                run_turn(b, first, count, x_s8, row_scale, 0, own * loads)
+            }
+        }
+    }
+}

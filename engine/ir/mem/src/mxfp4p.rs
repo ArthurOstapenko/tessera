@@ -137,7 +137,11 @@ impl Form for Mxfp4p {
                 let raw = MXFP4.pack(data);
                 repack_tensor(&raw, [e, n, k])
             }
-            _ => panic!("mxfp4p requires a 3D [experts, rows, cols] shape, got {shape:?}"),
+            [n, k] if k.is_multiple_of(BLOCK) => {
+                let raw = MXFP4.pack(data);
+                repack_tensor(&raw, [1, n, k])
+            }
+            _ => panic!("mxfp4p requires [rows, cols] or [experts, rows, cols], got {shape:?}"),
         }
     }
 }

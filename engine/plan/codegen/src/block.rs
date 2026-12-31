@@ -11,11 +11,13 @@ use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
 use tessera_mem::mxfp4p::Mxfp4p;
 use tessera_mem::mxfp8::{MXFP8P, Planar};
 use tessera_mem::mxint8_soa::Mxint8Soa;
+use tessera_mem::nvfp4p::{NVFP4P, Nvfp4p};
 use tessera_mem::ple::{
     FP8_ROW4_BF16, FP8_ROW64_BF16, FP8_ROW96_BF16, FP8_ROW128_BF16, Fp8RowBf16,
 };
 use tessera_mem::rocmfpx::{RocmFp2, RocmFp4, RocmFp4Fast};
 use tessera_mem::screen::{Int4Bf16, Screen};
+use tessera_mem::w4a8p::{W4A8P, W4a8p};
 
 /// A code, typed for kernel text.
 pub trait LoadCode: Encode {
@@ -673,6 +675,86 @@ fn planar_four(p: Buf<U8>, i: u64) -> F32x4 {
 helper_load!(Planar, "form_mxfp8p", planar_elem_ir, planar_four_ir);
 
 form!("mxfp8p" => MXFP8P);
+
+/// Element `i` of an `nvfp4p` buffer.
+#[helper("form_nvfp4p")]
+fn nvfp4p_elem(p: Buf<U8>, i: u64) -> f32 {
+    let count = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let codes = p + 128u64;
+    let scale = codes + (count / 2u64 + i / 16u64);
+    let byte = codes[i / 2u64] as u32;
+    E4M3::load(scale) * E2M1::field(byte, 4u32 * (i & 1u64) as u32)
+}
+
+/// Four `nvfp4p` elements in one 16-element block.
+#[helper("form_nvfp4p_x4")]
+fn nvfp4p_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let count = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let codes = p + 128u64;
+    let at = codes + (count / 2u64 + i / 16u64);
+    let scale = E4M3::load(at);
+    let b0 = codes[i / 2u64] as u32;
+    let b1 = codes[i / 2u64 + 1u64] as u32;
+    F32x4::new(
+        scale * E2M1::field(b0, 0),
+        scale * E2M1::field(b0, 4),
+        scale * E2M1::field(b1, 0),
+        scale * E2M1::field(b1, 4),
+    )
+}
+
+helper_load!(Nvfp4p, "form_nvfp4p", nvfp4p_elem_ir, nvfp4p_four_ir);
+
+form!("nvfp4p" => NVFP4P);
+
+/// Element `i` of a `w4a8p` buffer.
+#[helper("form_w4a8p")]
+fn w4a8p_elem(p: Buf<U8>, i: u64) -> f32 {
+    let e = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let r = p.word(8) as u64 | ((p.word(12) as u64) << 32u32);
+    let c = p.word(16) as u64 | ((p.word(20) as u64) << 32u32);
+    let codes = p + 128u64;
+    let row_idx = i / c;
+    let col = i % c;
+    let ex = row_idx / r;
+    let row = row_idx % r;
+    let s_idx = ((ex * ((r + 127u64) / 128u64) + row / 128u64) * (c / 128u64) + col / 128u64)
+        * 128u64
+        + (row % 128u64);
+    let at = codes + (e * r * c / 2u64 + s_idx);
+    let scale = E4M3::load(at);
+    let byte = codes[i / 2u64] as u32;
+    scale * byte.signed(4u32 * (i & 1u64) as u32, 4u32)
+}
+
+/// Four `w4a8p` elements in one 128-element block.
+#[helper("form_w4a8p_x4")]
+fn w4a8p_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let e = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let r = p.word(8) as u64 | ((p.word(12) as u64) << 32u32);
+    let c = p.word(16) as u64 | ((p.word(20) as u64) << 32u32);
+    let codes = p + 128u64;
+    let row_idx = i / c;
+    let ex = row_idx / r;
+    let row = row_idx % r;
+    let tiles = (r + 127u64) / 128u64;
+    let s_idx =
+        ((ex * tiles + row / 128u64) * (c / 128u64) + (i % c) / 128u64) * 128u64 + (row % 128u64);
+    let at = codes + (e * r * c / 2u64 + s_idx);
+    let scale = E4M3::load(at);
+    let b0 = codes[i / 2u64] as u32;
+    let b1 = codes[i / 2u64 + 1u64] as u32;
+    F32x4::new(
+        scale * b0.signed(0, 4),
+        scale * b0.signed(4, 4),
+        scale * b1.signed(0, 4),
+        scale * b1.signed(4, 4),
+    )
+}
+
+helper_load!(W4a8p, "form_w4a8p", w4a8p_elem_ir, w4a8p_four_ir);
+
+form!("w4a8p", "w4a8_g128p" => W4A8P);
 
 /// Element `i` of an `Fp8RowBf16` buffer.
 #[helper("form_{name}")]

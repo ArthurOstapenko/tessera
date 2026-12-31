@@ -1,5 +1,6 @@
 //! Row-parallel source views for weight repacking.
 
+use crate::Failure;
 use tessera_engine::E4M3;
 use tessera_engine::form::Load;
 use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
@@ -30,7 +31,44 @@ fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mut [f32]) {
     }
 }
 
+pub(super) type Nvfp4Slice = (Option<f32>, Vec<u8>);
+
 impl<'a> Source<'a> {
+    /// Slices raw 9-byte NVFP4 blocks from nvfp4 sources.
+    pub(super) fn slice_nvfp4(
+        &self,
+        stride: usize,
+        [r0, r_cnt, c0, c_cnt]: [usize; 4],
+    ) -> Option<Result<Nvfp4Slice, String>> {
+        let Source::Form(f, b) = *self else {
+            return None;
+        };
+        let (ts, body) = match f.name() {
+            "nvfp4_g16" => (None, b),
+            "nvfp4" => {
+                let Some(head) = b.get(..4) else {
+                    return Some(Err("nvfp4 buffer missing tensor scale".into()));
+                };
+                let scale = f32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+                (Some(scale), &b[4..])
+            }
+            _ => return None,
+        };
+        if !c0.is_multiple_of(16) || !c_cnt.is_multiple_of(16) || !stride.is_multiple_of(16) {
+            return Some(Err("nvfp4 slice does not align to 16-element blocks".into()));
+        }
+        let (src_row, col_off, row_out) = ((stride / 16) * 9, (c0 / 16) * 9, (c_cnt / 16) * 9);
+        let mut raw = vec![0u8; r_cnt * row_out];
+        for r in 0..r_cnt {
+            let s = (r0 + r) * src_row + col_off;
+            let Some(slice) = body.get(s..s + row_out) else {
+                return Some(Err("nvfp4 source buffer truncated".into()));
+            };
+            raw[r * row_out..(r + 1) * row_out].copy_from_slice(slice);
+        }
+        Some(Ok((ts, raw)))
+    }
+
     /// Slices raw 33-byte MX blocks when already `want`.
     pub(super) fn slice_mx33(
         &self,
@@ -115,4 +153,52 @@ impl<'a> Source<'a> {
             }
         }
     }
+}
+
+/// Dispatches `out` in `chunk_bytes` slices across `threads` workers.
+pub(crate) fn run_chunks<S: Send>(
+    out: &mut [u8],
+    chunk_bytes: usize,
+    threads: usize,
+    mut init: impl FnMut() -> S,
+    work: impl Fn(&mut S, usize, &mut [u8]) + Sync,
+) {
+    let queue = std::sync::Mutex::new(out.chunks_mut(chunk_bytes).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let mut state = init();
+            let (queue, work) = (&queue, &work);
+            scope.spawn(move || {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some((ci, chunk)) = next else { break };
+                    work(&mut state, ci, chunk);
+                }
+            });
+        }
+    });
+}
+
+/// Repacks 3D sliced NVFP4 experts into planar `nvfp4p` without requantizing.
+pub(super) fn repack_nvfp4_3d(
+    src: Source<'_>,
+    rows: usize,
+    cols: usize,
+    [e0, e_cnt, r0, r_cnt, c0, c_cnt]: [usize; 6],
+) -> Option<Result<Vec<u8>, Failure>> {
+    let first = src.slice_nvfp4(cols, [e0 * rows + r0, r_cnt, c0, c_cnt])?;
+    let (ts, mut raw) = match first {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e.into())),
+    };
+    for ei in e0 + 1..e0 + e_cnt {
+        match src
+            .slice_nvfp4(cols, [ei * rows + r0, r_cnt, c0, c_cnt])
+            .expect("same nvfp4 source")
+        {
+            Ok((_, part)) => raw.extend_from_slice(&part),
+            Err(e) => return Some(Err(e.into())),
+        }
+    }
+    Some(tessera_engine::nvfp4p::from_blocks(&raw, ts).map_err(Into::into))
 }

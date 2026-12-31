@@ -239,18 +239,21 @@ pub struct Planar;
 pub const MXFP8P: Planar = Planar;
 crate::form::form!("mxfp8p" => MXFP8P);
 
-fn header_count(bytes: &[u8]) -> Option<usize> {
+/// Element count encoded in a planar header.
+pub(crate) fn planar_count(bytes: &[u8], block: usize, block_bytes: usize) -> Option<usize> {
     let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
     let count = usize::try_from(u64::from_le_bytes(head)).ok()?;
-    if !count.is_multiple_of(32) {
+    if !count.is_multiple_of(block) {
         return None;
     }
-    let want = (count / 32).checked_mul(33)?.checked_add(HEADER)?;
+    let want = (count / block)
+        .checked_mul(block_bytes)?
+        .checked_add(HEADER)?;
     (bytes.len() == want).then_some(count)
 }
 
 /// A header for `count` elements, then their codes and scales.
-fn planar_of(count: usize, codes: &[u8], scales: &[u8]) -> Vec<u8> {
+pub(crate) fn planar_of(count: usize, codes: &[u8], scales: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; HEADER];
     out[..8].copy_from_slice(&(count as u64).to_le_bytes());
     out.extend_from_slice(codes);
@@ -266,20 +269,59 @@ pub fn to_planar(mx: &[u8], count: usize) -> Vec<u8> {
     planar_of(count, &codes, &scales)
 }
 
-/// The MXFP8 blocks of elements `at..at + len` of `planar`.
-pub(crate) fn from_planar(planar: &[u8], at: usize, len: usize) -> Vec<u8> {
-    let count = header_count(planar).expect("valid mxfp8p buffer");
+/// Interleaved blocks for `at..at + len` of a planar buffer.
+pub(crate) fn planar_blocks(
+    planar: &[u8],
+    at: usize,
+    len: usize,
+    block: usize,
+    code_bytes: usize,
+) -> Vec<u8> {
+    let block_bytes = code_bytes + 1;
+    let count = planar_count(planar, block, block_bytes).expect("valid planar buffer");
     assert!(
         at.checked_add(len).is_some_and(|end| end <= count),
-        "mxfp8p read out of range"
+        "planar read out of range"
     );
-    let (codes, scales) = planar[HEADER..].split_at(count);
-    let mut out = Vec::with_capacity(len.div_ceil(32) * 33);
-    for b in at / 32..(at + len).div_ceil(32) {
+    let (codes, scales) = planar[HEADER..].split_at((count / block) * code_bytes);
+    let mut out = Vec::with_capacity(len.div_ceil(block) * block_bytes);
+    for b in at / block..(at + len).div_ceil(block) {
         out.push(scales[b]);
-        out.extend_from_slice(&codes[b * 32..(b + 1) * 32]);
+        out.extend_from_slice(&codes[b * code_bytes..(b + 1) * code_bytes]);
     }
     out
+}
+
+/// Slices a `[outer, whole, inner]` planar buffer over `first..first + count`.
+pub(crate) fn planar_share(
+    bytes: &[u8],
+    [outer, whole, inner]: [usize; 3],
+    [first, count]: [usize; 2],
+    block: usize,
+    code_bytes: usize,
+) -> Option<Vec<u8>> {
+    let (row, at, len) = (whole * inner, first * inner, count * inner);
+    if [row, at, len].iter().any(|n| !n.is_multiple_of(block)) {
+        return None;
+    }
+    let total = planar_count(bytes, block, code_bytes + 1)?;
+    if outer.checked_mul(row) != Some(total) || at.checked_add(len).is_none_or(|e| e > row) {
+        return None;
+    }
+    let (codes, scales) = bytes[HEADER..].split_at((total / block) * code_bytes);
+    let (mut c, mut s) = (Vec::new(), Vec::new());
+    for o in 0..outer {
+        let from = (o * row + at) / block;
+        let blocks = len / block;
+        c.extend_from_slice(&codes[from * code_bytes..(from + blocks) * code_bytes]);
+        s.extend_from_slice(&scales[from..from + blocks]);
+    }
+    Some(planar_of(outer * len, &c, &s))
+}
+
+/// The MXFP8 blocks of elements `at..at + len` of `planar`.
+pub(crate) fn from_planar(planar: &[u8], at: usize, len: usize) -> Vec<u8> {
+    planar_blocks(planar, at, len, 32, 32)
 }
 
 impl Form for Planar {
@@ -297,13 +339,13 @@ impl Form for Planar {
         true
     }
     fn count(&self, bytes: &[u8]) -> Option<usize> {
-        header_count(bytes)
+        planar_count(bytes, 32, 33)
     }
     fn fits_size(&self, elements: usize, bytes: usize) -> bool {
         elements.is_multiple_of(32) && self.bytes(elements) == bytes
     }
     fn fits(&self, elements: usize, bytes: &[u8]) -> bool {
-        header_count(bytes) == Some(elements)
+        planar_count(bytes, 32, 33) == Some(elements)
     }
     fn offset(&self, index: usize) -> usize {
         match index {
@@ -330,27 +372,7 @@ impl Form for Planar {
         MXFP8.dot(x, &from_planar(bytes, at, x.len()), 0)
     }
     /// A part keeps its codes and scales, with a header.
-    fn share(
-        &self,
-        bytes: &[u8],
-        [outer, whole, inner]: [usize; 3],
-        [first, count]: [usize; 2],
-    ) -> Option<Vec<u8>> {
-        let (row, at, len) = (whole * inner, first * inner, count * inner);
-        if [row, at, len].iter().any(|n| !n.is_multiple_of(32)) {
-            return None;
-        }
-        let total = header_count(bytes)?;
-        if outer.checked_mul(row) != Some(total) || at.checked_add(len).is_none_or(|e| e > row) {
-            return None;
-        }
-        let (codes, scales) = bytes[HEADER..].split_at(total);
-        let (mut c, mut s) = (Vec::new(), Vec::new());
-        for o in 0..outer {
-            let from = o * row + at;
-            c.extend_from_slice(&codes[from..from + len]);
-            s.extend_from_slice(&scales[from / 32..(from + len) / 32]);
-        }
-        Some(planar_of(outer * len, &c, &s))
+    fn share(&self, bytes: &[u8], shape: [usize; 3], slice: [usize; 2]) -> Option<Vec<u8>> {
+        planar_share(bytes, shape, slice, 32, 32)
     }
 }

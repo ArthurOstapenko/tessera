@@ -182,4 +182,38 @@ fn mxfp4p_roundtrip() {
     assert!(std::panic::catch_unwind(|| MXFP4P.unpack_all(&planar)).is_err());
     assert!(std::panic::catch_unwind(|| MXFP4P.offset(32)).is_err());
     assert!(std::panic::catch_unwind(|| MXFP4P.pack(&[0.0; 32])).is_err());
+    let flat2d = MXFP4P.pack_shape(&[rows, cols], &vec![0.25f32; rows * cols]);
+    assert_eq!(flat2d.len(), eb);
+}
+
+#[test]
+fn nvfp4p_and_w4a8p_roundtrip() {
+    use crate::block::NVFP4_G16;
+    use crate::nvfp4p::NVFP4P;
+    use crate::w4a8p::W4A8P;
+    let data: Vec<f32> = (0..130 * 256)
+        .map(|i| (((i * 19 + 7) % 97) as f32 - 48.0) / 32.0)
+        .collect();
+    let nv = NVFP4P.pack(&data);
+    assert!(NVFP4P.fits(data.len(), &nv) && NVFP4P.count(&nv) == Some(data.len()));
+    assert_eq!(NVFP4P.unpack_all(&nv), NVFP4_G16.roundtrip(&data));
+    let xs = &data[..256];
+    assert!(
+        (NVFP4P.dot(xs, &nv, 256) - NVFP4_G16.dot(xs, &NVFP4_G16.pack(&data), 256)).abs() < 1e-5
+    );
+    let cut = NVFP4P.share(&nv, [2, 65, 256], [5, 10]).unwrap();
+    assert_eq!(NVFP4P.count(&cut), Some(2 * 10 * 256));
+
+    let w4 = W4A8P.pack_shape(&[130, 256], &data);
+    assert!(W4A8P.fits_shape(&[130, 256], &w4) && W4A8P.bytes_shape(&[130, 256]) == w4.len());
+    let back = W4A8P.unpack_all(&w4);
+    assert_eq!(back.len(), data.len());
+    assert!((back[129 * 256 + 131] - W4A8P.unpack(&w4, 129 * 256 + 131)).abs() == 0.0);
+    let ref_dot: f32 = xs
+        .iter()
+        .zip(&back[129 * 256..130 * 256])
+        .map(|(a, b)| a * b)
+        .sum();
+    assert!((W4A8P.dot(xs, &w4, 129 * 256) - ref_dot).abs() < 1e-4);
+    assert_eq!(crate::form::named("w4a8_g128p"), Some(&W4A8P as &dyn Form));
 }

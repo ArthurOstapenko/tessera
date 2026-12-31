@@ -38,6 +38,11 @@ fn stored(t: &Tensor, form: &'static dyn Stored) -> Vec<u8> {
 
 /// The values that `form` keeps of `t`.
 fn rounded(t: &Tensor, form: &'static dyn Stored) -> Tensor {
+    // The planar form has the same values as its blocks.
+    let form = match form.name() {
+        "mxfp4p" => tessera_lower::form::named("mxfp4").unwrap(),
+        _ => form,
+    };
     match t.floats() {
         Ok(values) => Tensor::f32(t.shape.clone(), form.unpack_all(&form.pack(values))),
         Err(_) => t.clone(),
