@@ -52,6 +52,6 @@ cases!(
     sampled_matches_plain: [solo_card, solo_cool, solo_chunked, solo_control, cold, cold_control],
     solo_mtp_paged: [paged],
     stateful_batch_dflash: [three, three_paged16],
-    stateful_qwen4: [dflash_reused, dflash_reused_full, dflash_guided, mtp_moe, mtp_moe_batch, mtp_dense, mtp_dense_batch],
+    stateful_qwen4: [dflash_reused, dflash_reused_full, dflash_guided, mtp_moe, mtp_moe_batch, mtp_dense, mtp_dense_batch, dual_solo, dual_batch, dual_batch_reuse, dual_tp],
     taps_before_final_layer: [four_layers],
 );

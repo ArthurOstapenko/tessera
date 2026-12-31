@@ -53,6 +53,40 @@ impl BatchMtp<'_> {
         Ok(())
     }
 
+    /// Appends verified solo MTP tokens and taps when contiguous.
+    pub(crate) fn queue_solo_mtp(
+        &mut self,
+        v: &crate::batch_spec::Verified,
+        raw_taps: &TapsBuf,
+    ) -> Result<(), Error> {
+        if v.keep_n == 0 || self.core.draft_off {
+            return Ok(());
+        }
+        let contiguous = matches!(
+            &self.active[0].d.mode,
+            SeqMode::Solo(solo) if solo.m_start as usize + solo.m_tokens.len() == v.old_start
+        );
+        if !contiguous {
+            return Ok(());
+        }
+        let (d_w, m_w) = (self.draft.peer().d_width, self.draft.peer().m_width);
+        let mt = read_cols_at(
+            self.core.target.runner(),
+            raw_taps,
+            v.off,
+            v.keep_n,
+            d_w + m_w,
+            d_w,
+            m_w,
+        );
+        let mt = tessera_speculate_core::follow::sync_adopt(self.core.target, mt)?;
+        if let SeqMode::Solo(solo) = &mut self.active[0].d.mode {
+            solo.m_tokens.extend_from_slice(&v.committed[..v.keep_n]);
+            solo.m_taps.extend_from_slice(&mt);
+        }
+        Ok(())
+    }
+
     fn activate_dual_live(&mut self, mut s: Slot<MtpSlot>, tap: Vec<f32>) -> Result<(), Error> {
         let (slot, n, anchor) = (s.seq.slot, s.seq.start, s.seq.anchor);
         let avail = s.seq.room(self.core.max_ctx);

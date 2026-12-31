@@ -403,3 +403,233 @@ pub fn yoco_spec_parity() {
     assert_eq!(got_1, want_1);
     assert!(e_1 > 0 && t_1 == 0, "mtp max_t=1: e={e_1} t={t_1}");
 }
+
+fn stateful_dual_triple(
+    seqs: u64,
+    df_slots: u64,
+    ctx: u64,
+    recipe: &Recipe,
+    links: Option<[Sockets; 2]>,
+) -> (Engine, Drafter, MtpDrafter) {
+    use tessera_models::dflash;
+    let mut c = Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context) = (seqs, ctx);
+    let spec = super::target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, c.tied);
+    let dc = dflash::Config::toy(&spec, 4, 0, df_slots, ctx);
+    c.stack.taps = dc
+        .tap_layers()
+        .into_iter()
+        .chain([mtp_tap_layer(&c)])
+        .collect();
+    let (tg, dg, mg) = (
+        stepper::<Moe>(&c),
+        dflash::stepper::<()>(&dc),
+        mtp_stepper::<Moe>(&mtp_config(&c)),
+    );
+    let (hs, tw, dw, mw) = (
+        host_settings(),
+        float_weights(&tg, 43),
+        float_weights(&dg, 47),
+        float_weights(&mg, 53),
+    );
+    let df_rec = Recipe::default();
+    let (mut e, mut d, mut m) = match links {
+        Some([sums, ctl]) => {
+            let [ts, ds] = Drafter::share_transport(Box::new(sums));
+            let [ts, ms] = Drafter::share_transport(ts);
+            let at = (recipe, &hs);
+            (
+                Engine::open_ranked(tg, ctx as usize, at, two_place(false), ts, Box::new(ctl))
+                    .unwrap(),
+                Drafter::open_ranked(
+                    dg,
+                    ctx as usize,
+                    4,
+                    0,
+                    (&df_rec, &hs),
+                    two_place(false),
+                    ds,
+                    None,
+                )
+                .unwrap(),
+                MtpDrafter::open_ranked(mg, ctx as usize, at, two_place(false), ms).unwrap(),
+            )
+        }
+        None => (
+            Engine::open(tg, ctx as usize, recipe, &hs).unwrap(),
+            Drafter::open(dg, ctx as usize, 4, 0, &df_rec, &hs).unwrap(),
+            MtpDrafter::open(mg, ctx as usize, recipe, &hs).unwrap(),
+        ),
+    };
+    e.load(&tw).unwrap();
+    d.load(&dw).unwrap();
+    m.load(&mw).unwrap();
+    e.set_ple(PleStore::open(ple_table().1).unwrap());
+    (e, d, m)
+}
+
+/// Guards, solo switching, exact reuse, and TP=2 on stateful dual.
+pub fn stateful_dual_parity() {
+    use tessera_engine::Error;
+    use tessera_speculate::{CostModel, DualSelector, DualSpeculate, SpecLen};
+
+    let sel = || {
+        DualSelector::new(
+            SpecLen::adaptive(3, CostModel::dual_dflash()),
+            SpecLen::adaptive(2, CostModel::dual_mtp()).with_mtp_seeds(),
+        )
+        .with_dwell(1)
+        .with_probe(1)
+    };
+
+    // 1. Sliding-ring target rejects depth > slack and accepts depth=2.
+    {
+        use tessera_graph::{Mask, Op};
+        let mut c = Config::tiny();
+        (c.stack.max_seqs, c.stack.max_context) = (1, 256);
+        let spec = super::target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, c.tied);
+        let dc = tessera_models::dflash::Config::toy(&spec, 4, 0, 1, 256);
+        c.stack.taps = dc
+            .tap_layers()
+            .into_iter()
+            .chain([mtp_tap_layer(&c)])
+            .collect();
+        let mut tg = stepper::<Moe>(&c);
+        for node in &mut tg.nodes {
+            if let Op::Attend(a) = &mut node.op {
+                a.mask = Mask::Back(15);
+            }
+        }
+        let dg = tessera_models::dflash::stepper::<()>(&dc);
+        let mg = mtp_stepper::<Moe>(&mtp_config(&c));
+        let mut ring_rec = Recipe::default();
+        ring_rec.shape.set("kv:ring_chunk", 64).unwrap();
+        ring_rec.shape.set("kv:ring_slack", 64).unwrap();
+        let hs = host_settings();
+        let mut t = Engine::open(tg, 256, &ring_rec, &hs).unwrap();
+        let mut d = Drafter::open(dg, 256, 4, 0, &Recipe::default(), &hs).unwrap();
+        let mut m = MtpDrafter::open(mg, 256, &Recipe::default(), &hs).unwrap();
+        let slack = tessera_engine_hooks::Hooks::exact_tail_slack(&t);
+        assert!((3..usize::MAX).contains(&slack), "slack={slack}");
+        assert!(matches!(
+            DualSpeculate::new(&mut t, &mut d, &mut m, slack + 1),
+            Err(Error::Stateful)
+        ));
+        assert!(matches!(
+            BatchMtp::new_dual(&mut t, &mut d, &mut m, slack + 1, sel()),
+            Err(Error::Stateful)
+        ));
+        assert!(DualSpeculate::new(&mut t, &mut d, &mut m, 2).is_ok());
+        assert!(BatchMtp::new_dual(&mut t, &mut d, &mut m, 2, sel()).is_ok());
+    }
+
+    // 2. Solo DualSpeculate exercises DFlash and MTP with greedy parity.
+    let mut base = stateful_dual_triple(4, 4, 48, &Recipe::default(), None).0;
+    assert!(base.stateful() && base.exact_tail_reusable());
+    let p1 = vec![1u32, 3, 5, 2, 7];
+    let w1 = gen_ids(&mut base, req(&p1, 16));
+    {
+        let (mut t, mut d, mut m) = stateful_dual_triple(1, 1, 48, &Recipe::default(), None);
+        let force_switch = DualSelector::new(
+            SpecLen::fixed(3).with_cost(CostModel {
+                base_ms: 1.0,
+                per_row_ms: 0.0,
+                draft_round_ms: 100.0,
+                draft_each_ms: 0.0,
+            }),
+            SpecLen::fixed(2)
+                .with_cost(CostModel {
+                    base_ms: 1.0,
+                    per_row_ms: 0.0,
+                    draft_round_ms: 0.1,
+                    draft_each_ms: 0.0,
+                })
+                .with_mtp_seeds(),
+        )
+        .with_dwell(1)
+        .with_margin(0.0)
+        .with_probe(1);
+        let mut sp = DualSpeculate::new(&mut t, &mut d, &mut m, 2)
+            .unwrap()
+            .with_selector(force_switch)
+            .with_prefill_chunk(3);
+        let (evs, stats) = super::spec_events(|e| sp.generate(req(&p1, 16), e));
+        assert_eq!(collect_ids(&evs), w1, "solo dual parity");
+        assert!(
+            stats.dflash_steps > 0 && stats.mtp_steps > 0 && stats.switches > 0,
+            "expected DFlash<->MTP switch: {stats:?}"
+        );
+    }
+
+    // 4. Solo verify_solo timers + packed C=4 stateful dual parity.
+    {
+        let (mut t, mut d, mut m) = stateful_dual_triple(4, 4, 48, &Recipe::default(), None);
+        let mut b = BatchMtp::new_dual(&mut t, &mut d, &mut m, 2, sel())
+            .unwrap()
+            .with_prefill_chunk(16);
+        let win = tessera_speculate::SpecStats::metrics_window();
+        let evs = super::run_all(&mut b, vec![req(&p1, 10)]).remove(0);
+        let metrics = win.finish();
+        assert_eq!(collect_ids(&evs), w1[..10], "solo dual batch parity");
+        assert!(
+            metrics["tessera:spec_verify_us_total"] > 0
+                && metrics["tessera:spec_draft_us_total"] > 0,
+            "solo dual verify/draft timers: {metrics:?}"
+        );
+        let ps = [
+            vec![1u32, 3, 5, 2, 7],
+            vec![2u32, 4, 6, 8, 1],
+            vec![3u32, 1, 4, 1, 5, 9],
+            vec![7u32, 6, 5, 4, 3],
+        ];
+        let wants: Vec<Vec<u32>> = ps.iter().map(|p| gen_ids(&mut base, req(p, 8))).collect();
+        let got = super::run_all(&mut b, ps.iter().map(|p| req(p, 8)).collect());
+        for (i, (evs, want)) in got.iter().zip(&wants).enumerate() {
+            assert_eq!(collect_ids(evs), *want, "packed dual slot {i}");
+        }
+    }
+
+    // 5. Dense & paged BatchMtp::new_dual exact reuse + TP=2 ranked reuse parity.
+    let turn2 = cat(&cat(&p1, &w1[..6]), &[9]);
+    let w_p1_6 = w1[..6].to_vec();
+    let w_turn2 = gen_ids(&mut base, req(&turn2, 5));
+    let asks = vec![(p1.clone(), 6), (turn2.clone(), 5)];
+    let want = vec![w_p1_6, w_turn2];
+    let full = vec![0, p1.len() + 6 - 1];
+    for paged in [false, true] {
+        let recipe = paged_recipe(paged);
+        let [(k0, d0), (k1, d1)] = [false, true].map(|reuse| {
+            let (mut t, mut d, mut m) = stateful_dual_triple(2, 2, 48, &recipe, None);
+            let mut b = BatchMtp::new_dual(&mut t, &mut d, &mut m, 2, sel())
+                .unwrap()
+                .with_prefill_chunk(3);
+            if reuse {
+                assert!(b.reuse());
+            }
+            let k = run(&mut b, &asks, &want);
+            (k, b.digest())
+        });
+        assert!(k0.iter().all(|&k| k == 0));
+        assert_eq!(k1, full, "paged={paged}");
+        assert_eq!(d0, d1, "dual reuse digests diverge paged={paged}");
+    }
+    let lead = |(t, d, m): &mut (Engine, Drafter, MtpDrafter)| {
+        let mut b = BatchMtp::new_dual(t, d, m, 2, sel())
+            .unwrap()
+            .with_prefill_chunk(3);
+        assert!(b.reuse());
+        let got = run(&mut b, &asks, &want);
+        drop(b);
+        t.dismiss().unwrap();
+        got
+    };
+    let follow = |(t, d, m): &mut (Engine, Drafter, MtpDrafter)| {
+        let mut b = BatchMtp::new_dual(t, d, m, 2, sel())
+            .unwrap()
+            .with_prefill_chunk(3);
+        assert!(b.reuse());
+        b.follow().unwrap();
+    };
+    let open = |_, s, c| stateful_dual_triple(2, 2, 48, &Recipe::default(), Some([s, c]));
+    assert_eq!(ranks(open, lead, follow).0, full);
+}

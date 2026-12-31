@@ -204,7 +204,7 @@ pub fn run_first_batch(
 }
 
 /// Flushes prompt prefix rows before drafting from the anchor.
-pub fn split_tail_prefill(
+pub(crate) fn split_tail_prefill(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     slot: u32,
@@ -213,17 +213,35 @@ pub fn split_tail_prefill(
     taps: TapsBuf,
     hidden: usize,
 ) -> Result<(u32, Vec<u32>, TapsBuf), Error> {
+    split_tail_dual(target, drafter, (slot, pos), pending, taps, (0, hidden))
+}
+
+/// Flushes strided prompt prefix rows before drafting from the anchor.
+pub fn split_tail_dual(
+    target: &mut dyn Hooks,
+    drafter: &mut MtpDrafter,
+    (slot, pos): (u32, usize),
+    pending: Vec<u32>,
+    taps: TapsBuf,
+    (col_off, stride): (usize, usize),
+) -> Result<(u32, Vec<u32>, TapsBuf), Error> {
     if pending.len() <= 1 {
         return Ok((pos as u32, pending, taps));
     }
+    let hidden = stride - col_off;
     let prefix = pending.len() - 1;
-    let prefix_in = match &taps {
-        TapsBuf::Device { addr, .. } => TapsIn::Device {
-            addr: *addr,
+    let host_slice = match &taps {
+        TapsBuf::Host(v) if col_off > 0 => Some(take_cols(v, prefix, stride, col_off, hidden)),
+        _ => None,
+    };
+    let prefix_in = match (&taps, host_slice.as_deref()) {
+        (TapsBuf::Device { addr, .. }, _) => TapsIn::Device {
+            addr: *addr + (col_off * 4) as u64,
             rows: prefix,
-            stride: 0,
+            stride: if col_off > 0 { stride } else { 0 },
         },
-        TapsBuf::Host(v) => TapsIn::Host(&v[..prefix * hidden]),
+        (TapsBuf::Host(_), Some(h)) => TapsIn::Host(h),
+        (TapsBuf::Host(v), None) => TapsIn::Host(&v[..prefix * hidden]),
     };
     let ran = drafter.run_taps(
         target,
@@ -237,10 +255,10 @@ pub fn split_tail_prefill(
     let last_taps = match taps {
         TapsBuf::Device { slot, addr, .. } => TapsBuf::Device {
             slot,
-            addr: addr + (prefix * hidden * 4) as u64,
+            addr: addr + (prefix * stride * 4) as u64,
             rows: 1,
         },
-        TapsBuf::Host(v) => TapsBuf::Host(v[prefix * hidden..].to_vec()),
+        TapsBuf::Host(v) => TapsBuf::Host(v[prefix * stride..].to_vec()),
     };
     let anchor = *pending.last().expect("anchor");
     Ok(((pos + prefix) as u32, vec![anchor], last_taps))
@@ -698,45 +716,52 @@ pub fn flush_mtp(
         return Ok(None);
     }
     let width = drafter.hidden();
-    let wants = if want_tok {
-        drafter.wants()
+    let prefix_end = if want_tok {
+        tokens.len() - 1
     } else {
-        Wants::NONE
+        tokens.len()
     };
     let mut off = 0usize;
-    let mut last_tok = None;
-    while off < tokens.len() {
-        let len = (tokens.len() - off).min(chunk);
-        let last = off + len == tokens.len();
+    while off < prefix_end {
+        let len = (prefix_end - off).min(chunk);
         let h = &taps[off * width..(off + len) * width];
         let outs = drafter.run_taps(
             target,
             (slot, pos0),
             &tokens[off..off + len],
             TapsIn::Host(h),
-            if last { wants } else { Wants::NONE },
+            Wants::NONE,
             true,
         );
-        if want_tok && last {
-            last_tok = Some(if drafter.has_head() {
-                let outs = sync_adopt(target, outs)?;
-                let ids = sync_adopt(
-                    target,
-                    outs.first()
-                        .copied()
-                        .ok_or(Error::Rows)
-                        .and_then(|s| drafter.ids(s))
-                        .and_then(|v| (!v.is_empty()).then_some(v).ok_or(Error::Rows)),
-                )?;
-                ids[0]
-            } else {
-                read_last_ext(target, drafter, outs, len, false, None, false)?.0
-            });
-        } else {
-            sync_adopt(target, outs)?;
-        }
+        sync_adopt(target, outs)?;
         pos0 += len as u32;
         off += len;
     }
-    Ok(last_tok)
+    if !want_tok {
+        return Ok(None);
+    }
+    let h = &taps[prefix_end * width..(prefix_end + 1) * width];
+    let outs = drafter.run_taps(
+        target,
+        (slot, pos0),
+        &tokens[prefix_end..],
+        TapsIn::Host(h),
+        drafter.wants(),
+        true,
+    );
+    let last_tok = if drafter.has_head() {
+        let outs = sync_adopt(target, outs)?;
+        let ids = sync_adopt(
+            target,
+            outs.first()
+                .copied()
+                .ok_or(Error::Rows)
+                .and_then(|s| drafter.ids(s))
+                .and_then(|v| (!v.is_empty()).then_some(v).ok_or(Error::Rows)),
+        )?;
+        ids[0]
+    } else {
+        read_last_ext(target, drafter, outs, 1, false, None, false)?.0
+    };
+    Ok(Some(last_tok))
 }

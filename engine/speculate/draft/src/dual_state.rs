@@ -298,7 +298,8 @@ impl DualState {
             self.last_lp = lp;
             return Ok((drafts, Some(step.start)));
         }
-        let split = toks.len().saturating_sub(step.chunk);
+        let keep = step.depth.saturating_add(1).min(step.chunk).max(1);
+        let split = if toks.len() > keep { toks.len() - 1 } else { 0 };
         if split > 0 {
             let fl = flush_mtp(
                 target,

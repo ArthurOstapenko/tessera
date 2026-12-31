@@ -1,5 +1,5 @@
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp, draft_mtp_batch};
-use crate::mtp_headless::{draft_batch_headless, read_last_ext, split_tail_prefill};
+use crate::mtp_headless::{draft_batch_headless, flush_mtp, read_last_ext, split_tail_prefill};
 use crate::spec_len::{CostModel, ProbeHold, SpecLen};
 use crate::speculate::Drafter;
 use tessera_engine::testing::{
@@ -480,4 +480,34 @@ fn split_prep_tp2() {
         ),
         "expected agreed OverBudget on rank 1, got {e1:?}"
     );
+}
+
+#[test]
+fn flush_splits_tail() {
+    let mut cfg = cfg_mla();
+    cfg.stack.taps = vec![cfg.stack.layers - 1];
+    let tg = mla::stepper::<mla::Moe>(&cfg);
+    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, false));
+    let (tw, mw) = (weights(&tg, &mut Noise(173)), weights(&mg, &mut Noise(179)));
+    let hidden = cfg.stack.hidden as usize;
+    let tokens = [1u32, 3, 5, 2, 7];
+    let taps = noise_taps(181, tokens.len() * hidden);
+    let hs = host_settings();
+    let open = || {
+        (
+            open_target(&tg, &tw, 24, &hs),
+            open_mtp(mg.clone(), 24, &mw, &hs, None),
+        )
+    };
+    let (mut t0, mut d0) = open();
+    let wants = d0.wants();
+    let outs = d0
+        .run_taps(&mut t0, (0, 0), &tokens, TapsIn::Host(&taps), wants, true)
+        .unwrap();
+    let want_id = d0.ids(outs[0]).unwrap()[0];
+    let (mut t1, mut d1) = open();
+    let got_id = flush_mtp(&mut t1, &mut d1, (0, 0), (&tokens, &taps), 16, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_id, want_id);
 }

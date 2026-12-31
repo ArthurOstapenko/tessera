@@ -1,10 +1,14 @@
 //! Several prompts prefilled in one launch of the target.
 
+use super::mode::Mode;
 use super::{BatchMtp, DraftJob, Mtp, PrefillPhase, PrefillSeq};
 use crate::batch_dual::round::{PromptLpHost, run_prompt_lp};
-use crate::batch_dual::{PackedSlice, pack_prefill_ordered, run_prefill_taps, taps_slice};
+use crate::batch_dual::{
+    LiveDraft, PackedSlice, pack_prefill_ordered, run_prefill_taps, taps_slice,
+};
+use crate::spec_len::take_cols;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Row, TapsBuf, exact_tail_split, prompt_tail_split};
+use tessera_engine_hooks::{Error, Row, TapsBuf, TapsIn, exact_tail_split, prompt_tail_split};
 use tessera_lower::Wants;
 use tessera_speculate_core::follow::{agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_core::guided::chunk_ranges;
@@ -52,7 +56,7 @@ impl BatchMtp<'_> {
     /// Whether to pack this round's prompts into one launch.
     pub(super) fn packs(&self) -> bool {
         let target = &self.core.target;
-        let alone = self.draft.dual.is_none();
+        let alone = !self.can_batch_dflash();
         // Every slot's verify rows must fit one drafter launch.
         let rows = (self.draft.depth.checked_add(1)).and_then(|d| target.slots().checked_mul(d));
         let fits = rows.is_some_and(|r| r <= self.draft.drafter.context());
@@ -170,27 +174,60 @@ impl BatchMtp<'_> {
         &mut self,
         packed: &[PackedSlice<PrefillSeq>],
         taps: &TapsBuf,
-        width: usize,
     ) -> Result<(), Error> {
         if self.core.draft_off {
             return Ok(());
         }
-        let spans: Vec<MtpSpan<'_>> = packed
+        let width = self.draft.drafter.hidden();
+        let dual = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
+        let active: Vec<_> = packed
             .iter()
             .filter_map(|s| {
                 let n = s.seq.request.tokens.len();
                 let fed = s.len - usize::from(s.pos0 + s.len == n);
-                (fed > 0).then(|| MtpSpan {
+                (fed > 0).then_some((s, fed))
+            })
+            .collect();
+        if active.is_empty() {
+            return Ok(());
+        }
+        let host_slices: Vec<Vec<f32>> = match (taps, dual) {
+            (TapsBuf::Host(v), Some((d_w, m_w))) => {
+                let total = d_w + m_w;
+                active
+                    .iter()
+                    .map(|&(s, fed)| {
+                        let lo = s.off * total;
+                        take_cols(&v[lo..lo + fed * total], fed, total, d_w, m_w)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let spans: Vec<MtpSpan<'_>> = active
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, fed))| {
+                let hidden = match (taps, dual) {
+                    (TapsBuf::Device { addr, .. }, Some((d_w, m_w))) => {
+                        let total = d_w + m_w;
+                        TapsIn::Device {
+                            addr: *addr + ((s.off * total + d_w) * 4) as u64,
+                            rows: fed,
+                            stride: total,
+                        }
+                    }
+                    (TapsBuf::Host(_), Some(_)) => TapsIn::Host(&host_slices[i]),
+                    _ => taps_slice(taps, s.off, fed, width),
+                };
+                MtpSpan {
                     slot: s.seq.slot,
                     start_pos: s.pos0 as u32,
                     tokens: &s.seq.request.tokens[s.pos0 + 1..s.pos0 + fed + 1],
-                    hidden: taps_slice(taps, s.off, fed, width),
-                })
+                    hidden,
+                }
             })
             .collect();
-        if spans.is_empty() {
-            return Ok(());
-        }
         let cap = self.draft.drafter.context();
         let ran = (|| -> Result<(), Error> {
             for r in chunk_ranges(spans.iter().map(|s| s.tokens.len()), cap) {
@@ -206,10 +243,10 @@ impl BatchMtp<'_> {
 
     /// One packed launch, its drafter writes and its checkpoints.
     fn pack_round(&mut self) -> Result<(), Error> {
-        let (exact, width) = (self.exact(), self.draft.drafter.hidden());
+        let (exact, width) = (self.exact(), self.draft.tap_width());
         let tail_split = usize::from(exact) * exact_tail_split(self.core.target);
         let budget = self.core.prefill_cap(!self.active.is_empty());
-        let Some((rows, packed)) = self.pack_rows(budget, tail_split)? else {
+        let Some((rows, mut packed)) = self.pack_rows(budget, tail_split)? else {
             return Ok(());
         };
         let n_of = |s: &PrefillSeq| s.request.tokens.len();
@@ -249,7 +286,28 @@ impl BatchMtp<'_> {
             }
             return Err(e);
         }
-        if let Err(e) = self.feed_packed(&packed, &taps, width) {
+        if self.draft.dual.is_some()
+            && self
+                .draft
+                .mode
+                .tail(self.active.len() + self.prefilling.len() + packed.len())
+        {
+            let read = self.read_dual_d_taps(&taps, rows.len());
+            let d_all = match sync_adopt(self.core.target, read) {
+                Ok(v) => v,
+                Err(e) => {
+                    for s in packed {
+                        self.drop_prefill_slot(s.seq.slot);
+                    }
+                    return Err(e);
+                }
+            };
+            let peer = self.draft.peer();
+            for s in &mut packed {
+                peer.push_rows(&mut s.seq.d.d_buf, &d_all, s.off, s.len);
+            }
+        }
+        if let Err(e) = self.feed_packed(&packed, &taps) {
             for s in packed {
                 self.drop_prefill_slot(s.seq.slot);
             }
@@ -297,7 +355,7 @@ impl BatchMtp<'_> {
         mut logits: Option<(Vec<f32>, usize)>,
         taps: &mut TapsBuf,
     ) -> Result<(), Error> {
-        let (exact, width) = (self.exact(), self.draft.drafter.hidden());
+        let (exact, width) = (self.exact(), self.draft.tap_width());
         let start = self.active.len();
         let mut jobs = Vec::new();
         let mut iter = finals.into_iter();
@@ -317,7 +375,8 @@ impl BatchMtp<'_> {
                     self.drop_prefill_slot(slot);
                     return Err(e);
                 }
-                let (mut act, _, done) = self.accept_mtp(seq, sampler, (anchor, lp));
+                let (mut act, pre, done) = self.accept_mtp(seq, sampler, (anchor, lp));
+                act.d.d_tail = pre.d_buf;
                 let avail = if self.core.draft_off {
                     0
                 } else {

@@ -11,11 +11,9 @@ use std::{collections::VecDeque, sync::Arc};
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
     Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink, SlotSnaps, TapsBuf,
-    TapsIn, TokenLogprob, coalesce_len, exact_tail_split, mark_len, pad_cut, prompt_tail_split,
-    split_len,
+    TokenLogprob, coalesce_len, exact_tail_split, mark_len, pad_cut, prompt_tail_split, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
-use tessera_lower::Wants;
 use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
@@ -697,56 +695,8 @@ impl BatchMtp<'_> {
             }
             let taps = self.core.target.step_taps_only(&rows);
             let taps = sync_adopt(self.core.target, taps)?;
-            let shifted = &seq.request.tokens[pos0 + 1..pos0 + len + 1];
-            if let Some((d_w, m_w)) = dual_widths {
-                let end = pos0 + len;
-                let pre = &mut seq.d;
-                if matches!(pre.phase, PrefillPhase::SoloDual) && end > pre.drop_before {
-                    let split = self.split_dual_taps(taps, len);
-                    let (dt, mt) = sync_adopt(self.core.target, split)?;
-                    if let Some(peer) = self.draft.dual.as_mut() {
-                        if (n - pre.drop_before) + peer.block <= peer.dflash.context() {
-                            let skip = pre.drop_before.saturating_sub(pos0);
-                            let (d_end, d_pos) =
-                                (end - pre.drop_before, pos0 + skip - pre.drop_before);
-                            let d_slot = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
-                            let ing = peer.dflash.ingest_prefill_taps_synced(
-                                self.core.target,
-                                d_slot,
-                                seq.request.tokens[end],
-                                d_end,
-                                d_pos,
-                                TapsIn::Host(&dt[skip * d_w..]),
-                            );
-                            sync_adopt(self.core.target, ing)?;
-                            pre.d_ctx_pos = d_end;
-                        }
-                        peer.push_rows(&mut pre.d_buf, &dt, 0, len);
-                    }
-                    let ran = self.draft.drafter.run_taps(
-                        self.core.target,
-                        (seq.slot, pos0 as u32),
-                        shifted,
-                        TapsIn::Host(&mt),
-                        Wants::NONE,
-                        true,
-                    );
-                    sync_adopt(self.core.target, ran)?;
-                } else {
-                    let tail = self.prefill_tail(&mut pre.d_buf, &taps, len);
-                    sync_adopt(self.core.target, tail)?;
-                    let ran = self.run_mtp_prefill_chunk(
-                        seq.slot,
-                        pos0 as u32,
-                        shifted,
-                        &taps,
-                        0,
-                        (d_w, m_w),
-                    );
-                    sync_adopt(self.core.target, ran)?;
-                }
-                seq.d.mtp_valid = end;
-                seq.pos = end;
+            if let Some(widths) = dual_widths {
+                self.finish_dual_chunk(&mut seq, pos0, len, taps, widths)?;
             } else {
                 let done = self.finish_chunk(&mut seq, pos0, len, taps);
                 sync_adopt(self.core.target, done)?;

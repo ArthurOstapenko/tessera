@@ -679,6 +679,11 @@ fn yoco_spec_parity() {
     tessera_speculate_cases::testing::mtp_reuse::yoco_spec_parity();
 }
 
+#[test]
+fn stateful_dual_parity() {
+    tessera_speculate_cases::testing::mtp_reuse::stateful_dual_parity();
+}
+
 macro_rules! mtp_packed_tests {
     ($($name:ident),* $(,)?) => {$(
         #[test]

@@ -254,6 +254,61 @@ impl BatchMtp<'_> {
         Ok(())
     }
 
+    pub(super) fn finish_dual_chunk(
+        &mut self,
+        seq: &mut PrefillSeq,
+        pos0: usize,
+        len: usize,
+        taps: TapsBuf,
+        (d_w, m_w): (usize, usize),
+    ) -> Result<(), Error> {
+        use tessera_speculate_core::follow::sync_adopt;
+        let (n, end) = (seq.request.tokens.len(), pos0 + len);
+        let shifted = &seq.request.tokens[pos0 + 1..end + 1];
+        let pre = &mut seq.d;
+        if matches!(pre.phase, PrefillPhase::SoloDual) && end > pre.drop_before {
+            let split = self.split_dual_taps(taps, len);
+            let (dt, mt) = sync_adopt(self.core.target, split)?;
+            if let Some(peer) = self.draft.dual.as_mut() {
+                if (n - pre.drop_before) + peer.block <= peer.dflash.context() {
+                    let skip = pre.drop_before.saturating_sub(pos0);
+                    let (d_end, d_pos) = (end - pre.drop_before, pos0 + skip - pre.drop_before);
+                    let d_slot = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
+                    let ing = peer.dflash.ingest_prefill_taps_synced(
+                        self.core.target,
+                        d_slot,
+                        seq.request.tokens[end],
+                        d_end,
+                        d_pos,
+                        tessera_engine_hooks::TapsIn::Host(&dt[skip * d_w..]),
+                    );
+                    sync_adopt(self.core.target, ing)?;
+                    pre.d_ctx_pos = d_end;
+                }
+                peer.push_rows(&mut pre.d_buf, &dt, 0, len);
+            }
+            let ran = self.draft.drafter.run_taps(
+                self.core.target,
+                (seq.slot, pos0 as u32),
+                shifted,
+                tessera_engine_hooks::TapsIn::Host(&mt),
+                Wants::NONE,
+                true,
+            );
+            sync_adopt(self.core.target, ran)?;
+        } else {
+            let tail = self.prefill_tail(&mut pre.d_buf, &taps, len);
+            sync_adopt(self.core.target, tail)?;
+            let ran =
+                self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, shifted, &taps, 0, (d_w, m_w));
+            sync_adopt(self.core.target, ran)?;
+        }
+        seq.d.mtp_valid = end;
+        seq.pos = end;
+        let saved = (self.draft.snaps).save(self.exact(), self.core.target, seq.slot, (end, n));
+        sync_adopt(self.core.target, saved)
+    }
+
     pub(super) fn finish_chunk(
         &mut self,
         seq: &mut PrefillSeq,

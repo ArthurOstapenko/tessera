@@ -3,17 +3,18 @@
 use crate::batch_spec::mode::{Mode, PrefillPhase, SeqEvent, SeqMode, SeqStep};
 use crate::batch_spec::{BatchMtp, DraftJob, KeepRule, Mtp, MtpSeq, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
-use crate::spec_len::{SpecLen, take_cols};
+use crate::spec_len::{SpecLen, SpecStats, take_cols};
 use crate::spec_loop::span;
 use round::{Slot, SlotDraft};
 use std::collections::VecDeque;
+use std::time::Instant;
 use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
 use tessera_speculate_core::adaptive::BatchAdaptive;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_solo_step, sync_adopt};
 use tessera_speculate_draft::{
     BatchDrafts, Drafter, MtpDrafter, MtpJob, draft_batch_headless, draft_mtp_batch, flush_mtp,
-    run_first_batch, split_tail_prefill, warm_batch_ple,
+    run_first_batch, split_tail_dual, warm_batch_ple,
 };
 pub(crate) use tessera_speculate_draft::{ChunkTaps, initial_dflash_base, run_dflash_chunks};
 
@@ -199,7 +200,7 @@ impl<'a> BatchMtp<'a> {
 
     pub(crate) fn can_reuse(&self) -> bool {
         self.reuse
-            && (!self.core.target.stateful() || self.draft.dual.is_none())
+            && (!self.core.target.stateful() || self.core.target.exact_tail_reusable())
             && (self.core.target.lanes().is_none() || self.draft.drafter.lanes().is_some())
     }
 
@@ -208,6 +209,7 @@ impl<'a> BatchMtp<'a> {
         self.can_reuse() && self.core.target.stateful()
     }
 
+    /// Stateful targets keep C>=2 on shared MTP (`commit_rows`).
     pub(crate) fn can_batch_dflash(&self) -> bool {
         let peer = self.draft.dual.as_ref();
         !self.core.target.stateful() && peer.is_some_and(|p| p.dflash.slots() > 1)
@@ -329,24 +331,32 @@ impl<'a> BatchMtp<'a> {
             }
         };
         self.bump_peak(&rows);
+        let t0 = Instant::now();
         let sampling = !self.active[0].seq.request.fast_greedy();
         let step = self.core.target.step_verify_local(&rows, sampling);
         let (mut out, taps) = sync_adopt(self.core.target, step)?;
         let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
         let ctx = (self.core.max_ctx, &mut self.core.hash);
         let v = self.active[0].seq.verified((0, k), &mut out, ctx, rule);
-        agree_solo_step(
-            self.core.target,
-            self.core.hash,
-            (v.accepted, v.keep_n, v.fin),
-            &v.committed,
-        )?;
-        let committed_res = self.core.target.commit(v.keep_n);
-        sync_adopt(self.core.target, committed_res)?;
+        let sig = (v.accepted, v.keep_n, v.fin);
+        agree_solo_step(self.core.target, self.core.hash, sig, &v.committed)?;
+        let c = self.core.target.commit(v.keep_n);
+        sync_adopt(self.core.target, c)?;
+        if k > 0 && crate::is_lead(&*self.core.target) {
+            SpecStats::record_verify_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
         self.finish_dual_live(0, &v, &taps)?;
-        let (accepted, committed, fin) = (v.accepted, v.committed, v.fin);
-        let commit = committed.len();
+        let (accepted, fin) = (v.accepted, v.fin);
+        let commit = v.committed.len();
         if fin {
+            if self.exact()
+                && self.active[0].seq.live.is_none()
+                && let Err(e) = self.queue_solo_mtp(&v, &taps)
+            {
+                let s = self.active.remove(0);
+                self.drop_prefill_slot(s.seq.slot);
+                return Err(e);
+            }
             let flush_info = match &self.active[0].d.mode {
                 SeqMode::Solo(solo)
                     if self.core.kept.is_some() || self.active[0].seq.live.is_some() =>
@@ -385,11 +395,15 @@ impl<'a> BatchMtp<'a> {
             Mtp::retire(self, s);
             return Ok(());
         }
-        let Slot { seq, d: mtp, .. } = &mut self.active[0];
-        if seq.room(self.core.max_ctx) == 0 {
-            seq.drafts.clear();
+        if self.active[0].seq.room(self.core.max_ctx) == 0 {
+            if self.exact() || self.active[0].seq.live.is_some() {
+                self.queue_solo_mtp(&v, &taps)?;
+            }
+            self.active[0].seq.drafts.clear();
             return Ok(());
         }
+        let committed = v.committed;
+        let Slot { seq, d: mtp, .. } = &mut self.active[0];
         let (dk, da) = if k > 0 {
             seq.suffix.observe(k, accepted)
         } else {
@@ -744,16 +758,14 @@ impl<'a> BatchMtp<'a> {
             }
         }
         let hidden = self.draft.drafter.hidden();
-        let (old_start, tokens, taps) = if self.draft.dual.is_none() && shifted.len() > 1 {
-            split_tail_prefill(
-                self.core.target,
-                self.draft.drafter,
-                slot,
-                pos0,
-                shifted,
-                taps,
-                hidden,
-            )?
+        let stride = self
+            .draft
+            .dual
+            .as_ref()
+            .map_or((0, hidden), |p| (p.d_width, p.d_width + p.m_width));
+        let (old_start, tokens, taps) = if shifted.len() > 1 {
+            let (t, d) = (&mut *self.core.target, &mut *self.draft.drafter);
+            split_tail_dual(t, d, (slot, pos0), shifted, taps, stride)?
         } else {
             (pos0 as u32, shifted, taps)
         };

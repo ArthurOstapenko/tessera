@@ -285,6 +285,13 @@ fn warm_deep_contexts() {
         (e.used_attn, e.stateful, e.zigzag_ratio) = (true, st, r);
         assert_eq!(e.can_zigzag(), w == 1);
     }
+    e.taps = Some(64);
+    (e.recurrent, e.ring_chunk, e.ring_slack) = (true, 0, usize::MAX);
+    assert_eq!(e.draft_taps().unwrap(), 64);
+    (e.ring_chunk, e.ring_slack) = (64, 0);
+    assert!(matches!(e.draft_taps(), Err(Error::Stateful)));
+    (e.ring_chunk, e.ring_slack) = (64, 8);
+    assert_eq!(e.draft_taps().unwrap(), 64);
 
     // Active chunks and non-pow2 contexts expand to self.context.
     let a = [512, 4096, 8192, 16384, 32768, 65536, 131_072, 196_608];
