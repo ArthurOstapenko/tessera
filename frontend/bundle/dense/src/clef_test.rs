@@ -181,6 +181,7 @@ fn sharded_table_steps() {
     write(&dir, &c, true);
     let b = tessera_bundle_core::load(&dir, 1, 8).unwrap();
     assert!(b.pins.is_some());
+    assert_eq!(b.stop, [15]);
     assert_eq!(b.ple.as_ref().unwrap().tables[0].shards.len(), SHARDS);
     assert!(open_bundle(b).step(&[row(0, 1, 0)]).unwrap()[0] < 32);
 }

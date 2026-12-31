@@ -47,9 +47,22 @@ enum Ids {
     Many(Vec<u32>),
 }
 
+/// End ids at the top, else under `text_config`.
 #[derive(Deserialize)]
 struct Generation {
     eos_token_id: Option<Ids>,
+    text_config: Option<Box<Generation>>,
+}
+
+impl Generation {
+    fn ids(self) -> Vec<u32> {
+        match (self.eos_token_id, self.text_config) {
+            (Some(Ids::One(id)), _) => vec![id],
+            (Some(Ids::Many(ids)), _) => ids,
+            (None, Some(text)) => text.ids(),
+            (None, None) => Vec::new(),
+        }
+    }
 }
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -926,13 +939,7 @@ fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failu
         return Ok(Vec::new());
     }
     let text = overrides.merged(FILE, &path)?;
-    Ok(
-        match serde_json::from_str::<Generation>(&text)?.eos_token_id {
-            Some(Ids::One(id)) => vec![id],
-            Some(Ids::Many(ids)) => ids,
-            None => Vec::new(),
-        },
-    )
+    Ok(serde_json::from_str::<Generation>(&text)?.ids())
 }
 
 /// The graph and weights with `dir`'s tokenizer, template, stops.
@@ -960,13 +967,16 @@ fn dressed(
         text: tok_cfg,
     };
     let mut stop = generation_stops(dir, overrides)?;
-    // Without `generation_config.json`, stop on the config's end token.
-    if stop.is_empty()
-        && let Some(id) = tessera_chat::ChatSettings::read(dir, &chat.text)?
-            .templated_eos()
-            .and_then(|t| tokenizer.id(t))
-    {
-        stop.push(id);
+    // Without `generation_config.json` ids, stop on the template's and `config.json`'s.
+    if stop.is_empty() {
+        let settings = tessera_chat::ChatSettings::read(dir, &chat.text)?;
+        stop.extend(settings.templated_eos().and_then(|t| tokenizer.id(t)));
+        let model = config.as_deref().map(serde_json::from_str::<Generation>);
+        for id in model.transpose()?.into_iter().flat_map(Generation::ids) {
+            if !stop.contains(&id) {
+                stop.push(id);
+            }
+        }
     }
     if stop.is_empty()
         && tekken
