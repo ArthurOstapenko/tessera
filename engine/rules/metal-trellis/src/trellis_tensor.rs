@@ -35,8 +35,12 @@ pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
 pub(crate) const DB32_SMEM: usize = 2 * 128 * 32 * 2;
 /// Group memory for coalesced half weight dequant.
 pub(crate) const DEQ_SMEM: usize = 4 * 16 * 72 * 2;
+/// Group memory for coalesced int8 weight dequant.
+pub(crate) const DEQ_I8_SMEM: usize = 4 * 16 * 80;
 /// Group memory for `tm_densetx_deq128` epilogue rotation.
 pub(crate) const DEQ_TX_SMEM: usize = 16 * 128 * 4;
+/// Group memory for `tm_densetx_deq128_a8` epilogue rotation and row scales.
+pub(crate) const DEQ_TX_A8_SMEM: usize = DEQ_TX_SMEM + 128 * 4;
 const DEQ_THREADS: usize = 128;
 /// Group memory for pipelined dense tensor-op prefill.
 const DENSE_PIPE_SMEM: usize = 128 * 40 * 2;
@@ -115,13 +119,12 @@ pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize, bm128
 
 /// Whether dense dequant-once tensor-op prefill applies.
 pub(crate) fn use_tx_deq(m: usize, book: u32, bits: u32, tune: TrellisTune<'_>, a8: u32) -> bool {
-    let min_m = tune.tx_deq_min_rows();
-    a8 == 0
-        && min_m > 0
-        && m >= tune.tx_min_rows()
-        && m >= min_m
-        && book == 3
-        && matches!(bits, 6 | 8)
+    let min_m = match a8 {
+        0 => tune.tx_deq_min_rows(),
+        1 => tune.a8_deq_min_rows(),
+        _ => 0,
+    };
+    min_m > 0 && m >= tune.tx_min_rows() && m >= min_m && book == 3 && matches!(bits, 6 | 8)
 }
 
 fn is_pipe_dense(book: u32, bits: u32, a8: u32) -> bool {
@@ -283,6 +286,9 @@ pub(crate) fn dense_source(
             "tm_densetx_m6_mul1f16_k6",
         ],
     ];
+    if a8 != 0 && deq {
+        return Source::metal(a8_text(), "tm_densetx_deq128_a8");
+    }
     if a8 != 0 {
         return Source::metal(
             a8_text(),
@@ -385,10 +391,10 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Coalesced pmul1xf16 trellis weight dequantizer to row-major half.
+/// Coalesced pmul1xf16 trellis weight dequantizer to row-major half or int8.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.form.suffixed("trellis_dequant_f16"),
+    name = self.form.suffixed(if self.a8 { "trellis_dequant_i8" } else { "trellis_dequant_f16" }),
     sizes = [self.n, self.k],
     work = self.n * self.k,
     guess = GUESS,
@@ -396,33 +402,35 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     emits = tessera_linear::f32_only,
     needs = Needs {
         tensor_ops: true,
-        ..Needs::metal(DEQ_THREADS, DEQ_SMEM)
+        ..Needs::metal(DEQ_THREADS, if self.a8 { DEQ_I8_SMEM } else { DEQ_SMEM })
     },
     order = Order::PerConfig,
-    source = source("tm_dequant_f16"),
+    source = source(if self.a8 { "tm_dequant_i8" } else { "tm_dequant_f16" }),
     launches = deq_launches,
     load = deq_load,
-    load_key = tessera_lower::load_key((self.n, self.k, self.bits, self.form.name())),
+    load_key = tessera_lower::load_key((self.n, self.k, self.bits, self.a8, self.form.name())),
 )]
 struct TrellisDequant {
     n: usize,
     k: usize,
     bits: u32,
+    a8: bool,
     form: &'static dyn Stored,
 }
 
 fn deq_load(d: &TrellisDequant, _: usize) -> Option<Load> {
     let groups = (d.n / 64) * (d.k / BLOCK);
+    let eb = if d.a8 { 1 } else { 2 };
     let mut load = Load {
         threads: groups * DEQ_THREADS,
         group: DEQ_THREADS,
         trips: 2.0,
         reads: vec![d.form.bytes(d.n * d.k) as f64],
-        written: (2 * d.n * d.k) as f64,
+        written: (eb * d.n * d.k) as f64,
         flight: 512.0,
         ..Load::default()
     };
-    load.trip.shared = (16 * 64 / 2 / DEQ_THREADS) as f64;
+    load.trip.shared = (16 * 64 / (if d.a8 { 4 } else { 2 }) / DEQ_THREADS) as f64;
     Some(load)
 }
 
@@ -438,9 +446,27 @@ fn deq_launches(d: &TrellisDequant, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Dequantizes packed pmul1xf16 trellis weights to row-major half.
-pub(crate) fn deq_draft(n: usize, k: usize, bits: u32, form: &'static dyn Stored, w: T) -> Draft {
-    Draft::new(TrellisDequant { n, k, bits, form }, [w], (n * k) / 2)
+/// Dequantizes packed pmul1xf16 trellis weights to row-major half or int8.
+pub(crate) fn deq_draft(
+    n: usize,
+    k: usize,
+    bits: u32,
+    a8: bool,
+    form: &'static dyn Stored,
+    w: T,
+) -> Draft {
+    let words = if a8 { (n * k) / 4 } else { (n * k) / 2 };
+    Draft::new(
+        TrellisDequant {
+            n,
+            k,
+            bits,
+            a8,
+            form,
+        },
+        [w],
+        words,
+    )
 }
 
 /// Tensor-op matmul group memory.
@@ -453,7 +479,9 @@ pub(crate) fn tx_smem(
     tx_sg: u8,
     tx_mode: usize,
 ) -> usize {
-    if a8 != 0 {
+    if a8 != 0 && deq {
+        DEQ_TX_A8_SMEM
+    } else if a8 != 0 {
         tessera_metal_trellis_a8::dense_smem(bm, a8)
     } else if deq {
         DEQ_TX_SMEM

@@ -380,7 +380,7 @@ fn prep_grid(m: usize, k: usize, mode: u32, pad: usize) -> (usize, usize) {
 
 fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
     let kb = p.k / BLOCK;
-    let passes = if p.mode == 1 && kb > 48 { 2.0 } else { 1.0 };
+    let passes = if p.mode == 1 && kb > 56 { 2.0 } else { 1.0 };
     let (across, down) = prep_grid(p.m, p.k, p.mode, p.pad);
     let trips = if p.mode == 2 {
         1.0

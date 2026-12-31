@@ -322,11 +322,11 @@ TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)
 
 TM_EACH_PICKED_BOOK(TM_PICKTX_SET)
 
-// Decodes one 64x128 pmul1xf16 trellis block to half.
-template <uint K2>
+// Decodes one 64x128 pmul1xf16 trellis block to half or int8.
+template <uint K2, uint BOOK, typename E, uint WS>
 static inline void tm_deq_body(
-    device const uchar *w, device half *out, uint n, uint k, uint2 tg, uint tid,
-    threadgroup half *sw_base) {
+    device const uchar *w, device E *out, uint n, uint k, uint2 tg, uint tid,
+    threadgroup E *sw_base) {
     uint ob = tg.x >> 1u, half_ob = tg.x & 1u, kb = tg.y;
     if (ob >= (n >> 7u) || kb >= (k >> 7u)) return;
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
@@ -338,26 +338,29 @@ static inline void tm_deq_body(
     ulong local = input_side ? (ulong(kb) * (n >> 1u) + ulong(ob) * 64u)
                              : (ulong(ob) * (k >> 1u) + ulong(kb) * 64u);
     device const uint *tiles = (device const uint *)(base + local * ulong(16u * K2));
-    TmWordMap wm = tm_word_map<K2, TM_BOOK_PMUL1X_F16>(lane);
+    TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint sh = (K2 == 8u) ? 20u : wm.sh, rsh = 32u - sh, rsh3 = 26u - sh;
-    uint wrt0 = cc * 72u + (rr << 1u);
+    uint wrt0 = cc * WS + (rr << 1u);
     uint r_base = (ob << 7u) + (cg << 4u);
-    uint r_off = lane >> 3u, c_off = (lane & 7u) << 3u;
+    constexpr uint e_per_u4 = 16u / sizeof(E);
+    constexpr uint lpr = 64u / e_per_u4;
+    constexpr uint r_step = 32u / lpr;
+    uint r_off = lane / lpr, c_off = (lane % lpr) * e_per_u4;
     uint ra[4], rb[4], rc[1];
-    tm_tx_fetch_chunk<K2, TM_BOOK_PMUL1X_F16, 64u, false>(tiles, 0u, cg, lane, wm, ra, rb, rc);
+    tm_tx_fetch_chunk<K2, BOOK, 64u, false>(tiles, 0u, cg, lane, wm, ra, rb, rc);
     for (uint c = 0u; c < 2u; c++) {
-        tm_tx_decode_chunk<K2, TM_BOOK_PMUL1X_F16, half, 64u, 72u, false>(
+        tm_tx_decode_chunk<K2, BOOK, E, 64u, WS, false>(
             ra, rb, rc, wm, sh, rsh, rsh3, sw_base, wrt0);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (c == 0u) {
-            tm_tx_fetch_chunk<K2, TM_BOOK_PMUL1X_F16, 64u, false>(tiles, 1u, cg, lane, wm, ra, rb, rc);
+            tm_tx_fetch_chunk<K2, BOOK, 64u, false>(tiles, 1u, cg, lane, wm, ra, rb, rc);
         }
         uint c_base = (kb << 7u) + (c << 6u);
         #pragma unroll
-        for (uint ri = 0u; ri < 16u; ri += 4u) {
+        for (uint ri = 0u; ri < 16u; ri += r_step) {
             uint r = ri + r_off;
             *(device uint4 *)(out + ulong(r_base + r) * k + c_base + c_off) =
-                *(threadgroup const uint4 *)(sw_base + r * 72u + c_off);
+                *(threadgroup const uint4 *)(sw_base + r * WS + c_off);
         }
         if (c == 0u) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -372,20 +375,40 @@ kernel void tm_dequant_f16(
     alignas(16) threadgroup half sw[4][16u * 72u];
     threadgroup half *sw_base = sw[tid >> 5u];
     if (bits == 8u) {
-        tm_deq_body<8u>(w, out, n, k, tg, tid, sw_base);
+        tm_deq_body<8u, TM_BOOK_PMUL1X_F16, half, 72u>(w, out, n, k, tg, tid, sw_base);
     } else {
-        tm_deq_body<6u>(w, out, n, k, tg, tid, sw_base);
+        tm_deq_body<6u, TM_BOOK_PMUL1X_F16, half, 72u>(w, out, n, k, tg, tid, sw_base);
     }
 }
 
-// Barrier-free Metal 4 matmul2d over dequantized half weights.
-kernel void tm_densetx_deq128(TM_ARGS) {
-    (void)suh; (void)book; (void)bias; (void)bits;
+// Coalesced k4/k3 pmul1xf16 weight dequantizer to int8.
+kernel void tm_dequant_i8(
+    device const uchar *w [[buffer(0)]], device int8_t *out [[buffer(1)]],
+    constant uint &n [[buffer(2)]], constant uint &k [[buffer(3)]],
+    constant uint &bits [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    alignas(16) threadgroup int8_t sw[4][16u * 80u];
+    threadgroup int8_t *sw_base = sw[tid >> 5u];
+    if (bits == 8u) {
+        tm_deq_body<8u, TM_BOOK_PMUL1X_I8, int8_t, 80u>(w, out, n, k, tg, tid, sw_base);
+    } else {
+        tm_deq_body<6u, TM_BOOK_PMUL1X_I8, int8_t, 80u>(w, out, n, k, tg, tid, sw_base);
+    }
+}
+
+struct TmDeqTile {
+    uint r0;
+    uint ob;
+    uint k0;
+    uint rem_k;
+    bool valid;
+};
+
+static inline TmDeqTile tm_deq128_tile(uint m, uint n, uint k, uint ks, uint3 tg) {
     uint tiles_m = (m + 127u) >> 7u;
     uint nblk = n >> 7u;
     uint p = tg.y;
-    if (tg.x >= tiles_m * nblk || p >= ks) return;
-    threadgroup float os[16u * 128u];
+    if (tg.x >= tiles_m * nblk || p >= ks) return {0u, 0u, 0u, 0u, false};
     uint band = min((n >= 2u * m) ? tiles_m : 8u, tiles_m);
     uint per_band = band * nblk;
     uint first_m = (tg.x / per_band) * band;
@@ -394,29 +417,36 @@ kernel void tm_densetx_deq128(TM_ARGS) {
     uint r0 = (first_m + (in_band % height)) << 7u;
     uint ob = in_band / height;
     uint total = k >> 7u;
-    uint base_b = total / ks;
-    uint rem_b = total % ks;
+    uint base_b = total / ks, rem_b = total % ks;
     uint blocks = base_b + (p < rem_b ? 1u : 0u);
     uint first_b = p * base_b + min(p, rem_b);
-    uint k0 = first_b << 7u;
-    uint rem_k = blocks << 7u;
+    return {r0, ob, first_b << 7u, blocks << 7u, true};
+}
 
+template <typename E, typename AccT>
+static inline auto tm_deq128_mul(device const E *x, device const E *w, uint k, TmDeqTile dt) {
+    using DevT = tensor<device E, dextents<int32_t, 2>, tensor_inline>;
     constexpr auto desc = matmul2d_descriptor(
         128, 128, dynamic_length_v<int>, false, true, false,
         matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<8>> op;
-    auto acc = op.get_destination_cooperative_tensor<TmTxDev, TmTxDev, float>();
-    TmTxDev ta(
-        (device half *)x + ulong(r0) * k + k0,
-        dextents<int32_t, 2>(int(rem_k), 128),
-        array<int32_t, 2>({1, int(k)}));
-    TmTxDev tb(
-        (device half *)w + ulong(ob) * 128ull * k + k0,
-        dextents<int32_t, 2>(int(rem_k), 128),
-        array<int32_t, 2>({1, int(k)}));
+    auto acc = op.template get_destination_cooperative_tensor<DevT, DevT, AccT>();
+    DevT ta((device E *)x + ulong(dt.r0) * k + dt.k0,
+            dextents<int32_t, 2>(int(dt.rem_k), 128), array<int32_t, 2>({1, int(k)}));
+    DevT tb((device E *)w + ulong(dt.ob) * 128ull * k + dt.k0,
+            dextents<int32_t, 2>(int(dt.rem_k), 128), array<int32_t, 2>({1, int(k)}));
     op.run(ta, tb, acc);
+    return acc;
+}
 
+// Barrier-free Metal 4 matmul2d over dequantized half weights.
+kernel void tm_densetx_deq128(TM_ARGS) {
+    (void)suh; (void)book; (void)bias; (void)bits;
+    TmDeqTile dt = tm_deq128_tile(m, n, k, ks, tg);
+    if (!dt.valid) return;
+    threadgroup float os[16u * 128u];
+    auto acc = tm_deq128_mul<half, float>((device const half *)x, (device const half *)w, k, dt);
     tm_tx_store<false, 16u>(
         acc, acc, tm_book_scale<TM_BOOK_PMUL1X_F16>(), svh, 0ull, nullptr, out,
-        n, 0u, 0.0f, turned, ob, r0, min(128u, m - r0), tid, os, nullptr, m, ks, p);
+        n, 0u, 0.0f, turned, dt.ob, dt.r0, min(128u, m - dt.r0), tid, os, nullptr, m, ks, tg.y);
 }

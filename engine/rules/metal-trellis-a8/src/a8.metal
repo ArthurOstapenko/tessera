@@ -121,6 +121,10 @@ kernel void tm_a8_prep(TM_A8_PREP_ARGS) {
         tm_a8_prep_reg<6u>(x, suh, out, sc, row, m, k, kb, simd, lane, part);
         return;
     }
+    if (kb <= 56u) {
+        tm_a8_prep_reg<7u>(x, suh, out, sc, row, m, k, kb, simd, lane, part);
+        return;
+    }
     float amax = 0.0f;
     for (uint b = simd; b < kb; b += 8u) {
         amax = max(amax, tm_a8_amax(tm_a8_rot(x, suh, row, m, k, b, lane)));
@@ -257,22 +261,22 @@ static inline void tm_a8_body(
     }
 }
 
-#define TM_A8_XS_DENSE                                                                           \
+#define TM_A8_XS_DENSE(PAD)                                                                      \
     ((device const float *)((device const int8_t *)x                                             \
-        + ulong((m + TM_TX_ROWS - 1u) / TM_TX_ROWS * TM_TX_ROWS) * k))
+        + ulong((m + uint(PAD) - 1u) / uint(PAD) * uint(PAD)) * k))
 
-#define TM_A8_TOK_CALL(K2, BOOK, H)                                                              \
+#define TM_A8_TOK_CALL(K2, BOOK, PAD, H)                                                         \
     tm_a8_tok_pipe<K2, BOOK, false, H>(                                                          \
-        (device const int8_t *)x, TM_A8_XS_DENSE, tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u),        \
+        (device const int8_t *)x, TM_A8_XS_DENSE(PAD), tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u),   \
         svh, 0ull, nullptr, out, m, n, k, 0u, 0.0f, turned, ob, r0, nr, tid,                     \
         scratch.ws, scratch.os, rs, nullptr)
 
 #define TM_A8_TOK_DISPATCH(K2, BOOK, BM_TILE)                                                    \
     if constexpr ((BM_TILE) == 128u) {                                                           \
-        if (nr > 64u) { TM_A8_TOK_CALL(K2, BOOK, 128u); }                                        \
-        else { TM_A8_TOK_CALL(K2, BOOK, 64u); }                                                  \
+        if (nr > 64u) { TM_A8_TOK_CALL(K2, BOOK, 128u, 128u); }                                  \
+        else { TM_A8_TOK_CALL(K2, BOOK, 128u, 64u); }                                            \
     } else {                                                                                     \
-        TM_A8_TOK_CALL(K2, BOOK, BM_TILE);                                                       \
+        TM_A8_TOK_CALL(K2, BOOK, BM_TILE, BM_TILE);                                              \
     }
 
 #define TM_A8_TOK_KERNEL(NAME, BM_TILE, BODY)                                                    \
@@ -320,7 +324,8 @@ TM_A8_TOK_DYN_SET(_m1f, TM_BOOK_MUL1_I8)
 
 #define TM_A8_BLK_CALL(K2, BOOK, UNUSED)                                                         \
     tm_a8_body<K2, BOOK, true, false, TM_A8_BLK_ROWS>(                                           \
-        (device const int8_t *)x, TM_A8_XS_DENSE, tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u),        \
+        (device const int8_t *)x, TM_A8_XS_DENSE(TM_A8_BLK_ROWS),                                \
+        tm_walk<K2, BOOK>(w, n, k, 1u, ob, 0u),                                                  \
         svh, 0ull, nullptr, out, m, n, k, 0u, 0.0f, turned, ob, r0,                              \
         min(TM_A8_BLK_ROWS, m - r0), tid, scratch.ws, scratch.os, rs, nullptr)
 
@@ -339,6 +344,25 @@ TM_A8_TOK_DYN_SET(_m1f, TM_BOOK_MUL1_I8)
 
 TM_A8_BLK_KERNEL(tm_densetx_a8_blk, TM_BOOK_PMUL1X_I8)
 TM_A8_BLK_KERNEL(tm_densetx_a8_m1f_blk, TM_BOOK_MUL1_I8)
+
+// Barrier-free Metal 4 int8 matmul2d over dequantized int8 weights.
+kernel void tm_densetx_deq128_a8(TM_ARGS) {
+    (void)suh; (void)book; (void)bias; (void)bits;
+    TmDeqTile dt = tm_deq128_tile(m, n, k, ks, tg);
+    if (!dt.valid) return;
+    threadgroup float os[16u * 128u];
+    threadgroup float rs[128u];
+    auto acc = tm_deq128_mul<int8_t, int>(
+        (device const int8_t *)x, (device const int8_t *)w, k, dt);
+    uint nr = min(128u, m - dt.r0);
+    device const float *xs = TM_A8_XS_DENSE(128u);
+    if (tid < nr) rs[tid] = xs[dt.r0 + tid];
+    else if (tid < 128u) rs[tid] = 0.0f;
+    TmA8Rows<decltype(acc)> vals{&acc, rs};
+    tm_tx_store<false, 16u>(
+        acc, vals, TM_A8_STEP, svh, 0ull, nullptr, out,
+        n, 0u, 0.0f, turned, dt.ob, dt.r0, nr, tid, os, nullptr, m, ks, tg.y);
+}
 
 // Rotates one picked block for row `xr` and expert `b`.
 static inline float4 tm_pick_a8_rot(

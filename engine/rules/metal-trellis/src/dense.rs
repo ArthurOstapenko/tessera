@@ -44,6 +44,7 @@ tessera_lower::knob_table! {
     tx_deq_min_rows = 512, chip "applegpu_g17d";
     a8_scale = 0, knob 0..=1;
     a8_min_rows = 0, knob 0..=65536;
+    a8_deq_min_rows = 0, knob 0..=65536;
     tx_mode = 0, knob 0..=6;
     geglu = 1, knob 0..=1;
     geglu_chain_tgs = 1024, knob 1..=8192;
@@ -344,6 +345,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
 
 fn dense_name(t: &TrellisMetal) -> &'static str {
     let base = match (t.tx > 0, t.turned_in || t.turned_out) {
+        _ if t.tx > 0 && t.a8 != 0 && t.deq => "trellis_turned_a8_deq",
         _ if t.tx > 0 && t.a8 != 0 => "trellis_turned_a8",
         (true, true) if t.deq => "trellis_turned_deq",
         (true, false) if t.deq => "trellis_metal_deq",
@@ -505,7 +507,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         4 * m * k
     };
     let w_bytes = if t.deq {
-        2 * n * k
+        (if t.a8 != 0 { 1 } else { 2 }) * n * k
     } else {
         t.form.bytes(n * k)
     };
@@ -764,7 +766,7 @@ fn build_drafts(
         };
         out.push(tx_rows(t.turn_in(false, tx_plan.bm, tx_fl), tx_in, t.a8));
         let (w_read, mm_idx) = if tx_plan.deq {
-            out.push(deq_draft(n, k, t.bits, t.form, w).choice(1));
+            out.push(deq_draft(n, k, t.bits, t.a8 != 0, t.form, w).choice(1));
             (Read::Draft(1), 2)
         } else {
             (Read::Node(w), 1)
