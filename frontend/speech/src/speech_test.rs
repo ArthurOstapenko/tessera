@@ -238,7 +238,7 @@ fn speech_routes() {
     let long = encode_wav(&vec![0u8; 61 * 8_000 * 2], 8_000).unwrap();
     let err = decode_wav_rate(&long, 44_100, &Default::default()).unwrap_err();
     assert!(err.contains("exceeds maximum"));
-    let dir = tessera_testkit::scratch("speech-routes");
+    let dir = tessera_testkit::Scratch::new("speech-routes");
     assert!(validate_name("default").is_err() && validate_name("../x").is_err());
     let off = mock_model(None);
     let go = |m: &Model, k: &str, p: &str, b: &str| call(m, &dir, k, p, b);
@@ -253,9 +253,11 @@ fn speech_routes() {
     let b64 = base64(&wav);
     let up = format!(r#"{{"name":"narrator","text":"Hi.","audio":"{b64}"}}"#);
     assert_eq!(go(&m, "POST", p_vc, &up).0, 200);
+    std::fs::write(dir.join("x.json"), "{}").unwrap();
+    std::fs::create_dir(dir.join("d.json")).unwrap();
     let (st, ls) = go(&m, "GET", p_vc, "");
     let lv: Value = serde_json::from_slice(&ls).unwrap();
-    assert!(st == 200 && lv["voices"][0]["name"] == "narrator");
+    assert!(st == 200 && lv["voices"][0]["name"] == "narrator", "{lv}");
     let clone = format!(
         r#"{{"input":"Hi","voice":"narrator","references":[{{"text":"R","audio":"{b64}"}}],"vq_codes":[[0],[1],[2],[3],[4],[5],[6],[7],[8],[9]],"reference_text":"V","previous_takes":[{{"text":"P","codes":[0,1,2,3,4,5,6,7,8,9]}}]}}"#
     );
