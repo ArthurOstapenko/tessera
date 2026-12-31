@@ -29,20 +29,28 @@ const fn zskip_smem(mode: u8, x_bf16: bool) -> usize {
     }
 }
 
-/// True when `x` stems from `ReLU` or squared `ReLU`.
+/// True when `x` stems from `ReLU` or clamped/squared `ReLU`.
 fn is_relu_sparse(tree: &Tree, mut x: T) -> bool {
-    while let Term::Op(Op::View(View::Reshape(_))) = tree.node(x).term {
-        let Some(&prev) = tree.node(x).args.first() else {
+    for _ in 0..16 {
+        let n = tree.node(x);
+        let prev = match &n.term {
+            Term::Stage(Stage::Act(Act::Relu)) => return true,
+            Term::Op(Op::View(View::Reshape(_)))
+            | Term::Stage(Stage::Act(Act::Tanh) | Stage::Scale(_)) => n.args.first().copied(),
+            Term::Op(Op::Cast(dt)) if dt.is_float() => n.args.first().copied(),
+            Term::Stage(Stage::Min(hi)) if *hi >= 0.0 => n.args.first().copied(),
+            Term::Stage(Stage::Max(lo)) if *lo <= 0.0 => n.args.first().copied(),
+            Term::Stage(Stage::Mul) if n.args.len() == 2 && n.args[0] == n.args[1] => {
+                Some(n.args[0])
+            }
+            _ => None,
+        };
+        let Some(p) = prev else {
             return false;
         };
-        x = prev;
+        x = p;
     }
-    let (n, relu) = (tree.node(x), Term::Stage(Stage::Act(Act::Relu)));
-    n.term == relu
-        || (n.term == Term::Stage(Stage::Mul)
-            && n.args.len() == 2
-            && n.args[0] == n.args[1]
-            && tree.node(n.args[0]).term == relu)
+    false
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -189,6 +197,7 @@ pub(super) fn propose(
 ) -> Option<Vec<Draft>> {
     let (count, n, k, first) = (site.count(), site.n(), site.k(), site.first());
     if tune.zskip() == 0
+        || site.planar
         || !n.is_multiple_of(8)
         || k < 1024
         || !k.is_multiple_of(32)
@@ -223,7 +232,8 @@ pub(super) fn propose(
         return None;
     }
     let ks = if grp.is_some() {
-        if m.x_rows >= 32 { 1 } else { 4 }
+        tune.zskip_dgrp_ks()
+            .unwrap_or(if m.x_rows >= 32 { 1 } else { 4 })
     } else {
         tune.zskip_ks()
     }

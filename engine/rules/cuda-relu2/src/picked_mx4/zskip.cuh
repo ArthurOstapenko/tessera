@@ -179,7 +179,11 @@ static __device__ __forceinline__ void pmx4_zskip_dgrp_4w(
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
                 u32 rm = (rm_pack >> (i << 2u)) & 0xFu;
-                if (rm != 0u) { sm.nz_k[pos] = u16(k_off + i); sm.nz_rm[pos++] = u8(rm); }
+                if (rm != 0u) {
+                    sm.nz_k[pos] = u16(k_off + i);
+                    if constexpr (MAX_NR > 1u) sm.nz_rm[pos] = u8(rm);
+                    pos++;
+                }
             }
         }
         __syncwarp();
@@ -192,21 +196,29 @@ static __device__ __forceinline__ void pmx4_zskip_dgrp_4w(
             u32 q_pf1 = (w_cnt > 1u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 1u]) * u64(n_words)) : 0u;
 #pragma unroll 1
             for (u32 idx = 0u; idx < w_cnt; idx++) {
-                u32 p_cur = w_base + idx, k_rel = u32(sm.nz_k[p_cur]), rm = u32(sm.nz_rm[p_cur]), rkb = k_rel >> 5u;
+                u32 p_cur = w_base + idx, k_rel = u32(sm.nz_k[p_cur]), rkb = k_rel >> 5u;
+                u32 rm = (MAX_NR == 1u) ? 1u : u32(sm.nz_rm[p_cur]);
                 if (rkb != rkb_cur) {
                     rkb_cur = rkb;
                     sc_cur_v = pmx4_ld2(sm.s_exp + u64(kb0 + rkb) * u64(n) + (u64(safe_cw) << 3u));
                 }
                 u32 q = q_pf0; q_pf0 = q_pf1;
                 if (idx + 2u < w_cnt) q_pf1 = pmx4_ld1(q_chunk + u64(sm.nz_k[p_cur + 2u]) * u64(n_words));
+                float xk0 = 0.0f;
 #if defined(X_BF16)
                 u32 xk01 = 0u, xk23 = 0u;
-                if (rm & 1u) xk01 |= u32(sm.u.x[0][k_rel]);
-                if constexpr (MAX_NR >= 2u) { if (rm & 2u) xk01 |= (u32(sm.u.x[1][k_rel]) << 16u); }
-                if constexpr (MAX_NR >= 4u) {
-                    if (rm & 4u) xk23 |= u32(sm.u.x[2][k_rel]);
-                    if (rm & 8u) xk23 |= (u32(sm.u.x[3][k_rel]) << 16u);
+                if constexpr (MAX_NR == 1u) {
+                    xk0 = __uint_as_float(u32(sm.u.x[0][k_rel]) << 16u);
+                } else {
+                    if (rm & 1u) xk01 |= u32(sm.u.x[0][k_rel]);
+                    if constexpr (MAX_NR >= 2u) { if (rm & 2u) xk01 |= (u32(sm.u.x[1][k_rel]) << 16u); }
+                    if constexpr (MAX_NR >= 4u) {
+                        if (rm & 4u) xk23 |= u32(sm.u.x[2][k_rel]);
+                        if (rm & 8u) xk23 |= (u32(sm.u.x[3][k_rel]) << 16u);
+                    }
                 }
+#else
+                if constexpr (MAX_NR == 1u) xk0 = sm.u.x[0][k_rel];
 #endif
 #pragma unroll
                 for (u32 j = 0u; j < 4u; j++) {
@@ -214,17 +226,22 @@ static __device__ __forceinline__ void pmx4_zskip_dgrp_4w(
                     u32 scw = (j < 2u) ? sc_cur_v.x : sc_cur_v.y, sh = (j & 1u) << 4u;
                     float wa = mma::f16_to_f32(hj & 0xFFFFu) * pmx4_e8m0((scw >> sh) & 0xFFu);
                     float wb = mma::f16_to_f32(hj >> 16u) * pmx4_e8m0((scw >> (sh + 8u)) & 0xFFu);
+                    if constexpr (MAX_NR == 1u) {
+                        acc[0][j * 2u] = fmaf(wa, xk0, acc[0][j * 2u]);
+                        acc[0][j * 2u + 1u] = fmaf(wb, xk0, acc[0][j * 2u + 1u]);
+                    } else {
 #pragma unroll
-                    for (u32 r = 0u; r < MAX_NR; r++) {
-                        if (rm & (1u << r)) {
+                        for (u32 r = 0u; r < MAX_NR; r++) {
+                            if (rm & (1u << r)) {
 #if defined(X_BF16)
-                            u32 xp = (r < 2u) ? xk01 : xk23;
-                            float xk = __uint_as_float(((r & 1u) ? (xp & 0xFFFF0000u) : (xp << 16u)));
+                                u32 xp = (r < 2u) ? xk01 : xk23;
+                                float xk = __uint_as_float(((r & 1u) ? (xp & 0xFFFF0000u) : (xp << 16u)));
 #else
-                            float xk = sm.u.x[r][k_rel];
+                                float xk = sm.u.x[r][k_rel];
 #endif
-                            acc[r][j * 2u] = fmaf(wa, xk, acc[r][j * 2u]);
-                            acc[r][j * 2u + 1u] = fmaf(wb, xk, acc[r][j * 2u + 1u]);
+                                acc[r][j * 2u] = fmaf(wa, xk, acc[r][j * 2u]);
+                                acc[r][j * 2u + 1u] = fmaf(wb, xk, acc[r][j * 2u + 1u]);
+                            }
                         }
                     }
                 }

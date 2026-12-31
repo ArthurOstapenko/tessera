@@ -42,6 +42,8 @@ const GU_TC_THREADS: usize = 64;
 const GU_SMEM: usize = WARPS * 272 * 4;
 const DMIX_COLS: usize = WARPS * 2;
 const DMIX_SMEM: usize = WARPS * 164 * 4;
+const DMIX_K32_SMEM: usize = (WARPS * 272 + WARPS * 2) * 4;
+const DGRP_K32_SMEM: usize = (WARPS * 272 + 4 * 64 + 16) * 4;
 const TC_BM: usize = 16;
 const BF16_TC_BM: usize = 32;
 const GRP_SMEM: usize = (WARPS * 272 + 4 * 16 + 16) * 4;
@@ -98,19 +100,22 @@ fn gu_smem(grouped: bool, tc: bool, bf16_tc: bool, nar: u8) -> usize {
     }
 }
 
-fn dgrp_smem(x_bf16: bool, tc: bool, bn128: bool, bf16_tc: bool, k: usize) -> usize {
-    match (tc, bf16_tc, bn128) {
-        (true, _, _) => DGRP_TC_SMEM,
-        (_, true, _) if k <= 576 => DGRP_BF16_TC_SMEM,
-        (_, true, _) => DGRP_BF16_TC_K8_SMEM,
-        (_, _, true) => 4 * 576 * io_bytes(x_bf16) + DGRP_BN128_W_SMEM + 32,
+fn dgrp_smem(x_bf16: bool, tc: bool, bn128: bool, bf16_tc: bool, k: usize, k32: bool) -> usize {
+    match (tc, bf16_tc, bn128, k32) {
+        (true, _, _, _) => DGRP_TC_SMEM,
+        (_, true, _, _) if k <= 576 => DGRP_BF16_TC_SMEM,
+        (_, true, _, _) => DGRP_BF16_TC_K8_SMEM,
+        (_, _, true, _) => 4 * 576 * io_bytes(x_bf16) + DGRP_BN128_W_SMEM + 32,
+        (_, _, _, true) => DGRP_K32_SMEM,
         _ => 4 * 576 * io_bytes(x_bf16) + (WARPS * 164 + 4 * 64 + 24) * 4,
     }
 }
 
-fn dmix_smem(kpar: u8) -> usize {
+fn dmix_smem(kpar: u8, k32: bool) -> usize {
     if kpar > 0 {
         usize::from(kpar) * 1168
+    } else if k32 {
+        DMIX_K32_SMEM
     } else {
         DMIX_SMEM
     }
@@ -154,6 +159,7 @@ tessera_lower::knob_table! {
     dmix_kpar = 1, knob 0..=1;
     zskip = 0, knob 0..=1;
     zskip_ks = 4, knob 1..=64;
+    zskip_dgrp_ks, knob 1..=64, unset;
     zskip_max_layers = 0, knob 0..=256;
     compact_scales = 1, knob 0..=1;
 }
@@ -266,12 +272,21 @@ fn pmx4_source(
     pmx4_src_with(entry, io_defs(base, io.0, io.1, false))
 }
 
-fn down_flags(k18: bool, k64: bool, aln: bool, planar: bool, cs: bool) -> u8 {
+fn down_flags(k18: bool, k32: bool, k64: bool, aln: bool, planar: bool, cs: bool) -> u8 {
     (u8::from(k18) * F_K18)
+        | (u8::from(k32) * F_K32)
         | (u8::from(k64) * F_K64)
         | (u8::from(aln) * F_ALIGN16)
         | (u8::from(planar) * F_PLANAR)
         | (u8::from(cs) * F_CS)
+}
+
+fn dmix_k32(s: &DownSpec, kpar: u8) -> bool {
+    !s.planar && kpar == 0 && s.k.is_multiple_of(1024)
+}
+
+fn dgrp_k32(s: &DownSpec, tc: bool) -> bool {
+    !s.planar && !tc && s.k.is_multiple_of(1024)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -476,7 +491,7 @@ fn down_accepts(s: &DownSpec, input: usize, form: &dyn Stored, ids_slot: usize) 
     work = self.s.x_rows * self.s.top_k * self.s.n * self.s.k,
     accepts = dmix_accepts,
     emits = form_bf16(form) == Some(self.s.y_bf16),
-    needs = needs(Backend::Cuda, dmix_smem(self.kpar), dmix_shape(self).1),
+    needs = needs(Backend::Cuda, dmix_smem(self.kpar, dmix_k32(&self.s, self.kpar)), dmix_shape(self).1),
     order = Order::PerConfig,
     source = dmix_source(self),
     launches = dmix_launches,
@@ -494,6 +509,8 @@ struct Pmx4DownMix {
 fn dmix_shape(k: &Pmx4DownMix) -> (usize, usize) {
     if k.kpar > 0 {
         (4, usize::from(k.kpar) * 32)
+    } else if dmix_k32(&k.s, k.kpar) {
+        (2, THREADS)
     } else {
         (DMIX_COLS, THREADS)
     }
@@ -506,13 +523,14 @@ fn dmix_accepts(k: &Pmx4DownMix, input: usize, form: &dyn Stored) -> bool {
 fn dmix_source(k: &Pmx4DownMix) -> Source {
     let s = &k.s;
     let k18 = (s.k / 32) <= 18 && s.n.is_multiple_of(2);
+    let k32 = dmix_k32(s, k.kpar);
     let k64 = s.planar && !k18 && (s.k / 32) <= 64 && s.n.is_multiple_of(2);
     let aln = if s.planar {
         planar_align16(s.n, s.k)
     } else {
         pmx4_align16(s.count, s.n, s.k)
     };
-    let flags = down_flags(k18, k64, aln, s.planar, s.compact_scales);
+    let flags = down_flags(k18, k32, k64, aln, s.planar, s.compact_scales);
     let io = (s.x_bf16, s.y_bf16);
     pmx4_source("ds41_pmx4_dmix", 4, s.evict, s.mb, k.kpar, io, flags)
 }
@@ -532,14 +550,22 @@ fn dmix_launches(k: &Pmx4DownMix, step: &Step) -> Vec<Launch> {
 
 fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     let s = &k.s;
-    let (kd, km) = if k.kpar > 0 {
-        (f64::from(k.kpar), 2.0)
+    let k32 = dmix_k32(s, k.kpar);
+    let trips = if k.kpar > 0 {
+        (s.top_k as f64 / f64::from(k.kpar)).max(1.0) * 2.0
+    } else if k32 {
+        ((s.top_k * (s.k / 1024)) as f64 / WARPS as f64).max(1.0)
     } else {
-        (1.0, (s.k as f64 / 1024.0).max(0.5))
+        (s.top_k as f64) * (s.k as f64 / 1024.0).max(0.5)
     };
-    let trips = (s.top_k as f64 / kd).max(1.0) * km;
     let grid = (s.x_rows, s.x_rows * s.top_k);
-    down_load(s, grid, dmix_shape(k), (trips, 20.0), dmix_smem(k.kpar))
+    down_load(
+        s,
+        grid,
+        dmix_shape(k),
+        (trips, 20.0),
+        dmix_smem(k.kpar, k32),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -549,7 +575,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     work = self.s.x_rows * self.s.top_k * self.s.n * self.s.k,
     accepts = dgrp_accepts,
     emits = form_bf16(form) == Some(self.s.y_bf16),
-    needs = needs(Backend::Cuda, dgrp_smem(self.s.x_bf16, self.tc, self.bn128, self.bf16_tc, self.s.k), dgrp_shape(self).1),
+    needs = needs(Backend::Cuda, dgrp_smem(self.s.x_bf16, self.tc, self.bn128, self.bf16_tc, self.s.k, dgrp_k32(&self.s, self.tc)), dgrp_shape(self).1),
     order = Order::PerConfig,
     source = dgrp_source(self),
     launches = dgrp_launches,
@@ -586,13 +612,14 @@ fn dgrp_source(k: &Pmx4DownGrp) -> Source {
         ("ds41_pmx4_dgrp", 5)
     };
     let k18 = !k.tc && (s.k / 32) <= 18;
+    let k32 = dgrp_k32(s, k.tc);
     let k64 = s.planar && !k.tc && !k18 && (s.k / 32) <= 64;
     let aln = if s.planar {
         planar_align16(s.n, s.k)
     } else {
         (!k.tc || s.n.is_multiple_of(64)) && pmx4_align16(s.count, s.n, s.k)
     };
-    let flags = down_flags(k18, k64, aln, s.planar, s.compact_scales)
+    let flags = down_flags(k18, k32, k64, aln, s.planar, s.compact_scales)
         | (u8::from(k.bn128) * F_BN128)
         | (u8::from(k.bf16_tc) * F_BF16_TC);
     let mb = s.mb.map(|v| if k.bn128 { v.min(2) } else { v });
@@ -624,13 +651,15 @@ fn dgrp_load(k: &Pmx4DownGrp, _: usize) -> Option<Load> {
     let rows = s.x_rows * s.top_k;
     let active = rows.min(s.count);
     let tiles = rows.div_ceil(bm_of(k.bf16_tc, k.tc)).max(active);
-    let (ops, mul) = match (k.tc || k.bf16_tc, k.bn128) {
-        (true, _) => (8.0, 1.0),
-        (_, true) => (16.0, 1.0),
+    let k32 = dgrp_k32(s, k.tc);
+    let (ops, mul) = match (k.tc || k.bf16_tc, k.bn128, k32) {
+        (true, _, _) => (8.0, 1.0),
+        (_, true, _) => (16.0, 1.0),
+        (_, _, true) => (20.0, 1.0),
         _ => (24.0, 2.0),
     };
-    let trips = (s.k as f64 / 512.0).max(1.0) * mul;
-    let smem = dgrp_smem(s.x_bf16, k.tc, k.bn128, k.bf16_tc, s.k);
+    let trips = (s.k as f64 / if k32 { 1024.0 } else { 512.0 }).max(1.0) * mul;
+    let smem = dgrp_smem(s.x_bf16, k.tc, k.bn128, k.bf16_tc, s.k, k32);
     down_load(s, (tiles, active), dgrp_shape(k), (trips, ops), smem)
 }
 
@@ -742,6 +771,13 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     if let Some(drafts) = zskip::propose(tree, &m, &site, &tune, y_bf16) {
         return Some(drafts);
     }
+    let evict = tune.evict().unwrap_or_else(|| {
+        if !site.planar && k.is_multiple_of(1024) && tree.chip.starts_with("sm_121") {
+            3
+        } else {
+            1
+        }
+    }) as u8;
     let s = DownSpec {
         planar: site.planar,
         compact_scales: site.planar && tune.compact_scales() != 0,
@@ -754,7 +790,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         g_bf16: m.g_bf16,
         y_bf16,
         mb: tune.dmix_min_blocks().map(|v| v as u32),
-        evict: tune.evict().unwrap_or(1) as u8,
+        evict,
     };
     let bf16_red_ok = !y_bf16 || tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 90);
     let tc_ok = tc_ok(tree, m.down);

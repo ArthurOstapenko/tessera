@@ -743,40 +743,6 @@ cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         return;
     }
     if (cta_col0 >= n) return;
-    if (tid < nr) {
-        u32 row = __ldg(order + start + tid);
-        sm_rid[tid] = row;
-        sm_xoff[tid] = u64(row / repeat) * 768ull;
-    }
-    prim::block_sync();
-    if (nr > 1u) {
-#if defined(X_BF16)
-        constexpr u32 vecs_per_row = 96u;
-        for (u32 r = 0u; r < nr; r++) {
-            if (tid < vecs_per_row) {
-                const uint4* src = reinterpret_cast<const uint4*>(x + sm_xoff[r]);
-                uint4* dst = reinterpret_cast<uint4*>(sm_x + u64(r) * 768ull);
-                dst[tid] = src[tid];
-            }
-        }
-#else
-        constexpr u32 vecs_per_row = 192u;
-        for (u32 r = 0u; r < nr; r++) {
-            const uint4* src = reinterpret_cast<const uint4*>(x + sm_xoff[r]);
-            float4* lo = sm_x_planes + r * 96;
-            float4* hi = sm_x_planes + 4 * 96 + r * 96;
-            for (u32 idx = tid; idx < vecs_per_row; idx += MX4_GRP_THREADS) {
-                uint4 v = src[idx];
-                if ((idx & 1u) == 0u) {
-                    lo[idx >> 1u] = *reinterpret_cast<float4*>(&v);
-                } else {
-                    hi[idx >> 1u] = *reinterpret_cast<float4*>(&v);
-                }
-            }
-        }
-#endif
-        prim::block_sync();
-    }
     u32 cta_cols = min(MX4_K768_GRP_COLS, n - cta_col0);
     u32 n_bursts = (cta_cols + 15u) >> 4u;
     u64 w_row0 = u64(e) * u64(stride) + u64(offset) + u64(cta_col0);
@@ -786,15 +752,50 @@ cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #else
     u64 pol = 0ull;
 #endif
+    if (nr == 1u) {
+        u32 row = __ldg(order + start);
+        u64 xoff = u64(row / repeat) * 768ull;
+        mx4_k768_burst_run<1u>(sm_w, x, cta_wp, out, &row, &xoff, n_bursts, n, cta_col0, tid,
+                               warp, lane, pol, nullptr);
+        return;
+    }
+    if (tid < nr) {
+        u32 row = __ldg(order + start + tid);
+        sm_rid[tid] = row;
+        sm_xoff[tid] = u64(row / repeat) * 768ull;
+    }
+    prim::block_sync();
+#if defined(X_BF16)
+    constexpr u32 vecs_per_row = 96u;
+    for (u32 idx = tid; idx < nr * vecs_per_row; idx += MX4_GRP_THREADS) {
+        u32 r = idx / vecs_per_row;
+        u32 c = idx - r * vecs_per_row;
+        const uint4* src = reinterpret_cast<const uint4*>(x + sm_xoff[r]);
+        reinterpret_cast<uint4*>(sm_x + u64(r) * 768ull)[c] = __ldg(src + c);
+    }
+#else
+    constexpr u32 vecs_per_row = 192u;
+    for (u32 r = 0u; r < nr; r++) {
+        const uint4* src = reinterpret_cast<const uint4*>(x + sm_xoff[r]);
+        float4* lo = sm_x_planes + r * 96;
+        float4* hi = sm_x_planes + 4 * 96 + r * 96;
+        for (u32 idx = tid; idx < vecs_per_row; idx += MX4_GRP_THREADS) {
+            uint4 v = __ldg(src + idx);
+            if ((idx & 1u) == 0u) {
+                lo[idx >> 1u] = *reinterpret_cast<float4*>(&v);
+            } else {
+                hi[idx >> 1u] = *reinterpret_cast<float4*>(&v);
+            }
+        }
+    }
+#endif
+    prim::block_sync();
 #if defined(X_BF16)
     const mma::x_t* x_sm_ptr = sm_x;
 #else
     const mma::x_t* x_sm_ptr = reinterpret_cast<const mma::x_t*>(sm_x_planes);
 #endif
-    if (nr == 1u) {
-        mx4_k768_burst_run<1u>(sm_w, x, cta_wp, out, sm_rid, sm_xoff, n_bursts, n, cta_col0, tid,
-                               warp, lane, pol, x_sm_ptr);
-    } else if (nr == 2u) {
+    if (nr == 2u) {
         mx4_k768_burst_run<2u>(sm_w, x, cta_wp, out, sm_rid, sm_xoff, n_bursts, n, cta_col0, tid,
                                warp, lane, pol, x_sm_ptr);
     } else if (nr == 3u) {
