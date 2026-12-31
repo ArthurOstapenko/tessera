@@ -30,10 +30,16 @@ fn decoding(seqs: &[Seq]) -> usize {
 }
 
 impl<H: Host> Batch<'_, H> {
-    /// Retires queued, paused, or active answers whose caller disconnected.
+    /// Retires queued, paused, reading or active answers whose caller disconnected.
     pub(super) fn drop_cancelled(&mut self) -> Result<(), Error> {
         self.waiting.retain(|(req, _)| !req.is_cancelled());
         self.paused.retain(|seq| !seq.request.is_cancelled());
+        for i in (0..self.reading.len()).rev() {
+            if self.reading[i].0.request.is_cancelled() {
+                let (seq, _) = self.reading.remove(i).expect("a cancelled read");
+                self.retire(seq)?;
+            }
+        }
         for i in (0..self.active.len()).rev() {
             if self.active[i].live.is_none() && self.active[i].request.is_cancelled() {
                 self.finish(i)?;
@@ -150,10 +156,7 @@ impl<H: Host> Batch<'_, H> {
 
     pub(super) fn maybe_shrink_kv_pool(&mut self) -> Result<(), Error> {
         let (keep, min) = (self.engine.keep_percent(), self.engine.min_pool_pages());
-        if self.busy()
-            || !self.reading.is_empty()
-            || !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep))
-        {
+        if self.busy() || !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
             return Ok(());
         }
         match self.engine.sync_kv_pool(min) {
@@ -602,56 +605,66 @@ impl Seq {
 }
 
 impl<H: Host> Batch<'_, H> {
-    /// Feeds each admitted read's rows, then sends its scores.
+    /// Feeds the oldest read a chunk. Sends scores when done.
     pub(super) fn read(&mut self) -> Result<bool, Error> {
-        let ran = !self.reading.is_empty();
+        let Some((mut seq, mut scores)) = self.reading.pop_front() else {
+            return Ok(false);
+        };
         let (budget, _) = self.rows();
-        'reads: while let Some(mut seq) = self.reading.pop() {
-            let mut scores = Vec::with_capacity(seq.request.reads.len());
-            while seq.pending() > 0 {
-                if seq.request.is_cancelled() {
-                    self.retire(seq)?;
-                    continue 'reads;
-                }
-                let need = seq.pending();
-                let scored = seq.request.reads.len() > scores.len();
-                let n = self
-                    .fold_scored(budget, 0, need, scored)
-                    .unwrap_or(need.min(budget));
-                let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
-                let (mut picks, mut ids) = (Vec::new(), Vec::new());
-                for r in &seq.request.reads[scores.len()..] {
-                    let at = r.row as usize - seq.fed;
-                    if at >= n {
-                        break;
-                    }
-                    picks.push(at as u32);
-                    ids.push(r.ids.clone());
-                }
-                let step = self.page(&rows).and_then(|()| match picks.is_empty() {
-                    true => self.engine.fill(&rows).map(|()| Vec::new()),
-                    false => self.engine.scores(&rows, &picks, &ids),
-                });
-                match step {
-                    Ok(got) => scores.extend(got),
-                    Err(e) => {
-                        if let Some(ev) = Event::over_budget(&e, true) {
-                            (seq.sink)(ev);
-                            self.retire_failed(seq)?;
-                            continue 'reads;
-                        }
-                        return Err(e);
-                    }
-                }
-                seq.history.extend(seq.pending.drain(..n));
-                seq.fed += n;
-                self.age(n);
+        let need = seq.pending();
+        let scored = seq.request.reads.len() > scores.len();
+        let n = self
+            .fold_scored(budget, 0, need, scored)
+            .unwrap_or(need.min(budget));
+        let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
+        let (mut picks, mut ids) = (Vec::new(), Vec::new());
+        for r in &seq.request.reads[scores.len()..] {
+            let at = r.row as usize - seq.fed;
+            if at >= n {
+                break;
             }
-            (seq.sink)(Event::Scores(scores));
-            (seq.sink)(Event::Done(Reason::Stop));
-            self.retire(seq)?;
+            picks.push(at as u32);
+            ids.push(r.ids.clone());
         }
-        Ok(ran)
+        let step = self.page(&rows).and_then(|()| match picks.is_empty() {
+            true => self.engine.fill(&rows).map(|()| Vec::new()),
+            false => self.engine.scores(&rows, &picks, &ids),
+        });
+        match step {
+            Ok(got) => scores.extend(got),
+            Err(e) => {
+                if let Some(ev) = Event::over_budget(&e, true) {
+                    (seq.sink)(ev);
+                    self.retire_failed(seq)?;
+                    return Ok(true);
+                }
+                return Err(e);
+            }
+        }
+        seq.history.extend(seq.pending.drain(..n));
+        seq.fed += n;
+        self.age(n);
+        if seq.pending() > 0 {
+            self.reading.push_front((seq, scores));
+            return Ok(true);
+        }
+        (seq.sink)(Event::Scores(scores));
+        (seq.sink)(Event::Done(Reason::Stop));
+        self.retire(seq)?;
+        Ok(true)
+    }
+
+    /// Frees a read's slot and queues it to start again.
+    pub(super) fn unread(&mut self, seq: Seq) {
+        let written = seq.history.len();
+        self.release_slot(
+            seq.slot,
+            seq.history,
+            seq.snaps.into_snaps(),
+            (written, seq.request.visual.as_ref()),
+        );
+        let since = std::time::Instant::now();
+        self.waiting.push_front((seq.request, (seq.sink, since)));
     }
 
     /// Runs one bounded prompt-logprobs chunk for an active prompt.
@@ -669,7 +682,11 @@ impl<H: Host> Batch<'_, H> {
         let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
         match self.page(&rows) {
             Ok(()) => {}
-            Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => return Ok(true),
+            Err(Error::Kept(tessera_kv::Error::NoRoom(_)))
+                if self.preempt() || !self.reading.is_empty() =>
+            {
+                return Ok(true);
+            }
             Err(e) => return self.fail_over_budget(&rows, e),
         }
         let n = rows.len();

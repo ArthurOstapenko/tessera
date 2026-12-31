@@ -447,8 +447,42 @@ fn caps_spare_decodes() {
     };
     batch.submit(req, sink());
     assert!(batch.step().unwrap());
-    // A read runs whole before decode, past `batch:prefill_rows`.
-    assert_eq!(*made.lock().unwrap(), (6, 1));
+    // A read feeds one `batch:rows` chunk a step, beside decodes.
+    assert_eq!(*made.lock().unwrap(), (6, 0));
+    assert!(batch.step().unwrap() && batch.busy());
+    // A parked read starts again once resumed.
+    let parked = batch.park().unwrap();
+    let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
+    assert_eq!((drain(&mut batch), *made.lock().unwrap()), (1, (8, 1)));
+}
+
+#[test]
+fn lone_decode_waits() {
+    for live in [false, true] {
+        let mut engine = open_toy(2, 64, true, &paged_recipe(64, &[]));
+        set_pool_pages(&mut engine, 1, 4);
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        batch.budget(8);
+        let (made, sink) = counter();
+        if live {
+            let id = batch.live_open().unwrap();
+            batch.live_set(id, &toks(16)).unwrap();
+            batch.live_generate(id, req(&[], 3), sink).unwrap();
+        } else {
+            batch.submit(req(&toks(16), 3), sink);
+        }
+        let read = Read {
+            row: 39,
+            ids: vec![1],
+        };
+        let ask = Request {
+            reads: vec![read],
+            ..req(&[1; 40], 0)
+        };
+        // The read holds 3 of 4 pages. The decode waits.
+        let events = answer(&mut batch, ask);
+        assert_eq!((*made.lock().unwrap(), events.len()), (3, 2));
+    }
 }
 
 #[test]

@@ -250,8 +250,8 @@ pub struct Batch<'a, H: Host> {
     /// Active answers paused when the shared pool filled.
     paused: VecDeque<Seq>,
     active: Vec<Seq>,
-    /// Admitted reads, run before the next step.
-    reading: Vec<Seq>,
+    /// Admitted reads, oldest first, with their scores so far.
+    reading: VecDeque<(Seq, Vec<Vec<f32>>)>,
     free: Vec<u32>,
     /// Set when finished answers keep their rows.
     kept: Option<Kept>,
@@ -292,7 +292,7 @@ impl<'a, H: Host> Batch<'a, H> {
             waiting: VecDeque::new(),
             paused: VecDeque::new(),
             active: Vec::new(),
-            reading: Vec::new(),
+            reading: VecDeque::new(),
             free,
             kept: None,
             reuse_exact: false,
@@ -331,6 +331,9 @@ impl<'a, H: Host> Batch<'a, H> {
         while let Some(seq) = self.active.pop() {
             self.pause(seq);
         }
+        while let Some((seq, _)) = self.reading.pop_back() {
+            self.unread(seq);
+        }
         self.load
             .set((0, self.waiting.len() + self.paused.len()), 0);
         Ok(Parked {
@@ -348,7 +351,7 @@ impl<'a, H: Host> Batch<'a, H> {
 
     /// Answers that hold a slot or lost one.
     pub fn running(&self) -> usize {
-        self.active.len() + self.paused.len()
+        self.active.len() + self.paused.len() + self.reading.len()
     }
 
     /// Device bytes the engine holds now.
@@ -410,7 +413,7 @@ impl<'a, H: Host> Batch<'a, H> {
 
     /// Whether any answer is queued or in flight.
     pub fn busy(&self) -> bool {
-        !self.waiting.is_empty() || !self.paused.is_empty() || !self.active.is_empty()
+        !self.waiting.is_empty() || self.running() > 0
     }
 
     /// Picks the next waiting request, coalescing shared cold prefixes.
@@ -580,7 +583,7 @@ impl<'a, H: Host> Batch<'a, H> {
                 (seq.sink)(Event::Kept(skip));
             }
             if !seq.request.reads.is_empty() {
-                self.reading.push(seq);
+                self.reading.push_back((seq, Vec::new()));
                 continue;
             }
             match seq.settle() {
@@ -820,11 +823,10 @@ impl<'a, H: Host> Batch<'a, H> {
         self.drop_cancelled()?;
         self.policy.turn(&self.active, self.engine.context());
         self.admit()?;
-        let mut read = self.read()?;
         while self.fit()? {
             self.admit()?;
-            read |= self.read()?;
         }
+        let read = self.read()?;
         let scored = self.score_prompt()?;
         let (budget, mixed) = self.rows();
         let rows = loop {
@@ -837,6 +839,10 @@ impl<'a, H: Host> Batch<'a, H> {
             match self.page(&rows) {
                 Ok(()) => break rows,
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => continue,
+                // Answers wait until the read frees its pages.
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if !self.reading.is_empty() => {
+                    return Ok(true);
+                }
                 Err(e) => return self.fail_over_budget(&rows, e),
             }
         };
