@@ -16,31 +16,8 @@ use tessera_run::held::{Holds, is_var_weight};
 use tessera_run::kernels::{self, Pending};
 use tessera_run::overrides;
 use tessera_run::rank::Sum;
+use tessera_run::run::unified_scratch_grow;
 use tessera_run::{Error, marks};
-
-/// Rounds growing unified-memory scratch allocations to avoid bucket thrash.
-fn unified_scratch_grow(
-    bytes: usize,
-    holds: Holds,
-    table: Option<usize>,
-    slack: &mut u64,
-) -> usize {
-    let target = match holds {
-        _ if *slack == 0 => return bytes,
-        Holds::Other if (4 << 20..256 << 20).contains(&bytes) => 256 << 20,
-        Holds::Other if (256 << 20..512 << 20).contains(&bytes) => 512 << 20,
-        Holds::Other if bytes >= (512 << 20) => bytes.next_multiple_of(256 << 20),
-        Holds::Control if table != Some(bytes) && (4 << 10..1 << 20).contains(&bytes) => 4 << 20,
-        Holds::Control if table != Some(bytes) && (1 << 20..16 << 20).contains(&bytes) => 16 << 20,
-        _ => return bytes,
-    };
-    let add = target.saturating_sub(bytes) as u64;
-    if add == 0 || add > *slack {
-        return bytes;
-    }
-    *slack -= add;
-    target
-}
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Uploads packed bytes into `slot`, reallocating variable-size buffers.
@@ -535,7 +512,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         {
             self.stash.clear();
         }
-        let resizing_kept = self.ctx.unified() && !self.base.held.replaced_kept(plan).is_empty();
+        let kept_ov: u64 = self
+            .base
+            .held
+            .replaced_kept(plan)
+            .iter()
+            .map(|(_, _, b)| b.bytes() as u64)
+            .sum();
+        let resizing_kept = kept_ov > 0
+            && ((self.ctx.unified() && avail.is_none())
+                || (self.ctx.platform().integrated
+                    && avail.is_some_and(|l| pre + kept_ov + pager_bytes + reserve(self) > l)));
         let need_drop_scratch = (resizing_kept && scratch_held > 0)
             || avail.is_some_and(|l| {
                 pre + pager_bytes + reserve(self) > l && pre_after + pager_min + reserve(self) <= l
@@ -627,11 +614,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.retire_kept(sum.as_deref_mut(), &evict_kept, &movable)
             .map_err(|e| undo(self, e))?;
-        let (ctx, unified) = (self.ctx, self.ctx.unified());
+        let (ctx, integrated) = (self.ctx, self.ctx.platform().integrated);
         let table = plan.table.map(|s| plan.buffers[s.buffer as usize].max(4));
         let mut grow_slack = avail
             .filter(|&l| {
-                unified
+                integrated
                     && ctx.platform().memory >= (32u64 << 30)
                     && self.base.held.scratch_bytes() > 0
                     && l.saturating_sub(base_need) >= (4u64 << 30)
@@ -697,7 +684,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
             Err(e) => Err(e),
         };
-        let replaced = match bound {
+        let _replaced = match bound {
             Ok(r) => r,
             Err(e) => {
                 // Keep retired buffers alive until graphs evict and stream syncs.
@@ -738,9 +725,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     sum.as_deref_mut(),
                 )?;
             }
-        }
-        if replaced && self.ctx.platform().integrated {
-            tessera_gpukit::heap::trim_heap();
         }
         self.fit_tap_stage(
             self.base.held.total() + extra + stage(self),

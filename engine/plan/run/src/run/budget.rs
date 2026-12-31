@@ -2,8 +2,33 @@
 
 use super::Base;
 use crate::Error;
+use crate::held::Holds;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::Platform;
+
+/// Rounds growing integrated-memory scratch allocations to avoid bucket thrash.
+pub fn unified_scratch_grow(
+    bytes: usize,
+    holds: Holds,
+    table: Option<usize>,
+    slack: &mut u64,
+) -> usize {
+    let target = match holds {
+        _ if *slack == 0 => return bytes,
+        Holds::Other if (4 << 20..256 << 20).contains(&bytes) => 256 << 20,
+        Holds::Other if (256 << 20..512 << 20).contains(&bytes) => 512 << 20,
+        Holds::Other if bytes >= (512 << 20) => bytes.next_multiple_of(256 << 20),
+        Holds::Control if table != Some(bytes) && (4 << 10..1 << 20).contains(&bytes) => 4 << 20,
+        Holds::Control if table != Some(bytes) && (1 << 20..16 << 20).contains(&bytes) => 16 << 20,
+        _ => return bytes,
+    };
+    let add = target.saturating_sub(bytes) as u64;
+    if add == 0 || add > *slack {
+        return bytes;
+    }
+    *slack -= add;
+    target
+}
 
 /// Budget bytes charged for a `peak` reserve.
 pub fn reserve_charge(memory: Memory, peak: u64, leased: u64) -> u64 {

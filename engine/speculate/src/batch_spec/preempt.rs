@@ -218,7 +218,8 @@ impl BatchMtp<'_> {
             return true;
         }
         let max = crate::batch_dual::dual_max_pool_pages(&self.core, self.draft.drafter);
-        kept.grow_needed_for_admit(len)
+        let headroom = self.core.headroom;
+        kept.admit_grow_pages(len, len, headroom)
             .and_then(|need| kept.grow_target(need, max, self.core.pool[0]))
             .is_some()
     }
@@ -715,11 +716,19 @@ impl BatchMtp<'_> {
     ) -> Result<Option<ExactAdopt>, Error> {
         let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
+        let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
+        let drop = usize::from(reuse_ok);
+        let extra = self
+            .core
+            .kept
+            .as_mut()
+            .map_or(tokens.len(), |k| k.admit_need(tokens, limit, drop, ns));
+        let headroom = usize::from(paged && busy) * self.core.headroom;
         if let Some(soft) = self
             .core
             .kept
             .as_ref()
-            .and_then(|k| k.grow_needed_for_admit(tokens.len()))
+            .and_then(|k| k.admit_grow_pages(tokens.len(), extra, headroom))
         {
             let hard = self
                 .core
@@ -737,9 +746,6 @@ impl BatchMtp<'_> {
         let Some(kept) = &mut self.core.kept else {
             return Ok(self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0)));
         };
-        let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
-        let drop = usize::from(reuse_ok);
-        let extra = kept.admit_need(tokens, limit, drop, ns);
         if paged
             && !self
                 .core

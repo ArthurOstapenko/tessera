@@ -56,8 +56,10 @@ impl BatchMtp<'_> {
                     ls.push(CoalesceLeader::of(a.slot, &a.history, d, sn, ns).fixed());
                 }
             }
+            let headroom = usize::from(paged && busy) * self.core.headroom;
             let cfg = CoalesceCfg::mtp(on, exact, st)
                 .with_pregrow(pregrow)
+                .with_headroom(headroom)
                 .with_visual_reuse(self.core.visual_reuse);
             let (c, cuts) = (&mut self.core, &mut self.draft.coalesce_cuts);
             let q = (c.kept.as_mut(), &mut c.free, &c.waiting, start);

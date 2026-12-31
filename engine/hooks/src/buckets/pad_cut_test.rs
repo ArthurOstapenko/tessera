@@ -30,3 +30,12 @@ fn pad_cut_launches() {
         }
     }
 }
+
+#[test]
+fn zero_tail_split() {
+    assert_eq!(split_len(8192, 0, 8192, 0), 8192);
+    assert_eq!(split_len(132, 0, 132, 0), 132);
+    let mut track = crate::SnapTrack::default();
+    let _ = track.pick_or_force_with(8192, 8192, 0, false);
+    let _ = track.pick_or_force_with(131, 132, 0, false);
+}

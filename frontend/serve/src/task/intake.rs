@@ -2,7 +2,11 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use tessera_engine::turns::Asker;
+
+/// Minimum interval between idle host heap trims.
+const IDLE_TRIM_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Chooses the jobs a model starts before each step.
 pub(crate) trait Intake<J> {
@@ -66,6 +70,9 @@ pub(crate) struct Feed<J> {
     jobs: mpsc::Receiver<J>,
     intake: Box<dyn Intake<J>>,
     wake: Option<Wake>,
+    admit_wait: Duration,
+    admit_cap: usize,
+    last_trim: Option<Instant>,
 }
 
 impl<J> Feed<J> {
@@ -74,6 +81,9 @@ impl<J> Feed<J> {
             jobs,
             intake,
             wake: None,
+            admit_wait: Duration::ZERO,
+            admit_cap: 1,
+            last_trim: None,
         }
     }
 
@@ -86,15 +96,80 @@ impl<J> Feed<J> {
             jobs,
             intake,
             wake: Some(wake),
+            admit_wait: Duration::ZERO,
+            admit_cap: 1,
+            last_trim: None,
         }
     }
 
-    /// Jobs to start now. Never waits.
+    /// Sets idle arrival coalescing window and slot cap.
+    pub(crate) fn with_coalesce(mut self, wait: Duration, cap: usize) -> Self {
+        self.admit_wait = wait;
+        self.admit_cap = cap.max(1);
+        self
+    }
+
+    /// Enables idle coalescing for multi-slot servers when `wait_ms > 0`.
+    pub(crate) fn with_admit(self, slots: usize, wait_ms: usize) -> Self {
+        match slots > 1 && wait_ms > 0 {
+            true => self.with_coalesce(Duration::from_millis(wait_ms as u64), slots),
+            false => self,
+        }
+    }
+
+    /// Trims host heap on idle at most once per cooldown.
+    fn maybe_trim_idle(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_trim
+            .is_some_and(|t| now.saturating_duration_since(t) < IDLE_TRIM_COOLDOWN)
+        {
+            return;
+        }
+        self.last_trim = Some(now);
+        tessera_engine::trim_heap();
+    }
+
+    /// Waits briefly from idle to batch simultaneous arrivals.
+    fn coalesce(&mut self, mut jobs: Vec<J>) -> Vec<J> {
+        if self.admit_wait.is_zero()
+            || self.admit_cap <= 1
+            || jobs.is_empty()
+            || jobs.len() >= self.admit_cap
+        {
+            return jobs;
+        }
+        let deadline = Instant::now() + self.admit_wait;
+        while jobs.len() < self.admit_cap {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if left.is_zero() {
+                break;
+            }
+            match self.jobs.recv_timeout(left) {
+                Ok(job) => {
+                    self.intake.arrived(job);
+                    for more in self.jobs.try_iter() {
+                        self.intake.arrived(more);
+                    }
+                    jobs.extend(self.intake.start(false));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Jobs to start now. Coalesces simultaneous arrivals when idle.
     pub fn ready(&mut self, busy: bool) -> Vec<J> {
         for job in self.jobs.try_iter() {
             self.intake.arrived(job);
         }
-        self.intake.start(busy)
+        let jobs = self.intake.start(busy);
+        if busy { jobs } else { self.coalesce(jobs) }
     }
 
     /// As `ready`, but waits when idle. `None`: the queue closed.
@@ -103,7 +178,7 @@ impl<J> Feed<J> {
         if busy || !jobs.is_empty() {
             return Some(jobs);
         }
-        tessera_engine::trim_heap();
+        self.maybe_trim_idle();
         let Some(wake) = &self.wake else {
             let job = self.jobs.recv().ok()?;
             self.intake.arrived(job);

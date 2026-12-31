@@ -540,7 +540,12 @@ pub(super) fn seated(
         m.tune = tune;
         m.recall = recall;
     });
-    feed
+    let w = load
+        .options
+        .knobs()
+        .get("batch", "admit_wait_ms")
+        .unwrap_or(2);
+    feed.with_admit(load.options.slots, w)
 }
 
 /// A model's graph and weights, kept for each reload.

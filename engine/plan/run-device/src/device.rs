@@ -513,7 +513,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if steps == (0..self.base.plan.steps.len()) {
                 self.base.clear_launches();
             }
-            if let Some(t0) = cap_start {
+            if profiled && let Some(t0) = cap_start {
                 let d = format_args!(
                     "plan={} steps={}..{} bound={:?}",
                     key.0, steps.start, steps.end, key.1

@@ -4,12 +4,11 @@ use crate::{
     Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut, held::Held,
     kernels::Pending, slice::filed,
 };
-use std::collections::HashMap;
-use std::{ops::Range, path::PathBuf, sync::Arc, sync::OnceLock};
+use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc, sync::OnceLock};
 use tessera_engine_settings::{Lease, Reads, progress::Progress};
 use tessera_gpukit::Platform;
 pub(crate) mod budget;
-pub use budget::{device_budget, device_reserve, reserve_charge};
+pub use budget::{device_budget, device_reserve, reserve_charge, unified_scratch_grow};
 use tessera_graph::DimName;
 use tessera_lower::{
     Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Precision, Shape, Slot, Weight,

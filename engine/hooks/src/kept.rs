@@ -50,7 +50,7 @@ pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
 tessera_lower::knob_table! {
     kernel "kv" as KvTailKnobs;
     // Tokens left before prompt end for stateful prefix checkpoints.
-    exact_tail_split = EXACT_TAIL_SPLIT, knob 1..=usize::MAX as u64;
+    exact_tail_split = EXACT_TAIL_SPLIT, knob 0..=usize::MAX as u64;
 }
 
 /// Long prompt ends take this host ID or the next.

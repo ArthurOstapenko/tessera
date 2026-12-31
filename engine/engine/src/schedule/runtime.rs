@@ -33,6 +33,8 @@ tessera_lower::knob_table! {
     held_mib = 0, knob 0..=usize::MAX as u64;
     // 1 orders prompts by virtual finish, 0 by `active`.
     order = 1, knob 0..=1;
+    // Idle ms multi-slot intake waits to coalesce arrivals.
+    admit_wait_ms = 2, knob 0..=50;
     // Host MiB cap for F32 logits in one prompt-logprobs chunk.
     prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
     fine_rows = 1, chip "sm_120";
@@ -99,6 +101,12 @@ impl Engine {
             let rows = decoding as u64;
             read(BatchKnobs::at(&knobs, Target { rows, chip: &chip }))
         })
+    }
+
+    /// Idle coalescing window in ms from `batch:admit_wait_ms`.
+    #[cfg(test)]
+    pub(crate) fn admit_wait_ms(&self) -> usize {
+        BatchKnobs::at(&self.device.knobs, self.target(0)).admit_wait_ms()
     }
 
     /// Pool growth percent from `kv:grow_percent` at `rows`.
@@ -293,7 +301,7 @@ impl Engine {
                 self.plans.set_max_steps(lowered_unified_floor());
             }
         }
-        _ = (full || trimmed).then(crate::trim_heap);
+        _ = trimmed.then(crate::trim_heap);
         Ok(())
     }
 }

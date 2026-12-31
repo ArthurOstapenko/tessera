@@ -55,6 +55,8 @@ pub struct MockState {
     pub d2d_copies: usize,
     pub unified: bool,
     pub mapped: bool,
+    pub integrated: bool,
+    pub memory: u64,
     pub compiles: usize,
     pub captures: usize,
     pub replays: usize,
@@ -457,7 +459,7 @@ impl Device for TinyDevice {
             register(host: *mut u8, _size: usize) -> Result<u64, GpuError> { drop(s); Ok(host as u64) };
             finish() -> Result<Option<f64>, GpuError> { drop(s); self.sync_lanes(true) };
             finish_work() -> Result<Option<f64>, GpuError> { drop(s); self.sync_lanes(false) };
-            platform() -> Platform { drop(s); Platform::assumed(Limits::assumed()) };
+            platform() -> Platform { let (i, m) = (s.integrated, s.memory); drop(s); let mut p = Platform::assumed(Limits::assumed()); p.integrated = i; p.memory = m; p };
             name() -> String { drop(s); "tiny".into() };
             stats(_k: &TinyKernel) -> Option<KernelStats> { let (regs, shared_bytes) = s.fixed_stats.map_or((32, 1024), |(r, sh, _)| (r, sh)); Some(KernelStats { regs, shared_bytes, local_bytes: 0, max_threads: 512 }) };
         }

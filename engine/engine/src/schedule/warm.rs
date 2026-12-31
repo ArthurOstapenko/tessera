@@ -64,9 +64,17 @@ impl Engine {
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
+        let tail = self
+            .knob("kv", "exact_tail_split", 0)
+            .unwrap_or(EXACT_TAIL_SPLIT);
+        let stateful_tail =
+            prefill && self.stateful && tail > 0 && rows == self.launch_bucket(tail);
         let wide = (prefill && rows == self.chunk(self.prefill_chunk))
-            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail));
-        let period_b = !prefill && period > 1 && rows == period;
+            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
+            || stateful_tail;
+        let spec_cap = self.knob_reader()("warm", "per_slot_cap").unwrap_or(32);
+        let period_b = !prefill
+            && ((period > 1 && rows == period) || (self.taps.is_some() && rows <= spec_cap));
         let max = self.context;
         recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
     }
@@ -132,7 +140,7 @@ impl Engine {
                 let start = entries.len();
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
                 if prefill && rows > 1 {
-                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                    self.warm_multi_prefill(rows, ctx, &mut entries);
                 }
                 buckets.push(start..entries.len());
             }
@@ -238,7 +246,7 @@ impl Engine {
             for ctx in self.warm_contexts(rows, prefill, context) {
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
                 if prefill && rows > 1 {
-                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                    self.warm_multi_prefill(rows, ctx, &mut entries);
                 }
             }
             let results = self.lower_warm_entries(&entries);
@@ -267,12 +275,26 @@ impl Engine {
         res
     }
 
+    /// Collects headed and headless multi-slot prefill entries.
+    fn warm_multi_prefill(&self, rows: usize, context: usize, entries: &mut Vec<WarmEntry>) {
+        self.push_multi_prefill(rows, context, self.wants_full(), true, entries);
+        let fill = self.fill_wants();
+        self.push_multi_prefill(rows, context, fill, false, entries);
+        if self.taps.is_some() {
+            let taps = Wants::role(&self.graph, self.full, Role::Taps);
+            if taps != fill {
+                self.push_multi_prefill(rows, context, taps, false, entries);
+            }
+        }
+    }
+
     /// Collects multi-slot batched prefill entries for `(Segments, Picks)`.
-    fn warm_multi_prefill(
+    fn push_multi_prefill(
         &self,
         rows: usize,
         context: usize,
         wants: Wants,
+        headed: bool,
         entries: &mut Vec<WarmEntry>,
     ) {
         let fold = self.fold_cap();
@@ -286,8 +308,8 @@ impl Engine {
         let mut segs = 2usize;
         while segs <= max_segs {
             let (sample, seg_ends) = sample_segmented(rows, segs, self.context);
-            let (mut sizes, [filled, _]) =
-                launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            let picks: &[u32] = if headed { &seg_ends } else { &[] };
+            let (mut sizes, [filled, _]) = launch_of(&sample, picks, self.slots, self.context, b);
             if let Some((_, c)) = sizes.iter_mut().find(|(d, _)| *d == Context) {
                 *c = (*c).max(ctx_bucket);
             }
@@ -305,9 +327,22 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn multi_prefill_dims(&self, rows: usize, context: usize) -> Vec<(usize, u64, u64)> {
         let mut entries = Vec::new();
-        self.warm_multi_prefill(rows, context, self.wants_full(), &mut entries);
+        self.push_multi_prefill(rows, context, self.wants_full(), true, &mut entries);
+        Self::entry_dims(&entries)
+    }
+
+    /// Collects headed and headless `(filled, segs, picks)` multi-slot prefill entries.
+    #[cfg(test)]
+    pub(crate) fn multi_prefill_all(&self, rows: usize, context: usize) -> Vec<(usize, u64, u64)> {
+        let mut entries = Vec::new();
+        self.warm_multi_prefill(rows, context, &mut entries);
+        Self::entry_dims(&entries)
+    }
+
+    #[cfg(test)]
+    fn entry_dims(entries: &[WarmEntry]) -> Vec<(usize, u64, u64)> {
         entries
-            .into_iter()
+            .iter()
             .map(|e| {
                 let dim = |d| {
                     e.sizes

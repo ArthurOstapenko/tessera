@@ -417,6 +417,16 @@ pub fn admit_kept_queue(
         let extra = core.kept.as_mut().map_or(front_len, |k| {
             k.admit_need(&req.tokens[..front_len], limit.min(front_len), 0, ns)
         });
+        if out.is_empty() {
+            let headroom = usize::from(gated && busy) * core.headroom;
+            if let Some(need) = core
+                .kept
+                .as_ref()
+                .and_then(|k| k.admit_grow_pages(front_len, extra, headroom))
+            {
+                grow_admit_pool(core, peer, need, !already_busy)?;
+            }
+        }
         let Some((slot, adopt)) = core.admit_front((gated, busy, extra), |kept, req| {
             kept.admit_scoped(&req.tokens, limit, (exact, 0), ns)
                 .map(|a| (a.slot, a))

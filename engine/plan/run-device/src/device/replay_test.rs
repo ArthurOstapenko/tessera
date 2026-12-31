@@ -650,6 +650,50 @@ fn mx4_kn_cache_dirty() {
     r.trim_caches().unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
+
+#[test]
+fn mx4_kn_reuse() {
+    let (_guard, ctx) = lock_ctx();
+    let len = 4 * 768 * 1024;
+    let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], len);
+    let mut w0 = Slot::floats(1, len / 4);
+    (w0.offset, w0.len, w0.dims, w0.shape) = (512, len, dims, shape);
+    w0.form = tessera_lower::form::named("mxfp4").unwrap();
+    let wb = w0.bytes();
+    let mk = |idx: usize| {
+        let mut w = w0;
+        w.offset = 512 + idx * wb;
+        let k = KernelRef::new(OneLaunch("kn"));
+        let step = step_of(0, k, vec![w, w], Slot::floats(2, 768));
+        let mut p = Plan::default();
+        (p.id, p.steps) = (Plan::fresh(), vec![step]);
+        (p.buffers, p.zones) = (vec![64, 512 + 3 * wb, 768 * 4], vec![0; 3]);
+        p
+    };
+    let (pa, pb, pc) = (mk(0), mk(1), mk(2));
+    let mut r = Runner::<TinyDevice>::new(pa.clone(), &Settings::default()).unwrap();
+    r.launching(crate::tiny_test::graphed(true));
+    let snap = || {
+        let s = ctx.state();
+        (s.captures, s.replays)
+    };
+    let base = r.base.held.total() + r.base.stage;
+    r.base.budget = Some(base + 2 * wb as u64);
+    r.submit(0..1).unwrap();
+    assert_eq!((r.mx4_kn.bytes(), snap()), (wb as u64, (1, 1)));
+    r.replan(&pb).unwrap();
+    r.submit(0..1).unwrap();
+    assert_eq!((r.mx4_kn.bytes(), r.graphs.len()), (2 * wb as u64, 2));
+    assert_eq!(snap(), (2, 2));
+    r.replan(&pa).unwrap();
+    r.submit(0..1).unwrap();
+    assert_eq!((r.mx4_kn.bytes(), snap()), (2 * wb as u64, (2, 3)));
+    r.base.budget = Some(base + wb as u64);
+    r.replan(&pc).unwrap();
+    r.submit(0..1).unwrap();
+    assert_eq!((r.mx4_kn.bytes(), r.graphs.len()), (wb as u64, 1));
+    assert_eq!(snap(), (3, 4));
+}
 /// Plan with `experts` pageable experts and extra scratch.
 fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {
     let len = 2 * experts as usize * stride;

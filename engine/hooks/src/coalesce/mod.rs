@@ -128,6 +128,7 @@ pub struct CoalesceCfg {
     pub exact: bool,
     pub stateful: bool,
     pub pregrow: bool,
+    pub headroom: usize,
     visual_reuse: bool,
 }
 
@@ -140,6 +141,7 @@ impl CoalesceCfg {
             exact,
             stateful,
             pregrow: true,
+            headroom: 0,
             visual_reuse: false,
         }
     }
@@ -159,6 +161,12 @@ impl CoalesceCfg {
     /// Sets whether `pick_waiting` yields before destructive adoption to grow.
     pub fn with_pregrow(mut self, pregrow: bool) -> Self {
         self.pregrow = pregrow;
+        self
+    }
+
+    /// Sets spare rows required when requesting pre-admission pool growth.
+    pub fn with_headroom(mut self, headroom: usize) -> Self {
+        self.headroom = headroom;
         self
     }
 }
@@ -300,14 +308,26 @@ fn place_coalesce(
         {
             return PlaceResult::Adopt(ad);
         }
+        if cfg.pregrow
+            && let Some(need) = kept.admit_grow_pages(tail.max(1), tail, cfg.headroom)
+        {
+            return PlaceResult::Grow(need, 0);
+        }
         return PlaceResult::Full;
     }
-    if cfg.pregrow
-        && let Some((soft, hard)) = kept.admit_grow_key(key, limit, (cfg.exact, drop))
-    {
-        return PlaceResult::Grow(soft, hard);
-    }
     let extra = kept.admit_key_need(key, limit, drop);
+    if cfg.pregrow {
+        let base = kept.admit_grow_key(key, limit, (cfg.exact, drop));
+        let hr = kept.admit_grow_pages(req.tokens.len(), extra, cfg.headroom);
+        let grow = match (base, hr) {
+            (Some((s, h)), Some(n)) => Some((s.max(n), h)),
+            (b, Some(n)) => b.or(Some((n, 0))),
+            (b, None) => b,
+        };
+        if let Some((soft, hard)) = grow {
+            return PlaceResult::Grow(soft, hard);
+        }
+    }
     if !allow(extra) {
         return PlaceResult::Full;
     }
@@ -738,6 +758,31 @@ impl Kept {
         }
         .max(hard);
         (soft > 0).then_some((soft, hard))
+    }
+
+    /// Pages needed to admit `prompt_len` with `headroom` spare rows.
+    pub fn admit_grow_pages(
+        &self,
+        prompt_len: usize,
+        extra: usize,
+        headroom: usize,
+    ) -> Option<usize> {
+        let fit = self.admit_hard_grow(prompt_len);
+        if headroom == 0 || self.laned.is_none() || self.free.is_empty() {
+            return fit;
+        }
+        let s = self.pool.stats();
+        let need = s
+            .worst
+            .max(s.active)
+            .saturating_add(extra)
+            .saturating_add(headroom)
+            .div_ceil(self.pool.page_size());
+        let hr = (need > self.pool.pages_total()).then_some(need);
+        match (fit, hr) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Longest cached prefix currently available on free or indexed runs.

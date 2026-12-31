@@ -209,7 +209,6 @@ pub fn exact_tail_split(target: &dyn Hooks) -> usize {
     target
         .knob("kv", "exact_tail_split")
         .unwrap_or(crate::EXACT_TAIL_SPLIT)
-        .max(1)
 }
 
 /// Host snapshots of room a save of `id` needs.

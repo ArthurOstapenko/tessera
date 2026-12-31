@@ -469,9 +469,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();
-        if self.ctx.platform().integrated {
-            tessera_gpukit::heap::trim_heap();
-        }
         Ok(())
     }
 
@@ -595,7 +592,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.evicted.extend(s.ranges.into_values());
         }
         if !self.evicted.is_empty() || !self.retired.is_empty() {
-            return self.retire(sum, false).inspect_err(|_| self.dirty = true);
+            self.retire(sum, false).inspect_err(|_| self.dirty = true)?;
         }
         if !gone.is_empty() {
             tessera_gpukit::heap::trim_heap();

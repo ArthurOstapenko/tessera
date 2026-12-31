@@ -631,3 +631,102 @@ fn prewindow_plain_fill() {
     }
     assert!(spy_nw.counts.fills > 0 && spy_nw.counts.plain_fills == 0);
 }
+
+#[test]
+fn headroom_grows_kv() {
+    use std::sync::mpsc;
+    use tessera_engine::Settings;
+    use tessera_engine::testing::{float_weights, open_engine};
+    use tessera_engine_hooks::Kept;
+    use tessera_speculate::{BatchMtp, MtpDrafter};
+    use tessera_speculate_cases::testing::open_drafter;
+    use tessera_speculate_cases::testing::tp_kv_grow::{
+        dflash_pair, greedy, mtp_pair, paged_recipe, ramp,
+    };
+
+    // Prompts near context still request full headroom without clamping.
+    let mut full = Kept::paged(4, 131_072, 512, 64);
+    let s0 = full.admit(&vec![1u32; 15_479], 0).unwrap().0;
+    full.grow(s0, 15_479).unwrap();
+    assert_eq!(
+        (
+            full.admit_hard_grow(15_482),
+            full.admit_grow_pages(15_482, 15_482, 2048),
+            full.admit_grow_pages(15_482, 0, 2048),
+        ),
+        (None, Some(516), None)
+    );
+    let mut near = Kept::paged(4, 1024, 24, 64);
+    let n0 = near.admit(&vec![3u32; 512], 0).unwrap().0;
+    near.grow(n0, 512).unwrap();
+    assert_eq!(near.admit_hard_grow(960), None);
+    assert_eq!(near.admit_grow_pages(960, 960, 256), Some(27));
+
+    let (recipe, settings) = (paged_recipe(), Settings::default());
+    let (p0, p1) = (ramp(14, 1), ramp(14, 3));
+    let asks = || vec![req(&p0, 10), req(&p1, 10)];
+
+    // BatchDFlash grows a 2-page pool to seat both concurrently.
+    let (tg, dg) = dflash_pair();
+    let (tw, dw) = (weights(&tg, &mut Noise(197)), weights(&dg, &mut Noise(199)));
+    let want_df = greedy(&tg, 197, &settings, asks());
+    let mut te = open_engine(&tg, &tw, 64, &recipe, &settings);
+    let mut dr = open_drafter(&dg, &dw, 64, 4, 0, &settings);
+    let mut hooks = CollectiveKvHooks::new(&mut te, 2, None);
+    let mut max_live = 0usize;
+    let rxs = {
+        let mut b = BatchDFlash::new(&mut hooks, &mut dr)
+            .unwrap()
+            .with_knobs(|k, n| (k == "spec" && n == "headroom_rows").then_some(16));
+        let mut rxs = Vec::new();
+        for r in asks() {
+            let (tx, rx) = mpsc::channel();
+            b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            rxs.push(rx);
+        }
+        while b.step().unwrap() {
+            max_live = max_live.max(b.active.len() + b.prefilling.len());
+        }
+        rxs
+    };
+    let got_df: Vec<_> = rxs
+        .into_iter()
+        .map(|rx| collect_ids(&rx.try_iter().collect::<Vec<_>>()))
+        .collect();
+    assert_eq!(got_df, want_df);
+    assert_eq!(max_live, 2, "BatchDFlash serialized under headroom");
+    assert!(hooks.resizes.iter().any(|&p| p >= 3), "{:?}", hooks.resizes);
+
+    // BatchMtp grows a 2-page pool to seat both concurrently.
+    let (tg, mg) = mtp_pair();
+    let (tw, mw) = (weights(&tg, &mut Noise(211)), float_weights(&mg, 223));
+    let want_mtp = greedy(&tg, 211, &settings, asks());
+    let mut te = open_engine(&tg, &tw, 64, &recipe, &settings);
+    let mut mtp = MtpDrafter::open(mg, 64, &recipe, &settings).unwrap();
+    mtp.load(&mw).unwrap();
+    mtp.lanes_mut().unwrap().set_pool(2);
+    let mut hooks = CollectiveKvHooks::new(&mut te, 2, None);
+    let mut max_live = 0usize;
+    let rxs = {
+        let mut b = BatchMtp::new(&mut hooks, &mut mtp, 2)
+            .unwrap()
+            .with_admit_headroom(16);
+        let mut rxs = Vec::new();
+        for r in asks() {
+            let (tx, rx) = mpsc::channel();
+            b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+            rxs.push(rx);
+        }
+        while b.step().unwrap() {
+            max_live = max_live.max(b.active.len() + b.prefilling.len());
+        }
+        rxs
+    };
+    let got_mtp: Vec<_> = rxs
+        .into_iter()
+        .map(|rx| collect_ids(&rx.try_iter().collect::<Vec<_>>()))
+        .collect();
+    assert_eq!(got_mtp, want_mtp);
+    assert_eq!(max_live, 2, "BatchMtp serialized under headroom");
+    assert!(hooks.resizes.iter().any(|&p| p >= 3), "{:?}", hooks.resizes);
+}

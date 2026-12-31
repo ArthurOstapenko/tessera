@@ -241,13 +241,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .map(|k| k.2 as u64)
                 .sum();
             if delta_kn > 0 {
-                if self.base.budget.is_some() {
+                let need = self
+                    .base
+                    .held
+                    .total()
+                    .saturating_add(self.pager_vram())
+                    .saturating_add(self.base.stage)
+                    .saturating_add(self.extra_bytes())
+                    .saturating_add(delta_kn);
+                if self.base.try_reserve(need).is_err() {
                     // Pause before trim frees idle tap/stash under budget.
                     pause_grid(&mut sum)?;
                     sum = None;
                     self.trim_mx4_kn(&mut sum)?;
+                    self.check_var_budget(delta_kn)?;
                 }
-                self.check_var_budget(delta_kn)?;
             }
         }
         let beside = self.pager_vram();
