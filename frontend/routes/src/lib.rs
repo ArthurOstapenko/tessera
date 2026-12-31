@@ -574,7 +574,7 @@ fn tokenize(slot: &Slot, request: &Request) -> Response {
 fn detokenize(slot: &Slot, request: &Request) -> Response {
     reply(slot, |m| {
         let (d, _): (Detokenize, _) = wire::parse_llm(m, request)?;
-        Ok(json!({"prompt": m.tokens.decode(&d.tokens)}))
+        Ok(json!({"prompt": m.tokens.decode_raw(&d.tokens)}))
     })
 }
 

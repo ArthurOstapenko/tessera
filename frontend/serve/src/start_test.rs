@@ -92,7 +92,7 @@ fn loading_flags() {
     }
     assert!(o.flag("--reads", "bogus".into()).is_none());
     assert!(o.flag("--read-threads", "8".into()).is_some() && o.read_threads == Some(8));
-    assert!(o.flag("--read-threads", "0".into()).is_none());
+    let _ = ["--read-threads", "--slots"].map(|f| assert!(o.flag(f, "0".into()).is_none()));
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
     let def = crate::start::http_limits(&o);
@@ -102,7 +102,7 @@ fn loading_flags() {
     for (raw, want) in [("256M", 256 << 20), ("1G", 1 << 30), ("1024", 1024)] {
         assert!(o.flag("--max-body", raw.into()).is_some() && o.max_body == Some(want));
     }
-    assert!(o.flag("--max-body", "0".into()).is_none());
+    let _ = ["--max-body", "--max-model-len"].map(|f| assert!(o.flag(f, "0".into()).is_none()));
     assert!(o.flag("--max-body", "bogus".into()).is_none());
     let custom = crate::start::http_limits(&o);
     let custom = ["/v1/chat/completions", "/v1/diarize"].map(|p| custom.body_limit(p));
@@ -127,14 +127,14 @@ fn health_progress_during_prepare() {
     use std::net::TcpStream;
     let dir = tessera_testkit::Scratch::new("early-health");
     let port_file = dir.join("port");
-    let (ready, started) = mpsc::channel();
-    let (release, held) = mpsc::channel();
-    let (mut bad, mut probe) = (Options::default(), Options::default());
+    let ((ready, started), (release, held)) = (mpsc::channel(), mpsc::channel());
+    let [mut bad, mut probe, mut two]: [Options; 3] = Default::default();
     (bad.port, bad.port_file) = (0, Some(port_file.clone()));
     (probe.port, probe.port_file) = (0, Some(port_file.clone()));
     assert!(bad.flag("--steering-profile", "missing".into()).is_some());
-    let fail = crate::start::run_preparing(bad, |_, _| Err("invalid profile".into()));
-    assert!(fail.unwrap_err() == "invalid profile" && !port_file.exists());
+    two.also.push(Options::default());
+    let fail = crate::start::run_preparing(bad, |_, _| Ok(two));
+    assert!(fail.unwrap_err().starts_with("two models are served as") && !port_file.exists());
     let name = "model-loader demo: the recipe's weights";
     let handle = std::thread::spawn(move || {
         crate::start::run_preparing(probe, move |_, open| {

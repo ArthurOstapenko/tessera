@@ -147,8 +147,8 @@ fn small_routes() {
     assert!(first["guided"] == true && first.get("default_sampling").is_none());
     let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));
     assert!(tokens == json!({"count": 2, "max_model_len": 16, "tokens": [97, 98]}));
-    let (_, text) = json(&slot, "/detokenize", Some(json!({"tokens": [97, 98]})));
-    assert_eq!(text["prompt"], "ab");
+    let (_, text) = json(&slot, "/detokenize", Some(json!({"tokens": [55296, 98]})));
+    assert_eq!(text["prompt"], "<|55296|>b");
     let inputs = json!({"input": ["a", "bcd"]});
     let (_, embedded) = json(&slot, "/v1/embeddings", Some(inputs));
     assert_eq!(embedded["data"][1]["embedding"], json!([3.0]));

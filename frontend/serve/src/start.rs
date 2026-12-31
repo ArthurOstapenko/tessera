@@ -4,7 +4,7 @@ pub(crate) use crate::auth::check_auth;
 use crate::task::SamplingSource;
 use crate::task::{self, Load};
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -385,9 +385,10 @@ impl Options {
             "--port" => self.port = value.parse().ok()?,
             "--port-file" => self.port_file = Some(value.into()),
             "--max-model-len" => {
-                (self.max_model_len, self.max_model_len_explicit) = (value.parse().ok()?, true);
+                self.max_model_len = value.parse().ok().filter(|&n| n > 0)?;
+                self.max_model_len_explicit = true;
             }
-            "--slots" => self.slots = value.parse().ok()?,
+            "--slots" => self.slots = value.parse().ok().filter(|&n| n > 0)?,
             "--max-batch-rows" => {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
@@ -616,12 +617,27 @@ pub(crate) fn spawn_worker<F>(
     }
 }
 
+/// Refuses two models under one served name.
+fn distinct(options: &Options) -> Result<(), String> {
+    let mut names = HashSet::new();
+    for one in std::iter::once(options).chain(&options.also) {
+        let name = one.served();
+        if !names.insert(name.clone()) {
+            return Err(format!(
+                "two models are served as `{name}`: give each its own --served-model-name"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Loads each model on a thread and sends back failures.
 fn spawn_all(
     mut options: Options,
     default_source: SamplingSource,
 ) -> Result<(Models, Receiver<String>), String> {
     task::live::unshared(&options)?;
+    distinct(&options)?;
     let turns = Turns::new(options.seating());
     let responses = options
         .response_store

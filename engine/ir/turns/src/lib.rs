@@ -365,6 +365,11 @@ impl Table {
         (s.prime, s.last, s.loads, s.fresh) = (false, now, s.loads + 1, true);
     }
 
+    /// The seat's weights stayed, and it holds `bytes` now.
+    pub fn resized(&mut self, at: usize, bytes: u64) {
+        self.seats[at].bytes = bytes;
+    }
+
     /// The seat dropped its weights.
     pub fn left(&mut self, at: usize, now: f64) {
         let s = &mut self.seats[at];
@@ -515,6 +520,11 @@ impl Seated {
     /// The weights loaded. The device has `memory` bytes.
     pub fn loaded(&self, bytes: u64, seconds: f64, memory: u64) {
         self.change(|t, at, now| t.loaded(at, bytes, seconds, memory, now));
+    }
+
+    /// The engine changed in place. It holds `bytes` now.
+    pub fn resized(&self, bytes: u64) {
+        self.change(|t, at, _| t.resized(at, bytes));
     }
 
     /// The weights dropped.

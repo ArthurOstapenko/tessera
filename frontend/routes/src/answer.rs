@@ -288,20 +288,21 @@ fn complete(
     let (c, echoed): (Completion, _) = wire::parse_llm(model, request)?;
     let echo_on = c.echo.unwrap_or(false);
     let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;
+    let shows_prompt = echo_on || prompt_top.is_some();
     let mut parsing = Parsing {
         parallel_tools: true,
         ..Parsing::default()
     };
     let (prompt, prompt_text) = match c.prompt {
         Prompt::Ids(ids) => {
-            let text = echo_on.then(|| model.tokens.decode(&ids));
+            let text = echo_on.then(|| model.tokens.decode_raw(&ids));
             (ids, text)
         }
         Prompt::Text(texts) => match texts.list().as_slice() {
             [text] => {
                 let aug = match &model.recall {
-                    Some(rec) => rec.augment_prompt(text),
-                    None => std::borrow::Cow::Borrowed(text.as_str()),
+                    Some(rec) if !shows_prompt => rec.augment_prompt(text),
+                    _ => std::borrow::Cow::Borrowed(text.as_str()),
                 };
                 let text = aug.as_ref();
                 let parser = model.chat.as_ref().and_then(|ch| ch.response());
@@ -315,7 +316,7 @@ fn complete(
             _ => return Err(bad("give one prompt per request", "prompt")),
         },
     };
-    let echo = (echo_on || prompt_top.is_some()).then(|| EchoPrompt {
+    let echo = shows_prompt.then(|| EchoPrompt {
         text: prompt_text,
         first_token: String::new(),
         echo_top: None,
