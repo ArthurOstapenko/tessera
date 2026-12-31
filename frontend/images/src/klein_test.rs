@@ -27,9 +27,10 @@ fn zero_image_size() {
 
 #[test]
 fn pipeline_zero_rows() {
-    for key in ["text_rows", "steps"] {
+    let class = "Flux3Transformer2DModel";
+    for key in ["text_rows", "steps", "text_multiple", "shift"] {
         let mut config = Overrides::default();
-        config.set("transformer/config.json", "_class_name", "Flux2".into());
+        config.set("transformer/config.json", "_class_name", class.into());
         config.set("pipeline", key, 0.into());
         assert!(pipeline("".as_ref(), &config).is_err(), "{key}");
     }

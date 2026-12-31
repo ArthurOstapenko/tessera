@@ -274,8 +274,14 @@ impl Pipeline {
             shift: k.or(&["shift"], 6.93),
             multiple: k.or(&["text_multiple"], 80),
         };
-        for (key, value) in [("text_rows", p.rows), ("steps", p.steps)] {
-            if value == 0 {
+        let positive = [
+            ("text_rows", p.rows > 0),
+            ("steps", p.steps > 0),
+            ("text_multiple", p.multiple > 0),
+            ("shift", p.shift > 0.0),
+        ];
+        for (key, fits) in positive {
+            if !fits {
                 k.misfit(key, "must be positive");
             }
         }
