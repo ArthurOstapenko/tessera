@@ -34,9 +34,13 @@ impl Engine {
         bounded: BoundedKvConfig,
     ) -> Result<Self, Error> {
         let plan = rewrite(&mut graph, Some(&bounded))?;
-        Self::placed_with(graph, context, recipe, settings, None, plan, |p| {
+        let mut engine = Self::placed_with(graph, context, recipe, settings, None, plan, |p| {
             Ok(open(p, settings)?)
-        })
+        })?;
+        if engine.bounded.is_some() {
+            let _ = engine.runner.kv_bulk(tessera_run::KvBulkOp::Warmup);
+        }
+        Ok(engine)
     }
 
     /// Fails when kept rows differ from planned heads.

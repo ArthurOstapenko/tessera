@@ -86,7 +86,7 @@ impl<D: Device> IoStage<D> {
         Ok(())
     }
 
-    fn ensure(&mut self, want: usize, mut sum: Grid<'_>) -> Result<bool, Error> {
+    pub(crate) fn ensure(&mut self, want: usize, mut sum: Grid<'_>) -> Result<bool, Error> {
         if self.ctx.unified() || self.failed {
             return Ok(false);
         }

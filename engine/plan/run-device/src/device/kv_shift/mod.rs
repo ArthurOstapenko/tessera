@@ -134,6 +134,22 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let (held, io) = (&mut self.base.held, &self.io_stage);
         match op {
             KvBulkOp::ProbeShift => Ok(can && !matches!(self.kv_shift, Some(None))),
+            KvBulkOp::Warmup => {
+                if can && self.kv_shift.is_none() {
+                    pause_grid(&mut sum)?;
+                    self.kv_shift = Some(
+                        KvShifter::open()
+                            .inspect_err(|e| eprintln!("tessera: kv shift warmup on host: {e}"))
+                            .ok(),
+                    );
+                }
+                if !self.ctx.capturing() && !self.ctx.unified() {
+                    let _ = io
+                        .borrow_mut()
+                        .ensure(super::io_stage::MIN_STAGE_BYTES, sum);
+                }
+                Ok(true)
+            }
             KvBulkOp::Download(s) => io.borrow_mut().download_spans(held, s, sum),
             KvBulkOp::Upload(s) => {
                 let ok = io.borrow_mut().upload_spans(held, s, sum)?;

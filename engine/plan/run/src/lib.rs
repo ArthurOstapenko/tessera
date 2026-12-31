@@ -142,6 +142,8 @@ pub type KvShiftOp<'a> = (
 /// Bulk device operations for bounded-KV compaction.
 pub enum KvBulkOp<'a, 'b> {
     ProbeShift,
+    /// Pre-compiles shift kernels and warms pinned DMA staging.
+    Warmup,
     Shift(&'a [KvShiftOp<'b>]),
     Download(&'a mut [(tessera_lower::Slot, usize, &'b mut [u8])]),
     Upload(&'a [(tessera_lower::Slot, usize, &'b [u8])]),

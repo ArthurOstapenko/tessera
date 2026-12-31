@@ -163,7 +163,7 @@ impl Run for BulkRunner {
             return Ok(false);
         }
         match op {
-            KvBulkOp::ProbeShift => {}
+            KvBulkOp::ProbeShift | KvBulkOp::Warmup => {}
             KvBulkOp::Download(spans) => {
                 for (s, off, d) in spans {
                     self.2[1] += d.len();
