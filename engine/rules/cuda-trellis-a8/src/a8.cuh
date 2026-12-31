@@ -54,12 +54,7 @@ static __device__ __forceinline__ void tile_words(u32 a, u32 b, u32 sh, u32& lo8
     }
     u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : sh), lo = (K2 == 8u) ? 0u : (b << sh);
     auto st = [&](u32 n) {
-    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr bool DIRECT_REG_K8 = (K2 == 8u);
-#else
-    constexpr bool DIRECT_REG_K8 = false;
-#endif
-    if constexpr (DIRECT_REG_K8) {
+        if constexpr (K2 == 8u) {
             return (n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu)
                  : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu);
         }
@@ -229,12 +224,7 @@ struct Mul1F16Book {
         const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
         constexpr u32 TW = TILE_WORDS;
         u32 a = tw[wm.i0], b = tw[wm.i1];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        constexpr bool DIRECT_REG_K8 = (K2 == 8u);
-#else
-        constexpr bool DIRECT_REG_K8 = false;
-#endif
-        if constexpr (DIRECT_REG_K8) {
+        if constexpr (K2 == 8u) {
             u32 hi = trellis::shf_l(b, a, 20u);
             lo8 = pack4_b1(mul1_b1(hi >> 16u), mul1_b1((hi >> 12u) & 0xFFFFu),
                            mul1_b1((hi >> 8u) & 0xFFFFu), mul1_b1(b >> 16u));
