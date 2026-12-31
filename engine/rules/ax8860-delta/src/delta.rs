@@ -1,10 +1,9 @@
 //! Gated DeltaNet lowering rule for AX8860P.
 
-use crate::{BEAT_BYTES, MAX_SLOTS, WIDTH_STEP, kept_kernel};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, LACKS, fp32_flag, pick_cores};
+use crate::{MAX_SLOTS, Stream, WIDTH_STEP, shrink_fit, stream_draft};
+use tessera_ax8860_axk::{Axk, Const, IDS_AXK, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
-use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Keeping, T, Term, Tree, plan_target};
 use tessera_sites::Delta;
 
 static KERNEL: Axk = Axk::including(include_str!("delta.axk"), &[("ids.axk", IDS_AXK)]);
@@ -51,28 +50,18 @@ fn compile_delta(
     row_tile: usize,
     seg_heads: usize,
 ) -> Option<&'static str> {
-    let mut dv = tile_dv.next_multiple_of(WIDTH_STEP);
-    while dv >= WIDTH_STEP {
-        let mut sh = seg_heads.max(1);
-        loop {
-            let mut p = params.to_vec();
-            p.extend([
-                ("wy", 0),
-                ("tile_dv", dv),
-                ("seg_heads", sh),
-                ("chunk_t", 16),
-            ]);
-            if let Some((text, _)) = KERNEL.largest_with(tree, &p, consts, "row_tile", row_tile) {
-                return Some(text);
-            }
-            if sh == 1 {
-                break;
-            }
-            sh /= 2;
-        }
-        dv = (dv / 2 / WIDTH_STEP) * WIDTH_STEP;
-    }
-    None
+    shrink_fit(tile_dv, seg_heads, |dv, sh| {
+        let mut p = params.to_vec();
+        p.extend([
+            ("wy", 0),
+            ("tile_dv", dv),
+            ("seg_heads", sh),
+            ("chunk_t", 16),
+        ]);
+        KERNEL
+            .largest_with(tree, &p, consts, "row_tile", row_tile)
+            .map(|(text, _)| text)
+    })
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -167,57 +156,33 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None
     };
 
-    let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
-    let mut read_forms = forms.to_vec();
-    if let Some((idx, [sl, pos])) = site.state {
-        reads.extend([Read::Node(sl), Read::Node(pos), Read::Kept(idx)]);
-        read_forms.extend([tree.node(sl).form, tree.node(pos).form, F32_FORM]);
-    }
     let out_len = site.out();
     let rows_total = if ragged { batch } else { site.seqs * batch };
-    let state_bytes = if ragged {
-        F32_FORM.bytes(site.seqs * site.heads * site.key_width * site.width)
-    } else {
-        0
-    };
     let work = rows_total * site.heads * site.key_width * site.width * (2 + 4 * site.householder);
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![
-            forms[0].bytes(tree.elements(q)) as f64,
-            forms[1].bytes(tree.elements(k)) as f64,
-            forms[2].bytes(tree.elements(v)) as f64,
-            state_bytes as f64,
-        ],
-        trip: Ops {
-            float: (6 * site.householder * 8) as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
+    Some(stream_draft(
+        tree,
+        Stream {
+            name: "ax8860_delta",
+            text,
+            commit_text,
+            keeping,
+            sizes: vec![site.seqs, batch, site.heads, site.key_width, site.width],
+            work,
+            inputs: site.reads.to_vec(),
+            streamed: vec![
+                forms[0].bytes(tree.elements(q)),
+                forms[1].bytes(tree.elements(k)),
+                forms[2].bytes(tree.elements(v)),
+            ],
+            state: site.state,
+            state_elems: site.seqs * site.heads * site.key_width * site.width,
+            trip_float: 6 * site.householder * 8,
+            lane_work: work,
+            cores,
+            out: node.form,
+            out_len,
         },
-        trips: work.div_ceil(8 * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: (node.form.bytes(out_len) + state_bytes) as f64,
-        ..Load::default()
-    };
-    let writes = if ragged {
-        vec![node.form, F32_FORM]
-    } else {
-        vec![node.form]
-    };
-    let base = AxKernel {
-        name: "ax8860_delta",
-        text,
-        sizes: vec![site.seqs, batch, site.heads, site.key_width, site.width],
-        work,
-        reads: read_forms,
-        writes,
-        load,
-    };
-    let kernel = kept_kernel(base, keeping, commit_text);
-    Some(vec![Draft::new(kernel, reads, out_len)])
+    ))
 }
 
 tessera_lower::rule!("ax8860_delta", propose, lacks = LACKS);
