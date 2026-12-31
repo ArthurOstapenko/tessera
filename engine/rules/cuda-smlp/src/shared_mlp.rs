@@ -54,12 +54,16 @@ tessera_lower::knob_table! {
 tessera_lower::knob_table! {
     kernel "shared_mlp" as DownTune;
     down_min_groups = 8, knob 1..=16;
+    down_min_groups = 16, chip "sm_89";
     evict, knob 0..=1, unset;
 }
 
 fn smlp_evict(knobs: &Knobs, target: Target<'_>) -> bool {
-    let default =
-        usize::from(target.chip.starts_with("sm_120") || target.chip.starts_with("sm_121"));
+    let default = usize::from(
+        target.chip.starts_with("sm_89")
+            || target.chip.starts_with("sm_120")
+            || target.chip.starts_with("sm_121"),
+    );
     DownTune::at(knobs, target).evict().unwrap_or(default) != 0
 }
 
