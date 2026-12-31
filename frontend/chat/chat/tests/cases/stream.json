@@ -525,6 +525,61 @@
     },
     {
       "kind": "parse",
+      "name": "stream_qwen35_prose_tag",
+      "parser": {
+        "format": "qwen35"
+      },
+      "chunks": [
+        "I will search for how ",
+        "<tool_call> is parsed.\n\n",
+        "<tool_call>\n<function=get_weather>\n",
+        "<parameter=city>\nKyiv\n</parameter>\n</function>\n</tool_call>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "started_at": 2,
+        "content": "I will search for how <tool_call> is parsed.\n\n",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": {
+              "city": "Kyiv"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_qwen35_prose_tag_text",
+      "parser": {
+        "format": "qwen35"
+      },
+      "chunks": [
+        "I will search for how ",
+        "<tool_call> is parsed.",
+        " Then I answer."
+      ],
+      "want": {
+        "content": "I will search for how <tool_call> is parsed. Then I answer.",
+        "events": [
+          [
+            "content",
+            "I will search for how "
+          ],
+          [
+            "content",
+            "<tool_call> is parsed."
+          ],
+          [
+            "content",
+            " Then I answer."
+          ]
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "stream_qwen35_tags",
       "parser": {
         "format": "qwen35"
