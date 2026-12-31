@@ -804,7 +804,7 @@ static inline void am_pf64_body(
 template <uint D, uint FMT>
 kernel void am_dec_m(AM_DEC_ARGS) {
     AM_MMA_SCRATCH(D)
-    threadgroup uint sm_r[32], sm_pos[32], sm_cnt;
+    threadgroup uint sm_r[128], sm_pos[128], sm_cnt;
     if (rows == 0u) return;
     constexpr uint STRIDE = D + 8u, DTILES = D / 32u;
     uint gqa = heads / kv_heads;
@@ -820,7 +820,7 @@ kernel void am_dec_m(AM_DEC_ARGS) {
             sm_r[0] = 0u; sm_pos[0] = positions[0]; sm_cnt = 1u;
         } else {
             uint cnt = 0u;
-            for (uint r = 0u; r < rows && cnt < 32u; r++) {
+            for (uint r = 0u; r < rows && cnt < 128u; r++) {
                 if (slots[r] == slot) {
                     sm_r[cnt] = r; sm_pos[cnt] = positions[r]; cnt++;
                 }

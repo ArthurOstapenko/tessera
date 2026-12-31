@@ -700,6 +700,7 @@ fn sunk_dec_bf16_io() {
     ];
     let (live, mut draws) = (metal_bf16(), Noise(503));
     let (s1, s2) = (["sunk_dec_metal:splits=1"], ["sunk_dec_metal:splits=2"]);
+    let sw = ["sunk_dec_metal:max_rows=128", "sunk_dec_metal:splits=2"];
     let ok = |p: &Plan, w| {
         let ns = kernels(p);
         ns.contains(&w) && !ns.contains(&"widen") && !ns.contains(&"narrow")
@@ -720,6 +721,7 @@ fn sunk_dec_bf16_io() {
                 (&[(0, 256, 1)][..], 257, &s1[..], KERNEL),
                 (&[(0, 257, 1)][..], 258, &s2[..], REDUCE),
                 (&[(0, 258, 8)][..], 266, &s2[..], REDUCE),
+                (&[(0, 266, 64)][..], 330, &sw[..], REDUCE),
             ] {
                 let ins = make_inputs(c, segs, &mut draws);
                 let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap();

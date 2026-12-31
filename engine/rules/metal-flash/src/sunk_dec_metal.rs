@@ -17,6 +17,7 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     min_keys = MIN_KEYS, knob 64..=4096;
     bq32, knob 0..=1, unset;
+    max_rows = MAX_ROWS, knob 1..=256;
 }
 
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -24,6 +25,7 @@ const WIDTH: usize = 128;
 const PART_STRIDE: usize = WIDTH + 4;
 const MIN_ROWS: usize = 1;
 const MAX_ROWS: usize = 32;
+const MAX_ROWS_CAP: usize = 256;
 const MIN_KEYS: usize = 256;
 const REDUCE_THREADS: usize = WIDTH;
 /// Keys one tile stages.
@@ -384,7 +386,7 @@ fn reduce_launches(k: &SunkDecReduce, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn fits(s: &Sizes, min_keys: usize) -> Option<u32> {
+fn fits(s: &Sizes, min_keys: usize, max_rows: usize) -> Option<u32> {
     if !s.ragged || s.from_list || s.width != WIDTH {
         return None;
     }
@@ -393,7 +395,7 @@ fn fits(s: &Sizes, min_keys: usize) -> Option<u32> {
         return None;
     }
     let rows = (s.len / s.width) / s.heads;
-    if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || s.keys.most() < min_keys {
+    if !(MIN_ROWS..=max_rows).contains(&rows) || s.keys.most() < min_keys {
         return None;
     }
     if !plain_io(s.q_form) || !plain_io(s.out_form) {
@@ -406,12 +408,12 @@ fn fits(s: &Sizes, min_keys: usize) -> Option<u32> {
 }
 
 pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (sunk, reads) = sited(tree, at, |s| fits(s, 64).is_some())?;
+    let (sunk, reads) = sited(tree, at, |s| fits(s, 64, MAX_ROWS_CAP).is_some())?;
     let sizes = sunk.0;
     let lists = sizes.len / sizes.width;
     let rows = lists / sizes.heads;
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
-    let kv_fmt = fits(&sizes, tune.min_keys())?;
+    let kv_fmt = fits(&sizes, tune.min_keys(), tune.max_rows())?;
     let [q, k, v, slots, pos, sinks, rel] = reads;
     let (rel_a, rel_b, rel_mode) = match rel {
         Read::Node(t) => match peel_rel(tree, &sizes, t) {

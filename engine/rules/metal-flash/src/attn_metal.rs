@@ -16,7 +16,7 @@ tessera_lower::knob_table! {
     splits, knob 1..=64, unset;
     split_goal, knob 1..=256, dynamic;
     split_min_keys = 512, knob 64..=4096;
-    prefill_min_rows = 17, knob 1..=64;
+    prefill_min_rows = 17, knob 1..=256;
 }
 
 const THREADS: usize = 256;
@@ -173,7 +173,7 @@ fn pf_smem(width: usize) -> usize {
 
 fn dec_smem(width: usize, multi: bool) -> usize {
     if multi {
-        mma_smem(width) + 260
+        mma_smem(width) + 1028
     } else {
         usize::from(width == 256) * 6 * width * 2 + (8 * width + 16) * 4
     }
@@ -512,9 +512,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let multi_128 = width == 128
         && gqa >= 8
-        && (1..=32).contains(&rows)
+        && (1..=128).contains(&rows)
         && (rows == 1 || seqs <= rows * 4)
-        && (rows < pf_min || (gqa >= 16 && pf_min == 17));
+        && (rows < pf_min || (rows <= 32 && gqa >= 16 && pf_min == 17));
     let mode = if multi_128 {
         Mode::Multi
     } else if rows >= pf_min {
