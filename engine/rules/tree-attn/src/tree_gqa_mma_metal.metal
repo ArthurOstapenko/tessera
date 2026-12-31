@@ -79,9 +79,26 @@ static inline float mtm_exp2_diff(float x, float m_max) {
     return (x == m_max) ? 1.0f : exp2(x - m_max);
 }
 
-template <uint D, uint NSG, uint KV_FMT>
+static inline void mtm_load_row_meta(
+    device const uint *slots, device const uint *positions, device const uint *tree_meta,
+    uint row, uint keys, uint back_win,
+    threadgroup uint &slot_o, threadgroup uint &from_o, threadgroup uint &base_o,
+    threadgroup uint &hi_o, threadgroup uint &anc_lo_o, threadgroup uint &anc_hi_o) {
+    uint pos = positions[row];
+    uint from = (back_win < 0xFFFFFFFFu && pos > back_win) ? (pos - back_win) : 0u;
+    ulong moff = ulong(row) * 3ul;
+    uint base = tree_meta[moff];
+    slot_o = slots[row];
+    from_o = from;
+    base_o = base;
+    hi_o = (base <= 0xFFFFFFBFu && base + 64u < keys) ? (base + 64u) : keys;
+    anc_lo_o = tree_meta[moff + 1ul];
+    anc_hi_o = tree_meta[moff + 2ul];
+}
+
+template <uint D, uint NSG, uint KV_FMT, uint STRIDE = D>
 static inline void mtm_stage_dense(
-    threadgroup bfloat dst[MTM_BK][D], device const uchar *src, uint slot, uint kvh,
+    threadgroup bfloat dst[MTM_BK][STRIDE], device const uchar *src, uint slot, uint kvh,
     uint kv_heads, uint ctx, uint sh, device const uint *pt, uint k0, uint live, uint tid) {
     constexpr uint T_PER_ROW = D / 8u;
     constexpr uint STEP = (NSG * 32u) / T_PER_ROW;
@@ -264,19 +281,10 @@ static inline void mtm_body(
         if (tid < live_q) {
             uint row = (from_list != 0u) ? row_fixed : ((q0 + tid) / group);
             uint head = kvh * group + ((from_list != 0u) ? (q0 + tid) : ((q0 + tid) % group));
-            uint sl = slots[row];
-            uint pos = positions[row];
-            uint from = (back_win < 0xFFFFFFFFu && pos > back_win) ? (pos - back_win) : 0u;
-            ulong moff = ulong(row) * 3ul;
-            uint base = tree_meta[moff];
-            uint hi = (base <= 0xFFFFFFBFu && base + 64u < keys) ? (base + 64u) : keys;
-            sm.slot_s[tid] = sl;
+            mtm_load_row_meta(
+                slots, positions, tree_meta, row, keys, back_win, sm.slot_s[tid], sm.from_s[tid],
+                sm.base_s[tid], sm.hi_s[tid], sm.anc_lo_s[tid], sm.anc_hi_s[tid]);
             sm.list_s[tid] = row * heads + head;
-            sm.from_s[tid] = from;
-            sm.base_s[tid] = base;
-            sm.hi_s[tid] = hi;
-            sm.anc_lo_s[tid] = tree_meta[moff + 1ul];
-            sm.anc_hi_s[tid] = tree_meta[moff + 2ul];
         } else {
             sm.slot_s[tid] = MTM_NONE;
             sm.list_s[tid] = 0u;

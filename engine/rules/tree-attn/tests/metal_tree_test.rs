@@ -57,6 +57,20 @@ fn metal_lowering_selects_native() {
     chk(BF16_FORM, Mask::Causal, [24, 8, 128], 0, mma);
     chk(FP8_FORM, Mask::Causal, [16, 1, 256], 64, mma);
     chk(F32_FORM, Mask::Back(255), [24, 8, 128], 0, vec);
+    let mut m4 = plat;
+    (m4.limits.msl_bfloat, m4.limits.tensor_ops) = (true, true);
+    for (kv, rows, pk, want) in [
+        (BF16_FORM, 16, 0, "metal_tree_gqa_tx"),
+        (FP8_FORM, 16, 0, "metal_tree_gqa_tx"),
+        (BF16_FORM, 2, 0, mma),
+        (BF16_FORM, 16, 64, mma),
+    ] {
+        let g = build(2048, [32, 2, 128], Mask::Causal, pk, false);
+        let d = Device::default()
+            .on(m4.clone())
+            .pinned(Pins::all(BF16_FORM).kept(kv));
+        assert!(has_step(&lp(&g, rows, 540, &d), want));
+    }
 }
 
 #[test]
@@ -80,6 +94,9 @@ fn metal_tree_gqa_parity() {
         let (dm, dc) = (mkd(io, None), mkd(F32_FORM, Some("cpu_tree_attend")));
         let (p, c) = (lp2(&g, pre_n, m, &dm), lp2(&g, pre_n, m, &dc));
         assert!(!has_step(&p[1], "tree_attend_portable"));
+        if dm.platform.limits.tensor_ops && d == 128 && (h / kvh).is_multiple_of(16) && pk == 0 {
+            assert!(has_step(&p[1], "metal_tree_gqa_tx"));
+        }
         let pre = mk([h, kvh, d], chain(pre_n), [pre_n, pk], sk, 7);
         let full = (1u64 << m) - 1;
         let meta = if nc {
@@ -101,6 +118,49 @@ fn metal_tree_gqa_parity() {
     run([24, 8, 128, 4096, 8, 0, 3], Mask::Causal, fp, f3);
     run([16, 1, 256, 288, 6, 96, 0], Mask::Causal, fp, f3);
     run([8, 2, 64, 64, 12, 0, 1], Mask::Back(31), f3, f3);
+    // Metal 4 BQ=128 paths: group=16, paged/dense, bf16/fp8, sinks, partial TG.
+    run([32, 2, 128, 2225, 16, 0, 2], Mask::Causal, bf, bf);
+    run([32, 2, 128, 524, 16, 0, 4], Mask::Back(511), fp, f3);
+    run([32, 2, 128, 4096, 8, 0, 3], Mask::Causal, bf, f3);
+    run([32, 2, 128, 200, 4, 0, 0], Mask::Causal, bf, bf);
+    run([32, 2, 128, 96, 4, 0, 0], Mask::Causal, bf, bf);
+}
+
+#[test]
+fn metal_tree_tx_multislot() {
+    let Some(s) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    let mut dm = Device::guess(&s).pinned(Pins::all(BF16_FORM).kept(BF16_FORM));
+    if !dm.platform.limits.tensor_ops {
+        return;
+    }
+    dm.kept = &kept::PAGED16;
+    let mut dc = Device::guess(&s)
+        .pinned(Pins::all(F32_FORM).kept(BF16_FORM))
+        .favoring("cpu_tree_attend");
+    dc.kept = &kept::PAGED16;
+    let g = gqa_graph(2, 640, [32, 2, 128], Mask::Causal, None, 0);
+    let (p, c) = (lp2(&g, 512, 12, &dm), lp2(&g, 512, 12, &dc));
+    assert!(has_step(&p[1], "metal_tree_gqa_tx"));
+    let pre_sl: Vec<u32> = (0..512).map(|i| (i / 256) as u32).collect();
+    let pre_po: Vec<u32> = (0..512).map(|i| (i % 256) as u32).collect();
+    let pre_mt: Vec<u32> = pre_po.iter().flat_map(|&p| [p + 1, 0, 0]).collect();
+    let pre = mk([32, 2, 128], [pre_sl, pre_po, pre_mt], [512, 0], false, 31);
+    let par = [-1, 0, 0, 1, 2, 3];
+    let mut sl = Vec::with_capacity(12);
+    let mut po = Vec::with_capacity(12);
+    let mut mt = Vec::with_capacity(36);
+    for slot in 0..2u32 {
+        sl.extend([slot; 6]);
+        po.extend(256..262u32);
+        mt.extend(tree_meta(256, &par));
+    }
+    let tr = mk([32, 2, 128], [sl, po, mt], [262, 0], false, 47);
+    let got = run_seq(&s, &p.each_ref(), &[&pre, &tr], true);
+    let exp = run_seq(&s, &c.each_ref(), &[&pre, &tr], true);
+    let diff = max_diff(fl(&got[1]), fl(&exp[1]));
+    assert!(diff <= 8e-3, "tx multislot: {diff} > 0.008");
 }
 
 #[test]
