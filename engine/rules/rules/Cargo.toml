@@ -14,6 +14,7 @@ tessera-sites = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-ax8860-attention = { workspace = true }
 tessera-ax8860-delta = { workspace = true }
+tessera-ax8860-experts = { workspace = true }
 tessera-ax8860-linear = { workspace = true }
 tessera-ax8860-rows = { workspace = true }
 tessera-cpu = { workspace = true }

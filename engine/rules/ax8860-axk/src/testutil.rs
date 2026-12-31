@@ -142,6 +142,8 @@ impl Board {
 /// Runs a graph on the chip and the reference.
 pub struct Parity<'a> {
     graph: &'a Graph,
+    /// The graph for the chip. It can have bf16 ports.
+    pub planned: &'a Graph,
     weights: Vec<Tensor>,
     pub device: Device,
     board: Board,
@@ -154,6 +156,7 @@ impl<'a> Parity<'a> {
         let mut noise = Noise(1);
         Self {
             graph,
+            planned: graph,
             weights: weights(graph, &mut noise),
             device: device(pins),
             board: Board::default(),
@@ -174,7 +177,7 @@ impl<'a> Parity<'a> {
 
     /// Launches steps from `rules`. Returns the relative RMS error.
     pub fn step(&mut self, sizes: &[(DimName, u64)], inputs: &[Tensor], rules: &[&str]) -> f64 {
-        let plan = lower(self.graph, 0, sizes, &self.device).unwrap();
+        let plan = lower(self.planned, 0, sizes, &self.device).unwrap();
         let used: Vec<_> = plan.steps.iter().map(|s| s.rule).collect();
         assert_eq!(used, rules);
         let mut weights = self.weights.clone();

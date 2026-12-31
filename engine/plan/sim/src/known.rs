@@ -124,12 +124,15 @@ fn ax8860p_fit() -> Fit {
     const UNITS: f64 = 16.0;
     /// A queued task on 4 cores.
     const LAUNCH: f64 = 4.0e-5;
+    const CORES: f64 = 4.0;
+    /// Flops a second of the matrix units.
+    const TILE: f64 = 40.0e12;
     let step = CYCLE / FLOATS;
     let mut f = tuned_fit(
         [LAUNCH, 1.0e-11, step, step],
         [UNITS / step, CYCLE, CYCLE, 5.0e11],
-        [204.0e9, 144.0e9, 180.0e9, 40.0e12, 4.0],
-        [2.5e-8, 4.0e-10],
+        [204.0e9, 144.0e9, 180.0e9, TILE, CORES],
+        [2.5e-8, CORES / TILE],
     );
     f.cache = 1.92e6;
     f

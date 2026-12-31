@@ -23,9 +23,9 @@ pub use crate::mixers::{
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};
 pub use crate::norm_gate::{NormGate, PostGateNorm, norm_gate, post_gate_norm};
 pub use crate::picked::{
-    PICK_CAP, PickPost, PickedRows, PickedTrellis, TrellisPick, TurnPost, TurnedLinear, picked_ffn,
-    picked_rows, picked_trellis, picked_trellis_spec, push_picked_entry, push_typed, trellis_pick,
-    turned_linear,
+    PICK_CAP, PickKind, PickPost, PickedRows, PickedTrellis, TrellisPick, TurnPost, TurnedLinear,
+    picked_ffn, picked_rows, picked_trellis, picked_trellis_spec, push_picked_entry, push_typed,
+    trellis_pick, turned_linear,
 };
 pub use crate::route::{Bias, Gates, Route, WideTopK, route, wide_top_k};
 pub use crate::shared_mlp::{MlpPart, SharedMlp, shared_mlp};
@@ -742,6 +742,48 @@ pub fn moe_routed(bounded: &[Dim], [experts, top_k, hidden, ffn]: [u64; 4], gate
         x.matmul_rows(&m.pick(&set, &ids))
     };
     m.finish([(Role::Logits, &out.mix(bounded.len() as u32, &gates))])
+}
+
+#[derive(Weights)]
+struct ExpertLayer {
+    #[shape(Hidden, Hidden)]
+    before: Linear,
+    /// Gate and up matrices, one after the other.
+    #[shape(Experts, Hidden, Ffn * 2)]
+    pair: Linears,
+    #[shape(Experts, Ffn, Hidden)]
+    down: Linears,
+    #[shape(Hidden, Hidden)]
+    after: Linear,
+}
+
+/// Gated picked experts between two dense products.
+pub fn moe_layer(bounded: &[Dim], [experts, top_k, hidden, ffn]: [u64; 4]) -> Graph {
+    let fixed = [
+        (Experts, experts),
+        (TopK, top_k),
+        (Hidden, hidden),
+        (Ffn, ffn),
+    ];
+    let m = model(bounded, &fixed);
+    let w: ExpertLayer = declare(&m);
+    let picks = Port {
+        role: Role::Picks,
+        ty: TensorType::new([Rows, TopK], DType::U32),
+    };
+    let ports = [
+        rows_of(bounded, Hidden, DType::F32),
+        picks,
+        floats([Rows, TopK]),
+    ];
+    let [x, ids, gates] = m.entry(EntryKind::Forward, ports);
+    let x = x.matmul(&w.before);
+    let on = |set: &Linears| x.matmul_rows(&m.pick(set, &ids));
+    let gate = on(&w.pair.rows(0u64, Ffn)).act(Act::Silu);
+    let inner = gate.mul(&on(&w.pair.rows(Ffn, Ffn)));
+    let picked = inner.matmul_rows(&m.pick(&w.down, &ids));
+    let out = picked.mix(bounded.len() as u32, &gates).matmul(&w.after);
+    m.finish([(Role::Logits, &out)])
 }
 
 /// Appends a node to `g` and returns its id.
