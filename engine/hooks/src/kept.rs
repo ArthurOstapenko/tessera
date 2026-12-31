@@ -380,15 +380,14 @@ impl Kept {
         min != 0 && self.pool_pages() * 100 > min * percent && self.is_idle()
     }
 
-    /// Pages needed to admit `prompt_len` when pool is short.
+    /// Pages needed to admit `prompt_len` without evicting retained runs.
     pub fn grow_needed_for_admit(&self, prompt_len: usize) -> Option<usize> {
         if self.laned.is_none() || self.free.is_empty() {
             return None;
         }
         let page = self.pool.page_size();
-        let need_rows = self.need(prompt_len);
-        let need_pages = need_rows.div_ceil(page);
-        let shortfall = (self.pool.promised() + need_pages).saturating_sub(self.pool.spare());
+        let need_pages = self.need(prompt_len).div_ceil(page);
+        let shortfall = (self.pool.promised() + need_pages).saturating_sub(self.pool.free_pages());
         (shortfall > 0).then(|| self.pool.pages_total() + shortfall)
     }
 

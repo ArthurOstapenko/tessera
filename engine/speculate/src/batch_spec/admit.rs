@@ -1,7 +1,7 @@
 //! Whether a batch takes one more request.
 
 use super::{Admitted, BatchMtp, PrefillPhase, PrefillSeq, SeqMode, notify_kept};
-use crate::batch_dual::grow_admit_pool;
+use crate::batch_dual::grow_admit;
 use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, Error, Kept, pick_waiting};
 pub(crate) use tessera_speculate_core::admit::{Admit, Ask, Headroom};
 use tessera_speculate_core::follow::{replay_mtp_admit, sync_adopt};
@@ -62,10 +62,10 @@ impl BatchMtp<'_> {
             let (c, cuts) = (&mut self.core, &mut self.draft.coalesce_cuts);
             let q = (c.kept.as_mut(), &mut c.free, &c.waiting, start);
             let mut ok = |pool, ex| !paged || c.admit.admit(Ask::of(pool, busy, ex));
-            let (picked, need) = pick_waiting(q, &ls, cuts, cfg, reuse, &mut ok);
+            let (picked, grow) = pick_waiting(q, &ls, cuts, cfg, reuse, &mut ok);
             let Some((idx, ad, _)) = picked else {
-                if need > 0 && pregrow && out.is_empty() {
-                    grow_admit_pool(&mut self.core, self.draft.drafter, need, !busy)?;
+                if grow.0 > 0 && pregrow && out.is_empty() {
+                    grow_admit(&mut self.core, self.draft.drafter, grow, !busy)?;
                     pregrow = false;
                     continue;
                 }

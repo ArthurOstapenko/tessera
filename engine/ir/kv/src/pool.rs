@@ -224,6 +224,18 @@ impl Pool {
         self.free.len() + self.reclaimable
     }
 
+    /// Free pages held by no live or retained run.
+    pub fn free_pages(&self) -> usize {
+        self.free.len()
+    }
+
+    /// Physical pages that releasing `run` would immediately free.
+    pub fn sole_pages(&self, run: RunId) -> usize {
+        self.run(run).map_or(0, |r| {
+            r.pages.iter().filter(|&&p| self.holders(p) == 1).count()
+        })
+    }
+
     /// Whether the pool has a free page.
     pub fn has_free(&self) -> bool {
         !self.free.is_empty()
@@ -279,8 +291,13 @@ impl Pool {
         Ok(self.add(run))
     }
 
-    /// A live run that shares the first `rows` of `source`.
-    pub fn fork(&mut self, source: RunId, rows: usize, worst: usize) -> Result<RunId, Error> {
+    /// Extra and pinned pages to fork `rows` from `source`.
+    pub fn fork_need(
+        &self,
+        source: RunId,
+        rows: usize,
+        worst: usize,
+    ) -> Result<(usize, usize), Error> {
         let src = self.run(source)?;
         if rows > src.rows {
             return Err(Error::PastSource(src.rows));
@@ -300,8 +317,15 @@ impl Pool {
             && shared.len() == src.pages.len()
             && shared.last().is_some_and(|p| self.holders(*p) == 1);
         let need = self.span(worst) - shared.len() + mine as usize + theirs as usize;
+        Ok((need, lost))
+    }
+
+    /// A live run that shares the first `rows` of `source`.
+    pub fn fork(&mut self, source: RunId, rows: usize, worst: usize) -> Result<RunId, Error> {
+        let (need, lost) = self.fork_need(source, rows, worst)?;
         self.fits(need, lost)?;
-        let (key, pages, kept) = (src.key, shared.to_vec(), src.retained);
+        let src = self.run(source)?;
+        let (key, pages, kept) = (src.key, src.pages[..self.span(rows)].to_vec(), src.retained);
         for &p in &pages {
             self.hold_live(p);
         }

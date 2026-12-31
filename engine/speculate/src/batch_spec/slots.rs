@@ -24,14 +24,24 @@ impl BatchCore<'_> {
 
     /// Expands the target paged KV pool when `front_len` needs headroom.
     pub fn grow_target_kv(&mut self, front_len: usize) -> Result<(), Error> {
-        let Some(need) = self
+        let Some(soft) = self
             .kept
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(front_len))
         else {
             return Ok(());
         };
-        crate::batch_dual::dual_grow_kv_pool(self, &mut (), need, false)?;
+        let hard = self
+            .kept
+            .as_ref()
+            .and_then(|k| k.admit_hard_grow(front_len))
+            .unwrap_or(0);
+        if soft > hard {
+            crate::batch_dual::dual_grow_kv_pool(self, &mut (), soft, false)?;
+        }
+        if hard > self.kept.as_ref().map_or(0, Kept::pool_pages) {
+            crate::batch_dual::dual_grow_kv_pool(self, &mut (), hard, false)?;
+        }
         Ok(())
     }
 

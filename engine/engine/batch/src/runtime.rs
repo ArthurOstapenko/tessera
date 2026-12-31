@@ -138,6 +138,16 @@ impl<H: Host> Batch<'_, H> {
         }
     }
 
+    pub(super) fn best_effort_admit(&mut self, soft: usize, hard: usize) -> Result<(), Error> {
+        if soft > hard {
+            self.best_effort_grow(soft)?;
+        }
+        if hard > self.kept.as_ref().map_or(0, Kept::pool_pages) {
+            self.best_effort_grow(hard)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn maybe_shrink_kv_pool(&mut self) -> Result<(), Error> {
         let (keep, min) = (self.engine.keep_percent(), self.engine.min_pool_pages());
         if self.busy()

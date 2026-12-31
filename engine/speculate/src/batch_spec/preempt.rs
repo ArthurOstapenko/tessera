@@ -660,13 +660,24 @@ impl BatchMtp<'_> {
     ) -> Result<Option<ExactAdopt>, Error> {
         let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
-        if let Some(need) = self
+        if let Some(soft) = self
             .core
             .kept
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(tokens.len()))
         {
-            self.grow_kv_pool(need, true)?;
+            let hard = self
+                .core
+                .kept
+                .as_ref()
+                .and_then(|k| k.admit_hard_grow(tokens.len()))
+                .unwrap_or(0);
+            if soft > hard {
+                self.grow_kv_pool(soft, true)?;
+            }
+            if hard > self.core.kept.as_ref().map_or(0, Kept::pool_pages) {
+                self.grow_kv_pool(hard, true)?;
+            }
         }
         let Some(kept) = &mut self.core.kept else {
             return Ok(self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0)));

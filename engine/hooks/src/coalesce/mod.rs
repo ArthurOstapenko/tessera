@@ -171,6 +171,9 @@ pub type WaitQueue<'a, S> = (
     usize,
 );
 
+/// Result of `pick_waiting`: optional adoption and `(soft, hard)` grow pages.
+pub type WaitPick = (Option<(usize, ExactAdopt, usize)>, (usize, usize));
+
 /// Scans `waiting` from `start`, recording cuts into `cuts` on hold.
 pub fn pick_waiting<S>(
     (mut kept, free, waiting, start): WaitQueue<'_, S>,
@@ -179,7 +182,7 @@ pub fn pick_waiting<S>(
     cfg: CoalesceCfg,
     allow_reuse: bool,
     mut allow: impl FnMut(tessera_kv::Stats, usize) -> bool,
-) -> (Option<(usize, ExactAdopt, usize)>, usize) {
+) -> WaitPick {
     for (idx, (req, _)) in waiting.iter().enumerate().skip(start) {
         let plen = req.tokens.len();
         let vis = req.visual.is_some();
@@ -204,7 +207,7 @@ pub fn pick_waiting<S>(
             return (
                 free.pop()
                     .map(|slot| (idx, ExactAdopt::plain(slot, 0), limit)),
-                0,
+                (0, 0),
             );
         };
         let can = cfg.can_coalesce && plain;
@@ -222,12 +225,12 @@ pub fn pick_waiting<S>(
                 let most = cuts.most;
                 add_cut(&mut cuts[slot as usize], target, most);
             }
-            PlaceResult::Adopt(ad) => return (Some((idx, ad, limit)), 0),
-            PlaceResult::Grow(need) => return (None, need),
-            PlaceResult::Full => return (None, 0),
+            PlaceResult::Adopt(ad) => return (Some((idx, ad, limit)), (0, 0)),
+            PlaceResult::Grow(soft, hard) => return (None, (soft, hard)),
+            PlaceResult::Full => return (None, (0, 0)),
         }
     }
-    (None, 0)
+    (None, (0, 0))
 }
 
 /// Outcome of trying live coalescing or standard slot placement.
@@ -236,8 +239,8 @@ enum PlaceResult {
     Hold(u32, usize),
     /// Adopted or live-forked slot ready to run.
     Adopt(ExactAdopt),
-    /// Caller should grow pool to `usize` pages and retry.
-    Grow(usize),
+    /// Caller should grow pool (`soft`, `hard`) pages and retry.
+    Grow(usize, usize),
     /// No slot or headroom currently available.
     Full,
 }
@@ -283,24 +286,26 @@ fn place_coalesce(
         snap,
     } = plan
     {
+        if kept.namespace(src_slot) != Some(ns) {
+            return PlaceResult::Full;
+        }
+        if cfg.pregrow
+            && let Some((soft, hard)) = kept.fork_live_grow(src_slot, skip, req.tokens.len())
+        {
+            return PlaceResult::Grow(soft, hard);
+        }
         let tail = req.tokens.len().saturating_sub(skip);
         if allow(tail)
-            && kept.namespace(src_slot) == Some(ns)
             && let Some(ad) = kept.fork_live_exact(src_slot, skip, snap, req.tokens.len())
         {
             return PlaceResult::Adopt(ad);
         }
-        if cfg.pregrow
-            && let Some(need) = kept.grow_needed_for_admit(tail.max(1))
-        {
-            return PlaceResult::Grow(need);
-        }
         return PlaceResult::Full;
     }
     if cfg.pregrow
-        && let Some(need) = kept.grow_needed_for_admit(req.tokens.len())
+        && let Some((soft, hard)) = kept.admit_grow_key(key, limit, (cfg.exact, drop))
     {
-        return PlaceResult::Grow(need);
+        return PlaceResult::Grow(soft, hard);
     }
     let extra = kept.admit_key_need(key, limit, drop);
     if !allow(extra) {
@@ -563,6 +568,178 @@ impl SnapTrack {
 }
 
 impl Kept {
+    /// Hard minimum pool pages required to admit `prompt_len`.
+    pub fn admit_hard_grow(&self, prompt_len: usize) -> Option<usize> {
+        if self.laned.is_none() || self.free.is_empty() {
+            return None;
+        }
+        let page = self.pool.page_size();
+        let need = self.need(prompt_len).div_ceil(page);
+        let short = (self.pool.promised() + need).saturating_sub(self.pool.spare());
+        (short > 0).then(|| self.pool.pages_total() + short)
+    }
+
+    /// Best-effort and required pool sizes to admit `prompt`.
+    pub fn admit_grow(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        mode: (bool, usize),
+        ns: SteerNamespace,
+    ) -> Option<(usize, usize)> {
+        self.admit_grow_key((&crate::kept::text_key(prompt), ns), limit, mode)
+    }
+
+    pub(crate) fn admit_grow_key(
+        &mut self,
+        key @ (prompt, _): Prompt<'_>,
+        limit: usize,
+        (exact, drop): (bool, usize),
+    ) -> Option<(usize, usize)> {
+        if self.laned.is_none() || self.free.is_empty() {
+            return None;
+        }
+        let page = self.pool.page_size();
+        let need = self.need(prompt.len()).div_ceil(page);
+        let promised = self.pool.promised();
+        let total = self.pool.pages_total();
+        let hard_short = (promised + need).saturating_sub(self.pool.spare());
+        let shared = if limit > 0 {
+            self.best_exact_len(key, limit, drop, exact)
+        } else {
+            0
+        };
+        let evicted = if exact && shared == 0 {
+            let slot = self.free[self.pick_miss_slot()];
+            self.exact[slot as usize]
+                .as_ref()
+                .map_or(0, |e| self.pool.sole_pages(e.run))
+        } else {
+            0
+        };
+        let extra = need.saturating_sub(shared / page);
+        let soft_short = (promised + extra).saturating_sub(self.pool.free_pages() + evicted);
+        let hard = if hard_short > 0 {
+            total + hard_short
+        } else {
+            0
+        };
+        let soft = if soft_short > 0 {
+            total + soft_short
+        } else {
+            0
+        }
+        .max(hard);
+        (soft > 0).then_some((soft, hard))
+    }
+
+    /// Batch `(batch_soft, first_soft, first_hard)` grow pages for queued prompts.
+    pub fn admit_batch_grow<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = (&'a [u32], usize, SteerNamespace)>,
+        (exact, already_busy, max_pages): (bool, bool, usize),
+        mut allow: impl FnMut(tessera_kv::Stats, bool, usize) -> bool,
+    ) -> Option<(usize, usize, usize)> {
+        if self.laned.is_none() || self.free.is_empty() {
+            return None;
+        }
+        let (page, total) = (self.pool.page_size(), self.pool.pages_total());
+        let (promised, free_pages) = (self.pool.promised(), self.pool.free_pages());
+        let slots = self.free.len();
+        let mut sim = self.pool.stats();
+        let (mut cum_extra, mut evicted_0) = (0usize, 0usize);
+        let (mut first, mut batch_soft) = ((0usize, 0usize), 0usize);
+        for (idx, (prompt, limit, ns)) in items.into_iter().take(slots).enumerate() {
+            let key = crate::kept::text_key(prompt);
+            let extra_rows = self.admit_key_need((&key, ns), limit, 0);
+            if idx > 0 && !allow(sim, true, extra_rows) {
+                break;
+            }
+            let need = self.need(prompt.len()).div_ceil(page);
+            let shared = if limit > 0 {
+                self.best_exact_len((&key, ns), limit, 0, exact)
+            } else {
+                0
+            };
+            let extra = need.saturating_sub(shared / page);
+            if idx == 0 {
+                if exact && shared == 0 {
+                    let slot = self.free[self.pick_miss_slot()];
+                    evicted_0 = self.exact[slot as usize]
+                        .as_ref()
+                        .map_or(0, |e| self.pool.sole_pages(e.run));
+                }
+                let hard_short = (promised + need).saturating_sub(self.pool.spare());
+                let soft_short = (promised + extra).saturating_sub(free_pages + evicted_0);
+                let hard = if hard_short > 0 {
+                    total + hard_short
+                } else {
+                    0
+                };
+                let soft = if soft_short > 0 {
+                    total + soft_short
+                } else {
+                    0
+                }
+                .max(hard);
+                first = (soft, hard);
+                batch_soft = soft;
+                sim.size = sim.size.max(batch_soft.min(max_pages) * page);
+                if already_busy && !allow(sim, true, extra_rows) {
+                    break;
+                }
+            }
+            cum_extra += extra;
+            let soft_short = (promised + cum_extra).saturating_sub(free_pages + evicted_0);
+            if soft_short > 0 {
+                batch_soft = batch_soft.max(total + soft_short);
+            }
+            sim.worst += need * page;
+            sim.size = sim.size.max(batch_soft.min(max_pages) * page);
+        }
+        (batch_soft > 0).then_some((batch_soft, first.0, first.1))
+    }
+
+    /// Best-effort and required pool sizes to live-fork `skip` rows.
+    pub(crate) fn fork_live_grow(
+        &self,
+        src: u32,
+        skip: usize,
+        prompt_len: usize,
+    ) -> Option<(usize, usize)> {
+        if self.laned.is_none()
+            || self.ring_slack != usize::MAX
+            || self.free.is_empty()
+            || skip == 0
+        {
+            return None;
+        }
+        let src_run = self.runs.get(src as usize).copied().flatten()?;
+        let (fork_need, lost) = self
+            .pool
+            .fork_need(src_run, skip, self.need(prompt_len))
+            .ok()?;
+        let dst = self.free[self.pick_miss_slot()];
+        let evicted = self.exact[dst as usize]
+            .as_ref()
+            .map_or(0, |e| self.pool.sole_pages(e.run));
+        let (promised, total) = (self.pool.promised(), self.pool.pages_total());
+        let hard_short = (promised + fork_need + lost).saturating_sub(self.pool.spare());
+        let soft_short = (promised + fork_need).saturating_sub(self.pool.free_pages() + evicted);
+        let hard = if hard_short > 0 {
+            total + hard_short
+        } else {
+            0
+        };
+        let soft = if soft_short > 0 {
+            total + soft_short
+        } else {
+            0
+        }
+        .max(hard);
+        (soft > 0).then_some((soft, hard))
+    }
+
     /// Longest cached prefix currently available on free or indexed runs.
     fn best_exact_len(&mut self, key: Prompt<'_>, limit: usize, drop: usize, exact: bool) -> usize {
         if !exact {

@@ -147,7 +147,7 @@ fn pick(
     ls: &[CoalesceLeader<'_>],
     cfg: CoalesceCfg,
     allow: impl Fn(tessera_kv::Stats, usize) -> bool,
-) -> (Option<(usize, crate::ExactAdopt, usize)>, usize) {
+) -> super::WaitPick {
     let (mut free, mut cuts) = (Vec::new(), CoalesceCuts::new(4, |_, _| None));
     pick_waiting((Some(k), &mut free, q, 0), ls, &mut cuts, cfg, true, allow)
 }
@@ -184,7 +184,7 @@ fn pick_waiting_edge_cases() {
     let mut waiting = VecDeque::from([req(foll.clone()), req(vec![5u32; 16])]);
     let batch = CoalesceCfg::batch(true, true, true);
     let (picked, need) = pick(&mut fit_kept, &waiting, &ls, batch, |_, _| true);
-    assert_eq!(need, 0);
+    assert_eq!(need, (0, 0));
     let (idx, ad, _) = picked.expect("live fork fits in 90 pages without growth");
     assert_eq!((idx, ad.skip), (0, 1088));
     fit_kept.finish(ad.slot, Vec::new());
@@ -201,8 +201,8 @@ fn pick_waiting_edge_cases() {
     cap_kept.finish_exact_snaps(warm.slot, base[..704].to_vec(), vec![(704, 6)], 704);
     let busy = cap_kept.admit_exact_snap(&vec![9u32; 768], 0).unwrap();
     waiting.pop_back();
-    let (r1, need) = pick(&mut cap_kept, &waiting, &[], batch, |_, _| true);
-    assert!(r1.is_none() && need > 96);
+    let (r1, (soft, hard)) = pick(&mut cap_kept, &waiting, &[], batch, |_, _| true);
+    assert!(r1.is_none() && soft > 96 && hard > 96);
     let no_pre = batch.with_pregrow(false);
     let (r2, _) = pick(&mut cap_kept, &waiting, &[], no_pre, |_, _| true);
     assert!(r2.is_none());

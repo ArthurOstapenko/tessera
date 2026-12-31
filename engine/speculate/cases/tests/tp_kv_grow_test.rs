@@ -17,7 +17,7 @@ kv_cases! {
     tp_kv_proto => [
         tp_mixed_layout, tp_peer_rollback, tp_rollback_inconsistent, tp_peer_min_shrink,
         tp_open_pool_mismatch, tp_open_tier_mismatch, tp_unranked_required_cap,
-        tp_dflash_spec_boundary, tp_dual_selector_slots, tp_dfly_reuse_mismatch,
+        tp_admit_pregrow, tp_admit_pregrow_edges, tp_dflash_spec_boundary, tp_dual_selector_slots, tp_dfly_reuse_mismatch,
         tp_dfly_visual_replay, tp_mtp_paused_headroom,
     ];
     tp_dfly_edge => [

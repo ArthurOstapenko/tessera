@@ -6,6 +6,7 @@ use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf};
 use tessera_lower::Writer;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 pub(crate) use tessera_speculate_core::adaptive::{alloc_batch_drafts, init_adaptive, taps_slice};
+use tessera_speculate_core::admit::Ask;
 use tessera_speculate_core::follow::{pool_shape, sync_bytes_eq};
 pub use tessera_speculate_core::pool::{KeptPeer, check_ranked_pool};
 use tessera_speculate_core::pool::{
@@ -78,6 +79,23 @@ pub fn dual_grow_kv_pool(
 ) -> Result<bool, Error> {
     let cfg = (min_pages, core.pool[0]);
     dual_grow_pool(&mut *core.target, &mut core.kept, peer, cfg, sync)
+}
+
+/// Pre-grows best-effort before enforcing hard admission capacity.
+pub(crate) fn grow_admit(
+    core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
+    (soft, hard): (usize, usize),
+    required: bool,
+) -> Result<bool, Error> {
+    let mut grew = false;
+    if soft > hard {
+        grew |= grow_admit_pool(core, peer, soft, false)?;
+    }
+    if hard > core.kept.as_ref().map_or(0, Kept::pool_pages) {
+        grew |= grow_admit_pool(core, peer, hard, required)?;
+    }
+    Ok(grew)
 }
 
 /// Broadcasts admission KV growth before entering collective resize.
@@ -324,24 +342,78 @@ pub fn admit_kept_queue(
     let exact = reuse && core.target.exact_tail_reusable();
     let mut out = Vec::new();
     let c_max = core.target.bounded_c_max();
-    while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
-        let front_len = c_max.map_or(raw_len, |c| raw_len.min(c));
-        if out.is_empty()
-            && let Some(need) = core
+    let gated = core.target.lanes().is_some() && c_max.is_none();
+    let max_pages = dual_max_pool_pages(core, peer);
+    let mut grow_capped = core
+        .kept
+        .as_ref()
+        .is_none_or(|k| k.pool_pages() >= max_pages);
+    if !core.waiting.is_empty()
+        && let Some((batch_soft, first_soft, first_hard)) = core.kept.as_mut().and_then(|k| {
+            let items = core.waiting.iter().map(|(r, _)| {
+                let raw_len = r.tokens.len();
+                let front_len = c_max.map_or(raw_len, |c| raw_len.min(c));
+                let ok = reuse && r.visual.is_none() && r.prompt_logprobs.is_none();
+                let limit = (usize::from(ok) * raw_len.saturating_sub(1)).min(front_len);
+                (&r.tokens[..front_len], limit, r.steering.namespace)
+            });
+            k.admit_batch_grow(items, (exact, already_busy, max_pages), |pool, busy, ex| {
+                !gated || core.admit.admit(Ask::of(pool, busy, ex))
+            })
+        })
+    {
+        if batch_soft > first_soft.max(first_hard) {
+            grow_admit_pool(core, peer, batch_soft, false)?;
+            if core
                 .kept
                 .as_ref()
-                .and_then(|k| k.grow_needed_for_admit(front_len))
-        {
-            grow_admit_pool(core, peer, need, !already_busy)?;
+                .is_some_and(|k| k.pool_pages() < batch_soft)
+            {
+                grow_capped = true;
+            }
         }
-        let (busy, gated) = (
-            already_busy || !out.is_empty(),
-            core.target.lanes().is_some() && c_max.is_none(),
-        );
-        let (req, _) = core.waiting.front().expect("waiting request");
-        let ok = reuse && req.visual.is_none() && req.prompt_logprobs.is_none();
+        let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
+        if first_soft > cur || first_hard > cur {
+            grow_admit(core, peer, (first_soft, first_hard), !already_busy)?;
+            if core
+                .kept
+                .as_ref()
+                .is_some_and(|k| k.pool_pages() < first_soft)
+            {
+                grow_capped = true;
+            }
+        }
+    }
+    while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
+        let front_len = c_max.map_or(raw_len, |c| raw_len.min(c));
+        let (ok, ns) = core
+            .waiting
+            .front()
+            .map(|(r, _)| {
+                (
+                    reuse && r.visual.is_none() && r.prompt_logprobs.is_none(),
+                    r.steering.namespace,
+                )
+            })
+            .expect("waiting request");
         let limit = usize::from(ok) * raw_len.saturating_sub(1);
-        let ns = req.steering.namespace;
+        if !out.is_empty()
+            && !grow_capped
+            && core.kept.as_mut().is_some_and(|k| {
+                let (req, _) = core.waiting.front().expect("waiting request");
+                k.admit_grow(
+                    &req.tokens[..front_len],
+                    limit.min(front_len),
+                    (exact, 0),
+                    ns,
+                )
+                .is_some_and(|(soft, _)| soft > k.pool_pages())
+            })
+        {
+            break;
+        }
+        let busy = already_busy || !out.is_empty();
+        let (req, _) = core.waiting.front().expect("waiting request");
         let extra = core.kept.as_mut().map_or(front_len, |k| {
             k.admit_need(&req.tokens[..front_len], limit.min(front_len), 0, ns)
         });

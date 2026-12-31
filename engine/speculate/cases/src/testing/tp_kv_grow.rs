@@ -156,7 +156,7 @@ pub struct CollectiveKvHooks<'a> {
     min_pages: usize,
     pub max_pages: usize,
     gate: Option<Arc<ResizeGate>>,
-    fail_over: Option<usize>,
+    pub(super) fail_over: Option<usize>,
     pub(super) fail_wire: bool,
     pub(super) anchor_xor: u32,
     pub resizes: Vec<usize>,

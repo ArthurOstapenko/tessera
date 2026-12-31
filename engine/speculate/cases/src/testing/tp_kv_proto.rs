@@ -13,11 +13,13 @@ use tessera_engine::kv::{Aged, Error as KvError, PageCopy};
 use tessera_engine::testing::{host_settings, image, req, two_place};
 use tessera_engine::{Engine, Graph, Recipe};
 use tessera_engine_hooks::{
-    Allowed, Edit, Error, Head, Hooks, Kept, Lanes, Pick, Row, TapsBuf, VerifyOut, sample::Sampler,
+    Allowed, CoalesceCfg, CoalesceCuts, CoalesceLeader, Edit, Error, Head, Hooks, Kept, Lanes,
+    Pick, Row, TapsBuf, VerifyOut, pick_waiting, sample::Sampler,
 };
 use tessera_lower::Slot;
 use tessera_models::{dflash, mla, mtp};
 use tessera_run::{Error as RunError, Profile, Run};
+use tessera_speculate::round::admit_kept_queue;
 use tessera_speculate::{
     BatchCore, BatchMtp, CostModel, Drafter, DualSelector, KeptPeer, ModeTokens, MtpDrafter,
     SpecLen, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
@@ -299,6 +301,326 @@ pub fn tp_unranked_required_cap() {
         grow_admit_pool(&mut c, &mut (), 3, true),
         Err(Error::Kept(KvError::NoRoom(_)))
     ));
+}
+/// Admission pre-grows before evicting retained runs and falls back cleanly.
+pub fn tp_admit_pregrow() {
+    let (ns, f0, f1) = (Default::default(), vec![1u32; 144], vec![2u32; 144]);
+    let mut hit0 = f0.clone();
+    hit0.push(3);
+    for exact in [false, true] {
+        let mut k = Kept::paged(4, 1024, 16, 16);
+        let a0 = k.admit_scoped(&f0, 0, (exact, 0), ns).unwrap();
+        k.grow(a0.slot, 144).unwrap();
+        match exact {
+            true => k.finish_exact_snaps(a0.slot, f0.clone(), vec![(144, 4)], 144),
+            false => k.finish(a0.slot, f0.clone()),
+        }
+        assert_eq!(k.grow_needed_for_admit(144), Some(18));
+        assert_eq!(k.admit_grow(&hit0, 144, (exact, 0), ns), None);
+        assert_eq!(k.admit_grow(&f1, 143, (exact, 0), ns), Some((18, 0)));
+        assert_eq!(
+            k.admit_grow(&vec![2u32; 288], 0, (exact, 0), ns),
+            Some((27, 18))
+        );
+        assert_eq!(k.grow_target(18, 16, 200), None);
+        let (_, target) = k.grow_target(18, 64, 200).unwrap();
+        k.expand(target);
+        let a1 = k.admit_scoped(&f1, 143, (exact, 0), ns).unwrap();
+        k.grow(a1.slot, 144).unwrap();
+        assert_eq!(k.totals().pool.kept_runs, 1);
+        assert_eq!(
+            k.admit_scoped(&hit0, 144, (exact, 0), ns).unwrap().skip,
+            144
+        );
+    }
+    let mut solo = Kept::paged(1, 1024, 16, 16);
+    let s0 = solo.admit_scoped(&f0, 0, (true, 0), ns).unwrap();
+    solo.grow(s0.slot, 144).unwrap();
+    solo.finish_exact_snaps(s0.slot, f0, vec![(144, 4)], 144);
+    assert_eq!(solo.admit_grow(&f1, 143, (true, 0), ns), None);
+    let (p0, p1) = (vec![1u32; 24], vec![2u32; 24]);
+    let run = |max: usize, on_resize: Option<ResizeFn>, prompt: Vec<u32>| {
+        let [link, _] = pair_links();
+        let mut h = StubHooks {
+            rank: None,
+            link,
+            lanes: Some(Lanes::new(8, 8, 2, 4)),
+            min: 4,
+            max,
+            on_resize,
+        };
+        let mut c = BatchCore::new(&mut h, 2, 64, true);
+        c.pool = [200, 100];
+        let k = c.kept.as_mut().unwrap();
+        let (s0, _) = k.admit(&p0, 0).unwrap();
+        k.grow(s0, p0.len()).unwrap();
+        k.finish(s0, p0.clone());
+        c.waiting.push_back((req(&prompt, 1), Box::new(|_| true)));
+        admit_kept_queue(&mut c, &mut (), false, true).map(|adm| {
+            let k = c.kept.as_mut().unwrap();
+            k.grow(adm[0].slot, prompt.len()).unwrap();
+            (k.pool_pages(), k.totals().pool.kept_runs)
+        })
+    };
+    assert_eq!(run(8, None, p1.clone()).unwrap(), (8, 1));
+    assert_eq!(run(4, None, p1.clone()).unwrap(), (4, 0));
+    let oom = Some(Box::new(|_| Err(over_budget(1))) as ResizeFn);
+    assert_eq!(run(8, oom, p1).unwrap(), (4, 0));
+    let mid = Some(Box::new(|t| if t > 8 { Err(over_budget(t)) } else { Ok(t) }) as ResizeFn);
+    assert_eq!(run(16, mid, vec![2u32; 56]).unwrap(), (8, 0));
+    assert!(matches!(
+        run(4, None, vec![2u32; 40]),
+        Err(Error::Kept(KvError::NoRoom(_)))
+    ));
+    let (g, w) = tessera_engine::testing::toy_decoder(4, 4096, 41);
+    let mut shape = tessera_engine::Knobs::default();
+    shape.parse("kv:initial_rows=1024").unwrap();
+    shape.parse("kv:grow_percent=101").unwrap();
+    let rec = Recipe {
+        kept: Engine::paged_layout(),
+        kept_rows: Some(4096),
+        shape,
+        ..Recipe::default()
+    };
+    let (b0, b1) = (vec![1u32; 1024], vec![2u32; 1088]);
+    let bytes_at = |pages: usize, prompt: &[u32]| {
+        let mut e = tessera_engine::testing::open_engine(&g, &w, 4096, &rec, &Default::default());
+        tessera_engine::testing::set_pool_pages(&mut e, pages, 64);
+        let mut b = tessera_engine::Batch::new(&mut e, Box::new(tessera_engine::Fair));
+        b.budget(16);
+        let evs = tessera_engine::testing::answer(&mut b, req(prompt, 2));
+        assert_eq!(tessera_engine::testing::collect_ids(&evs).len(), 2);
+        e.bytes()
+    };
+    let (hard_b, soft_b) = (bytes_at(18, &b1), bytes_at(33, &[1]));
+    assert!(soft_b > hard_b, "{soft_b} <= {hard_b}");
+    let cfg = tessera_engine::Settings {
+        memory: tessera_engine::Memory::Bytes(hard_b),
+        ..Default::default()
+    };
+    let mut eng = tessera_engine::testing::open_engine(&g, &w, 4096, &rec, &cfg);
+    let mut batch = tessera_engine::Batch::new(&mut eng, Box::new(tessera_engine::Fair));
+    batch.budget(16);
+    batch.reuse();
+    let e0 = tessera_engine::testing::answer(&mut batch, req(&b0, 1));
+    assert_eq!(tessera_engine::testing::collect_ids(&e0).len(), 1);
+    let e1 = tessera_engine::testing::answer(&mut batch, req(&b1, 2));
+    assert_eq!(tessera_engine::testing::collect_ids(&e1).len(), 2, "{e1:?}");
+    assert_eq!(batch.totals().unwrap().pool.size, 1152);
+}
+/// Verifies shared-retained miss, live-fork, and multi-queue pre-grow paths.
+pub fn tp_admit_pregrow_edges() {
+    let ns = Default::default();
+    // Shared retained pages get zero eviction credit.
+    let shared_exact = || {
+        let mut k = Kept::paged(4, 1024, 16, 16);
+        let old = vec![1u32; 144];
+        let a = k.admit_exact_snap(&old, 0).unwrap();
+        k.grow(a.slot, 144).unwrap();
+        let mut slots = vec![a.slot];
+        for _ in 0..3 {
+            let b = k.fork_live_exact(a.slot, 144, Some(4), 144).unwrap();
+            slots.push(b.slot);
+        }
+        for slot in slots {
+            k.finish_exact_snaps(slot, old.clone(), vec![(144, 4)], 144);
+        }
+        k
+    };
+    let mut k = shared_exact();
+    let miss = vec![2u32; 144];
+    assert_eq!(k.admit_grow(&miss, 143, (true, 0), ns), Some((18, 0)));
+    let (_, target) = k.grow_target(18, 64, 100).unwrap();
+    k.expand(target);
+    let a = k.admit_exact_snap(&miss, 143).unwrap();
+    k.grow(a.slot, 144).unwrap();
+    assert_eq!(k.totals().pool.kept_runs, 3);
+    // Exclusive solo replacement still skips growth.
+    let mut solo = Kept::paged(1, 1024, 16, 16);
+    let old = vec![1u32; 144];
+    let s0 = solo.admit_exact_snap(&old, 0).unwrap();
+    solo.grow(s0.slot, 144).unwrap();
+    solo.finish_exact_snaps(s0.slot, old, vec![(144, 4)], 144);
+    assert_eq!(solo.admit_grow(&miss, 143, (true, 0), ns), None);
+
+    // Live forks pre-grow before committing, with ceiling fallbacks.
+    let live_fork = |expand_first: bool, grow_ok: bool| {
+        let mut k = Kept::paged(4, 256, 8, 16);
+        let cold = vec![9u32; 64];
+        let (c, _) = k.admit(&cold, 0).unwrap();
+        k.grow(c, 64).unwrap();
+        k.finish(c, cold);
+        let lead = vec![1u32; 48];
+        let a = k.admit_exact_snap(&lead, 0).unwrap();
+        k.grow(a.slot, 48).unwrap();
+        let mut foll = lead.clone();
+        foll.extend([2u32; 32]);
+        if expand_first {
+            k.expand(10);
+        }
+        let q = std::collections::VecDeque::from([(req(&foll, 1), ())]);
+        let mut free = Vec::new();
+        let mut cuts = CoalesceCuts::new(4, |_, n| (n == "min_prefix").then_some(16));
+        let l = CoalesceLeader::of(a.slot, &lead, (48, 48, 48), None, ns).fixed();
+        let cfg = CoalesceCfg::batch(true, false, false);
+        let (p0, plan0) = pick_waiting(
+            (Some(&mut k), &mut free, &q, 0),
+            &[l],
+            &mut cuts,
+            cfg,
+            true,
+            |_, _| true,
+        );
+        let (_, ad, _) = match p0 {
+            Some(picked) => {
+                assert!(expand_first && plan0 == (0, 0));
+                picked
+            }
+            None => {
+                assert_eq!(plan0, (10, 0));
+                if grow_ok {
+                    k.expand(plan0.0);
+                }
+                let (p1, _) = pick_waiting(
+                    (Some(&mut k), &mut free, &q, 0),
+                    &[l],
+                    &mut cuts,
+                    cfg.with_pregrow(false),
+                    true,
+                    |_, _| true,
+                );
+                p1.expect("live fork adopts on retry")
+            }
+        };
+        assert_eq!(ad.skip, 32);
+        k.grow(ad.slot, 80).unwrap();
+        (k.pool_pages(), k.totals().pool.kept_runs)
+    };
+    assert_eq!(live_fork(false, true), (10, 1));
+    assert_eq!(live_fork(true, true), (10, 1));
+    assert_eq!(live_fork(false, false), (8, 0));
+
+    // Multi-request queue pre-grows before committing, with split/cap controls.
+    let (g, w) = tessera_engine::testing::toy_decoder(4, 8192, 41);
+    let rec = Recipe {
+        kept: Engine::paged_layout(),
+        kept_rows: Some(16384),
+        ..Default::default()
+    };
+    let queued = |split: bool, max_pages: usize| {
+        let mut e = tessera_engine::testing::open_engine(&g, &w, 8192, &rec, &Default::default());
+        tessera_engine::testing::set_pool_pages(&mut e, 128, max_pages);
+        let mut c = BatchCore::new(&mut e, 4, 8192, true);
+        c.pool = [100, 100];
+        let k = c.kept.as_mut().unwrap();
+        let cold = vec![9u32; 4096];
+        let (s, _) = k.admit(&cold, 0).unwrap();
+        k.grow(s, cold.len()).unwrap();
+        k.finish(s, cold);
+        c.waiting
+            .push_back((req(&vec![1u32; 1024], 1), Box::new(|_| true)));
+        if !split {
+            c.waiting
+                .push_back((req(&vec![2u32; 4096], 1), Box::new(|_| true)));
+        }
+        let mut ads = admit_kept_queue(&mut c, &mut (), false, true).unwrap();
+        if split {
+            c.waiting
+                .push_back((req(&vec![2u32; 4096], 1), Box::new(|_| true)));
+            ads.extend(admit_kept_queue(&mut c, &mut (), true, true).unwrap());
+        }
+        assert_eq!(ads.len(), 2);
+        let k = c.kept.as_mut().unwrap();
+        for a in &ads {
+            k.grow(a.slot, a.request.tokens.len()).unwrap();
+        }
+        (k.pool_pages(), k.totals().pool.kept_runs)
+    };
+    assert_eq!(queued(false, 256), (144, 1));
+    assert_eq!(queued(true, 256), (144, 1));
+    assert_eq!(queued(false, 128), (128, 0));
+
+    // OOM fallback on multi-request queue with default headroom.
+    let [link, _] = pair_links();
+    let mut h = StubHooks {
+        rank: None,
+        link,
+        lanes: Some(Lanes::new(64, 64, 4, 128)),
+        min: 128,
+        max: 256,
+        on_resize: Some(Box::new(|_| Err(over_budget(1)))),
+    };
+    let mut c = BatchCore::new(&mut h, 4, 8192, true);
+    c.pool = [100, 100];
+    let k = c.kept.as_mut().unwrap();
+    let (s, _) = k.admit(&vec![9u32; 4096], 0).unwrap();
+    k.grow(s, 4096).unwrap();
+    k.finish(s, vec![9u32; 4096]);
+    c.waiting
+        .push_back((req(&vec![1u32; 1024], 1), Box::new(|_| true)));
+    c.waiting
+        .push_back((req(&vec![2u32; 4096], 1), Box::new(|_| true)));
+    let ads = admit_kept_queue(&mut c, &mut (), false, true).unwrap();
+    assert_eq!(ads.len(), 2);
+    let k = c.kept.as_mut().unwrap();
+    for a in &ads {
+        k.grow(a.slot, a.request.tokens.len()).unwrap();
+    }
+    assert_eq!((k.pool_pages(), k.totals().pool.kept_runs), (128, 0));
+
+    // Ranked multi-request queue with grow, ceiling, and OOM fallback.
+    let (tg, dg) = dflash_pair();
+    let mut recipe = paged_recipe();
+    recipe.shape.parse("spec:headroom_rows=0").unwrap();
+    recipe.shape.parse("kv:grow_percent=101").unwrap();
+    let settings = host_settings();
+    let opts = (&recipe, &Recipe::default(), &settings);
+    let (cold, p0, p1) = (ramp(12, 3), ramp(6, 1), ramp(12, 2));
+    let want = greedy(&tg, 197, &settings, [req(&p0, 2), req(&p1, 2)]);
+    for mode in [0u8, 1, 2] {
+        let ((got, l_rs), (f_res, f_rs)) = kv_ranks(
+            |_, s, c| dflash_rank((&tg, &dg), (197, Some(199)), opts, (s, c)),
+            (2, true),
+            |h, dr| {
+                if mode == 1 {
+                    h.max_pages = 2;
+                } else if mode == 2 {
+                    h.fail_over = Some(2);
+                }
+                let knob = h.knobs();
+                let mut b = BatchDFlash::new(h, dr).unwrap().with_knobs(knob);
+                assert!(b.reuse());
+                let _ = run_all(&mut b, vec![req(&cold, 1)]);
+                let out = ids_of(&run_all(&mut b, vec![req(&p0, 2), req(&p1, 2)]));
+                let mut cold_hit = cold.clone();
+                cold_hit.push(1);
+                let hit = run_all(&mut b, vec![req(&cold_hit, 1)])[0]
+                    .iter()
+                    .any(|ev| matches!(ev, tessera_engine::Event::Kept(n) if *n >= cold.len()));
+                (out, hit)
+            },
+            |h, dr| {
+                if mode == 1 {
+                    h.max_pages = 2;
+                } else if mode == 2 {
+                    h.fail_over = Some(2);
+                }
+                let mut b = BatchDFlash::new(h, dr).unwrap();
+                assert!(b.reuse());
+                b.follow()
+            },
+        );
+        assert!(f_res.is_ok(), "mode={mode}: {f_res:?}");
+        assert_eq!(got.0, want, "mode={mode}");
+        assert_eq!(l_rs, f_rs, "mode={mode}");
+        if mode == 0 {
+            assert!(l_rs.iter().any(|&p| p >= 3), "mode=0 resizes={l_rs:?}");
+            assert!(got.1, "mode=0 must preserve retained cold prefix");
+        } else {
+            assert!(l_rs.is_empty(), "mode={mode} should stay capped/fallback");
+            assert!(!got.1, "mode={mode} should have evicted cold prefix");
+        }
+    }
 }
 fn split_tiered(kv: usize, host: usize) -> Lanes {
     let mut l = Lanes::new_split(16, 8, 2, kv, 8);
