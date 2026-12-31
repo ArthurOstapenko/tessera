@@ -1,12 +1,11 @@
 //! General TENG FP32 matmul for AX8860P.
 
+use crate::cost::{BEAT_BYTES, SIM_COST, channel_stretch};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Op;
 use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("gemm.axk"));
-/// Bytes of one OCM beat.
-const BEAT_BYTES: usize = 32;
 /// Inner tile alignment in elements.
 const K_STEP: usize = 16;
 /// Alignment handled by `ax8860_matmul`.
@@ -17,20 +16,6 @@ const CONV_N: usize = 128;
 const CONV_K_MAX: usize = 384;
 /// Output columns per TENG reduction group.
 const N_STEP: usize = 8;
-/// DRAM channel interleave period in bytes.
-const DRAM_PERIOD: usize = 4096;
-
-/// Channel-conflict factor for strided weight loads.
-fn channel_stretch(stride: usize, line: usize) -> f64 {
-    if line == 0 || line >= stride {
-        return 1.0;
-    }
-    let (mut a, mut b) = (stride, DRAM_PERIOD);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    (a as f64 / line as f64).clamp(1.0, 8.0)
-}
 
 tessera_lower::knob_table! {
     kernel "ax8860_gemm" as GemmTune;
@@ -205,7 +190,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let jobs = n.div_ceil(CONV_N) * k.div_ceil(tile_k) * w_passes;
         let k_step = tile_k.min(k);
         // Fixed per-job dispatch overhead plus tensor work.
-        let job_steps = 20_000.0 + (tile_m * CONV_N * k_step) as f64 / 32.0;
+        let job_steps = SIM_COST.gemm_conv_overhead + (tile_m * CONV_N * k_step) as f64 / 32.0;
         (
             Ops {
                 float: job_steps,
@@ -220,13 +205,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let segs = (w_passes * n.div_ceil(tile_n)).div_ceil(cores);
         (
             Ops {
-                float: 2.5,
+                float: SIM_COST.gemm_teng_step,
                 loads: 1.0,
                 width: BEAT_BYTES as f64,
                 fresh: 1.0,
                 ..Ops::default()
             },
-            ((rows * n * k).div_ceil(8 * cores) + segs * 7_500) as f64,
+            ((rows * n * k).div_ceil(8 * cores) + segs * SIM_COST.gemm_teng_seg) as f64,
         )
     };
     let load = Load {

@@ -1,5 +1,6 @@
 //! AX8860P matmul lowering rule for BF16 and planar quantized weights.
 
+use crate::cost::{BEAT_BYTES, OCM_BYTES, OCM_SAFE, SIM_COST, SimCost, transfer_bytes};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Op;
 use tessera_lower::form::Load as Stored;
@@ -52,9 +53,13 @@ tessera_lower::knob_table! {
     // Maximum input channels per CONV pass for W4A8 kernels.
     w4a8_pass_in = 1536, knob 128..=1536;
     // Extra cycles matching the cost of one segment launch.
-    seg_lines = 512, knob 0..=65536;
+    seg_cycles = 512, knob 0..=65536;
     // Extra cycles matching the overhead of one weight load.
-    load_lines = 192, knob 0..=65536;
+    load_cycles = 192, knob 0..=65536;
+    // Cycles per CONV pass microcode fetch.
+    idma_pass_cycles = 15, knob 0..=1000;
+    // Percent compute-to-weight-load ratio for DRAM channel pairing.
+    pair_ratio_pct = 150, knob 0..=1000;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,71 +229,8 @@ fn find_site(tree: &Tree, at: T) -> Option<Site> {
     })
 }
 
-/// 8-channel DRAM conflict factor for a strided load.
-fn channel_factor(stride: usize, of: usize, line: usize, next: Option<(usize, usize)>) -> f64 {
-    if line == 0 || line >= stride {
-        return 1.0;
-    }
-    let mut hits = [0.0f64; 8];
-    let mut add_load = |base_of: usize, len: usize| {
-        // Sum channel hits over the 4096-byte interleave period.
-        let step = (stride / 512) % 8;
-        let starts = if step == 0 {
-            1
-        } else {
-            let (mut a, mut b) = (step, 8usize);
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            8 / a
-        };
-        let mut s = base_of % 4096;
-        for _ in 0..starts {
-            let mut rem = len;
-            let mut pos = s;
-            while rem > 0 {
-                let ch = (pos / 512) % 8;
-                let take = rem.min(512 - (pos % 512));
-                hits[ch] += take as f64 / starts as f64;
-                pos += take;
-                rem -= take;
-            }
-            s = (s + stride) % 4096;
-        }
-    };
-    add_load(of, line);
-    if let Some((of2, len2)) = next {
-        add_load(of2, len2);
-    }
-    let sum: f64 = hits.iter().sum();
-    let max = hits.iter().copied().fold(0.0f64, f64::max);
-    if sum <= 0.0 {
-        1.0
-    } else {
-        (max / (sum / 8.0)).clamp(1.0, 8.0)
-    }
-}
-
-/// Effective DRAM bytes of one 2D transfer.
-fn transfer_bytes(
-    rows: usize,
-    stride: usize,
-    of: usize,
-    line: usize,
-    next: Option<(usize, usize)>,
-) -> f64 {
-    if line == 0 || rows == 0 {
-        return 0.0;
-    }
-    if line >= stride {
-        (rows * line) as f64
-    } else {
-        let stretch = channel_factor(stride, of, line, next);
-        rows as f64 * (line as f64 + 28.0).max(126.0) * stretch
-    }
-}
-
 struct CostCtx {
+    sim: SimCost,
     kind: Kind,
     fp32_inputs: bool,
     fp32_results: bool,
@@ -318,6 +260,117 @@ impl CostCtx {
         }
     }
 
+    /// Conservative OCM buffer lower bound `(fixed, per_each)` in bytes.
+    fn ocm_budget(
+        &self,
+        pass_in: usize,
+        rows: usize,
+        joined: usize,
+        bufs: usize,
+    ) -> (usize, usize) {
+        let parts = self.k.div_ceil(pass_in);
+        let load_in = (pass_in * joined).min(self.k);
+        let max_pass = pass_in.min(self.k);
+        let out_b = if self.fp32_results { 4 } else { 2 };
+        let p_rows = if parts > 1 {
+            rows.next_multiple_of(8)
+        } else {
+            1
+        };
+        match self.kind {
+            Kind::Bf16 => {
+                let x = rows * self.k * 2;
+                let wide = if self.fp32_inputs {
+                    rows * self.k * 4
+                } else {
+                    0
+                };
+                let weights = bufs * JOB_OUTPUTS * load_in * 2;
+                let per_each = rows * JOB_OUTPUTS * (6 + (parts - 1) * 4);
+                (x + wide + weights, per_each)
+            }
+            Kind::W4a8p => {
+                let x_s8 = rows * self.k;
+                let per_buf = 64 * load_in + load_in + 512 + max_pass;
+                let base = x_s8 + rows * 4 + bufs * per_buf;
+                let per_each = p_rows * JOB_OUTPUTS * 4 + rows * JOB_OUTPUTS * (4 + out_b);
+                (base, per_each)
+            }
+            Kind::Mxfp4p | Kind::Mxfp8p | Kind::Nvfp4p => {
+                let x = rows * self.k * 2;
+                let wide = if self.fp32_inputs {
+                    rows * self.k * 4
+                } else {
+                    0
+                };
+                let group = if self.kind == Kind::Nvfp4p { 16 } else { 32 };
+                let min_t = if self.kind == Kind::Nvfp4p { 32 } else { 16 };
+                let s_cap = min_t.max(max_pass / group);
+                let ls_cap =
+                    (load_in / group).max((parts.min(joined) - 1) * (pass_in / group) + min_t);
+                let p_scale = if self.kind == Kind::Mxfp8p { 512 } else { 128 };
+                let w_buf = if self.kind == Kind::Mxfp8p {
+                    JOB_OUTPUTS * load_in
+                } else {
+                    64 * load_in
+                };
+                let t_rows = s_cap * if self.kind == Kind::Nvfp4p { 1 } else { 2 };
+                let long_cols = if self.kind == Kind::Nvfp4p {
+                    4
+                } else {
+                    4 * s_cap
+                };
+                let pack_rows = if self.kind == Kind::Mxfp4p { s_cap } else { 1 };
+                let wide_rows = if self.kind == Kind::Mxfp8p {
+                    max_pass / group
+                } else {
+                    1
+                };
+                let per_buf = w_buf
+                    + JOB_OUTPUTS * ls_cap
+                    + t_rows * JOB_OUTPUTS
+                    + 512
+                    + p_scale * (max_pass / group)
+                    + 64 * long_cols
+                    + pack_rows * JOB_OUTPUTS
+                    + wide_rows * JOB_OUTPUTS * 4;
+                let base = x + wide + bufs * per_buf;
+                let per_each = p_rows * JOB_OUTPUTS * 4 + rows * JOB_OUTPUTS * out_b;
+                (base, per_each)
+            }
+        }
+    }
+
+    fn ocm_safe(
+        &self,
+        pass_in: usize,
+        rows: usize,
+        joined: usize,
+        each: usize,
+        bufs: usize,
+    ) -> bool {
+        let (base, per_each) = self.ocm_budget(pass_in, rows, joined, bufs);
+        let q_extra = if self.kind == Kind::W4a8p && each >= self.products {
+            let slots = 1 + usize::from(rows > 8);
+            slots * rows.min(8) * self.k * 10
+        } else {
+            0
+        };
+        let used = base
+            .saturating_add(q_extra)
+            .saturating_add(each.saturating_mul(per_each));
+        let ops_seg = each.saturating_mul(self.k.div_ceil(pass_in));
+        used <= OCM_SAFE && ops_seg <= 160
+    }
+
+    fn est_max_each(&self, pass_in: usize, rows: usize, joined: usize, bufs: usize) -> usize {
+        let (base, per_each) = self.ocm_budget(pass_in, rows, joined, bufs);
+        if base >= OCM_BYTES {
+            return 0;
+        }
+        ((OCM_BYTES - base) / per_each.max(1)).min(self.products)
+    }
+
     fn weight_dram(
         &self,
         pass_in: usize,
@@ -330,8 +383,9 @@ impl CostCtx {
         let loads = parts.div_ceil(joined);
         let code_row = self.code_row();
         let group = self.scale_group();
-        let bw_dual = (64.0 * self.cores as f64).min(216.0) / self.cores as f64;
-        let bw_single = 32.0;
+        let bw_dual = (2.0 * self.sim.sdma_port_bytes * self.cores as f64).min(self.sim.dram_bytes)
+            / self.cores as f64;
+        let bw_single = self.sim.sdma_port_bytes;
         let steps = prods_seg * loads;
         let dual = steps >= 2 && ahead >= 2;
         let c_slice = |l: usize| -> (usize, usize) {
@@ -343,7 +397,7 @@ impl CostCtx {
         for l in 0..loads {
             let (c_of, c_line) = c_slice(l);
             let next_c = (dual && pair_channels).then(|| c_slice((l + 1) % loads));
-            let mut eff = transfer_bytes(JOB_OUTPUTS, code_row, c_of, c_line, next_c);
+            let mut eff = transfer_bytes(&self.sim, JOB_OUTPUTS, code_row, c_of, c_line, next_c);
             if let Some(g) = group {
                 let s_slice = |idx: usize| -> (usize, usize) {
                     let of = idx * pass_in * joined;
@@ -355,7 +409,7 @@ impl CostCtx {
                     eff += (JOB_OUTPUTS * s_line) as f64;
                 } else {
                     let next_s = (dual && pair_channels).then(|| s_slice((l + 1) % loads));
-                    eff += transfer_bytes(JOB_OUTPUTS, self.k / g, s_of, s_line, next_s);
+                    eff += transfer_bytes(&self.sim, JOB_OUTPUTS, self.k / g, s_of, s_line, next_s);
                 }
             }
             effs.push(eff);
@@ -398,48 +452,40 @@ impl CostCtx {
         let out_beats_row = if self.fp32_results { 16.0 } else { 8.0 };
         let weight_loads = self.m.div_ceil(rows);
         let turns = self.products.div_ceil(each);
+        let beat = BEAT_BYTES as f64;
+        let unit = self.sim.unit_latency;
         let mut prod_cycles = 0.0;
         for block in 0..weight_loads {
             let r = rows.min(self.m - block * rows) as f64;
             for p in 0..parts {
                 let pe = pass_in.min(self.k - p * pass_in);
-                let w_beats = (JOB_OUTPUTS * pe * code_row / self.k) as f64 / 32.0;
-                let in_beats = r * (pe * act_elem) as f64 / 32.0;
+                let w_beats = (JOB_OUTPUTS * pe * code_row / self.k) as f64 / beat;
+                let in_beats = r * (pe * act_elem) as f64 / beat;
                 let out_beats = r * out_beats_row;
                 let prep = match self.kind {
                     Kind::Bf16 => {
                         if p > 0 {
-                            r * 16.0 + 96.0
+                            r * 16.0 + unit
                         } else {
                             0.0
                         }
                     }
-                    Kind::Mxfp4p => 4.0 * 96.0 + (JOB_OUTPUTS * (pe / 32) * 4) as f64 / 32.0,
-                    Kind::Mxfp8p => 4.0 * 96.0 + (JOB_OUTPUTS * (pe / 32) * 8) as f64 / 32.0,
-                    Kind::Nvfp4p => 2.0 * 96.0 + (JOB_OUTPUTS * (pe / 16) * 2) as f64 / 32.0,
-                    Kind::W4a8p => 2.0 * 96.0 + (JOB_OUTPUTS * (pe / 128) * 2) as f64 / 32.0,
+                    Kind::Mxfp4p => 4.0 * unit + (JOB_OUTPUTS * (pe / 32) * 4) as f64 / beat,
+                    Kind::Mxfp8p => 4.0 * unit + (JOB_OUTPUTS * (pe / 32) * 8) as f64 / beat,
+                    Kind::Nvfp4p => 2.0 * unit + (JOB_OUTPUTS * (pe / 16) * 2) as f64 / beat,
+                    Kind::W4a8p => 2.0 * unit + (JOB_OUTPUTS * (pe / 128) * 2) as f64 / beat,
                 };
-                prod_cycles += w_beats + in_beats.max(out_beats) + 750.0 + prep;
+                prod_cycles += w_beats + in_beats.max(out_beats) + self.sim.conv_latency + prep;
             }
         }
         let x_prep = if self.kind == Kind::W4a8p {
-            (turns * self.m * self.k * 6) as f64 / 128.0
+            (turns * self.m * self.k * 6) as f64 / (4.0 * beat)
         } else if self.fp32_inputs {
-            (turns * self.m * self.k * 4) as f64 / 128.0
+            (turns * self.m * self.k * 4) as f64 / (4.0 * beat)
         } else {
             0.0
         };
         (self.products as f64) * prod_cycles / (par as f64) + x_prep
-    }
-
-    fn lower_bound(&self, pass_in: usize, rows: usize, want_bufs: usize) -> f64 {
-        let bw_dual = (64.0 * self.cores as f64).min(216.0) / self.cores as f64;
-        let scale_bytes = self.scale_group().map_or(0, |g| self.k / g);
-        let min_bytes = (JOB_OUTPUTS * (self.code_row() + scale_bytes)) as f64;
-        let weight_loads = self.m.div_ceil(rows);
-        let dram = (weight_loads * self.products) as f64 * (min_bytes / bw_dual);
-        let comp = self.comp_per_core(pass_in, rows, self.products, want_bufs);
-        dram.max(comp) + (weight_loads as f64) * (2_500.0 + self.seg_cycles)
     }
 
     fn score(
@@ -451,8 +497,9 @@ impl CostCtx {
         bufs: usize,
         ahead: usize,
     ) -> f64 {
-        let bw = (64.0 * self.cores as f64).min(216.0) / self.cores as f64;
-        let bw_single = 32.0;
+        let bw = (2.0 * self.sim.sdma_port_bytes * self.cores as f64).min(self.sim.dram_bytes)
+            / self.cores as f64;
+        let bw_single = self.sim.sdma_port_bytes;
         let weight_loads = self.m.div_ceil(rows);
         let turns = self.products.div_ceil(each);
         let segs = (weight_loads * turns) as f64;
@@ -464,11 +511,14 @@ impl CostCtx {
         let w_pair = seg_pair * scale;
         let w_solo = seg_solo * scale;
         // High compute reduces DRAM channel overlap between adjacent loads.
-        let pair_w = ((weight_loads as f64) * w_pair * 1.5 / comp.max(1.0)).min(1.0);
+        let pair_w =
+            ((weight_loads as f64) * w_pair * self.sim.pair_ratio / comp.max(1.0)).min(1.0);
         let w_cyc = w_pair * pair_w + w_solo * (1.0 - pair_w);
         let sdma_ops = if self.kind == Kind::Bf16 { 1.0 } else { 2.0 };
         let w_dram = (weight_loads as f64)
-            * (w_cyc + (self.products * loads) as f64 * (sdma_ops * 84.0 + self.load_cycles));
+            * (w_cyc
+                + (self.products * loads) as f64
+                    * (sdma_ops * self.sim.dram_latency + self.load_cycles));
         let x_elem = if self.fp32_inputs { 4 } else { 2 };
         // Activation loads use one SDMA engine per segment.
         let x_dram = (turns * self.m * self.k * x_elem) as f64 / bw_single;
@@ -491,7 +541,7 @@ impl CostCtx {
         let serial = dram + comp;
         let drain = if self.kind == Kind::Bf16 {
             let pass_tail = if comp < w_dram {
-                (JOB_OUTPUTS * pass_in.min(self.k) * 2 / 32) as f64
+                (JOB_OUTPUTS * pass_in.min(self.k) * 2 / BEAT_BYTES) as f64
             } else {
                 0.0
             };
@@ -501,9 +551,10 @@ impl CostCtx {
         };
         let pipelined = dram.max(comp) + drain;
         let pipe = serial * (1.0 - overlap) + pipelined * overlap;
-        // Microcode fetch scales with segments (`idma_latency`) and passes.
-        let idma_passes = (weight_loads * self.products * self.k.div_ceil(pass_in)) as f64 * 15.0;
-        let seg = segs * (2_500.0 + self.seg_cycles) + idma_passes;
+        // Microcode fetch scales with segments and passes.
+        let idma_passes = (weight_loads * self.products * self.k.div_ceil(pass_in)) as f64
+            * self.sim.idma_pass_cycles;
+        let seg = segs * (self.sim.idma_latency + self.seg_cycles) + idma_passes;
         let buf_tie = 0.005 * w_dram / (bufs as f64);
         pipe + seg + buf_tie
     }
@@ -522,6 +573,12 @@ struct FitCfg<'a> {
 
 type Cand = (f64, usize, usize, usize, usize, usize, usize);
 
+/// Smallest `each` with the same turn count.
+fn canon_each(products: usize, each: usize) -> usize {
+    let min_e = products.div_ceil(products.div_ceil(each));
+    min_e.max(each.min(4))
+}
+
 fn probe_base(base: &[(&'static str, usize)], max_prods: usize) -> Vec<(&'static str, usize)> {
     let cap = max_prods * JOB_OUTPUTS;
     base.iter()
@@ -539,140 +596,133 @@ fn fit_best(
     cfg: &FitCfg<'_>,
     cost: &CostCtx,
 ) -> Option<(&'static str, usize, usize)> {
-    let probe_one = probe_base(base, 1);
     let probe_cap = cost.products.min(64);
-    let probe_many = probe_base(base, probe_cap);
-    let probe_all = (probe_cap < cost.products).then(|| probe_base(base, cost.products));
-    let mut cands: Vec<Cand> = Vec::new();
-    let mut best_cost = f64::INFINITY;
+    // 1. Score all analytical candidates up front and probe best-first.
+    let mut queue: Vec<Cand> = Vec::new();
+    let mut push_cand = |pass_in: usize, rows: usize, joined: usize, bufs: usize, ahead: usize| {
+        let est = cost.est_max_each(pass_in, rows, joined, bufs);
+        if est == 0 {
+            return;
+        }
+        let opt_each = canon_each(cost.products, est);
+        let sc = cost.score(pass_in, rows, joined, opt_each, bufs, ahead);
+        queue.push((sc, pass_in, rows, joined, opt_each, bufs, ahead));
+    };
     for &pass_in in &cfg.passes {
         let parts = cost.k.div_ceil(pass_in);
         let max_joined = parts.min(cfg.max_joined_knob);
-        let mut rows = cfg.max_rows;
-        while rows > 0 {
-            if best_cost <= cost.lower_bound(pass_in, rows, cfg.want_bufs) {
-                rows /= 2;
-                continue;
-            }
-            // Probe OCM fit at minimal footprint first.
-            let mut min_p = probe_one.clone();
-            min_p.extend([
-                (cfg.pass_key, pass_in),
-                ("buffers", 2),
-                ("ahead", 1),
-                ("joined", 1),
-                ("batch", rows),
-                ("rows", rows),
-            ]);
-            if cfg
-                .kernel
-                .largest_with(tree, &min_p, cfg.consts, "each", 1)
-                .is_none()
-            {
-                rows /= 2;
-                continue;
-            }
-            let mut prev_loads = 0;
-            let mut joined = max_joined;
-            while joined > 0 {
-                let loads = parts.div_ceil(joined);
-                if loads != prev_loads {
-                    prev_loads = loads;
-                    let steps = (cost.products * loads).max(1);
-                    let mut cur_bufs = cfg.want_bufs.min(steps + 1).max(2);
-                    loop {
-                        let ahead = cfg.want_ahead.min(cur_bufs - 1).min(steps).max(1);
-                        if cost.score(pass_in, rows, joined, cost.products, cur_bufs, ahead)
-                            >= best_cost
-                        {
-                            break;
-                        }
-                        let tail = [
-                            (cfg.pass_key, pass_in),
-                            ("buffers", cur_bufs),
-                            ("ahead", ahead),
-                            ("joined", joined),
-                            ("batch", rows),
-                            ("rows", rows),
-                        ];
-                        let mut params = probe_many.clone();
-                        params.extend(tail);
-                        let mut found = cfg
-                            .kernel
-                            .largest_with(tree, &params, cfg.consts, "each", probe_cap)
-                            .map(|(_, e)| e);
-                        if found == Some(probe_cap)
-                            && let Some(full_p) = &probe_all
-                        {
-                            let mut p = full_p.clone();
-                            p.extend(tail);
-                            found = cfg
-                                .kernel
-                                .largest_with(tree, &p, cfg.consts, "each", cost.products)
-                                .map(|(_, e)| e);
-                        }
-                        if let Some(each) = found {
-                            let c = cost.score(pass_in, rows, joined, each, cur_bufs, ahead);
-                            if c < best_cost {
-                                best_cost = c;
-                            }
-                            cands.push((c, pass_in, rows, joined, each, cur_bufs, ahead));
-                            if each == cost.products {
-                                break;
-                            }
-                            if rows > 1 && cost.products <= probe_cap {
-                                let mut rp = probe_many.clone();
-                                rp.extend([
-                                    (cfg.pass_key, pass_in),
-                                    ("buffers", cur_bufs),
-                                    ("ahead", ahead),
-                                    ("joined", joined),
-                                    ("each", cost.products),
-                                    ("batch", rows),
-                                ]);
-                                if let Some((_, fit_r)) =
-                                    cfg.kernel
-                                        .largest_with(tree, &rp, cfg.consts, "rows", rows - 1)
-                                {
-                                    let rc = cost.score(
-                                        pass_in,
-                                        fit_r,
-                                        joined,
-                                        cost.products,
-                                        cur_bufs,
-                                        ahead,
-                                    );
-                                    if rc < best_cost {
-                                        best_cost = rc;
-                                    }
-                                    cands.push((
-                                        rc,
-                                        pass_in,
-                                        fit_r,
-                                        joined,
-                                        cost.products,
-                                        cur_bufs,
-                                        ahead,
-                                    ));
-                                }
-                            }
-                        }
-                        if cur_bufs <= 2 {
-                            break;
-                        }
-                        cur_bufs = match cur_bufs {
-                            b if b > 8 => 8,
-                            b if b > 6 => 6,
-                            b if b > 4 => 4,
-                            _ => 2,
-                        };
+        let mut prev_loads = 0;
+        let mut joined = max_joined;
+        while joined > 0 {
+            let loads = parts.div_ceil(joined);
+            if loads != prev_loads {
+                prev_loads = loads;
+                let steps = (cost.products * loads).max(1);
+                let mut cur_bufs = cfg.want_bufs.min(steps + 1).max(2);
+                loop {
+                    let ahead = cfg.want_ahead.min(cur_bufs - 1).min(steps).max(1);
+                    let mut rows = cfg.max_rows;
+                    while rows > 0 {
+                        push_cand(pass_in, rows, joined, cur_bufs, ahead);
+                        rows /= 2;
                     }
+                    if cur_bufs <= 2 {
+                        break;
+                    }
+                    cur_bufs = match cur_bufs {
+                        b if b > 8 => 8,
+                        b if b > 6 => 6,
+                        b if b > 4 => 4,
+                        _ => 2,
+                    };
                 }
-                joined /= 2;
             }
-            rows /= 2;
+            joined /= 2;
         }
     }
+    queue.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Probe in score order with monotonic OCM pruning.
+    let mut failed_one: Vec<(bool, usize, usize, usize, usize)> = Vec::new();
+    let mut upper_each: Vec<(bool, usize, usize, usize, usize, usize)> = Vec::new();
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut best_cost = f64::INFINITY;
+    for (opt_score, pass_in, rows, joined, est_each, cur_bufs, ahead) in queue {
+        if opt_score >= best_cost {
+            break;
+        }
+        let mp = cost.k.div_ceil(pass_in) > 1;
+        let load_in = (pass_in * joined).min(cost.k);
+        if failed_one.iter().any(|&(m, p, l, r, b)| {
+            m == mp && pass_in >= p && load_in >= l && rows >= r && cur_bufs >= b
+        }) {
+            continue;
+        }
+        let mut hi = est_each.min(probe_cap);
+        for &(m, p, l, r, b, u) in &upper_each {
+            if m == mp && pass_in >= p && load_in >= l && rows >= r && cur_bufs >= b {
+                hi = hi.min(u);
+            }
+        }
+        if hi == 0 || cost.score(pass_in, rows, joined, hi, cur_bufs, ahead) >= best_cost {
+            continue;
+        }
+        // Skip the probe when OCM and microcode fit with margin.
+        if hi == est_each && cost.ocm_safe(pass_in, rows, joined, est_each, cur_bufs) {
+            let mut full = base.to_vec();
+            full.extend([
+                (cfg.pass_key, pass_in),
+                ("buffers", cur_bufs),
+                ("ahead", ahead),
+                ("joined", joined),
+                ("batch", cost.m),
+                ("rows", rows),
+            ]);
+            if let Some((text, got)) = cfg
+                .kernel
+                .largest_with(tree, &full, cfg.consts, "each", est_each)
+                && got == est_each
+            {
+                return Some((text, rows, pass_in));
+            }
+        }
+        let tail = [
+            (cfg.pass_key, pass_in),
+            ("buffers", cur_bufs),
+            ("ahead", ahead),
+            ("joined", joined),
+            ("batch", rows),
+            ("rows", rows),
+        ];
+        // Size probes to `hi` products on 1 core.
+        let mut params = probe_base(base, hi);
+        params.extend(tail);
+        let mut found = cfg
+            .kernel
+            .largest_with(tree, &params, cfg.consts, "each", hi)
+            .map(|(_, e)| e);
+        if found == Some(probe_cap) && est_each > probe_cap {
+            let mut full_p = probe_base(base, est_each);
+            full_p.extend(tail);
+            found = cfg
+                .kernel
+                .largest_with(tree, &full_p, cfg.consts, "each", est_each)
+                .map(|(_, e)| e);
+        }
+        let Some(each) = found else {
+            failed_one.push((mp, pass_in, load_in, rows, cur_bufs));
+            continue;
+        };
+        if each < hi {
+            upper_each.push((mp, pass_in, load_in, rows, cur_bufs, each));
+        }
+        let c = cost.score(pass_in, rows, joined, each, cur_bufs, ahead);
+        if c < best_cost {
+            best_cost = c;
+        }
+        cands.push((c, pass_in, rows, joined, each, cur_bufs, ahead));
+    }
+
     cands.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, pass_in, rows, joined, each, cur_bufs, ahead) in cands {
         let mut params = base.to_vec();
@@ -748,7 +798,13 @@ fn build_kernel(
         max_rows,
         max_joined_knob: tune.joined().max(1),
     };
+    let sim = SimCost {
+        idma_pass_cycles: tune.idma_pass_cycles() as f64,
+        pair_ratio: tune.pair_ratio_pct() as f64 / 100.0,
+        ..SIM_COST
+    };
     let cost = CostCtx {
+        sim,
         kind,
         fp32_inputs,
         fp32_results,
@@ -756,8 +812,8 @@ fn build_kernel(
         m: site.m,
         k: site.k,
         products,
-        seg_cycles: tune.seg_lines() as f64,
-        load_cycles: tune.load_lines() as f64,
+        seg_cycles: tune.seg_cycles() as f64,
+        load_cycles: tune.load_cycles() as f64,
     };
     fit_best(tree, &base, &cfg, &cost)
 }
