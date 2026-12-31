@@ -163,31 +163,32 @@ fn gemm_multiplies_general() {
     ];
     let mut bf = bf16_pins();
     bf.outputs = named("bf16").unwrap();
+    let run = |g: &Graph, pins, rules: &[&str], lim| {
+        let mut p = Parity::new(g, pins);
+        p.device.knobs.parse("ax8860_gemm:tile_k=16").unwrap();
+        for rows in [1u64, 5] {
+            let inp = p.inputs(&[(Rows, rows)]);
+            assert!(p.step(&[(Rows, rows)], &inp, rules) < lim);
+        }
+    };
     for g in &graphs {
         for (pins, lim) in [(Pins::default(), 5e-5), (bf.clone(), 1.2e-2)] {
-            let mut p = Parity::new(g, pins);
-            p.device.knobs.parse("ax8860_gemm:tile_k=16").unwrap();
-            for rows in [1u64, 5] {
-                let inp = p.inputs(&[(Rows, rows)]);
-                assert!(p.step(&[(Rows, rows)], &inp, &["ax8860_gemm"]) < lim);
-            }
+            run(g, pins, &["ax8860_gemm"], lim);
         }
     }
     // Step 2 uses `conv.bf16` for unaligned outputs.
     for out_n in [11, 136] {
-        let g = chain(&[Dim::bounded(Rows, 8)], out_n, 32, 1);
+        let mut g = chain(&[Dim::bounded(Rows, 8)], out_n, 32, 1);
+        let pad = |s: &mut Vec<DimExpr>| drop(s.splice(0..0, [1.into(), 1.into()]));
+        pad(&mut g.entries[0].inputs[0].ty.shape.0);
+        pad(&mut g.weights[1].ty.shape.0);
+        g.nodes[1..=4]
+            .iter_mut()
+            .for_each(|n| pad(&mut n.ty.shape.0));
         for pins in [bf16_pins(), bf.clone()] {
-            let mut p = Parity::new(&g, pins);
-            p.device.knobs.parse("ax8860_gemm:tile_k=16").unwrap();
-            for rows in [1u64, 5] {
-                let inp = p.inputs(&[(Rows, rows)]);
-                assert!(p.step(&[(Rows, rows)], &inp, &["ax8860_gemm"; 2]) < 1.5e-2);
-            }
+            run(&g, pins, &["ax8860_gemm"; 2], 1.5e-2);
         }
     }
-    let bad = Pins {
-        outputs: named("f16").unwrap(),
-        ..Pins::default()
-    };
-    assert!(lower(&graphs[1], 0, &[(Rows, 2)], &device(bad)).is_err());
+    bf.outputs = named("f16").unwrap();
+    assert!(lower(&graphs[1], 0, &[(Rows, 2)], &device(bf)).is_err());
 }
