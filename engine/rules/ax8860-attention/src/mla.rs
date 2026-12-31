@@ -106,11 +106,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.node(sl).form.name() != "u32" || tree.node(pos).form.name() != "u32" {
         return None;
     }
-    let keys = if ring_kv {
-        tree.node(k).extents[1].most()
-    } else {
-        tree.node(k).extents[1].most().min(context)
-    };
+    let keys = tree.node(k).extents[1].most().min(context);
     let mut from = vec![q, k, v, sl, pos];
     let picks = match a.ids_arg() {
         Some(i) => {
@@ -198,11 +194,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let reads: Vec<_> = from.iter().map(|&t| tree.node(t).form).collect();
     let len = batch * heads * out_width;
+    let kv_rows = if ring_kv { keys } else { most };
     let load = attend_load(
         vec![
             reads[0].bytes(batch * heads * k_width) as f64,
-            reads[1].bytes(most * kv_heads * k_width) as f64,
-            reads[2].bytes(most * kv_heads * out_width) as f64,
+            reads[1].bytes(kv_rows * kv_heads * k_width) as f64,
+            reads[2].bytes(kv_rows * kv_heads * out_width) as f64,
         ],
         (batch * heads * (k_width + out_width) * seen).div_ceil(PRODUCT_KEYS * cores),
         cores,

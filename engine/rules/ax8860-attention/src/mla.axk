@@ -86,13 +86,23 @@ const next_span = teng.fp32(span)
 if window > 0 {
     const win_back = teng.fp32(1.0 * window)
 }
+if ring_kv == 1 {
+    const ring_f = teng.fp32(1.0 * context)
+    const neg_ring = teng.fp32(-1.0 * context)
+    const ring_m1 = teng.fp32(1.0 * (context - 1))
+    const inv_ring = teng.fp32(1.0 / context)
+    const ring_sh = teng.fp32(0.5 - 0.5 / context)
+    const tail_last = teng.fp32(1.0 * ((keys - 1) % span))
+}
+if picked == 1 || ring_kv == 1 {
+    const whole = teng.fp32(12582912.0)
+}
 if picked == 1 {
     const ctx_f = teng.fp32(1.0 * context)
     const last_key = teng.fp32(1.0 * (context - 1))
     const last_slot = teng.fp32(1.0 * (slots - 1))
     const invalid_id = teng.fp32(100000000.0)
     const byte_3 = teng.fp32(16777216.0)
-    const whole = teng.fp32(12582912.0)
     const middle = teng.fp32(-32767.5)
     const down_16 = teng.fp32(1.0 / 65536)
     const up_16 = teng.fp32(-65536.0)
@@ -129,27 +139,40 @@ def to_s32(list, number, count) {
     join(bf16[2 * count] of list, bf16[2 * count, 2] of parts)
 }
 
+def ring_mod(rem, ps, all) {
+    zero = load zero32
+    one = load unity32
+    m_one = load minus_one
+    stride = load ring_f
+    cm1 = load ring_m1
+    ic = load inv_ring
+    sh = load ring_sh
+    base = load whole
+    buffer q fp32[all, 1]
+    buffer corr fp32[all, 1]
+    q[:] = teng.mul_sub(ps, ic, sh) on teng[0]
+    q[:] = teng.add(q, base) on teng[0]
+    q[:] = teng.sub(q, base) on teng[0]
+    rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
+    rem[:] = teng.sub(zero, rem) on teng[0]
+    corr[:] = teng.max(rem, m_one) on teng[0]
+    corr[:] = teng.min(corr, zero) on teng[0]
+    q[:] = teng.add(q, corr) on teng[0]
+    rem[:] = teng.sub(rem, cm1) on teng[0]
+    corr[:] = teng.min(rem, one) on teng[0]
+    corr[:] = teng.max(corr, zero) on teng[0]
+    q[:] = teng.add(q, corr) on teng[0]
+    rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
+    rem[:] = teng.sub(zero, rem) on teng[0]
+}
+
 def fetch_kv_rows(to, src, first, count, s, is_fp32, take_w, unit) {
-    if ring_kv == 1 {
-        let r0 = first % context
-        let n0 = min(count, context - r0)
-        fetch(to[..n0, :, :], src[s * context + r0..+n0, kv_start..+kvs, ..take_w], is_fp32, unit)
-        if n0 < count {
-            let rem_after = count - n0
-            for w_i in 0..div_ceil(rem_after, context) {
-                let dst0 = n0 + w_i * context
-                let take = min(context, count - dst0)
-                fetch(to[dst0..+take, :, :], src[s * context..+take, kv_start..+kvs, ..take_w], is_fp32, unit)
-            }
-        }
-    } else {
-        let there = min(count, context - first)
-        fetch(to[..there, :, :], src[s * context + first..+there, kv_start..+kvs, ..take_w], is_fp32, unit)
-        if there < count {
-            zero = load zero32
-            for j in 0..kvs {
-                clear(to[there..count, j, :], zero)
-            }
+    let there = min(count, keys - first)
+    fetch(to[..there, :, :], src[s * context + first..+there, kv_start..+kvs, ..take_w], is_fp32, unit)
+    if there < count {
+        zero = load zero32
+        for j in 0..kvs {
+            clear(to[there..count, j, :], zero)
         }
     }
 }
@@ -192,6 +215,7 @@ if picked == 0 {
         let all = div_ceil(n, 8) * 8
         let set_lines = max(n, own * max(0, 2 - n))
         let numbers = div_ceil(max(span, slots), 128) * 128
+        let ring_all = all * ring_kv + (1 - ring_kv)
         segment {
             keep buffer queries bf16[own, n, k_width]
             keep buffer at_row fp32[2 * all, 1]
@@ -202,6 +226,9 @@ if picked == 0 {
             keep buffer best fp32[lines, 1]
             keep buffer weight fp32[lines, 1]
             keep buffer values fp32[lines, out_width]
+            keep buffer pos_mod fp32[ring_all, 1]
+            keep buffer pos_lim fp32[ring_all, 1]
+            keep buffer p_rel fp32[ring_all, 1]
             for h in 0..own {
                 fetch(queries[h, ..count, :], q[from_row..+count, start + h, :], fp32_q, h % 2)
                 for r in count..n {
@@ -216,6 +243,11 @@ if picked == 0 {
                 ids_b[1, r..+1] = load position[from_row..+1]
             }
             to_values(at_row, ids_b, 2 * all)
+            if ring_kv == 1 {
+                ring_mod(pos_mod, at_row[all.., :], all)
+                wb = load win_back
+                pos_lim[:] = teng.min(at_row[all.., :], wb) on teng[0]
+            }
             fill_ramp(number, numbers)
             find_slots(far, used, fp32[slots, 1] of number[0, ..slots], fp32[1, all] of at_row[..all, :], slots, all)
             zero = load zero32
@@ -242,20 +274,50 @@ if picked == 0 {
                             for i in 0..2 {
                                 left[i..+1, :] = teng.add(fp32[1, all] of at_row[all.., :], far[s..+1, :]) on teng[3]
                             }
+                            if ring_kv == 1 {
+                                p_rel[:] = teng.mul(pos_mod, one32) on teng[3]
+                            }
                         } else {
                             left[:] = teng.sub(left, step) on teng[3]
+                            if ring_kv == 1 {
+                                p_rel[:] = teng.sub(p_rel, step) on teng[3]
+                            }
                         }
                         buffer seen fp32[n, some]
-                        seen[:] = teng.sub(fp32[n, 1] of left[0, ..n], number[:, ..some]) on teng[3]
-                        seen[:] = teng.min(seen, zero) on teng[3]
-                        seen[:] = teng.mul(seen, slope) on teng[3]
-                        if window > 0 {
-                            wb = load win_back
-                            buffer seen_lo fp32[n, some]
-                            seen_lo[:] = teng.sub(number[:, ..some], fp32[n, 1] of left[0, ..n]) on teng[3]
-                            seen_lo[:] = teng.add(seen_lo, wb) on teng[3]
-                            seen_lo[:] = teng.min(seen_lo, zero) on teng[3]
-                            seen[:] = teng.mul_add(seen_lo, slope, seen) on teng[3]
+                        if ring_kv == 1 {
+                            m_one = load minus_one
+                            n_ring = load neg_ring
+                            buffer diff fp32[n, some]
+                            buffer wrap fp32[n, some]
+                            buffer lim fp32[all, 1]
+                            diff[:] = teng.sub(p_rel[..n, :], number[:, ..some]) on teng[3]
+                            wrap[:] = teng.min(diff, zero) on teng[3]
+                            wrap[:] = teng.max(wrap, m_one) on teng[3]
+                            diff[:] = teng.mul_add(wrap, n_ring, diff) on teng[3]
+                            lim[:] = teng.add(pos_lim, fp32[all, 1] of far[s, :]) on teng[3]
+                            seen[:] = teng.sub(lim[..n, :], diff) on teng[3]
+                            seen[:] = teng.min(seen, zero) on teng[3]
+                            seen[:] = teng.mul(seen, slope) on teng[3]
+                            if first + some > keys {
+                                tl = load tail_last
+                                buffer in_ring fp32[1, some]
+                                in_ring[:] = teng.sub(tl, number[:, ..some]) on teng[3]
+                                in_ring[:] = teng.min(in_ring, zero) on teng[3]
+                                in_ring[:] = teng.mul(in_ring, slope) on teng[3]
+                                seen[:] = teng.add(seen, in_ring) on teng[3]
+                            }
+                        } else {
+                            seen[:] = teng.sub(fp32[n, 1] of left[0, ..n], number[:, ..some]) on teng[3]
+                            seen[:] = teng.min(seen, zero) on teng[3]
+                            seen[:] = teng.mul(seen, slope) on teng[3]
+                            if window > 0 {
+                                wb = load win_back
+                                buffer seen_lo fp32[n, some]
+                                seen_lo[:] = teng.sub(number[:, ..some], fp32[n, 1] of left[0, ..n]) on teng[3]
+                                seen_lo[:] = teng.add(seen_lo, wb) on teng[3]
+                                seen_lo[:] = teng.min(seen_lo, zero) on teng[3]
+                                seen[:] = teng.mul_add(seen_lo, slope, seen) on teng[3]
+                            }
                         }
                         let flat = bf16[lines, k_width] of queries
                         buffer raw[q_parts] fp32[lines, some]
