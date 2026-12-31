@@ -114,12 +114,12 @@ fn transcribe_dispatch() {
     assert_eq!(dt["segments"][0]["id"], "seg_001");
 }
 
-/// MSB-first CRC of `data`, as FLAC frames use.
-fn crc(data: &[u8], poly: u16, bits: u32) -> u16 {
-    let (top, mask) = (1u16 << (bits - 1), u16::MAX >> (16 - bits));
-    let mut c = 0u16;
+/// MSB-first CRC of `data`, as FLAC and Ogg use.
+fn crc(data: &[u8], poly: u32, bits: u32) -> u32 {
+    let (top, mask) = (1u32 << (bits - 1), u32::MAX >> (32 - bits));
+    let mut c = 0u32;
     for &b in data {
-        c ^= u16::from(b) << (bits - 8);
+        c ^= u32::from(b) << (bits - 8);
         for _ in 0..8 {
             c = ((c << 1) ^ if c & top != 0 { poly } else { 0 }) & mask;
         }
@@ -141,7 +141,7 @@ fn make_flac(sr: u32, frames: u8) -> Vec<u8> {
         frame.extend((block - 1).to_be_bytes());
         frame.push(crc(&frame, 0x07, 8) as u8);
         frame.extend([0x00, 0x01, 0x00]);
-        frame.extend(crc(&frame, 0x8005, 16).to_be_bytes());
+        frame.extend((crc(&frame, 0x8005, 16) as u16).to_be_bytes());
         out.extend(frame);
     }
     out
@@ -155,6 +155,25 @@ fn unsized_flac_stops() {
     let long = decode_audio(&make_flac(8_000, 100), Some("flac"), Some(60.0));
     let err = long.map(|c| c.samples.len()).unwrap_err().to_string();
     assert!(err.contains("exceeds maximum"), "{err}");
+}
+
+/// Every link of a chained Ogg FLAC file is decoded.
+#[test]
+fn chained_ogg_links() {
+    let link = |serial: u8, sr| {
+        let flac = [&b"\x7fFLAC\x01\0\0\0"[..], &make_flac(sr, 2)].concat();
+        let mut out = Vec::new();
+        for (flag, body) in [(2, &flac[..51]), (0, &flac[51..64]), (0, &flac[64..])] {
+            let head = [&b"OggS\0"[..], &[flag], &[0; 8], &[serial], &[0; 11]];
+            let mut page = [&head.concat()[..], &[1, body.len() as u8], body].concat();
+            page.splice(22..26, crc(&page, 0x04C1_1DB7, 32).to_le_bytes());
+            out.extend(page);
+        }
+        out
+    };
+    let ogg = |sr| decode_audio(&[link(1, 8_000), link(2, sr)].concat(), Some("ogg"), None);
+    assert_eq!(ogg(8_000).unwrap().samples.len(), 4 * 65_535);
+    assert!(ogg(16_000).is_err_and(|e| e.to_string().contains("sample rate")));
 }
 
 fn mp4(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {

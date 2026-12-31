@@ -15,9 +15,9 @@ use std::io::Cursor;
 use std::panic::catch_unwind;
 use std::time::Instant;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -92,25 +92,7 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
         )
         .map_err(|e| format!("audio probe failed: {e}"))?;
     let mut format = probed.format;
-    // MP4 and MOV list video tracks too, often first.
-    let sound = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.sample_rate.is_some());
-    let track = sound
-        .or(format.default_track())
-        .ok_or("audio is missing a default track")?;
-    let track_id = track.id;
-    let sample_rate = track
-        .codec_params
-        .sample_rate
-        .ok_or("audio missing sample rate")?;
-    if sample_rate == 0 {
-        return Err("audio has zero sample rate".into());
-    }
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| format!("audio codec unsupported: {e}"))?;
+    let (mut track_id, sample_rate, mut decoder) = open_track(&*format)?;
 
     // An HE-AAC sample entry can state twice the decoded rate.
     let mut rate = sample_rate;
@@ -120,8 +102,13 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            // Each link of a chained Ogg file brings new tracks.
             Err(SymError::ResetRequired) => {
-                decoder.reset();
+                let (id, link, next) = open_track(&*format)?;
+                if link != rate && !samples.is_empty() {
+                    return Err(format!("audio sample rate changes from {rate} to {link}").into());
+                }
+                (track_id, decoder) = (id, next);
                 continue;
             }
             Err(e) => return Err(format!("audio read error: {e}").into()),
@@ -173,6 +160,29 @@ fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result
         samples,
         sample_rate: rate,
     })
+}
+
+/// The first track with a sample rate: id, rate, decoder.
+fn open_track(format: &dyn FormatReader) -> Result<(u32, u32, Box<dyn Decoder>), Error> {
+    // MP4 and MOV list video tracks too, often first.
+    let sound = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.sample_rate.is_some());
+    let track = sound
+        .or(format.default_track())
+        .ok_or("audio is missing a default track")?;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or("audio missing sample rate")?;
+    if sample_rate == 0 {
+        return Err("audio has zero sample rate".into());
+    }
+    let decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("audio codec unsupported: {e}"))?;
+    Ok((track.id, sample_rate, decoder))
 }
 
 /// Windowed-sinc resampling with `crossings` zero crossings a side.
