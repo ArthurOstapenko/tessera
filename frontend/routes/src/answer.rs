@@ -294,7 +294,7 @@ fn complete(
     };
     let (prompt, prompt_text) = match c.prompt {
         Prompt::Ids(ids) => {
-            let text = echo_on.then(|| model.tokens.decode(&ids));
+            let text = echo_on.then(|| model.tokens.decode_raw(&ids));
             (ids, text)
         }
         Prompt::Text(texts) => match texts.list().as_slice() {
