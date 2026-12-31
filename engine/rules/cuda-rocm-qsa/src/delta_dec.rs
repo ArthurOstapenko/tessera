@@ -14,16 +14,20 @@ const CFG: [(usize, usize, usize, usize); 2] = [(64, 16, 1_280, 640), (256, 32, 
 tessera_lower::knob_table! {
     kernel "cuda_delta_dec_fast";
     dec_max_rows = DEC_MAX_ROWS, knob 0..=u32::MAX as u64;
+    dec_max_rows = 63, chip "sm_89";
     dec_max_rows = 63, chip "sm_120";
     dec_max_rows = 63, chip "sm_121";
     wide_min_rows = 2, knob 1..=33;
+    wide_min_rows = 1, chip "sm_89";
     wide_min_rows = 1, chip "sm_120";
     wide_min_rows = 1, chip "sm_121";
     groups = 8, knob 1..=24;
     v4_warps = 8, knob 2..=8;
+    v4_warps = 2, chip "sm_89";
     v4_warps = 4, chip "sm_120";
     v4_warps = 2, chip "sm_121";
     v4_groups = 3, knob 1..=12;
+    v4_groups = 4, chip "sm_89";
     v4_groups = 2, chip "sm_120";
     v4_groups = 4, chip "sm_121";
     v4_groups = 8, rows 25..=63, chip "sm_121";

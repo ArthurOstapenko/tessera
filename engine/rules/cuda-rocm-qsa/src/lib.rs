@@ -37,18 +37,23 @@ tessera_lower::knob_table! {
     score_batch, knob 1..=1024, dynamic;
     // MiB of scores per batch, sized to stay in L2.
     score_mb, knob 1..=256, unset;
+    score_mb = 64, chip "sm_89";
     score_mb = 64, chip "sm_120";
     score_mb = 16, chip "sm_121";
     // Fewer rows would leave SMs idle in top-k.
     score_min_rows = 64, knob 1..=1024;
+    score_min_rows = 128, chip "sm_89";
     score_min_rows = 256, chip "sm_120";
     // Key tiles per wide score block. 0 = off.
     wide_tiles = 0, knob 0..=64;
+    wide_tiles = 4, rows 32..=63, chip "sm_89";
+    wide_tiles = 8, rows 64..=u64::MAX, chip "sm_89";
     wide_tiles = 8, rows 32..=u64::MAX, chip "sm_120";
     wide_tiles = 8, rows 32..=u64::MAX, chip "sm_121";
     keys_min_blocks, knob 1..=12, unset;
     min_blocks, knob 1..=4, unset;
     tc_min_blocks, knob 1..=5, unset;
+    tc_min_blocks = 2, rows 1..=31, chip "sm_89";
     tc_min_blocks = 5, chip "sm_121";
     fast_topk = 1, knob 0..=1;
 }

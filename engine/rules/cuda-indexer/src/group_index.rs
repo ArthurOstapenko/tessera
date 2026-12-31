@@ -29,11 +29,13 @@ tessera_lower::knob_table! {
     score_batch, knob 1..=8192, dynamic;
     tile_groups, knob 32..=8192, dynamic;
     pool_min_blocks, knob 1..=12, unset;
+    pool_min_blocks = 12, chip "sm_89";
     pool_min_blocks = 10, chip "sm_120";
     pool_min_blocks = 10, chip "sm_121";
     batch_min_blocks, knob 1..=6, unset;
     mx8 = 1, knob 0..=1;
     bf16_scores = 0, knob 0..=1;
+    bf16_scores = 1, rows 256..=u64::MAX, chip "sm_89";
     bf16_scores = 1, rows 256..=u64::MAX, chip "sm_120";
     bf16_scores = 1, rows 256..=u64::MAX, chip "sm_121";
 }
