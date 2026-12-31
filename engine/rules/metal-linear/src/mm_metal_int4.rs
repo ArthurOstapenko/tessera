@@ -1,6 +1,7 @@
 //! Fast Metal 4 NAX kernels for `int4_g32` wide projections.
 
 use crate::cast_bf16::{CastSpec, cast_bf16_draft};
+use crate::mm_metal::{EPI_Y_BF16, reduce_post};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -27,9 +28,6 @@ const BK_B64: usize = 64;
 const STRIDE: usize = 40;
 const SMEM_B64: usize = 8_192;
 const GUESS: f64 = 1.0e-12;
-const EPI_RELU2: u32 = 64;
-const EPI_CLAMPED_RELU2: u32 = 128;
-const EPI_Y_BF16: u32 = 512;
 
 /// Casts F32 activations to packed BF16 for `int4_g32` NAX.
 const CAST: &CastSpec = &CastSpec {
@@ -232,18 +230,13 @@ pub(crate) fn int4_nax_drafts(
     };
     out.push(Draft::new(kernel, mm_reads, ks * site.m * site.n).choice(choice));
     if ks > 1 {
-        let post = match io.epi {
-            EPI_RELU2 => 1,
-            EPI_CLAMPED_RELU2 => 2,
-            _ => 0,
-        };
         out.push(
             crate::block_metal::reduce_post_draft(
                 site.m,
                 site.n,
                 ks,
                 Read::Draft(k_idx),
-                post,
+                reduce_post(io.epi),
                 io.cap,
                 io.y_bf16,
             )

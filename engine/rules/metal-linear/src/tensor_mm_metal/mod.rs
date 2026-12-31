@@ -5,7 +5,7 @@ use crate::post::Post;
 use crate::tiled_metal::matmul_node;
 use tessera_graph::Order;
 use tessera_linear::Product;
-use tessera_lower::form::{ActDtype, BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::form::{ActDtype, BF16_FORM, F32_FORM};
 use tessera_lower::{
     Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
     Tree, plan_target, sites,
@@ -333,15 +333,6 @@ fn qw_launches(c: &TmmQuantWI8, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn supports_form(form: &dyn Stored, n: usize, k: usize) -> bool {
-    match form.name() {
-        "bf16" => true,
-        "mxfp8" | "mxfp4" | "q8_0" => k.is_multiple_of(32),
-        "fp8" => n.checked_mul(k).is_some_and(|e| e.is_multiple_of(4)),
-        _ => false,
-    }
-}
-
 /// Counts `tensor_mm_metal`-eligible matmul consumers sharing `x` with shape `(m, k)`.
 fn tmm_x_shares(tree: &Tree, x: Read, m: usize, k: usize, bf16_min_rows: usize) -> usize {
     let Read::Node(xt) = x else {
@@ -362,7 +353,8 @@ fn tmm_x_shares(tree: &Tree, x: Read, m: usize, k: usize, bf16_min_rows: usize) 
             && site.k.is_multiple_of(8)
             && tree.node(u).form.name() == F32_FORM.name()
             && tree.compute_at(u) == Compute::Bf16
-            && supports_form(site.form, site.n, site.k)
+            && (site.form.name() == "bf16"
+                || crate::mm_metal::dequant_entry(site.form.name(), site.n, site.k).is_some())
         {
             count += 1;
         }
@@ -495,21 +487,30 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let is_mxfp8 = product.form.name() == "mxfp8";
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
     let bf16_min_rows = tune.min_rows();
+    let form = product.form;
+    let base = TensorMmMetal {
+        product: if is_bf16 {
+            product
+        } else {
+            Product {
+                form: BF16_FORM,
+                ..product
+            }
+        },
+        post,
+        tile: Tile::T64x64,
+        raw_bf16: !is_bf16,
+        hw_tensor,
+        mode: OpMode::Bf16,
+        splits: 1,
+        pad_m: false,
+    };
     if is_bf16 && strides_fit(Tile::T64x64, m, n, k) {
         let splits = sk_splits(m, n, k, post, tune);
         if splits > 1 {
             let shares = tmm_x_shares(tree, reads[0], m, k, bf16_min_rows.min(tune.sk_min_rows()));
             let cast = cast_draft(m, k, shares, reads[0]);
-            let kernel = TensorMmMetal {
-                product,
-                post,
-                tile: Tile::T64x64,
-                raw_bf16: false,
-                hw_tensor,
-                mode: OpMode::Bf16,
-                splits,
-                pad_m: false,
-            };
+            let kernel = TensorMmMetal { splits, ..base };
             let mut sk_reads = reads;
             sk_reads[0] = Read::Draft(0);
             let mode = crate::block_metal::reduce_mode(tree, m);
@@ -528,20 +529,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let deq_w = if is_bf16 {
         None
     } else {
-        Some(crate::mm_metal::dequant_draft(
-            product.form,
-            n,
-            k,
-            reads[1],
-        )?)
-    };
-    let bf_product = if is_bf16 {
-        product
-    } else {
-        Product {
-            form: BF16_FORM,
-            ..product
-        }
+        Some(crate::mm_metal::dequant_draft(form, n, k, reads[1])?)
     };
     let x_node = reads[0];
     let shares = tmm_x_shares(tree, x_node, m, k, bf16_min_rows);
@@ -576,14 +564,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             drafts.push(Draft::new(qx, [x_node], (m * k) / 4 + m).choice(choice));
             drafts.push(Draft::new(qw, [reads[1]], (n * k) / 4 + n).choice(choice));
             let kernel = TensorMmMetal {
-                product: bf_product,
-                post,
                 tile: tile_i8,
                 raw_bf16: false,
-                hw_tensor,
                 mode: OpMode::I8,
-                splits: 1,
-                pad_m: false,
+                ..base
             };
             drafts.push(Draft::new(kernel, i8_reads, outputs).choice(choice));
             return Some(drafts);
@@ -615,14 +599,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 drafts.push(deq.choice(choice));
             }
             let kernel = TensorMmMetal {
-                product: bf_product.clone(),
-                post,
                 tile: tile_bf,
-                raw_bf16: !is_bf16,
-                hw_tensor,
-                mode: OpMode::Bf16,
-                splits: 1,
                 pad_m: use_pad,
+                ..base.clone()
             };
             drafts.push(Draft::new(kernel, bf_reads, outputs).choice(choice));
             choice += 1;
@@ -643,14 +622,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 drafts.push(deq.choice(choice));
             }
             let kernel = TensorMmMetal {
-                product: bf_product,
-                post,
                 tile: tile_f32,
-                raw_bf16: !is_bf16,
-                hw_tensor,
                 mode: OpMode::F32X,
-                splits: 1,
-                pad_m: false,
+                ..base
             };
             drafts.push(Draft::new(kernel, f32_reads, outputs).choice(choice));
         }

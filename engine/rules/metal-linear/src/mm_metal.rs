@@ -9,29 +9,24 @@ use tessera_lower::{
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = concat!(
-    include_str!("dense.metal"),
-    "\n",
-    include_str!("rocmfpx.metal"),
-    include_str!("mxfp4.metal"),
-    include_str!("mma.metal"),
-    include_str!("mx8_metal.metal"),
-    include_str!("mx8_tensor.metal"),
-    "\n",
-    include_str!("mm_metal.metal")
-);
-const TX_SOURCE: &str = concat!(
-    include_str!("metal4.metal"),
-    include_str!("dense.metal"),
-    "\n",
-    include_str!("rocmfpx.metal"),
-    include_str!("mxfp4.metal"),
-    include_str!("mma.metal"),
-    include_str!("mx8_metal.metal"),
-    include_str!("mx8_tensor.metal"),
-    "\n",
-    include_str!("mm_metal.metal")
-);
+macro_rules! mm_source {
+    ($($head:tt)*) => {
+        concat!(
+            $($head)*
+            include_str!("dense.metal"),
+            "\n",
+            include_str!("rocmfpx.metal"),
+            include_str!("mxfp4.metal"),
+            include_str!("mma.metal"),
+            include_str!("mx8_metal.metal"),
+            include_str!("mx8_tensor.metal"),
+            "\n",
+            include_str!("mm_metal.metal")
+        )
+    };
+}
+const SOURCE: &str = mm_source!();
+const TX_SOURCE: &str = mm_source!(include_str!("metal4.metal"),);
 /// Low default guess so Metal prefers native prefill matmul.
 const GUESS: f64 = 1.0e-12;
 const EPI_BIAS: u32 = 1;
@@ -43,7 +38,16 @@ const EPI_BIAS_BF16: u32 = 32;
 const EPI_RELU2: u32 = 64;
 const EPI_CLAMPED_RELU2: u32 = 128;
 const EPI_O_F16: u32 = 256;
-const EPI_Y_BF16: u32 = 512;
+pub(crate) const EPI_Y_BF16: u32 = 512;
+
+/// The split-K reduce post-op for epilogue `epi`.
+pub(crate) fn reduce_post(epi: u32) -> u32 {
+    match epi {
+        EPI_RELU2 => 1,
+        EPI_CLAMPED_RELU2 => 2,
+        _ => 0,
+    }
+}
 
 /// `(form, bk, min_m, e16_if_block, e32, e64)`.
 type Entry = (
@@ -373,16 +377,22 @@ fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
     }]
 }
 
+/// The BF16 dequant entry for `form` weights, `n` by `k`.
+pub(crate) fn dequant_entry(form: &str, n: usize, k: usize) -> Option<&'static str> {
+    let elems = n.checked_mul(k)?;
+    match form {
+        "mxfp8" if k.is_multiple_of(32) => Some("mm_dequant_mxfp8_bf16"),
+        "mxfp4" if k.is_multiple_of(32) => Some("mm_dequant_mxfp4_bf16"),
+        "q8_0" if k.is_multiple_of(32) => Some("mm_dequant_q8_bf16"),
+        "fp8" if elems.is_multiple_of(4) => Some("mm_dequant_fp8_bf16"),
+        _ => None,
+    }
+}
+
 /// Coalesced weight dequant to packed BF16 for `tensor_mm_metal`.
 pub fn dequant_draft(form: &'static dyn Stored, n: usize, k: usize, w: Read) -> Option<Draft> {
-    let elems = n.checked_mul(k)?;
-    let entry = match form.name() {
-        "mxfp8" if k.is_multiple_of(32) => "mm_dequant_mxfp8_bf16",
-        "mxfp4" if k.is_multiple_of(32) => "mm_dequant_mxfp4_bf16",
-        "q8_0" if k.is_multiple_of(32) => "mm_dequant_q8_bf16",
-        "fp8" if elems.is_multiple_of(4) => "mm_dequant_fp8_bf16",
-        _ => return None,
-    };
+    let entry = dequant_entry(form.name(), n, k)?;
+    let elems = n * k;
     let deq = MetalMmDequant { n, k, form, entry };
     let (_, across) = deq_grid(&deq);
     u32::try_from(across.saturating_mul(DEQ_THREADS * DEQ_ITERS)).ok()?;
@@ -792,11 +802,7 @@ fn base_site(
             }
             drafts.push(Draft::new(tx_k, mm_reads, splits * m * n).choice(choice));
             if splits > 1 {
-                let post = match epi {
-                    EPI_RELU2 => 1,
-                    EPI_CLAMPED_RELU2 => 2,
-                    _ => 0,
-                };
+                let post = reduce_post(epi);
                 let rmode = crate::block_metal::reduce_mode(tree, m);
                 drafts.push(
                     crate::block_metal::reduce_mode_draft(
