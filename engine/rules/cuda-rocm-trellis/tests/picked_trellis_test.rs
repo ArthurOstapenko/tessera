@@ -154,7 +154,12 @@ fn cuda_prefill_sm_fallback() {
         let dev = pinned(&plat, Compute::Bf16, "trellis_mix_pmcgx");
         let plan = low(&g, 2048, &dev);
         let got = entries(&plan, |rule| rule.starts_with("picked_trellis"));
-        assert_eq!(got, vec!["ptr_group", "ptr_pf4_pmcgx_t"], "arch={arch}");
+        let group = if arch == "sm_89" {
+            "ptr_group_par"
+        } else {
+            "ptr_group"
+        };
+        assert_eq!(got, vec![group, "ptr_pf4_pmcgx_t"], "arch={arch}");
     }
 }
 #[test]

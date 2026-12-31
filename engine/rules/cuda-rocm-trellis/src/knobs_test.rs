@@ -613,3 +613,35 @@ fn k3_small_m_knobs() {
         assert!(ok);
     }
 }
+
+#[test]
+fn sm89_knobs() {
+    let g = base_graph();
+    let t = scoped_tree(&g, 512, "sm_89", &[] as &[&str]);
+    let sk = |m, n, k| cuda_pre_ks(&t, "trellis_turned", m, n, k, 128).unwrap();
+    assert_eq!(
+        (
+            sk(128, 4096, 4096),
+            sk(512, 1536, 6144),
+            sk(512, 6144, 4096),
+            sk(512, 7168, 4096),
+        ),
+        (8, 6, 2, 1)
+    );
+    let dtr = super::tune::DtrTune::at(&t.knobs, plan_target(&t, 512), "trellis_turned");
+    assert_eq!(
+        (
+            dtr.prep_rms(),
+            dtr.prep_norm_min_rows(),
+            dtr.out_stream_mb(),
+            dtr.dec_tma(),
+            dtr.pre_tma(),
+            dtr.t16_min_blocks(),
+        ),
+        (1, 4096, 64, 0, 0, None)
+    );
+    let pt = PickedTune::at(&t.knobs, plan_target(&t, 8192));
+    assert_eq!(pt.group_par_min_rows(), 8192);
+    assert_eq!(super::tune::group_par_blocks(pt, 4096, 128), 1);
+    assert_eq!(super::tune::group_par_blocks(pt, 8192, 128), 2);
+}

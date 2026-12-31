@@ -184,7 +184,12 @@ pub fn check_prep_fuse(cases: &[FuseCase], min_cos: f32) {
         if y_bf16 {
             pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
         }
-        let dev = Device::default().on(platform.clone()).pinned(pins);
+        let mut dev = Device::default().on(platform.clone()).pinned(pins);
+        if absorbs_norm {
+            dev.knobs
+                .parse("trellis_turned:prep_norm_min_rows=384")
+                .unwrap();
+        }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         let prep_count = names.iter().filter(|&&n| n == expect_prep).count();

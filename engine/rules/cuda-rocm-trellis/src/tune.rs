@@ -96,6 +96,9 @@ dtr_knobs! {
     prefill_t64_down_groups = 32, knob 0..=1024;
     @chip
     m1f_db = 1, rows 1..=8, chip "sm_70";
+    prep_rms = 1, chip "sm_89";
+    prep_norm_min_rows = 4096, chip "sm_89";
+    out_stream_mb = 64, chip "sm_89";
     prep_rms = 1, chip "sm_120";
     prefill_min_groups = 1, chip "sm_120";
     w_keep_l2 = 1, chip "sm_120";
@@ -134,6 +137,10 @@ tessera_lower::knob_table! {
     cap_small = 8, knob 1..=16;
     cap_t128 = 4, knob 1..=16;
     cap = 6, knob 1..=16;
+    max_base = 200, chip "sm_89";
+    mid_base = 32, chip "sm_89";
+    target = 256, chip "sm_89";
+    cap_t128 = 6, chip "sm_89";
     max_base = 512, chip "sm_120";
     mid_base = 64, chip "sm_120";
     target = 752, chip "sm_120";
@@ -168,6 +175,7 @@ tessera_lower::knob_table! {
     group_par_min_rows = 32_768, knob 256..=1048576;
     group_par_blocks = 0, knob 0..=256;
     cast_min_blocks, knob 1..=8, unset;
+    group_par_min_rows = 8192, chip "sm_89";
     group_min_rows = 12, chip "sm_121";
 }
 
