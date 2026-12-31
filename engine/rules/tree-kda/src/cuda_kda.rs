@@ -13,12 +13,15 @@ use tessera_lower::{
 tessera_lower::knob_table! {
     kernel "cuda_tree_kda" as TreeKdaTune;
     v_tile = 8, knob 8..=32;
+    v_tile = 32, chip "sm_89";
     v_tile = 32, chip "sm_120";
     v_tile = 32, chip "sm_121";
     cow_slots = 5, knob 1..=5;
+    cow_slots = 2, chip "sm_89";
     cow_slots = 2, chip "sm_120";
     cow_slots = 2, chip "sm_121";
     min_blocks = 4, knob 1..=8;
+    min_blocks = 2, chip "sm_89";
     min_blocks = 2, chip "sm_120";
     min_blocks = 2, chip "sm_121";
     fast_math = 1, knob 0..=1;
@@ -226,6 +229,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && min_blocks == 2
     {
         let wave2 = match tree.chip.as_str() {
+            "sm_89" => 256,
             "sm_120" => 340,
             "sm_121" => 96,
             _ => usize::MAX,
