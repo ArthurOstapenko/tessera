@@ -129,7 +129,7 @@ impl Config {
             hidden,
             k.read(&txt, LAYERS),
             heads,
-            k.read_or(&txt, HEAD_DIM, hidden / heads),
+            k.read_or(&txt, HEAD_DIM, hidden.checked_div(heads).unwrap_or(0)),
             k.read(&txt, FFN),
         ];
         let mut c = Self::qwen3_asr_1_7b(max_seqs, max_context);
