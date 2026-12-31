@@ -24,11 +24,14 @@ tessera_device::device_module!(rocm_text = Rocm("gdn_ab.kernel", SRC, &[]));
 tessera_lower::knob_table! {
     kernel "cuda_gdn_ab" as GdnAbTune;
     warps = 4, knob 1..=16;
+    warps = 8, rows 1..=64, chip "sm_89";
     warps = 16, chip "sm_120";
     warps = 8, chip "sm_121";
     min_blocks = 4, knob 1..=16;
+    min_blocks = 2, rows 1..=64, chip "sm_89";
     min_blocks = 2, chip "sm_120";
     max_rows = 32, knob 0..=u32::MAX as u64;
+    max_rows = 512, chip "sm_89";
     max_rows = 512, chip "sm_120";
 }
 
