@@ -36,6 +36,7 @@ tessera_lower::knob_table! {
     red_min_blocks, knob 1..=6, unset;
     stages = 3, knob 2..=3;
     stages = 2, chip "sm_70";
+    stages = 2, chip "sm_89";
     stages = 2, chip "sm_121";
 }
 

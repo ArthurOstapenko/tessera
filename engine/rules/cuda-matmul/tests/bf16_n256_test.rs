@@ -212,15 +212,18 @@ fn bf16_knobs() {
     let p_ov = lower(&g_8k, 0, &[(Rows, 8192)], &d_ov).unwrap();
     assert_eq!(names(&p_ov), vec![N256]);
     let mx8 = tessera_lower::form::named("mxint8").expect("mxint8 form");
-    let d_mx8 = dev_on(gb10(), pins_w(mx8, BF16_FORM, BF16_FORM), Compute::Bf16).favoring(N256);
     let g_mx8 = bf_graph(256, 2048, Epi::Plain, DType::Bf16);
-    let p_mx8 = lower(&g_mx8, 0, &[(Rows, 2048)], &d_mx8).expect("lower mxint8 2-stage");
-    let step = p_mx8
-        .steps
-        .iter()
-        .find(|s| s.kernel.name().starts_with(N256))
-        .expect("bf16_n256 step");
-    assert_eq!(step.kernel.needs().dynamic_shared, 43_008);
+    for (arch, smem) in [("sm_121", 43_008), ("sm_89", 43_008), ("sm_120", 73_728)] {
+        let p_arch = cuda_plat(arch, arch, 99 * 1024);
+        let d_mx8 = dev_on(p_arch, pins_w(mx8, BF16_FORM, BF16_FORM), Compute::Bf16).favoring(N256);
+        let p_mx8 = lower(&g_mx8, 0, &[(Rows, 2048)], &d_mx8).expect("lower mxint8");
+        let step = p_mx8
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with(N256))
+            .expect("bf16_n256 step");
+        assert_eq!(step.kernel.needs().dynamic_shared, smem, "{arch}");
+    }
 }
 
 #[test]
@@ -255,6 +258,7 @@ fn bf16_n256_cuda_parity() {
     let mx8 = tessera_lower::form::named("mxint8").expect("mxint8 form");
     let dev_mx8 = Device::guess(&settings).pinned(pins_w(mx8, BF16_FORM, F32_FORM));
     let dev_mx8 = dev_mx8.with_compute(Compute::Exact).favoring(N256);
+    let dev_mx8 = with_knobs(dev_mx8, N256, &["stages=2"]);
     let g_mx8 = bf_graph(256, 512, Epi::Plain, DType::Bf16);
     let plan_mx8 = lower(&g_mx8, 0, &[(Rows, 260)], &dev_mx8).expect("lower mxint8 parity");
     assert_eq!(plan_mx8.steps[0].kernel.needs().dynamic_shared, 43_008);
