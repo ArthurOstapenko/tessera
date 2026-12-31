@@ -51,8 +51,8 @@ tessera_lower::knob_table! {
     tree_gumbel_mix = 0, knob 0..=1000;
     tree_min_prob = 0, knob 0..=1000;
     tree_cost_prune = 0, knob 0..=1;
-    // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
-    draft_mode = 0, knob 0..=3;
+    // 0=auto, 1=off, 2=fixed, 3=adaptive, 4=no-skip.
+    draft_mode = 0, knob 0..=4;
     draft_chain = 1, knob 1..=3;
     chain_conf = 50, knob 0..=100;
     chain_refill = 0, knob 0..=1;

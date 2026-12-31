@@ -236,3 +236,47 @@ fn auction_wide_drift() {
     let k = b.alloc_drafts((0, 0, 0.0), &a4);
     assert!(k[..3].iter().all(|&x| x >= 1) && k[3] == 0);
 }
+
+#[test]
+fn draft_mode_four() {
+    use crate::spec_len::{CostModel, DraftAction, SkipEvent, SkipState, SpecLen};
+    use tessera_engine_comm::{Reader, Writer};
+
+    let boot = SpecLen::adaptive(7, CostModel::dflash())
+        .with_block_draft()
+        .with_allow_zero();
+    let tune = |mode: usize, cap: Option<usize>| {
+        boot.tuned(&|c, n| match (c, n) {
+            ("spec", "draft_mode") => Some(mode),
+            ("spec", "max_k") => cap,
+            _ => None,
+        })
+    };
+    let cap = tune(4, Some(5));
+    assert!(cap.is_adaptive() && !cap.allow_zero() && cap.levels() == [1, 2, 3, 4, 5]);
+    assert!(cap.cond(1, Some(0.95_f32.ln())) > cap.cond(1, Some(0.20_f32.ln())));
+    // Mode 4 adapts via confidence without k=0 skip or cooldown.
+    let (mut m3, mut m4) = (tune(3, None), tune(4, None));
+    for r in 1..=8 {
+        let ms = 21.0 + 3.0 * (r - 1) as f64;
+        assert!(!m3.observe_verify(r, ms) && m3.observe_verify(r, ms));
+        assert!(!m4.observe_verify(r, ms) && m4.observe_verify(r, ms));
+    }
+    assert!(!m3.observe_draft(4.0) && m3.observe_draft(4.0));
+    assert!(!m4.observe_draft(4.0) && m4.observe_draft(4.0));
+    for i in 0..24 {
+        let acc = usize::from(i % 5 == 0);
+        m3.observe(4, acc, None);
+        m4.observe(4, acc, None);
+    }
+    assert!(m3.choose(None, 7, 0) == 0 && m4.choose(None, 7, 0) >= 1);
+    let (lo, hi) = ([0.15_f32.ln(); 7], [0.95_f32.ln(); 7]);
+    let (k_lo, k_hi) = (m4.choose(Some(&lo), 7, 7), m4.choose(Some(&hi), 7, 7));
+    assert!(k_lo == 1 && k_hi > k_lo, "k_lo={k_lo} k_hi={k_hi}");
+    let mut cd = SkipState::default();
+    assert_eq!(cd.step(SkipEvent::Ready(&m3, 7)), DraftAction::Skip);
+    assert_eq!(cd.step(SkipEvent::Ready(&m4, 7)), DraftAction::Run);
+    let mut w = Writer::default();
+    m4.encode(&mut w);
+    assert_eq!(SpecLen::decode(&mut Reader(&w.0)), Some(m4.fresh()));
+}
