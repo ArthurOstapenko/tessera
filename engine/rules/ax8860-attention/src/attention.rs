@@ -1,18 +1,12 @@
 //! Attention in key blocks over kept rows or whole sequences.
 
+use crate::{ATTEND_INCLUDES, PRODUCT_KEYS, attend_load};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Mask;
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_lower::{Draft, T, Tree, plan_target};
 use tessera_sites::Attend;
 
-static KERNEL: Axk = Axk::including(
-    include_str!("attention.axk"),
-    &[("ids.axk", tessera_ax8860_axk::IDS_AXK)],
-);
-/// Keys of one product.
-const PRODUCT_KEYS: usize = 128;
-/// Bytes of one OCM beat.
-const BEAT_BYTES: usize = 32;
+static KERNEL: Axk = Axk::including(include_str!("attention.axk"), ATTEND_INCLUDES);
 /// Limit for exact 24-bit ID decoding.
 const MAX_ID: usize = 1 << 23;
 
@@ -205,26 +199,16 @@ fn propose(
     let (_, text) = best?;
     let kept = slots_read * keys * a.kv_heads * a.width;
     let len = batch * a.heads * a.width;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![
+    let load = attend_load(
+        vec![
             reads[0].bytes(len) as f64,
             reads[1].bytes(kept) as f64,
             reads[2].bytes(kept) as f64,
         ],
-        trip: Ops {
-            float: (4 * PRODUCT_KEYS) as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (len * keys).div_ceil(PRODUCT_KEYS * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: form.bytes(len) as f64,
-        ..Load::default()
-    };
+        (len * keys).div_ceil(PRODUCT_KEYS * cores),
+        cores,
+        form.bytes(len),
+    );
     let kernel = AxKernel {
         name,
         text,

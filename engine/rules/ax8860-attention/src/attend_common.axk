@@ -1,0 +1,184 @@
+# Shared building blocks for ragged attention kernels.
+const identity = conv.identity(64)
+const exp2_table = teng.exp2_table()
+const log2e = teng.fp32(1.4426950408889634)
+const unity32 = teng.fp32(1.0)
+const lowest = teng.fp32(-1000000000000000000000000000000.0)
+const zero32 = teng.fp32(0.0)
+const next_128 = teng.fp32(128.0)
+# Larger than each position, so a row of a different slot reads no key.
+const outside = teng.fp32(-33554432.0)
+const inside = teng.fp32(33554432.0)
+# The mask for each key after the position.
+const steep = teng.fp32(1000000.0)
+
+# to = from, in bf16
+def fetch(to, from, is_fp32, unit) {
+    if is_fp32 == 1 {
+        one32 = load unity32
+        long = load from on sdma[unit]
+        to[:] = teng.mul(long, one32) on teng[unit]
+    } else {
+        to[:] = load from on sdma[unit]
+    }
+}
+
+def clear(to, value) {
+    to[:] = teng.min(value, value)
+}
+
+# number[0, i] = i for i in 0..numbers (multiple of 128).
+def fill_ramp(number, numbers) {
+    low = load minus_one
+    more = load next_128
+    buffer steps bf16[1, 128]
+    count_steps(steps)
+    number[:, ..128] = teng.add(steps, low) on teng[0]
+    for j in 1..numbers / 128 {
+        number[:, 128 * j..+128] = teng.add(number[:, 128 * j - 128..+128], more) on teng[0]
+    }
+}
+
+# far[s, r] = 0 if row r is in slot s, and a large negative value if not.
+# used[s] = 0 if slot s has no row.
+def find_slots(far, used, numbers, row_slots, n_slots, all) {
+    one32 = load unity32
+    zero = load zero32
+    out_of = load outside
+    back = load inside
+    if n_slots == 1 {
+        clear(far, zero)
+        clear(used, one32)
+    } else {
+        buffer apart fp32[n_slots, all]
+        buffer hits fp32[n_slots, all]
+        apart[:] = teng.sub(numbers, row_slots) on teng[0]
+        apart[:] = teng.mul(apart, apart) on teng[0]
+        apart[:] = teng.sub(one32, apart) on teng[0]
+        hits[:] = teng.max(apart, zero) on teng[0]
+        far[:] = teng.mul_add(hits, back, out_of) on teng[0]
+        for g in 0..div_ceil(n_slots, 8) {
+            let at = min(8 * g, n_slots - 2)
+            used[at..min(8 * g + 8, n_slots), :] = teng.row_max(hits[at..min(8 * g + 8, n_slots), :]) on teng[0]
+        }
+    }
+}
+
+# Shares of the keys of one segment. `seen` is one mask, or a mask for each line.
+def softmax(shares, top, total, raw, seen, exp2, to_exp2, factor, count, some, unit) {
+    buffer s fp32[count, some]
+    buffer d fp32[count, some]
+    buffer p fp32[count, some]
+    s[:] = teng.mul_add(raw, factor, seen) on teng[unit]
+    top[:] = teng.row_max(s) on teng[unit]
+    d[:] = teng.sub(s, top) on teng[unit]
+    p[:] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+    total[:] = teng.sum(p) on teng[unit]
+    shares[:] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+}
+
+# Add the results of a segment to those of the segments before it.
+def merge(best, all, sums, top, total, part, exp2, to_exp2, one32, count) {
+    buffer most fp32[count, 1]
+    buffer less fp32[count, 1]
+    buffer old fp32[count, 1]
+    buffer new fp32[count, 1]
+    most[:] = teng.max(best, top) on teng[0]
+    less[:] = teng.sub(best, most) on teng[0]
+    old[:] = teng.exp2(exp2, less, to_exp2) on teng[0]
+    less[:] = teng.sub(top, most) on teng[0]
+    new[:] = teng.exp2(exp2, less, to_exp2) on teng[0]
+    best[:] = teng.mul(most, one32) on teng[0]
+    all[:] = teng.mul(all, old) on teng[0]
+    all[:] = teng.mul_add(total, new, all) on teng[0]
+    sums[:] = teng.mul(sums, old) on teng[1]
+    sums[:] = teng.mul_add(part, new, sums) on teng[1]
+}
+
+# QK dot products and V transpose for one 128-key tile.
+def qk_v_tile(raw, columns, flat, ks, vs, eye, one, t, n, k_w, v_w, q_parts, most_in, start, own, kv_start, kvs, group) {
+    let to = t * 128..+128
+    for j in 0..kvs {
+        let head = max(start, (kv_start + j) * group) - start
+        let end = min(start + own, (kv_start + j + 1) * group) - start
+        for part in 0..q_parts {
+            let of = most_in * part..min(most_in * part + most_in, k_w)
+            raw[part][head * n..end * n, to] = conv.bf16(flat[head * n..end * n, of], ks[:, j, of], one) on conv[(t + j + part) % 4]
+        }
+        for c in 0..div_ceil(v_w, 64) {
+            let w = min(64, v_w - 64 * c)
+            columns[j][c * 64..+w, to] = conv.bf16(eye[..w, ..w], vs[:, j, c * 64..+w], one) on conv[(t + j + c + 2) % 4]
+        }
+    }
+}
+
+# Sum QK parts and run online softmax across all line sets.
+def softmax_sets(shares, top, total, raw, seen, exp2, to_exp2, factor, lines, set_lines, n, some, q_parts) {
+    # A single row has one mask for all heads, so its heads are the lines of a set.
+    for set in 0..lines / set_lines {
+        for g in 0..div_ceil(set_lines, 8) {
+            let begin = min(8 * g, set_lines - 2)
+            let size = min(8 * g + 8, set_lines) - begin
+            let at = set * set_lines + begin..+size
+            # Two groups that have the same line use one unit.
+            let unit = (set + g + begin - 8 * g) % 4
+            # Each line gets its parts one time, also if two groups have it.
+            let fresh = set * set_lines + 8 * g..set * set_lines + min(8 * g + 8, set_lines)
+            for part in 1..q_parts {
+                raw[0][fresh, :] = teng.add(raw[0][fresh, :], raw[part][fresh, :]) on teng[unit]
+            }
+            if n == 1 {
+                softmax(shares[at, :], top[at, :], total[at, :], raw[0][at, :], seen, exp2, to_exp2, factor, size, some, unit)
+            } else {
+                softmax(shares[at, :], top[at, :], total[at, :], raw[0][at, :], seen[begin..+size, :], exp2, to_exp2, factor, size, some, unit)
+            }
+        }
+    }
+}
+
+# Multiply shares by transposed values and merge into running sums.
+def sv_merge(best, weight, values, shares, columns, top, total, exp2, to_exp2, one, one32, lines, n, some, parts, wide_v, v_w, most_in, start, own, kv_start, kvs, group) {
+    buffer sums[parts] fp32[lines, wide_v]
+    for j in 0..kvs {
+        let head = max(start, (kv_start + j) * group) - start
+        let end = min(start + own, (kv_start + j + 1) * group) - start
+        for c in 0..wide_v / 128 {
+            for part in 0..parts {
+                let of = most_in * part..min(most_in * part + most_in, some)
+                sums[part][head * n..end * n, c * 128..+128] = conv.bf16(shares[head * n..end * n, of], columns[j][c * 128..+128, of], one) on conv[(j + c + part) % 4]
+            }
+        }
+    }
+    for part in 1..parts {
+        sums[0][:, ..v_w] = teng.add(sums[0][:, ..v_w], sums[part][:, ..v_w]) on teng[1]
+    }
+    merge(best, weight, values, top, total, sums[0][:, ..v_w], exp2, to_exp2, one32, lines)
+}
+
+# A later segment starts only if a row of the slot reads its keys.
+def advance_used(used, left, step, one32, zero, s) {
+    buffer reach fp32[2, 1]
+    buffer rest fp32[2, 1]
+    reach[:] = teng.row_max(left) on teng[3]
+    rest[:] = teng.sub(reach, step) on teng[3]
+    reach[:] = teng.add(rest, one32) on teng[3]
+    used[s..+1, :] = teng.max(reach[..1, :], zero) on teng[3]
+}
+
+# Rescale accumulated values by reciprocal weight and store to output.
+def store_out(out, values, weight, from_row, count, n, start, own, out_w, fp32_out) {
+    buffer rate fp32[own * n, 1]
+    rate[:] = teng.reciprocal(weight) on teng[0]
+    for h in 0..own {
+        let at = h * n..+count
+        if fp32_out == 1 {
+            buffer y fp32[count, out_w]
+            y[:] = teng.mul(values[at, :], rate[at, :]) on teng[h % 4]
+            out[from_row..+count, start + h, :] = store y on sdma[h % 2]
+        } else {
+            buffer y bf16[count, out_w]
+            y[:] = teng.mul(values[at, :], rate[at, :]) on teng[h % 4]
+            out[from_row..+count, start + h, :] = store y on sdma[h % 2]
+        }
+    }
+}
