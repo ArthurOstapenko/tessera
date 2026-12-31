@@ -617,11 +617,11 @@ static inline void tm_pg_dispatch_k3(
 #define TM_PG_EXT_SET_EX(BM_VAL, TX_NAME, ROT_NAME, SK_NAME, KC_V, WS_V, OS_R, SWIZ4, TM_M, NAX_V) \
     TM_PG_TX_ROT_KERNELS(                                                                        \
         BM_VAL, TX_NAME, ROT_NAME, 2u * 128u * (WS_V), OS_R, TM_M,                               \
-        tm_pg_dispatch_k3<0u, BM_VAL, KC_V, WS_V, false, false, SWIZ4, NAX_V>,                   \
-        tm_pg_dispatch_k3<0u, BM_VAL, KC_V, WS_V, false, true, SWIZ4, NAX_V>)                    \
+        (tm_pg_dispatch_k3<0u, BM_VAL, KC_V, WS_V, false, false, SWIZ4, NAX_V>),                 \
+        (tm_pg_dispatch_k3<0u, BM_VAL, KC_V, WS_V, false, true, SWIZ4, NAX_V>))                  \
     TM_PG_SK_KERNEL(                                                                             \
         BM_VAL, SK_NAME, 2u * 128u * (WS_V), OS_R, true, TM_M,                                   \
-        tm_pg_dispatch_k3<0u, BM_VAL, KC_V, WS_V, true, false, SWIZ4, NAX_V>)
+        (tm_pg_dispatch_k3<0u, BM_VAL, KC_V, WS_V, true, false, SWIZ4, NAX_V>))
 
 #define TM_PG_EXT_SET(BM_VAL, TX_NAME, ROT_NAME, SK_NAME, KC_V, WS_V, OS_R, SWIZ4)               \
     TM_PG_EXT_SET_EX(BM_VAL, TX_NAME, ROT_NAME, SK_NAME, KC_V, WS_V, OS_R, SWIZ4, 0u, false)
@@ -629,8 +629,8 @@ static inline void tm_pg_dispatch_k3(
 #define TM_PG_SG4_SET_EX(BM_VAL, TX_NAME, ROT_NAME, TM_M, NAX_V)                                 \
     TM_PG_TX_ROT_KERNELS(                                                                        \
         BM_VAL, TX_NAME, ROT_NAME, 2u * 64u * 40u, 16u, TM_M,                                    \
-        tm_pg_dispatch_k3<1u, BM_VAL, 32u, 40u, false, false, false, NAX_V>,                     \
-        tm_pg_dispatch_k3<1u, BM_VAL, 32u, 40u, false, true, false, NAX_V>)
+        (tm_pg_dispatch_k3<1u, BM_VAL, 32u, 40u, false, false, false, NAX_V>),                   \
+        (tm_pg_dispatch_k3<1u, BM_VAL, 32u, 40u, false, true, false, NAX_V>))
 
 #define TM_PG_SG4_SET(BM_VAL, TX_NAME, ROT_NAME)                                                 \
     TM_PG_SG4_SET_EX(BM_VAL, TX_NAME, ROT_NAME, 0u, false)
@@ -649,11 +649,11 @@ static inline void tm_pg_dispatch_k3(
 #define TM_PG_S10P_SET_EX(BM_VAL, TX_NAME, ROT_NAME, SK_NAME, TM_M, NAX_V)                       \
     TM_PG_TX_ROT_KERNELS(                                                                        \
         BM_VAL, TX_NAME, ROT_NAME, 128u * 40u, 16u, TM_M,                                        \
-        tm_pg_dispatch_k3<2u, BM_VAL, 32u, 40u, false, false, false, NAX_V>,                     \
-        tm_pg_dispatch_k3<2u, BM_VAL, 32u, 40u, false, true, false, NAX_V>)                      \
+        (tm_pg_dispatch_k3<2u, BM_VAL, 32u, 40u, false, false, false, NAX_V>),                   \
+        (tm_pg_dispatch_k3<2u, BM_VAL, 32u, 40u, false, true, false, NAX_V>))                    \
     TM_PG_SK_KERNEL(                                                                             \
         BM_VAL, SK_NAME, 128u * 40u, 16u, true, TM_M,                                            \
-        tm_pg_dispatch_k3<2u, BM_VAL, 32u, 40u, true, false, false, NAX_V>)
+        (tm_pg_dispatch_k3<2u, BM_VAL, 32u, 40u, true, false, false, NAX_V>))
 
 #define TM_PG_S10P_SET(BM_VAL, TX_NAME, ROT_NAME, SK_NAME)                                       \
     TM_PG_S10P_SET_EX(BM_VAL, TX_NAME, ROT_NAME, SK_NAME, 0u, false)

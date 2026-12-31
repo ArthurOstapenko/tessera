@@ -542,7 +542,7 @@ static inline void tm_pick_grp_emit(
     uint sv_mode, uint e, uint ob, uint nr, uint simd, uint lane,
     threadgroup float *os, RowPtr row_ids, uint rows, uint p,
     device const float *down_su = nullptr, uint down_su_mode = 0u, uint tile_start = 0u) {
-    (void)OVERLAY;
+    static_assert(!OVERLAY || M <= 4u, "overlay expects M <= 4");
     uint cc = lane >> 2u, rr = lane & 3u, lcol = (simd << 4u) + cc;
     #pragma unroll
     for (uint r = 0u; r < M; r++) {
@@ -570,6 +570,7 @@ static inline void tm_pick_grp_emit(
             }
         }
     } else {
+        if constexpr (OVERLAY) threadgroup_barrier(mem_flags::mem_threadgroup);
         if (rr == 0u) {
             #pragma unroll
             for (uint r = 0u; r < M; r++) if (r < nr) {
@@ -596,7 +597,7 @@ static inline void tm_pick_grp_emit(
 }
 
 // Grouped multi-row decode with multi-block parallel input staging.
-template <uint K2, uint BOOK, uint M, uint KB, bool TURNED, bool SPLIT = false>
+template <uint K2, uint BOOK, uint M, uint KB, bool TURNED, bool SPLIT = false, uint PREFETCH = 0u, bool OVERLAY = false, typename RowPtr = threadgroup const uint *>
 static inline void tm_pick_grp_body(
     device const float *x,
     device const uchar *w,
@@ -618,14 +619,13 @@ static inline void tm_pick_grp_body(
     uint tid,
     threadgroup half4 *xs,
     threadgroup float *os,
-    threadgroup const uint *row_ids,
+    RowPtr row_ids,
     threadgroup ushort *lut = nullptr,
     uint rows = 0u,
     uint ks = 1u,
     uint p = 0u) {
     uint simd = tid >> 5u;
     uint lane = tid & 31u;
-    uint cc = lane >> 2u;
     uint rr = lane & 3u;
     uint sw_off = tm_swiz_off(lane);
     TmWalk walk = SPLIT ? tm_walk_at<K2, BOOK>(w, mat, n, k, ks, ob, p)
@@ -659,13 +659,13 @@ static inline void tm_pick_grp_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint b = 0u; b < nb; b++) {
-            tm_dec_block<K2, BOOK, M>(
+            tm_dec_block<K2, BOOK, M, PREFETCH>(
                 gb, xs + b * M * 32u + rr, simd, lane, wm, rsh, lswap, pswap, lut, acc0, acc1);
             gb += walk.stride;
         }
     }
 
-    tm_pick_grp_emit<BOOK, M, TURNED, SPLIT, false>(
+    tm_pick_grp_emit<BOOK, M, TURNED, SPLIT, OVERLAY>(
         acc0, acc1, sv, extra, out, n, post, cap, sv_mode, e, ob, nr, simd, lane, os, row_ids, rows, p);
 }
 

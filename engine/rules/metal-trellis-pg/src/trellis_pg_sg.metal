@@ -294,6 +294,8 @@ static inline void tm_pgtx_sg_run(
     }
 }
 
+#define TM_PG_EXPAND(...) __VA_ARGS__
+
 #define TM_PG_TX_ROT_KERNELS(BM_VAL, TX_NAME, ROT_NAME, W_N, OS_R, TM_M, CALL_TX, CALL_ROT)      \
     kernel void TX_NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {               \
         (void)x; (void)su; (void)repeat; (void)book; (void)bits; (void)first;                    \
@@ -302,7 +304,7 @@ static inline void tm_pgtx_sg_run(
             w, ids, out, rows, n, k, count, 1u, tg, tid);                                        \
         if (!tile.active) return;                                                                \
         device const half *xt = xh + ulong(tile.start) * 2ull * ulong(k);                        \
-        CALL_TX(                                                                                 \
+        TM_PG_EXPAND CALL_TX(                                                                    \
             xt, w, tile.mat, sv, extra, out, n, k, post, cap, (turned >> 3u) & 3u, tile.e,       \
             tile.ob, tile.nr, tid, scratch.ws, scratch.os, tile.row_ids_dev, 0u, 1u, 0u,         \
             nullptr, 0u, 0u);                                                                    \
@@ -316,7 +318,7 @@ static inline void tm_pgtx_sg_run(
             w, ids, out, rows, n, k, count, 1u, tg, tid);                                        \
         if (!tile.active) return;                                                                \
         device const half *xt = xh + ulong(tile.start) * 2ull * ulong(k);                        \
-        CALL_ROT(                                                                                \
+        TM_PG_EXPAND CALL_ROT(                                                                   \
             xt, w, tile.mat, sv, extra, out, n, k, post, cap, (turned >> 3u) & 3u, tile.e,       \
             tile.ob, tile.nr, tid, scratch.ws, scratch.os, tile.row_ids_dev, 0u, 1u, 0u,         \
             down_su, down_su_mode, tile.start);                                                  \
@@ -330,7 +332,7 @@ static inline void tm_pgtx_sg_run(
             w, ids, partial, rows, n, k, count, ks, tg, tid);                                    \
         if (!tile.active) return;                                                                \
         device const half *xt = xh + ulong(tile.start) * 2ull * ulong(k);                        \
-        CALL_SK(                                                                                 \
+        TM_PG_EXPAND CALL_SK(                                                                    \
             xt, w, tile.mat, nullptr, nullptr, partial, n, k, 0u, 0.0f, 0u, tile.e, tile.ob,     \
             tile.nr, tid, scratch.ws, scratch.os, tile.row_ids_dev, rows, ks, tile.p,            \
             nullptr, 0u, 0u);                                                                    \
@@ -340,12 +342,12 @@ static inline void tm_pgtx_sg_run(
     TM_PG_TX_ROT_KERNELS(                                                                        \
         BM_VAL, TX_NAME, ROT_NAME, (S10_1BUF ? 1u : 2u) * 128u * (WS_VAL),                       \
         (S10_1BUF ? 16u : (BM_VAL)), TM_M,                                                       \
-        tm_pgtx_sg_run<BM_VAL, WS_VAL, S10_1BUF, PIPE4, false, false, NAX_V>,                    \
-        tm_pgtx_sg_run<BM_VAL, WS_VAL, S10_1BUF, PIPE4, false, true, NAX_V>)                     \
+        (tm_pgtx_sg_run<BM_VAL, WS_VAL, S10_1BUF, PIPE4, false, false, NAX_V>),                  \
+        (tm_pgtx_sg_run<BM_VAL, WS_VAL, S10_1BUF, PIPE4, false, true, NAX_V>))                   \
     TM_PG_SK_KERNEL(                                                                             \
         BM_VAL, SK_NAME, (S10_1BUF ? 1u : 2u) * 128u * (WS_VAL),                                 \
         (S10_1BUF ? 16u : (BM_VAL)), BMAJ, TM_M,                                                 \
-        tm_pgtx_sg_run<BM_VAL, WS_VAL, S10_1BUF, PIPE4, true, false, NAX_V>)
+        (tm_pgtx_sg_run<BM_VAL, WS_VAL, S10_1BUF, PIPE4, true, false, NAX_V>))
 
 #define TM_PGTX_SG_SET(BM_VAL, TX_NAME, ROT_NAME, SK_NAME, WS_VAL, S10_1BUF, PIPE4, BMAJ)        \
     TM_PGTX_SG_SET_EX(BM_VAL, TX_NAME, ROT_NAME, SK_NAME, WS_VAL, S10_1BUF, PIPE4, BMAJ, 0u, false)
