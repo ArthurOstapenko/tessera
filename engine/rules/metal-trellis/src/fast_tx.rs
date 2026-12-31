@@ -10,7 +10,7 @@ use tessera_linear::io::{BLOCK, THREADS};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Step, names};
 
-/// Active single-simdgroup dense k3/k4 mode (`0` off, `1..=6` on).
+/// Active single-simdgroup dense k3/k4 mode (`0` off, `1..=7` on).
 pub(crate) fn sg_mode(
     m: usize,
     book: u32,
@@ -24,17 +24,20 @@ pub(crate) fn sg_mode(
         8 => tune.k4_sg(),
         _ => 0,
     };
-    if a8 != 0
-        || deq
-        || book != 3
-        || raw == 0
-        || m < tune.tx_min_rows()
-        || (tune.tx_bm128() != 0 && m >= 1024)
-    {
+    let min_m = if bits == 8 && raw == 7 {
+        tune.tx_min_rows().min(2)
+    } else {
+        tune.tx_min_rows()
+    };
+    if a8 != 0 || deq || book != 3 || raw == 0 || m < min_m || (tune.tx_bm128() != 0 && m >= 1024) {
         return 0;
     }
     if bits == 8 && raw >= 2 && m <= tune.tx_split_max_rows() {
-        raw as u8
+        if raw == 7 {
+            if m <= 8 { 5 } else { 2 }
+        } else {
+            raw as u8
+        }
     } else {
         1
     }

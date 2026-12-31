@@ -144,7 +144,12 @@ pub(crate) fn dense_tx_bm(
     tune: TrellisTune<'_>,
     a8: u32,
 ) -> usize {
-    if m < tune.tx_min_rows() {
+    let min_m = if tune.k4_sg() == 7 && a8 == 0 && book == 3 && bits == 8 {
+        tune.tx_min_rows().min(2)
+    } else {
+        tune.tx_min_rows()
+    };
+    if m < min_m {
         return 0;
     }
     let deq = use_tx_deq(m, book, bits, tune, a8);

@@ -51,7 +51,7 @@ tessera_lower::knob_table! {
     swiglu_chain = 1, knob 0..=1;
     k3_sg = 0, knob 0..=1;
     k3_sg = 1, chip "applegpu_g17d";
-    k4_sg = 0, knob 0..=6;
+    k4_sg = 0, knob 0..=7;
     k4_sg = 1, chip "applegpu_g17d";
     swiglu_gu_fuse = 0, knob 0..=1;
     swiglu_gu_fuse = 1, chip "applegpu_g17d";
@@ -77,7 +77,8 @@ fn dense_split_goal(tune: TrellisTune<'_>, tree: &Tree, mult: usize) -> usize {
 }
 
 pub(crate) fn dense_tx_split_goal(tune: TrellisTune<'_>, tree: &Tree) -> usize {
-    tune.tx_split_goal(|| crate::g17_goal(tree, 4, 1))
+    let mult = if tune.k4_sg() == 7 { 8 } else { 4 };
+    tune.tx_split_goal(|| crate::g17_goal(tree, mult, 1))
 }
 
 pub(crate) fn split_k_goal(

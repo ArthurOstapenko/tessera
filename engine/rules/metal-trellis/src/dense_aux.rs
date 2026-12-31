@@ -500,8 +500,21 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
     let mut out = Vec::new();
     let mut choice = 0usize;
 
+    let force_tx_sg = tune.k4_sg() == 7
+        && g_sg >= 2
+        && u_sg >= 2
+        && g_sg == u_sg
+        && g_bm > 0
+        && u_bm > 0
+        && d_bm > 0
+        && m <= tune.tx_split_max_rows()
+        && i32::try_from(g_bm * h_k).is_ok()
+        && i32::try_from(u_bm * h_k).is_ok()
+        && i32::try_from(d_bm * k).is_ok();
+
     // Fused low-M scalar k4 gate+up feeding swizzled down.
-    let fuse_sc = m > 0
+    let fuse_sc = !force_tx_sg
+        && m > 0
         && m <= tune.swiglu_sc_rows()
         && tune.swiglu_gu_fuse() != 0
         && g_s.book == 3
@@ -607,7 +620,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
     // Scalar/MMA gate+up split-K path.
     let sc_inline_ok =
         m > 8 || (uses_inline(&g_k_sc) && uses_inline(&u_k_sc) && uses_inline(&d_k_sc));
-    if !fuse_sc && g_sk > 1 && u_sk > 1 && sc_inline_ok {
+    if !fuse_sc && !force_tx_sg && g_sk > 1 && u_sk > 1 && sc_inline_ok {
         let emit_gu_sc = |way: &mut Vec<Draft>| -> [usize; 2] {
             if m > tune.mid_rows() {
                 let [t0, t1] = emit_gu_turns(way, [g_s, u_s], [g_k_sc, u_k_sc], [0, 0]);
