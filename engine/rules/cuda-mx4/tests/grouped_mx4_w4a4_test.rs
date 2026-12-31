@@ -233,6 +233,13 @@ const R2_CASES: &[R2Case] = &[
     ([96, 768, 512], 128, [false, true], 16.0, 2, ["ds41_mx4_r24_bn256_q8", "ds41_mx4_dm256_sq_bf16"]),
     ([96, 768, 512], 64, [false, true], 16.0, 3, ["ds41_mx4_r2w256_m64_q4", "ds41_mx4_dm4_256_sq_bf16"]),
     ([96, 768, 512], 128, [false, false], 16.0, 3, ["ds41_mx4_r2w256_m128_q4", "ds41_mx4_dm4_256_sq_f32"]),
+    ([96, 768, 512], 128, [false, true], 16.0, 4, ["ds41_mx4_r24_bn256_cp_q4", "ds41_mx4_dm4_256_sq_bf16"]),
+    ([96, 768, 512], 64, [false, false], 16.0, 4, ["ds41_mx4_r24_bn256_cp_q4", "ds41_mx4_dm4_256_sq_f32"]),
+    ([256, 768, 512], 128, [false, true], 16.0, 5, ["ds41_mx4_r24_bn256_cp_ml_q4", "ds41_mx4_dm4_256_ml_sq_bf16"]),
+    ([256, 384, 192], 64, [false, false], 0.0, 5, ["ds41_mx4_r24_bn192_cp_ml_q4", "ds41_mx4_dm4_128_ml_sq_f32"]),
+    ([256, 768, 512], 128, [true, true], 16.0, 5, ["ds41_mx4_r24_bn256p_ml_q4", "ds41_mx4_dm4_256p_ml_sq_bf16"]),
+    ([256, 768, 512], 128, [false, true], 16.0, 6, ["ds41_mx4_r2w256_m128_ml_q4", "ds41_mx4_dm4_256_ml_sq_bf16"]),
+    ([256, 768, 512], 64, [false, false], 16.0, 6, ["ds41_mx4_r2w256_m64_ml_q4", "ds41_mx4_dm4_256_ml_sq_f32"]),
 ];
 
 #[rustfmt::skip]
@@ -300,6 +307,33 @@ fn w4a4_relu2_lowering() {
     }
     let p_sw3 = lower(&mx4::moe_down_graph(128, [8, 6, 512, 576], 10.0), 0, &[(Rows, 128)], &d3).unwrap();
     assert!(!has_entry(&p_sw3, "ds41_mx4_r2w256_m64_q4") && !has_entry(&p_sw3, "ds41_mx4_gu4_bn96_q4"));
+    // Async W4A4 up (4) and M-loop modes (5, 6).
+    let g8k = r2_moe(8192, [512, 10, 768, 4096], 16.0);
+    let d4 = mx4::with_knobs(dev_pk.clone(), &["cuda_grouped_mx4:w4a4=4"]);
+    let p4 = lower(&g8k, 0, &[(Rows, 8192)], &d4).unwrap();
+    let u4 = p4.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_r24_bn256_cp_q4").unwrap();
+    assert_eq!((u4.kernel.needs().dynamic_shared, u4.kernel.needs().group_threads), (75_776, 512));
+    let p4_64 = lower(&g_lat, 0, &[(Rows, 2048)], &d4).unwrap();
+    let u4_64 = p4_64.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_r24_bn256_cp_q4").unwrap();
+    assert_eq!((u4_64.kernel.needs().dynamic_shared, u4_64.kernel.needs().group_threads), (66_560, 256));
+    let d5 = mx4::with_knobs(dev_pk.clone(), &["cuda_grouped_mx4:w4a4=5", "cuda_grouped_mx4:dmix_evict=1"]);
+    let p5 = lower(&g8k, 0, &[(Rows, 8192)], &d5).unwrap();
+    let u5 = p5.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_r24_bn256_cp_ml_q4").unwrap();
+    let dm5 = p5.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_dm4_256_ml_sq_bf16").unwrap();
+    let s5u = fixed_src(u5.kernel.source(), tessera_gpukit::backend::Backend::Cuda);
+    let s5d = fixed_src(dm5.kernel.source(), tessera_gpukit::backend::Backend::Cuda);
+    assert!(s5u.contains("DS41_MX4_W4A4_CP 1") && s5u.contains("DS41_MX4_W4A4_ML 1") && s5u.contains("DS41_MX4_DMIX_EVICT 1") && s5d.contains("DS41_MX4_DMIX_EVICT 1"));
+    assert_eq!(u5.kernel.launches(u5)[0].shape, tessera_lower::Shape::grid((16, 592), 512));
+    assert_eq!(dm5.kernel.launches(dm5)[1].shape, tessera_lower::Shape::grid((3, 592), 512));
+    assert!(u5.kernel.load(0).unwrap().reads[0] < u4.kernel.load(0).unwrap().reads[0] * 0.6);
+    let d6 = mx4::with_knobs(dev_pk.clone(), &["cuda_grouped_mx4:w4a4=6"]);
+    let p6 = lower(&g8k, 0, &[(Rows, 8192)], &d6).unwrap();
+    assert!(has_entry(&p6, "ds41_mx4_quant_bf16") && has_entry(&p6, "ds41_mx4_r2w256_m128_ml_q4") && has_entry(&p6, "ds41_mx4_dm4_256_ml_sq_bf16"));
+    let p_sw5 = lower(&mx4::moe_down_graph(256, [8, 6, 512, 576], 10.0), 0, &[(Rows, 256)], &d5).unwrap();
+    assert!(has_entry(&p_sw5, "ds41_mx4_gu4_bn96_cp_ml_q4") && has_entry(&p_sw5, "ds41_mx4_dm4_256_ml_sq_bf16"));
+    let d5_dm = mx4::with_knobs(dev_pk, &["cuda_grouped_mx4:w4a4=5", "cuda_grouped_mx4:routed_ffn=0"]);
+    let p_dm5 = lower(&mx4::moe_down_graph(256, [8, 6, 512, 576], 10.0), 0, &[(Rows, 256)], &d5_dm).unwrap();
+    assert!(has_entry(&p_dm5, "ds41_mx4_dm4_256_ml_bf16"));
 }
 
 #[test]
@@ -379,7 +413,7 @@ fn w4a4_relu2_parity() {
             let got = exe.run(&views).unwrap()[0].floats().unwrap().to_vec();
             assert!(got[..2 * h].iter().all(|&v| v == 0.0), "zero rows must stay exact zero");
             let cos = cosine_f32(&got, &want);
-            let min_cos = match w4 { 3 => 0.985, 2 => 0.97, _ => 0.94 };
+            let min_cos = match w4 { 3 | 6 => 0.985, 2 => 0.97, _ => 0.94 };
             assert!(cos > min_cos, "r2 w4={w4} h={h} ffn={ffn} bm={bm} p={planar} cos={cos}");
         }
     });

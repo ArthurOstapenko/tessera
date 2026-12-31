@@ -13,8 +13,8 @@ use crate::grouped_mx4_slab::{
     SMEM_GU_TMA, THREADS_TMA, gu_tma_ok, mx4_launches, mx4_load, slab_scratch, slab_window,
 };
 use crate::grouped_mx4_w4a4::{
-    build_w4a4_dmix, build_w4a4_routed, push_routed_drafts, w4a4_dm_ok, w4a4_n_tile, w4a4_needs,
-    w4a4_source, w4a4_threads,
+    build_w4a4_dmix, build_w4a4_routed, push_routed_drafts, w4a4_dm_ok, w4a4_dm_on, w4a4_n_tile,
+    w4a4_needs, w4a4_source, w4a4_threads,
 };
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order, Stage};
@@ -71,7 +71,7 @@ tessera_lower::knob_table! {
     share_prep = 0, knob 0..=1;
     w4a8_wide = 0, knob 0..=3;
     w4a8_wide = 2, chip "sm_121";
-    w4a4 = 0, knob 0..=3;
+    w4a4 = 0, knob 0..=6;
 }
 
 fn gemm_source(k: &GroupedMx4) -> Source {
@@ -678,7 +678,7 @@ fn match_down_mix(
     {
         return None;
     }
-    if (tune.w4a4() & 1) != 0 && w4a4_dm_ok(&site) {
+    if w4a4_dm_on(tune.w4a4() as u8) && w4a4_dm_ok(&site) {
         return Some(build_w4a4_dmix(
             tree,
             &site,

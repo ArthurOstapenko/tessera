@@ -5,6 +5,7 @@ use crate::grouped_mx4_prep::{
     BK, BM_LARGE, BM_SMALL, BN_GU96, BN_WIDE, DMR_MAX_M, PickSite, THREADS, TILE,
     use_dmix_bn256_raw,
 };
+use crate::grouped_mx4_w4a4::{w4a4_dm_on, w4a4_is_mloop};
 use tessera_lower::{Arg, L2Policy, Launch, Load, Shape, Slot, Step};
 
 const DMIX_GN_AUTO: u32 = 5;
@@ -428,6 +429,11 @@ pub(crate) fn mx4_load(k: &GroupedMx4) -> Option<Load> {
             k.rows.div_ceil(DMR_MAX_M).max(active),
             rpe.div_ceil(DMR_MAX_M),
         ),
+        _ if w4a4_is_mloop(k.w4a4) => (
+            k.tile_m,
+            k.rows.div_ceil(DMR_MAX_M).max(active),
+            rpe.div_ceil(DMR_MAX_M),
+        ),
         _ => {
             let em = if k.w4a4 == 0 && (k.dmix_bn256 || k.dmix_res == 4) {
                 BM_SMALL
@@ -441,11 +447,7 @@ pub(crate) fn mx4_load(k: &GroupedMx4) -> Option<Load> {
     let w_factor = if k.fused { 2 } else { 1 };
     let w_row = (k.k / 32) * 17;
     let in_rows = k.rows / k.repeat;
-    let x_row = if matches!(k.w4a4, 1 | 2) {
-        k.k / 2
-    } else {
-        k.k
-    } + k.k / BK;
+    let x_row = if k.w4a4 != 0 && !k.r2w { k.k / 2 } else { k.k } + k.k / BK;
     let reads = vec![
         (w_factor * w_passes * active * k.n * w_row) as f64,
         (in_rows * x_row) as f64,
@@ -457,7 +459,7 @@ pub(crate) fn mx4_load(k: &GroupedMx4) -> Option<Load> {
     };
     let out_rows = k.rows.checked_div(k.dmix_topk).unwrap_or(k.rows);
     let written = if k.gu_q {
-        (k.rows * (if (k.w4a4 & 1) != 0 { k.n / 2 } else { k.n } + k.n / BK)) as f64
+        (k.rows * (if w4a4_dm_on(k.w4a4) { k.n / 2 } else { k.n } + k.n / BK)) as f64
     } else {
         k.out_form.bytes(out_rows * k.n) as f64
     };
@@ -480,7 +482,7 @@ pub(crate) fn mx4_load(k: &GroupedMx4) -> Option<Load> {
 /// Builds all kernel launches for `GroupedMx4` and `GroupedMx4Ip`.
 pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<Launch> {
     let n_tile = gemm_n_tile(k);
-    let need_cap = matches!(k.dmix_res, 2 | 3) && k.rows > k.tile_m;
+    let need_cap = w4a4_is_mloop(k.w4a4) || (matches!(k.dmix_res, 2 | 3) && k.rows > k.tile_m);
     let y_tiles = if k.dmix_res == 1 {
         k.count
     } else if need_cap {
@@ -494,7 +496,7 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
     let pre_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     let off_start = k.sort_blocks * k.count;
     let in_rows = k.rows / k.repeat;
-    let xs_off = if matches!(k.w4a4, 1 | 2) {
+    let xs_off = if k.w4a4 != 0 && !k.r2w {
         in_rows * (k.k / 8)
     } else {
         match k.x_mode {
@@ -538,7 +540,7 @@ pub(crate) fn mx4_launches(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<L
         if k.gu_q {
             args.push(Arg::at(
                 step.write,
-                k.rows * (k.n / if (k.w4a4 & 1) != 0 { 8 } else { 4 }),
+                k.rows * (k.n / if w4a4_dm_on(k.w4a4) { 8 } else { 4 }),
             ));
         }
         args.extend([Arg::count(k.n), Arg::count(k_arg), Arg::count(k.stride)]);

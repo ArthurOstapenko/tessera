@@ -16,12 +16,38 @@ const SMEM_GU4_128_128: usize = 79_104;
 const SMEM_GU4_64_128: usize = 44_032;
 const SMEM_GU4_128_64: usize = 35_584;
 const SMEM_GU4_64_64: usize = 26_624;
+const SMEM_GU4_128_128_CP: usize = 75_776;
+const SMEM_GU4_64_128_CP: usize = 66_560;
+const SMEM_GU4_128_96_CP: usize = 55_296;
+const SMEM_GU4_64_96_CP: usize = 46_080;
+const SMEM_GU4_128_64_CP: usize = 43_008;
+const SMEM_GU4_64_64_CP: usize = 33_792;
 const SMEM_DM4_128_256: usize = 79_872;
 const SMEM_DM4_64_256: usize = 44_544;
 const SMEM_DM4_64_256_CP: usize = 66_560;
 const SMEM_DM4_128_128: usize = 36_352;
 const SMEM_DM4_128_128_CP: usize = 43_008;
 const SMEM_DM4_64_128: usize = 40_192;
+
+/// Whether W4A4 mode uses MXFP4 down-mix inputs.
+pub(crate) fn w4a4_dm_on(mode: u8) -> bool {
+    matches!(mode, 1 | 3 | 4 | 5 | 6)
+}
+
+/// Whether W4A4 mode uses W4A8 wide up-projection.
+pub(crate) fn w4a4_is_r2w(mode: u8) -> bool {
+    matches!(mode, 3 | 6)
+}
+
+/// Whether W4A4 mode uses async `cp.async` up-projection.
+pub(crate) fn w4a4_is_cp(mode: u8) -> bool {
+    matches!(mode, 4 | 5)
+}
+
+/// Whether W4A4 mode loops over M-tiles per expert.
+pub(crate) fn w4a4_is_mloop(mode: u8) -> bool {
+    matches!(mode, 5 | 6)
+}
 
 /// Builds MXFP4 quantization and sort drafts for W4A4 prefill.
 pub(crate) fn prep_w4a4(
@@ -79,7 +105,7 @@ pub(crate) fn prep_w4a4(
 
 /// Whether up or gate+up site supports W4A4 prefill.
 pub(crate) fn w4a4_gu_ok(site: &PickSite, is_swiglu: bool, mode: u8) -> bool {
-    if mode == 3 {
+    if w4a4_is_r2w(mode) {
         return !is_swiglu
             && !site.planar
             && site.k().is_multiple_of(TILE)
@@ -155,6 +181,15 @@ pub(crate) fn w4a4_threads(k: &GroupedMx4) -> usize {
 pub(crate) fn w4a4_smem(k: &GroupedMx4) -> usize {
     if k.gu_q && k.r2w {
         wide_smem(true, 0, k.tile_m)
+    } else if k.gu_q && w4a4_is_cp(k.w4a4) && !k.planar {
+        match (k.tile_m, w4a4_gu_half(k)) {
+            (BM_SMALL, BN_GU96) => SMEM_GU4_64_96_CP,
+            (_, BN_GU96) => SMEM_GU4_128_96_CP,
+            (BM_SMALL, TILE) => SMEM_GU4_64_128_CP,
+            (_, TILE) => SMEM_GU4_128_128_CP,
+            (BM_SMALL, _) => SMEM_GU4_64_64_CP,
+            _ => SMEM_GU4_128_64_CP,
+        }
     } else if k.gu_q {
         match (k.tile_m, w4a4_gu_half(k)) {
             (BM_SMALL, BN_GU96) => SMEM_GU4_64_96,
@@ -184,7 +219,7 @@ pub(crate) fn w4a4_needs(k: &GroupedMx4) -> Needs {
     }
 }
 
-/// Builds standalone W4A4 down-mix drafts when `w4a4 == 1`.
+/// Builds standalone W4A4 down-mix drafts.
 pub(crate) fn build_w4a4_dmix(
     tree: &Tree,
     site: &PickSite,
@@ -193,6 +228,8 @@ pub(crate) fn build_w4a4_dmix(
     tune: &Mx4Tune,
 ) -> Vec<Draft> {
     let x_rows = site.rows / top_k;
+    let mloop = w4a4_is_mloop(tune.w4a4() as u8);
+    let dm_mode = if mloop { 5 } else { 1 };
     let small = use_dmr_bm64(tune.bm(), tune.bm128_rpe(), site.rows, site.count());
     let tile_m = [TILE, BM_SMALL][usize::from(small)];
     let (mut drafts, max_tiles) = prep_w4a4(
@@ -205,14 +242,20 @@ pub(crate) fn build_w4a4_dmix(
             site.first(),
             site.x_f32,
         ),
-        (tune.sort_blocks(), tile_m, false),
+        (tune.sort_blocks(), tile_m, mloop),
     );
-    let mut gemm = base_gemm(site, out_form, tune, (tile_m, max_tiles, tree.units, 0, 1));
+    let mut gemm = base_gemm(
+        site,
+        out_form,
+        tune,
+        (tile_m, max_tiles, tree.units, 0, dm_mode),
+    );
     gemm.dmix_bn256 = site.n().is_multiple_of(BN_WIDE);
     gemm.dmix_topk = top_k;
     gemm.g_bf16 = g_bf16;
     gemm.bias_mode = bias.map_or(0, |(_, m)| m);
     gemm.dmix_gn = tune.dmix_gn().unwrap_or(0) as u32;
+    gemm.dmix_evict = tune.dmix_evict().unwrap_or(0) as u32;
     let reads = vec![
         Read::Draft(0),
         Read::Node(site.w),
@@ -271,7 +314,9 @@ pub(crate) fn build_w4a4_routed(
     if mode == 0 || !w4a4_gu_ok(gs, is_swiglu, mode) {
         return None;
     }
-    let dm_w4 = (mode & 1) != 0;
+    let dm_w4 = w4a4_dm_on(mode);
+    let r2w = w4a4_is_r2w(mode);
+    let mloop = w4a4_is_mloop(mode);
     let req_res = eff_dmix_res(tune, out_form);
     if dm_w4 {
         if !w4a4_dm_ok(ds) {
@@ -300,8 +345,8 @@ pub(crate) fn build_w4a4_routed(
             BN_WIDE,
         )
     };
-    let cap_ok = mode == 2 && matches!(dmix_res, 2 | 3) && gs.rows > tile_m;
-    let (mut drafts, max_tiles, x_mode) = if mode == 3 {
+    let cap_ok = mloop || (mode == 2 && matches!(dmix_res, 2 | 3) && gs.rows > tile_m);
+    let (mut drafts, max_tiles, x_mode) = if r2w {
         prep_drafts_raw(
             tree,
             (gs.x, gs.ids),
@@ -311,7 +356,7 @@ pub(crate) fn build_w4a4_routed(
                 tile_m,
                 tune.share_prep() != 0,
                 true,
-                false,
+                cap_ok,
             ),
         )
     } else {
@@ -338,10 +383,23 @@ pub(crate) fn build_w4a4_routed(
     gu.relu2_flags = relu2_flags;
     gu.gu_q = true;
     gu.gu_bn96 = w4a4_gu_tile(gs.n(), is_swiglu);
-    gu.r2w = mode == 3;
+    gu.r2w = r2w;
     gu.swiglu_lim = lim_bits;
+    gu.dmix_evict = tune.dmix_evict().unwrap_or(0) as u32;
+    if mloop && sm121 && tune.group_m().is_none() {
+        let sms = if tree.units > 0 { tree.units } else { 48 };
+        let n_tiles = (gs.n() / w4a4_n_tile(&gu)).max(1);
+        gu.group_m = Some((sms / n_tiles).clamp(2, 8) as u32);
+    }
     let mid_div = if dm_w4 { 8 } else { 4 };
     let mid_words = gs.rows * (gs.n() / mid_div) + (gs.rows * (gs.n() / BK)).div_ceil(4);
+    let dm_mode = if !dm_w4 {
+        0
+    } else if mloop {
+        5
+    } else {
+        1
+    };
     let mut dmix = GroupedMx4 {
         fused: false,
         relu2: false,
@@ -352,7 +410,8 @@ pub(crate) fn build_w4a4_routed(
         planar: ds.planar,
         sorted_x: true,
         x_mode: 0,
-        w4a4: u8::from(dm_w4),
+        w4a4: dm_mode,
+        group_m: tune.group_m().map(|v| v as u32),
         swiglu_lim: 0,
         n: ds.n(),
         k: ds.k(),
@@ -366,6 +425,7 @@ pub(crate) fn build_w4a4_routed(
         dmix.g_bf16 = m.g_bf16;
         dmix.bias_mode = bias.map_or(0, |(_, b)| b);
         dmix.dmix_gn = tune.dmix_gn().unwrap_or(0) as u32;
+        dmix.dmix_evict = tune.dmix_evict().unwrap_or(0) as u32;
     } else {
         let dmw = use_dmw(dmix_res == 0, tune.w4a8_wide(), m.x_rows, ds, tile_m);
         dmix.apply_dmix(
@@ -393,71 +453,114 @@ pub(crate) fn build_w4a4_routed(
     Some(drafts)
 }
 
-fn w4a4_r2_entry(k: &GroupedMx4) -> &'static str {
-    if k.r2w {
-        return if k.tile_m == BM_SMALL {
-            "ds41_mx4_r2w256_m64_q4"
-        } else {
-            "ds41_mx4_r2w256_m128_q4"
+macro_rules! w4a4_up_names {
+    ($($stem:literal),+) => {[$(
+        concat!($stem, "_q8"),
+        concat!($stem, "_q4"),
+        concat!($stem, "p_q8"),
+        concat!($stem, "p_q4"),
+        concat!($stem, "_cp_q4"),
+        concat!($stem, "_cp_ml_q4"),
+        concat!($stem, "p_ml_q4"),
+    )+]};
+}
+
+const R2_NAMES: [&str; 21] = w4a4_up_names!(
+    "ds41_mx4_r24_bn128",
+    "ds41_mx4_r24_bn192",
+    "ds41_mx4_r24_bn256"
+);
+const GU_NAMES: [&str; 21] = w4a4_up_names!(
+    "ds41_mx4_gu4_bn64",
+    "ds41_mx4_gu4_bn96",
+    "ds41_mx4_gu4_bn128"
+);
+
+fn w4a4_up_entry(k: &GroupedMx4, cp: bool, ml: bool, out4: bool) -> &'static str {
+    if k.relu2 && k.r2w {
+        return match (k.tile_m == BM_SMALL, ml) {
+            (true, false) => "ds41_mx4_r2w256_m64_q4",
+            (false, false) => "ds41_mx4_r2w256_m128_q4",
+            (true, true) => "ds41_mx4_r2w256_m64_ml_q4",
+            (false, true) => "ds41_mx4_r2w256_m128_ml_q4",
         };
     }
-    match (w4a4_gu_half(k), k.planar, (k.w4a4 & 1) != 0) {
-        (TILE, true, true) => "ds41_mx4_r24_bn256p_q4",
-        (TILE, false, true) => "ds41_mx4_r24_bn256_q4",
-        (TILE, true, false) => "ds41_mx4_r24_bn256p_q8",
-        (TILE, false, false) => "ds41_mx4_r24_bn256_q8",
-        (BN_GU96, true, true) => "ds41_mx4_r24_bn192p_q4",
-        (BN_GU96, false, true) => "ds41_mx4_r24_bn192_q4",
-        (BN_GU96, true, false) => "ds41_mx4_r24_bn192p_q8",
-        (BN_GU96, false, false) => "ds41_mx4_r24_bn192_q8",
-        (_, true, true) => "ds41_mx4_r24_bn128p_q4",
-        (_, false, true) => "ds41_mx4_r24_bn128_q4",
-        (_, true, false) => "ds41_mx4_r24_bn128p_q8",
-        (_, false, false) => "ds41_mx4_r24_bn128_q8",
-    }
+    let si = match w4a4_gu_half(k) {
+        TILE => 2,
+        BN_GU96 => 1,
+        _ => 0,
+    };
+    let vi = match (k.planar, cp, ml) {
+        (false, true, false) => 4,
+        (false, true, true) => 5,
+        (true, false, true) => 6,
+        _ => (usize::from(k.planar) << 1) | usize::from(out4),
+    };
+    let names = if k.relu2 { &R2_NAMES } else { &GU_NAMES };
+    names[si * 7 + vi]
+}
+
+fn w4a4_dm_entry(k: &GroupedMx4, ml: bool, out_f32: bool) -> &'static str {
+    const NAMES: [&str; 32] = [
+        "ds41_mx4_dm4_128_bf16",
+        "ds41_mx4_dm4_128_f32",
+        "ds41_mx4_dm4_128_sq_bf16",
+        "ds41_mx4_dm4_128_sq_f32",
+        "ds41_mx4_dm4_128p_bf16",
+        "ds41_mx4_dm4_128p_f32",
+        "ds41_mx4_dm4_128p_sq_bf16",
+        "ds41_mx4_dm4_128p_sq_f32",
+        "ds41_mx4_dm4_256_bf16",
+        "ds41_mx4_dm4_256_f32",
+        "ds41_mx4_dm4_256_sq_bf16",
+        "ds41_mx4_dm4_256_sq_f32",
+        "ds41_mx4_dm4_256p_bf16",
+        "ds41_mx4_dm4_256p_f32",
+        "ds41_mx4_dm4_256p_sq_bf16",
+        "ds41_mx4_dm4_256p_sq_f32",
+        "ds41_mx4_dm4_128_ml_bf16",
+        "ds41_mx4_dm4_128_ml_f32",
+        "ds41_mx4_dm4_128_ml_sq_bf16",
+        "ds41_mx4_dm4_128_ml_sq_f32",
+        "ds41_mx4_dm4_128p_ml_bf16",
+        "ds41_mx4_dm4_128p_ml_f32",
+        "ds41_mx4_dm4_128p_ml_sq_bf16",
+        "ds41_mx4_dm4_128p_ml_sq_f32",
+        "ds41_mx4_dm4_256_ml_bf16",
+        "ds41_mx4_dm4_256_ml_f32",
+        "ds41_mx4_dm4_256_ml_sq_bf16",
+        "ds41_mx4_dm4_256_ml_sq_f32",
+        "ds41_mx4_dm4_256p_ml_bf16",
+        "ds41_mx4_dm4_256p_ml_f32",
+        "ds41_mx4_dm4_256p_ml_sq_bf16",
+        "ds41_mx4_dm4_256p_ml_sq_f32",
+    ];
+    let idx = (usize::from(ml) << 4)
+        | (usize::from(k.dmix_bn256) << 3)
+        | (usize::from(k.planar) << 2)
+        | (usize::from(k.sorted_x) << 1)
+        | usize::from(out_f32);
+    NAMES[idx]
 }
 
 pub(crate) fn w4a4_source(k: &GroupedMx4) -> Source {
     let out_f32 = k.out_form.name() == "f32";
-    let out4 = (k.w4a4 & 1) != 0;
-    let (entry, kind) = if k.gu_q && k.relu2 {
-        (w4a4_r2_entry(k), if k.r2w { 4 } else { 3 })
-    } else if k.gu_q {
-        let e = match (w4a4_gu_half(k), k.planar, out4) {
-            (BN_GU96, true, true) => "ds41_mx4_gu4_bn96p_q4",
-            (BN_GU96, false, true) => "ds41_mx4_gu4_bn96_q4",
-            (BN_GU96, true, false) => "ds41_mx4_gu4_bn96p_q8",
-            (BN_GU96, false, false) => "ds41_mx4_gu4_bn96_q8",
-            (TILE, true, true) => "ds41_mx4_gu4_bn128p_q4",
-            (TILE, false, true) => "ds41_mx4_gu4_bn128_q4",
-            (TILE, true, false) => "ds41_mx4_gu4_bn128p_q8",
-            (TILE, false, false) => "ds41_mx4_gu4_bn128_q8",
-            (_, true, true) => "ds41_mx4_gu4_bn64p_q4",
-            (_, false, true) => "ds41_mx4_gu4_bn64_q4",
-            (_, true, false) => "ds41_mx4_gu4_bn64p_q8",
-            (_, false, false) => "ds41_mx4_gu4_bn64_q8",
-        };
-        (e, 1)
+    let out4 = w4a4_dm_on(k.w4a4);
+    let cp = k.gu_q && !k.r2w && w4a4_is_cp(k.w4a4) && !k.planar;
+    let ml = w4a4_is_mloop(k.w4a4);
+    let (entry, kind) = if k.gu_q {
+        (
+            w4a4_up_entry(k, cp, ml, out4),
+            if !k.relu2 {
+                1
+            } else if k.r2w {
+                4
+            } else {
+                3
+            },
+        )
     } else {
-        let e = match (k.dmix_bn256, k.planar, k.sorted_x, out_f32) {
-            (true, true, true, true) => "ds41_mx4_dm4_256p_sq_f32",
-            (true, true, false, true) => "ds41_mx4_dm4_256p_f32",
-            (true, false, true, true) => "ds41_mx4_dm4_256_sq_f32",
-            (true, false, false, true) => "ds41_mx4_dm4_256_f32",
-            (true, true, true, false) => "ds41_mx4_dm4_256p_sq_bf16",
-            (true, true, false, false) => "ds41_mx4_dm4_256p_bf16",
-            (true, false, true, false) => "ds41_mx4_dm4_256_sq_bf16",
-            (true, false, false, false) => "ds41_mx4_dm4_256_bf16",
-            (false, true, true, true) => "ds41_mx4_dm4_128p_sq_f32",
-            (false, true, false, true) => "ds41_mx4_dm4_128p_f32",
-            (false, false, true, true) => "ds41_mx4_dm4_128_sq_f32",
-            (false, false, false, true) => "ds41_mx4_dm4_128_f32",
-            (false, true, true, false) => "ds41_mx4_dm4_128p_sq_bf16",
-            (false, true, false, false) => "ds41_mx4_dm4_128p_bf16",
-            (false, false, true, false) => "ds41_mx4_dm4_128_sq_bf16",
-            (false, false, false, false) => "ds41_mx4_dm4_128_bf16",
-        };
-        (e, 2)
+        (w4a4_dm_entry(k, ml, out_f32), 2)
     };
     let defs = [
         Some(("DS41_MX4_ONLY_W4A4", 1)),
@@ -470,10 +573,13 @@ pub(crate) fn w4a4_source(k: &GroupedMx4) -> Source {
         Some(("DS41_MX4_W4A4_OUT4", usize::from(out4))),
         Some(("DS41_MX4_W4A4_F32", usize::from(out_f32))),
         Some(("DS41_MX4_W4A4_SQ", usize::from(k.sorted_x))),
+        Some(("DS41_MX4_W4A4_CP", usize::from(cp))),
+        Some(("DS41_MX4_W4A4_ML", usize::from(ml))),
         (k.x_mode == 1).then_some(("DS41_MX4_TILED_X", 1)),
         (k.x_mode == 2).then_some(("DS41_MX4_FLAT_ROW", 1)),
         k.group_m.map(|gm| ("DS41_MX4_GM", gm as usize)),
         (k.dmix_gn > 0).then_some(("DS41_MX4_DMIX_GN", k.dmix_gn as usize)),
+        (k.dmix_evict > 0).then_some(("DS41_MX4_DMIX_EVICT", k.dmix_evict as usize)),
     ]
     .into_iter()
     .flatten();
