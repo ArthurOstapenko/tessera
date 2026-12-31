@@ -728,6 +728,10 @@ pub trait Hooks {
     }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
+    /// Local prefill step pruning `Role::Taps` outputs.
+    fn fill_no_taps_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.fill_local(rows)
+    }
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     fn yoco_tail(&self) -> usize {
         0

@@ -189,6 +189,11 @@ pub trait SoloDraft {
         true
     }
 
+    /// Whether tap-free prefill chunks prune `Role::Taps` outputs.
+    fn plain_fill(&self) -> bool {
+        false
+    }
+
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     fn yoco_tail(&self, target: &dyn Hooks, _prompt_len: usize, need_taps: bool) -> usize {
         if need_taps { 0 } else { target.yoco_tail() }
@@ -524,6 +529,8 @@ fn run_solo_inner<D: SoloDraft>(
                 } else if eff_tail > 0 && n.saturating_sub(pos + len) >= eff_tail {
                     target.fill_early_local(&rows)?;
                     early = true;
+                } else if drafter.plain_fill() {
+                    target.fill_no_taps_local(&rows)?;
                 } else {
                     target.fill_local(&rows)?;
                 }

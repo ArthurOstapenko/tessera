@@ -4,7 +4,7 @@ use super::{BatchMtp, DraftJob, Mtp, PrefillPhase, PrefillSeq};
 use crate::batch_dual::round::{PromptLpHost, run_prompt_lp};
 use crate::batch_dual::{PackedSlice, pack_prefill_ordered, run_prefill_taps, taps_slice};
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Request, Row, TapsBuf, exact_tail_split, prompt_tail_split};
+use tessera_engine_hooks::{Error, Row, TapsBuf, exact_tail_split, prompt_tail_split};
 use tessera_lower::Wants;
 use tessera_speculate_core::follow::{agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_core::guided::chunk_ranges;
@@ -396,7 +396,7 @@ impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
     fn tail_split(r: &BatchMtp<'a>) -> usize {
         usize::from(r.exact()) * exact_tail_split(r.core.target)
     }
-    fn need_taps(_req: &Request) -> bool {
+    fn need_taps(_r: &BatchMtp<'a>, _seq: &PrefillSeq, _end: usize) -> bool {
         true
     }
     fn grow(

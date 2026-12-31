@@ -254,7 +254,8 @@ impl BatchMtp<'_> {
                 && packed.iter().all(|s| {
                     s.seq.request.tokens.len().saturating_sub(s.pos0 + s.len) >= yoco_tail
                 });
-            let filled = super::fill_yoco_prefill(self.core.target, &rows, &packed, None, early);
+            let filled =
+                super::fill_yoco_prefill(self.core.target, &rows, &packed, None, (early, false));
             if let Err(e) = sync_adopt(self.core.target, filled) {
                 for s in packed {
                     self.drop_prefill_slot(s.seq.slot);

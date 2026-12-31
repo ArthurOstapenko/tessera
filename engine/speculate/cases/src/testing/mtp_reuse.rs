@@ -221,23 +221,9 @@ struct YocoSpy<'a> {
 }
 
 impl tessera_engine_hooks::Hooks for YocoSpy<'_> {
-    crate::fwd_hooks_common!(@base);
+    crate::fwd_hooks_common!(@spy);
     crate::fwd_hooks_common! { @m
-        fn lanes(&self) -> Option<&tessera_engine_hooks::Lanes>;
-        fn vocab(&self) -> Option<usize>;
-        fn knob(&self, k: &str, n: &str) -> Option<usize>;
-        fn state_period(&self) -> usize;
-        fn yoco_tail(&self) -> usize;
-        fn yoco_tap_back(&self) -> usize;
-        fn bounded_chunk_cap(&self, s: u32) -> Option<usize>;
-        fn reset_bounded(&mut self, s: u32);
-        fn copy_state_local(&mut self, s: u32, n: u32, w: bool) -> Result<bool, tessera_engine::Error>;
-        fn restore_state_local(&mut self, a: u32, b: u32, c: u32) -> Result<bool, tessera_engine::Error>;
-        fn clear_state_snaps_local(&mut self, s: u32, k: &[u32]);
-        fn seed_ple_local(&mut self, s: u32, p: &[u32]);
-        fn launch_local(&mut self, r: &[tessera_engine::Row], p: &[u32], h: tessera_engine_hooks::Head, t: bool, k: bool) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), tessera_engine::Error>;
         fn logits_local(&mut self, r: &[tessera_engine::Row], p: &[u32], t: bool, k: bool) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), tessera_engine::Error>;
-        fn step_verify_rows(&mut self, r: &[tessera_engine::Row], p: &[tessera_engine_hooks::Pick]) -> Result<(tessera_engine_hooks::VerifyOut, tessera_engine_hooks::TapsBuf), tessera_engine::Error>;
     }
     fn fill_local(&mut self, r: &[tessera_engine::Row]) -> Result<(), tessera_engine::Error> {
         self.fills += 1;

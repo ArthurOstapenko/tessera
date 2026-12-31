@@ -38,6 +38,9 @@ pub trait LiveDraft<'a>: SlotDraft<'a> {
         visual: Option<&VisualPrompt>,
     ) -> Res<()>;
     fn live_taps(r: &Round<'a, Self>, slot: u32, at: (usize, usize, usize)) -> bool;
+    fn live_plain_fill(_r: &Round<'a, Self>) -> bool {
+        false
+    }
     fn live_ingest(
         r: &mut Round<'a, Self>,
         slot: u32,
@@ -236,6 +239,8 @@ impl<'a, D: LiveDraft<'a>> Round<'a, D> {
                 if D::live_taps(self, slot, (pos0, end, n)) {
                     let mut taps = self.core.target.step_taps_only(&rows)?;
                     D::live_ingest(self, slot, (pos0, end), tokens, &mut taps, live.visual())?;
+                } else if D::live_plain_fill(self) {
+                    self.core.target.fill_no_taps_local(&rows)?;
                 } else {
                     self.core.target.fill_local(&rows)?;
                 }

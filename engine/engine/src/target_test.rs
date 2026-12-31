@@ -73,6 +73,32 @@ fn cached_prefill_plans() {
 }
 
 #[test]
+fn plain_fill_prunes_taps() {
+    use tessera_models::{decoder, shared::Swiglu};
+    let mut cfg = decoder::Config::toy(1, 64);
+    cfg.stack.taps = vec![1, 2];
+    let g = decoder::stepper::<tessera_trace::Norm, Swiglu>(&cfg);
+    let w = weights(&g, &mut Noise(13));
+    let span = |base: u32| -> Vec<Row> { (0..4).map(|i| row(0, i + 1, base + i)).collect() };
+    let mut e = open_target(&g, &w, 64, &Settings::default());
+    let mut e_ref = open_target(&g, &w, 64, &Settings::default());
+    let taps_wants = Wants::role(&e.graph, e.full, Role::Taps);
+    assert!(
+        e.steps(&span(0), &[], Wants::NONE).unwrap() < e.steps(&span(0), &[], taps_wants).unwrap()
+    );
+    e.fill_no_taps_local(&span(0)).unwrap();
+    assert!(e.runner.plan().outputs.is_empty());
+    let (id_plain, tb_plain) = e.step_taps_last(&span(4)).unwrap();
+    let tap_w = e.taps.unwrap();
+    let taps_plain = tb_plain.into_host(e.runner.as_ref(), tap_w).unwrap();
+    e_ref.fill_local(&span(0)).unwrap();
+    let (id_ref, tb_ref) = e_ref.step_taps_last(&span(4)).unwrap();
+    let taps_ref = tb_ref.into_host(e_ref.runner.as_ref(), tap_w).unwrap();
+    assert_eq!(id_plain, id_ref);
+    assert_eq!(taps_plain, taps_ref);
+}
+
+#[test]
 fn warm_stateful_verify() {
     use tessera_models::qwen4_exp::{self, Moe};
     let mut cfg = qwen4_exp::Config::tiny();

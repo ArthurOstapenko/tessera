@@ -323,6 +323,26 @@ impl Engine {
         }
     }
 
+    fn fill_with_wants(
+        &mut self,
+        rows: &[Row],
+        headless: Wants,
+        with_head: Wants,
+    ) -> Result<(), Error> {
+        self.require_synced()?;
+        self.check_rows(rows)?;
+        let last = [rows.len() as u32 - 1];
+        let (picks, wants) = match self.prefer_head(rows, &last, headless, with_head, true)? {
+            true => (&last[..], with_head),
+            false => (&[][..], headless),
+        };
+        self.bounded_local_begin(rows, false)?;
+        self.run_local_discard(rows, picks, Head::Full(None), wants, false)?;
+        self.bounded_local_end(rows, false);
+        self.report();
+        Ok(())
+    }
+
     fn can_slice_taps(&mut self, rows: &[Row], wants: Wants, slices: usize) -> bool {
         let (sizes, _) = launch_of(rows, &[], self.slots, self.context, self.row_bucket_ctx());
         let dyn_dims = [DimName::Context, DimName::Segments];
@@ -770,19 +790,12 @@ impl Hooks for Engine {
     }
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
-        self.require_synced()?;
-        self.check_rows(rows)?;
-        let (headless, with_head) = (self.fill_wants(), self.wants_full());
-        let last = [rows.len() as u32 - 1];
-        let (picks, wants) = match self.prefer_head(rows, &last, headless, with_head, true)? {
-            true => (&last[..], with_head),
-            false => (&[][..], headless),
-        };
-        self.bounded_local_begin(rows, false)?;
-        self.run_local_discard(rows, picks, Head::Full(None), wants, false)?;
-        self.bounded_local_end(rows, false);
-        self.report();
-        Ok(())
+        self.fill_with_wants(rows, self.fill_wants(), self.wants_full())
+    }
+
+    fn fill_no_taps_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        let with_head = Wants::role(&self.graph, self.full, Role::Tokens);
+        self.fill_with_wants(rows, Wants::NONE, with_head)
     }
 
     fn yoco_tail(&self) -> usize {

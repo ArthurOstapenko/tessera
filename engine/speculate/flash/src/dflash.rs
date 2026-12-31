@@ -640,6 +640,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     fn taps_at(r: &Round<'a, Self>, s: &Prefill<DFlashPre>, end: usize) -> bool {
         end == s.request.tokens.len() || r.ingests(s, end)
     }
+    fn plain_fill(r: &Round<'a, Self>) -> bool {
+        r.draft.drafter.sliding_window().is_some()
+    }
     fn launch(
         r: &mut Round<'a, Self>,
         rows: &[Row],

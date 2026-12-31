@@ -87,6 +87,11 @@ impl Hooks for Shaped<'_> {
         self.inner.fill_local(rows)
     }
 
+    fn fill_no_taps_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.saw(rows);
+        self.inner.fill_no_taps_local(rows)
+    }
+
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error> {
         self.saw(rows);
         self.inner.step_taps_only(rows)

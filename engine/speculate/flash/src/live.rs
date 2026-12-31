@@ -70,6 +70,9 @@ impl<'a> LiveDraft<'a> for DFlash<'a> {
         let df = r.draft.live_df[slot as usize];
         !r.core.draft_off && end > df.d_base && end - df.d_base + r.draft.block <= r.draft.draft_ctx
     }
+    fn live_plain_fill(r: &Round<'a, Self>) -> bool {
+        r.draft.drafter.sliding_window().is_some()
+    }
     fn live_ingest(
         r: &mut Round<'a, Self>,
         slot: u32,

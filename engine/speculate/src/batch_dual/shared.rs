@@ -617,12 +617,13 @@ impl<'a, D: super::round::RoundDraft<'a>> super::round::Round<'a, D> {
                 let need = D::yoco_tail(self, &s.seq);
                 need > 0 && s.seq.request.tokens.len().saturating_sub(s.pos0 + s.len) >= need
             });
+        let plain = D::plain_fill(self);
         fill_yoco_prefill(
             self.core.target,
             rows,
             packed,
             Some(floors(&mut self.draft)),
-            early,
+            (early, plain),
         )?;
         Ok(true)
     }
@@ -634,7 +635,7 @@ pub(crate) fn fill_yoco_prefill<P>(
     rows: &[Row],
     packed: &[super::round::Packed<P>],
     slot_floor: Option<&mut [usize]>,
-    early: bool,
+    (early, plain): (bool, bool),
 ) -> Result<(), Error> {
     if early {
         let tail = target.yoco_tail();
@@ -647,6 +648,8 @@ pub(crate) fn fill_yoco_prefill<P>(
             }
         }
         target.fill_early_local(rows)
+    } else if plain {
+        target.fill_no_taps_local(rows)
     } else {
         target.fill_local(rows)
     }
