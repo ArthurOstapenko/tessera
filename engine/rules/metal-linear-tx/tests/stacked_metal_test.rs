@@ -1,13 +1,12 @@
 //! Stacked matmuls fuse their input and output views.
 
-mod common;
-
-use common::*;
 use tessera_graph::DimName::Rows;
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Pins, lower};
 use tessera_metal_linear as _;
+use tessera_metal_linear_tx as _;
+use tessera_rule_cases::testing::{m4_pro, names};
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{Stacked, stacked};
 

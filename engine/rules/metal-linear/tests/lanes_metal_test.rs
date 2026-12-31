@@ -37,10 +37,7 @@ fn lanes_threads(plan: &Plan) -> Option<usize> {
 
 /// A device on `on` that favors `lanes_metal` with bf16 weights.
 fn favoring_on(on: Platform) -> Device {
-    Device::guess(&host())
-        .on(on)
-        .favoring("lanes_metal")
-        .pinned(Pins::all(BF16_FORM))
+    dev_on(on, Pins::all(BF16_FORM), Compute::Exact).favoring("lanes_metal")
 }
 
 /// An M4 Pro that favors `lanes_metal` with bf16 weights.
@@ -143,9 +140,7 @@ fn lanes_metal_fuses_after() {
 
 #[test]
 fn metal_picks_lanes_metal() {
-    let apple = Device::guess(&host())
-        .on(m4_pro(false))
-        .pinned(Pins::all(BF16_FORM));
+    let apple = dev_on(m4_pro(false), Pins::all(BF16_FORM), Compute::Exact);
     let shapes = [
         (64, 2304),
         (2304, 24),

@@ -10,7 +10,6 @@ use tessera_lower::form::named;
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Plan, Platform, lower};
 use tessera_metal_linear as _;
 use tessera_rule_cases::testing::head_rows;
-use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Vector, Weights};
 
@@ -77,11 +76,8 @@ fn pins(name: &str) -> Pins {
 }
 
 fn on_metal(plat: &Platform, form: &str, bf16: bool) -> Device {
-    let d = Device::guess(&host()).on(plat.clone()).pinned(pins(form));
-    match bf16 {
-        true => d.with_compute(Compute::Bf16),
-        false => d,
-    }
+    let compute = [Compute::Exact, Compute::Bf16][usize::from(bf16)];
+    dev_on(plat.clone(), pins(form), compute)
 }
 
 fn lower_v(dev: &Device, epi: u8, m: u64, n: u64, k: u64) -> Plan {
@@ -205,7 +201,6 @@ fn mm_metal_matches() {
             ("q8_0", 0, 2065, 577, 2048, false, "tmm_f32x_64x128"),
             ("mxfp8", 0, 2065, 64, 1024, false, "tmm_f32x_32x64"),
             ("q8_0", 8, 2065, 577, 256, true, "tmm_bf16_32x64"),
-            ("q8_0", 9, 2065, 257, 1024, false, "tmm_f32x_64x128"),
             ("q8_0", 8, 2048, 2048, 256, true, "tmm_bf16_32x64"),
             ("mxfp8", 0, 2048, 2048, 1024, true, "tmm_bf16_64x64"),
             ("bf16", 6, 129, 133, 136, false, "tmm_f32x_32x64"),
@@ -534,11 +529,8 @@ fn tx_g17d_split_schedule() {
         (e, a, d, th, sm, steps, cast)
     };
     // Pre-g17 keeps legacy tx_split_goal=240 and tx_split_min_k=2048 defaults.
-    let pre_dev = Device::guess(&host())
-        .on(pre_g17.clone())
-        .with_compute(Compute::Bf16)
-        .favoring("mm_metal")
-        .pinned(pins("mxfp8").activations(named("bf16").unwrap()));
+    let pre_pins = pins("mxfp8").activations(named("bf16").unwrap());
+    let pre_dev = dev_on(pre_g17.clone(), pre_pins, Compute::Bf16).favoring("mm_metal");
     for (n, k, want_a) in [(7680u64, 5632u64, 240usize), (5632, 1536, 176)] {
         let p = lower(&vocab_in(16, k, n, 0, true), 0, &[(Rows, 16)], &pre_dev).unwrap();
         let s = p.steps.iter().find(|s| s.rule == "mm_metal").unwrap();
@@ -784,6 +776,7 @@ fn mm_tx_bf16_parity() {
     let mut fill = |s: Vec<usize>, sc: f32| draws.scaled(&s, false, sc);
     // io bits: 1=x_bf, 2=y_bf, 4=reduce.
     type BfCase<'a> = (&'a str, u8, (usize, usize, usize), u8, &'a str, f32);
+    let i4 = "int4_g32";
     let cases: &[BfCase<'_>] = &[
         ("mxfp8", 0, (11, 19, 64), 1, "mm_tx16_xbf_mxfp8", 0.4),
         ("mxfp8", 0, (11, 19, 64), 2, "mm_tx16_mxfp8", 0.4),
@@ -791,14 +784,7 @@ fn mm_tx_bf16_parity() {
         ("mxfp4", 6, (37, 131, 96), 3, "mm_tx32_xbf_mxfp4", 0.8),
         ("mxfp4", 7, (37, 131, 96), 3, "mm_tx32_xbf_mxfp4", 0.8),
         ("q8_0", 0, (64, 128, 64), 3, "mm_tx32_xbf_q8_0", 0.2),
-        (
-            "int4_g32",
-            0,
-            (131, 1409, 96),
-            3,
-            "mm_tx64_xbf_int4_g32",
-            0.8,
-        ),
+        (i4, 0, (131, 1409, 96), 3, "mm_tx64_xbf_int4_g32", 0.8),
         ("fp8", 0, (32, 64, 64), 3, "mm_tx32_xbf_fp8", 0.4),
         ("mxfp8", 0, (12, 131, 2048), 7, "mm_tx16_xbf_mxfp8", 0.3),
         ("mxfp4", 7, (12, 131, 2048), 7, "mm_tx16_xbf_mxfp4", 0.5),

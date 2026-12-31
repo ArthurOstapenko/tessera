@@ -10,7 +10,6 @@ use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Backend, Compute, Device, Pins, lower};
 use tessera_metal_linear as _;
-use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{Finish, linear_then};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::Act;
@@ -19,21 +18,14 @@ fn linear(k: u64, n: u64, finish: Finish) -> tessera_graph::Graph {
     linear_then(&[Dim::bounded(Rows, 64)], [k, n], finish)
 }
 
-fn apple() -> Device {
-    let mut d = Device::guess(&host())
-        .on(m4_pro(false))
-        .pinned(Pins::all(BF16_FORM));
-    d.compute = Compute::Exact;
-    d
-}
-
 #[test]
 fn fewrow_plans() {
     let plain: Finish = |_x, p| p;
     let kernels = |g: &tessera_graph::Graph, rows: u64, dev: &Device| -> Vec<&'static str> {
         names(&lower(g, 0, &[(Rows, rows)], dev).unwrap())
     };
-    let favored = apple().favoring("fewrow_metal");
+    let favored =
+        dev_on(m4_pro(false), Pins::all(BF16_FORM), Compute::Exact).favoring("fewrow_metal");
     let g0 = linear(2048, 4096, plain);
     // Plan Rows (24) wins over local rows (12).
     let g = tessera_testkit::freeze_local_rows(g0, 12);
@@ -55,10 +47,7 @@ fn fewrow_plans() {
         assert!(kernels(&g, 24, &d).contains(&"fewrow_metal_bf16"), "{spec}");
     }
     // Verify applegpu_g17d grid split-K and non-split preservation.
-    let mut g17p = m4_pro(false);
-    (g17p.arch, g17p.units, g17p.bandwidth) = ("applegpu_g17d".into(), 80, 1228e9);
-    g17p.limits.msl_bfloat = true;
-    let g17 = bf16_on(g17p);
+    let g17 = bf16_on(g17d_plat(&m4_pro(true)));
     for ([m, n, k], [ga, gd, rg]) in [
         ([12u64, 32, 5120], [2usize, 40, 12]),
         ([20, 32, 5120], [2, 40, 20]),
@@ -119,10 +108,9 @@ fn fewrow_matches_interp() {
             let scale = wv.iter().fold(1f32, |a, v| a.max(v.abs()));
             assert!(gv.iter().all(|v| v.is_finite()) && max_abs_diff(gv, wv) <= tol * scale);
         };
-    let mut base = Device::guess(&settings)
+    let base = Device::guess(&settings)
         .favoring("fewrow_metal")
         .pinned(Pins::all(BF16_FORM));
-    base.compute = Compute::Exact;
     for (k, n) in [(2048u64, 300u64), (256, 4096), (96, 301), (288, 5)] {
         let g = linear(k, n, |_x, p| p);
         let ws = [rounded(

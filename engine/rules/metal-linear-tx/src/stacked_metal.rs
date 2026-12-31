@@ -9,8 +9,10 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
     plan_target,
 };
+use tessera_metal_linear::{METAL4_SRC, MMA_SRC};
 
 const LACKS: &[Backend] = Backend::Metal.others();
+const STACKED_METAL: &str = include_str!("stacked_metal.metal");
 const I8_MAX_K: usize = (i32::MAX as usize) / (127 * 127);
 
 fn act_fmt(form: &dyn Stored) -> Option<usize> {
@@ -183,16 +185,9 @@ fn metal_emits(k: &MetalStacked, form: &dyn Stored) -> bool {
 fn metal_source(k: &MetalStacked) -> Source {
     let e = pick_entry(k);
     let src = if k.tensor {
-        tessera_lower::metal_source!(concat!(
-            include_str!("metal4.metal"),
-            include_str!("mma.metal"),
-            include_str!("stacked_metal.metal")
-        ))
+        tessera_lower::metal_source!([METAL4_SRC, MMA_SRC, STACKED_METAL].concat())
     } else {
-        tessera_lower::metal_source!(concat!(
-            include_str!("mma.metal"),
-            include_str!("stacked_metal.metal")
-        ))
+        tessera_lower::metal_source!([MMA_SRC, STACKED_METAL].concat())
     };
     Source::metal(src, e.name)
 }
@@ -258,7 +253,7 @@ fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [
 }
 
 /// Returns whether opt-in `stacked_i8_metal` claims this site.
-pub fn stacked_i8_active(
+pub(crate) fn stacked_i8_active(
     tree: &Tree,
     mm_t: T,
     dims: [usize; 7],
@@ -307,10 +302,10 @@ pub fn stacked_i8_active(
 }
 
 /// Matched stacked site: `([mm_t, x, leaf], dims, swapped, strides)`.
-pub type StackedRaw = ([T; 3], [usize; 7], bool, ([usize; 2], [usize; 2]));
+pub(crate) type StackedRaw = ([T; 3], [usize; 7], bool, ([usize; 2], [usize; 2]));
 
 /// Matches a stacked matmul with optional output swap permute.
-pub fn match_stacked_raw(tree: &Tree, at: T) -> Option<StackedRaw> {
+pub(crate) fn match_stacked_raw(tree: &Tree, at: T) -> Option<StackedRaw> {
     let outer = tree.node(at);
     let (mm_t, node, out_swap) = match &outer.term {
         Term::Op(Op::View(View::Permute(p))) if p[..] == [1, 0, 2] => {

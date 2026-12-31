@@ -104,10 +104,7 @@ fn matches_cpu(
     want_entry: &str,
     case: &str,
 ) {
-    let compute = match form.name() == BF16_FORM.name() {
-        true => Compute::Bf16,
-        false => Compute::Exact,
-    };
+    let compute = [Compute::Exact, Compute::Bf16][usize::from(form.name() == BF16_FORM.name())];
     let want = run(g, weights, 0, inputs).unwrap();
     let dev = Device::guess(settings)
         .favoring(RULE)

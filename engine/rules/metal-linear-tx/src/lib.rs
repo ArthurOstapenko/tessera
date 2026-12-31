@@ -2,13 +2,14 @@
 
 mod moe_mxfp4;
 mod stacked_i8;
+mod stacked_metal;
 mod stacked_mx;
 
+pub(crate) use stacked_metal::Entry as StackedEntry;
+use stacked_metal::{StackedRaw, match_stacked_raw};
 use std::sync::OnceLock;
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{T, Tree};
-pub(crate) use tessera_metal_linear::StackedEntry;
-use tessera_metal_linear::{StackedRaw, match_stacked_raw};
 
 pub(crate) fn act_fmt(form: &dyn Stored) -> Option<usize> {
     tessera_lower::form::metal_code(form, false)

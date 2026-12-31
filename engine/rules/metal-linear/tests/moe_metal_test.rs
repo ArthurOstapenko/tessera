@@ -8,9 +8,8 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
-use tessera_lower::{Compute, Device, Pins, Settings, lower};
+use tessera_lower::{Backend, Compute, Device, Pins, Settings, lower};
 use tessera_metal_linear as _;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
 use tessera_trace::{Linears, Model, Weights};
 
@@ -84,12 +83,6 @@ fn bare_picked(experts: u64, k: u64, stride: u64, slice: Option<(u64, u64)>, top
     bare_picked_post(experts, k, stride, slice, top_k, None)
 }
 
-/// Metal runs only.
-fn metal_runs() -> Vec<Settings> {
-    let metal = |s: &Settings| Device::guess(s).platform.backend == "metal";
-    runs().into_iter().filter(metal).collect()
-}
-
 /// `g`'s weights drawn and rounded through `form`.
 fn kept(g: &Graph, form: &dyn Load, rng: &mut Noise) -> Vec<Tensor> {
     weights(g, rng).iter().map(|t| rounded(form, t)).collect()
@@ -135,7 +128,7 @@ fn routed_matches_cpu() {
     let mut rng = Noise(41);
     let drawn = weights(&g, &mut rng);
     let input = [fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut rng).unwrap()];
-    for settings in metal_runs() {
+    if let Some(settings) = gpu_runs(Backend::Metal) {
         for name in FORMS {
             let form = named(name).unwrap();
             let dev = Device::guess(&settings).pinned(Pins::all(form));
@@ -171,7 +164,7 @@ fn edges_match_cpu() {
         ("rocmfp2", 64, 40, Some((6, 19)), 2),
         ("q4_0", 128, 36, None, 2),
     ];
-    for settings in metal_runs() {
+    if let Some(settings) = gpu_runs(Backend::Metal) {
         for (name, k, stride, slice, top_k) in cases {
             let (experts, rows) = (4u64, 5u64);
             let g = bare_picked(experts, k, stride, slice, top_k);
@@ -201,10 +194,10 @@ fn moe_tx_matches_cpu() {
         (8, 32, 136, 180, Some((12u64, 140u64)), 4, false),
         (4, 80, 128, 256, Some((64, 192)), 1, false),
     ];
-    for settings in metal_runs() {
+    if let Some(settings) = gpu_runs(Backend::Metal) {
         let device = Device::guess(&settings);
         if !device.platform.limits.tensor_ops {
-            continue;
+            return;
         }
         let form = named("bf16").unwrap();
         let base_dev = device.pinned(Pins::all(form)).with_compute(Compute::Bf16);
@@ -245,9 +238,7 @@ fn moe_mxfp4_select() {
     assert_eq!(p_pf.steps[1].kernel.source().entry(), "pm_mxfp4_tx8");
     let p_pf16 = lower(&g_nano, 0, &[(Rows, 512)], &d_m5).unwrap();
     assert_eq!(p_pf16.steps[1].kernel.source().entry(), "pm_mxfp4_tx16");
-    let d_m4 = Device::guess(&Settings::default())
-        .on(m4_pro(false))
-        .pinned(Pins::all(form));
+    let d_m4 = dev_on(m4_pro(false), Pins::all(form), Compute::Exact);
     let p_m4 = lower(&g_nano, 0, &[(Rows, 256)], &d_m4).unwrap();
     assert_eq!(names(&p_m4), ["picked_metal_group", "moe_metal_pf_mxfp4"]);
     assert_eq!(p_m4.steps[1].kernel.source().entry(), "pm_mxfp4_pf8");
@@ -265,7 +256,7 @@ fn moe_mxfp4_relu2() {
         (8, 64, 128, 128, None, 2, Some(7.0)),
         (16, 512, 64, 160, Some((12, 140)), 1, Some(7.0)),
     ];
-    for settings in metal_runs() {
+    if let Some(settings) = gpu_runs(Backend::Metal) {
         let base = Device::guess(&settings).pinned(Pins::all(form));
         for &(experts, rows, k, stride, slice, top_k, post) in &cases {
             let g = bare_picked_post(experts, k, stride, slice, top_k, post);
@@ -307,9 +298,7 @@ fn moe_rocmfpx_selects_metal() {
     let g = bare_picked(8, 256, 256, None, 2);
     let m4 = asked("metal", "apple9");
     for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
-        let dev = Device::guess(&Settings::default())
-            .on(m4.clone())
-            .pinned(Pins::all(named(fname).unwrap()));
+        let dev = dev_on(m4.clone(), Pins::all(named(fname).unwrap()), Compute::Exact);
         let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
         assert_eq!(names(&plan), [format!("moe_metal_{fname}")]);
     }

@@ -1,5 +1,6 @@
 //! Metal 4 MXFP8 and wide BF16 stacked matmul lowering rules.
 
+use crate::stacked_metal::stacked_i8_active;
 use crate::{StackedEntry, leak_source, match_stacked, tx_entry};
 use std::sync::OnceLock;
 use tessera_graph::Order;
@@ -12,7 +13,6 @@ use tessera_lower::{
 };
 use tessera_metal_linear::{
     METAL4_SRC, MX8_SRC, MX8_TENSOR_SRC, cast_draft, dequant_draft, reduce_mode_draft,
-    stacked_i8_active,
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
