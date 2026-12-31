@@ -29,6 +29,9 @@ tessera_lower::knob_table! {
     i8g64_min_rows = 12, chip "sm_121";
     wide512_min_groups = 48, chip "sm_121";
     tiled128_min_rows = usize::MAX, rows 256..=u64::MAX, chip "sm_121";
+    i8g64_min_rows = 12, chip "sm_89";
+    wide512_min_groups = 128, rows 1..=4, chip "sm_89";
+    tiled128_min_rows = 512, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -42,6 +45,8 @@ tessera_lower::knob_table! {
     l64_min_blocks, knob 1..=16, unset;
     i8g64_min_rows = 5, chip "sm_121";
     tiled128_min_rows = usize::MAX, rows 2048..=4096, chip "sm_121";
+    i8g64_min_rows = 5, chip "sm_89";
+    tiled128_min_rows = 1024, chip "sm_89";
 }
 
 tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, LOCAL));

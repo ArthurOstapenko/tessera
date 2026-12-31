@@ -27,6 +27,7 @@ const WIDE_SMEM: usize = 4 * WARPS * 128 * 4;
 tessera_lower::knob_table! {
     kernel "stacked_fused_lanes" as LanesTune;
     min_blocks, knob 1..=5, unset;
+    min_blocks = 3, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -39,6 +40,7 @@ tessera_lower::knob_table! {
     kernel "stacked_fused_mma" as MmaTune;
     min_blocks, knob 1..=4, unset;
     min_blocks = 4, rows 512..=u64::MAX, chip "sm_121";
+    min_blocks = 4, rows 512..=u64::MAX, chip "sm_89";
     min_rows = 32, knob 1..=4096;
 }
 
@@ -47,6 +49,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=4, unset;
     min_blocks = 4, chip "sm_121";
     min_rows = 32, knob 1..=4096;
+    min_rows = 24, chip "sm_89";
 }
 
 tessera_lower::knob_table! {
@@ -61,6 +64,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=8, unset;
     min_rows = 2, knob 1..=4096;
     min_rows = 1, chip "sm_121";
+    min_rows = 1, chip "sm_89";
     max_rows = 31, knob 1..=4096;
 }
 

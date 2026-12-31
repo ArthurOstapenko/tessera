@@ -33,15 +33,18 @@ tessera_lower::knob_table! {
     rn = 1, chip "sm_121";
     evict = 2, chip "sm_120";
     evict = 2, chip "sm_121";
+    evict = 2, chip "sm_89";
     grp_min_rows = 49, knob 0..=1024;
     grp_max_rpe = 0, knob 0..=64;
     grp_max_rpe = 6, chip "sm_120";
     grp_max_rpe = 6, chip "sm_121";
+    grp_max_rpe = 6, chip "sm_89";
     grp_warps = 4, knob 1..=8;
     grp_min_blocks = 4, knob 1..=8;
     grp_rn = 1, knob 1..=8;
     grp_rn = 4, chip "sm_120";
     grp_rn = 4, chip "sm_121";
+    grp_rn = 8, chip "sm_89";
 }
 
 pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {

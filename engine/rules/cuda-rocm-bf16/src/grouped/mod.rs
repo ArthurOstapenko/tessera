@@ -149,6 +149,7 @@ tessera_lower::knob_table! {
     bm, knob 64..=128, unset;
     bm128_rows_per_expert, knob 0..=4096, unset;
     bm128_rows_per_expert = 49, chip "sm_121";
+    bm128_rows_per_expert = 45, chip "sm_89";
     mx8_tc = 1, knob 0..=1;
     mx8_tc_min_rpe = 48, knob 0..=4096;
 }
