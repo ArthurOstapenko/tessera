@@ -177,6 +177,17 @@ pub(crate) fn matmul_picked(
     let ids = ids.indices()?;
     // A row outside this rank's table reads zeros.
     let row = |b: usize| ids[b].checked_sub(first).filter(|r| *r < rows);
+    // Each id of a row table picks one matrix row.
+    if table.shape.len() == 2 {
+        let mut ws = vec![0.0; ids.len() * size];
+        for (b, picked) in ws.chunks_mut(size.max(1)).enumerate() {
+            if let Some(r) = row(b) {
+                picked.copy_from_slice(&ts[r * size..(r + 1) * size]);
+            }
+        }
+        let matrix = shape[shape.len() - 2] * size;
+        return product(n, x, &shape, |b| ws.get(b * matrix..(b + 1) * matrix));
+    }
     product(n, x, &shape, |b| {
         row(b).map(|r| &ts[r * size..(r + 1) * size])
     })

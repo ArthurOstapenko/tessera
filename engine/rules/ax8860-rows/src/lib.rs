@@ -1,10 +1,12 @@
 //! AX8860P rules for kernels that work on rows.
 
+mod allow;
 mod argmax;
 mod gather;
 mod program;
 mod reduce;
 mod rows;
+mod scores;
 mod view;
 
 /// Picks 1 or 4 Neutron cores from work and knobs.

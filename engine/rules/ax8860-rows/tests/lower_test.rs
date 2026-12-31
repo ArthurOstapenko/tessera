@@ -1,11 +1,11 @@
-use DimName::{Heads, Hidden, Rows, Vocab};
+use DimName::{Candidates, EditWords, Heads, Hidden, Rows, Vocab, VocabWords};
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_rows as _;
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::Tensor as Values;
 use tessera_lower::{Pins, form::named, lower};
-use tessera_testkit::graphs::{floats, residual_norm};
-use tessera_trace::{Embed, Model, Tensor, Weights, declare};
+use tessera_testkit::graphs::{floats, ids, residual_norm};
+use tessera_trace::{Embed, Model, Tensor, Weights, declare, mask_port};
 
 /// `f` of two inputs with rows of `width`.
 fn binary(width: u64, f: impl Fn(&Tensor, &Tensor) -> Tensor) -> Graph {
@@ -86,6 +86,32 @@ fn gathers_select_rows() {
 }
 
 #[test]
+fn scores_candidates() {
+    let rules = ["ax8860_scores"];
+    for width in [64, 4112] {
+        let dims = [(Vocab, 1003), (Hidden, width)].map(|(name, n)| Dim::fixed(name, n));
+        let bounded = [(Rows, 64), (Candidates, 4096)].map(|(name, n)| Dim::bounded(name, n));
+        let m = Model::new([bounded.to_vec(), dims.to_vec()].concat());
+        let w: Table = declare(&m);
+        let ports = [floats([Rows, Hidden]), ids([Rows, Candidates])];
+        let [h, listed] = m.entry(EntryKind::Step, ports);
+        let h = h.reshape(vec![Rows.into(), DimExpr::Const(1), Hidden.into()]);
+        let picked = m.embed(&listed, &w.embed);
+        let logits = h.matmul_rows(&picked).reshape([Rows, Candidates]);
+        let g = m.finish([(Role::Logits, &logits)]);
+        for pins in [Pins::default(), bf16_pins()] {
+            let mut parity = Parity::new(&g, pins);
+            for (rows, picks) in [(1, 7), (9, 300), (1, 600)] {
+                let sizes = [(Rows, rows), (Candidates, picks)];
+                let inputs = parity.inputs(&sizes);
+                let error = parity.step(&sizes, &inputs, &rules);
+                assert!(error < 1e-2, "{rows} x {picks}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
 fn argmax_finds_first() {
     // Sums of small integers are exact in bf16.
     let coarse = |x: Values| {
@@ -107,6 +133,21 @@ fn argmax_finds_first() {
                 parity.step(&sizes, &inputs, &rules);
             }
         }
+    }
+}
+
+#[test]
+fn masks_allow_logits() {
+    let rules = ["ax8860_allow", "ax8860_argmax"];
+    for width in [112u64, 151_936] {
+        let words = width.div_ceil(32);
+        let dims = [(Hidden, width), (VocabWords, words), (EditWords, 0)];
+        let dims = dims.map(|(name, n)| Dim::fixed(name, n));
+        let m = Model::new([vec![Dim::bounded(Rows, 64)], dims.to_vec()].concat());
+        let [x, bits] = m.entry(EntryKind::Forward, [floats([Rows, Hidden]), mask_port()]);
+        let logits = x.allow(&bits);
+        let g = m.finish([(Role::Tokens, &logits.top_k(1)), (Role::Logits, &logits)]);
+        check(&g, &[1, 9], &rules);
     }
 }
 

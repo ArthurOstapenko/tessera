@@ -1,0 +1,104 @@
+# out[r, c] = x[r] . table[ids[r, c]]
+kernel scores
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+param picks = 16
+param table_rows = 65536
+param width = 4096
+param fp32_rows = 0 in [0, 1]
+param fp32_table = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+# Parts of 128 candidates in one segment.
+param tile = 1
+
+cores n_cores
+# A product of bf16 weights has 384 inputs or less, and 128 results.
+let most_inputs = 384
+let chunks = div_ceil(picks, 128)
+let blocks = div_ceil(chunks, tile)
+let jobs = rows * blocks
+let parts = div_ceil(width, most_inputs)
+assert jobs >= cores, "each core must have a part of a row"
+assert width % 16 == 0, "a row must have full beats"
+
+if fp32_rows == 1 {
+    input x fp32[rows, width]
+} else {
+    input x bf16[rows, width]
+}
+if fp32_table == 1 {
+    input table fp32[table_rows, width]
+} else {
+    input table bf16[table_rows, width]
+}
+input ids s32[rows, picks]
+if fp32_results == 1 {
+    output out fp32[rows, picks]
+} else {
+    output out bf16[rows, picks]
+}
+
+const one_scale = conv.scale(1.0)
+const unity = teng.fp32(1.0)
+
+# to = from, in bf16
+def fetch(to, from, is_fp32, unit) {
+    if is_fp32 == 1 {
+        one32 = load unity
+        long = load from on sdma[unit]
+        to[:] = teng.mul(long, one32) on teng[unit]
+    } else {
+        to[:] = load from on sdma[unit]
+    }
+}
+
+# A list of ids needs full beats. Rows after the last id are not used.
+def score(sums, line, r, start, n, unit) {
+    let listed = div_ceil(n, 8) * 8
+    one = load one_scale
+    buffer order s32[listed]
+    order[..n] = load ids[r..+1, start..+n] on sdma[unit % 2]
+    for i in n..listed {
+        order[i..+1] = load ids[r..+1, start + n - 1..+1] on sdma[unit % 2]
+    }
+    buffer picked bf16[128, width]
+    fetch(picked[..listed, :], table[order, :], fp32_table, unit % 2)
+    buffer part[parts] fp32[1, 128]
+    for p in 0..parts {
+        let of = most_inputs * p..min(most_inputs * p + most_inputs, width)
+        part[p][:] = conv.bf16(line[:, of], picked[:, of], one) on conv[(unit + p) % 4]
+    }
+    one32 = load unity
+    sums[:] = teng.mul(part[0], one32) on teng[unit % 4]
+    for p in 1..parts {
+        sums[:] = teng.add(sums, part[p]) on teng[unit % 4]
+    }
+}
+
+let own_first = core * jobs / cores
+let own = (core + 1) * jobs / cores - own_first
+
+for job in own_first..own_first + own {
+    segment {
+        let r = job / blocks
+        let first = (job % blocks) * tile
+        let count = min(tile, chunks - first)
+        buffer line bf16[1, width]
+        fetch(line, x[r..+1, :], fp32_rows, 0)
+        for q in 0..count {
+            let start = (first + q) * 128
+            let n = min(128, picks - start)
+            buffer sums fp32[1, 128]
+            score(sums, line, r, start, n, q)
+            if fp32_results == 1 {
+                out[r..+1, start..+n] = store sums[:, ..n] on sdma[q % 2]
+            } else {
+                one32 = load unity
+                buffer y bf16[1, 128]
+                y[:] = teng.mul(sums, one32) on teng[q % 4]
+                out[r..+1, start..+n] = store y[:, ..n] on sdma[q % 2]
+            }
+        }
+    }
+}

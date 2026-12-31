@@ -10,6 +10,7 @@ description = "AX8860P row norm, elementwise, gather and argmax rules"
 tessera-ax8860-axk = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 
 [dev-dependencies]
 tessera-ax8860-axk = { workspace = true, features = ["testutil"] }

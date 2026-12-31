@@ -1,0 +1,104 @@
+# out[r, c] = x[r, c] if bit first + c of mask row r is 1, else -inf
+#
+# Lookup b gives 0 or -2^127 for bit b of each byte. A product with `order` puts the values of
+# 16 bytes back in column order. Times 4, -2^127 becomes -inf.
+kernel allow
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+param width = 4096
+# Words of one mask row.
+param stride = 128
+# The mask bit of the first column.
+param first = 0
+param fp32_logits = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+# Groups of 128 columns in one segment.
+param tile = 32
+
+cores n_cores
+# Rows that the batch field of a product can hold.
+let most_rows = 1024
+let groups = div_ceil(width, 128)
+let chunks = div_ceil(groups, tile)
+let jobs = rows * chunks
+assert jobs >= cores, "each core must have a part of a row"
+assert width % 16 == 0, "a row must have full beats"
+assert first % 128 == 0, "the first column must start a group"
+assert div_ceil(first + width, 32) <= stride, "the mask row is too short"
+
+if fp32_logits == 1 {
+    input x fp32[rows, width]
+} else {
+    input x bf16[rows, width]
+}
+input bits s32[rows, stride]
+if fp32_results == 1 {
+    output out fp32[rows, width]
+} else {
+    output out bf16[rows, width]
+}
+
+# `tables` has a table for each bit. `order` puts 128 values in column order.
+include "constants"
+const one_scale = conv.scale(1.0)
+const four = teng.fp32(4.0)
+
+def apply(v, y, mask, k, r, start, cols) {
+    v[:, ..cols] = load x[r..+1, start..+cols] on sdma[1]
+    y[:, ..cols] = teng.mul_add(mask[:, ..cols], k, v[:, ..cols]) on teng[0]
+    out[r..+1, start..+cols] = store y[:, ..cols] on sdma[0]
+}
+
+let own_first = core * jobs / cores
+let own = (core + 1) * jobs / cores - own_first
+
+for job in own_first..own_first + own {
+    segment {
+        let r = job / chunks
+        let group = (job % chunks) * tile
+        let n = min(tile, groups - group)
+        let start = group * 128
+        let cols = min(n * 128, width - start)
+        let words = div_ceil(cols, 32)
+        all = load tables
+        weights = load order
+        one = load one_scale
+        k = load four
+        buffer codes s32[n * 4]
+        codes[..words] = load bits[r..+1, (first + start) / 32..+words] on sdma[0]
+        let table = u8[8, 512] of all
+        let packed = u8[n, 16] of codes
+        buffer planes bf16[n, 128]
+        let spread = fp4[n, 512] of planes
+        for b in 0..8 {
+            spread[:, 64 * b..+64] = teng.lookup(table[b, :], packed) on teng[b % 4]
+        }
+        buffer values fp32[n, 128]
+        let w = bf16[128, 128] of weights
+        for part in 0..div_ceil(n, most_rows) {
+            let at = part * most_rows..min(n, part * most_rows + most_rows)
+            values[at, :] = conv.bf16(planes[at, :], w, one) on conv[part % 4]
+        }
+        let mask = fp32[1, n * 128] of values
+        if fp32_logits == 1 {
+            buffer v fp32[1, n * 128]
+            if fp32_results == 1 {
+                buffer y fp32[1, n * 128]
+                apply(v, y, mask, k, r, start, cols)
+            } else {
+                buffer y bf16[1, n * 128]
+                apply(v, y, mask, k, r, start, cols)
+            }
+        } else {
+            buffer v bf16[1, n * 128]
+            if fp32_results == 1 {
+                buffer y fp32[1, n * 128]
+                apply(v, y, mask, k, r, start, cols)
+            } else {
+                buffer y bf16[1, n * 128]
+                apply(v, y, mask, k, r, start, cols)
+            }
+        }
+    }
+}

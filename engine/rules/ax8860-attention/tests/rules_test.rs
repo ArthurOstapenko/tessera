@@ -2,8 +2,8 @@
 
 use tessera_ax8860_attention as _;
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
-use tessera_graph::DimName::{Context, HeadDim, Heads, Rows};
-use tessera_graph::{Dim, Pairs};
+use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::{Dim, Mask, Pairs};
 use tessera_interp::Tensor;
 use tessera_lower::{Pins, kept, lower};
 use tessera_testkit::graphs::{floats, gqa_attend_rows, ids};
@@ -36,6 +36,27 @@ fn turns_normed_heads() {
     let g = m.finish([(Role::Logits, &y)]);
     let parity = Parity::new(&g, Pins::default());
     steps(parity, vec![[0, 7]], [200_000; 3], 2, &["ax8860_rope"]);
+}
+
+#[test]
+fn attends_whole_sequences() {
+    let dims = [(Heads, 4), (KvHeads, 2), (HeadDim, 64)].map(|(name, n)| Dim::fixed(name, n));
+    let bounds = [(Seqs, 2), (Rows, 64), (Context, 256)].map(|(name, n)| Dim::bounded(name, n));
+    for mask in [Mask::Causal, Mask::Bidirectional] {
+        let m = Model::new([&bounds[..], &dims].concat());
+        let kv = floats([Seqs, Context, KvHeads, HeadDim]);
+        let ports = [floats([Seqs, Rows, Heads, HeadDim]), kv.clone(), kv];
+        let [q, k, v] = m.entry(EntryKind::Forward, ports);
+        let g = m.finish([(Role::Logits, &m.attend(mask, 0.125, [&q, &k, &v], None))]);
+        let mut parity = Parity::new(&g, Pins::default());
+        for (rows, keys, cap) in [(40, 40, false), (9, 200, false), (9, 200, true)] {
+            let k = &mut parity.device.knobs;
+            cap.then(|| k.parse("ax8860_forward_attention:max_rows=5").unwrap());
+            let sizes = [(Seqs, 2), (Rows, rows), (Context, keys)];
+            let x = parity.inputs(&sizes);
+            assert!(parity.step(&sizes, &x, &["ax8860_forward_attention"]) < 0.005);
+        }
+    }
 }
 
 #[test]

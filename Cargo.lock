@@ -2692,6 +2692,7 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
