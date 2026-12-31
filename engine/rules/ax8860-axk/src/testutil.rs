@@ -165,6 +165,16 @@ impl<'a> Parity<'a> {
         }
     }
 
+    /// Scales every float weight by `factor`.
+    pub fn scale_weights(&mut self, factor: f32) {
+        for w in &mut self.weights {
+            if let Ok(vals) = w.floats() {
+                let scaled = vals.iter().map(|&v| v * factor).collect();
+                *w = Tensor::f32(w.shape.clone(), scaled);
+            }
+        }
+    }
+
     /// Noise for each input of the entry.
     pub fn inputs(&mut self, sizes: &[(DimName, u64)]) -> Vec<Tensor> {
         let mut inputs = Vec::new();

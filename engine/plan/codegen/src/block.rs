@@ -680,19 +680,21 @@ form!("mxfp8p" => MXFP8P);
 #[helper("form_nvfp4p")]
 fn nvfp4p_elem(p: Buf<U8>, i: u64) -> f32 {
     let count = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let ts = f32::from_bits(p.word(32));
     let codes = p + 128u64;
     let scale = codes + (count / 2u64 + i / 16u64);
     let byte = codes[i / 2u64] as u32;
-    E4M3::load(scale) * E2M1::field(byte, 4u32 * (i & 1u64) as u32)
+    ts * E4M3::load(scale) * E2M1::field(byte, 4u32 * (i & 1u64) as u32)
 }
 
 /// Four `nvfp4p` elements in one 16-element block.
 #[helper("form_nvfp4p_x4")]
 fn nvfp4p_four(p: Buf<U8>, i: u64) -> F32x4 {
     let count = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let ts = f32::from_bits(p.word(32));
     let codes = p + 128u64;
     let at = codes + (count / 2u64 + i / 16u64);
-    let scale = E4M3::load(at);
+    let scale = ts * E4M3::load(at);
     let b0 = codes[i / 2u64] as u32;
     let b1 = codes[i / 2u64 + 1u64] as u32;
     F32x4::new(

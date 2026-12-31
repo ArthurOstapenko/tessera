@@ -394,27 +394,26 @@ fn repacks_moe_modes() {
         pb(Weight::Floats(t2), w4p),
     );
     assert!(nvp.unpack_all(&ng) == nv16.unpack_all(&nr) && w4p.fits_shape(&d, &wg));
-    // Exact nvfp4 -> nvfp4p copy without requantizing.
+    // Lossless nvfp4 -> nvfp4p copy with arbitrary f32 tensor scales.
     let (blk, d1) = ([0x38u8, 0x15, 0x06, 0, 0, 0, 0, 0, 0], (None, [1, 16]));
     let g16 = pack_bytes(Weight::Packed(nv16, blk.into()), d1, None, nvp);
-    assert_eq!(
-        (&g16[128..136], g16[136], &nvp.unpack_all(&g16)[..3]),
-        (&blk[1..], 0x38, &[3.0, 0.5, 4.0][..])
-    );
-    let exact = [0.5f32.to_le_bytes().as_slice(), &blk].concat();
-    let nv_ok = pack_bytes(Weight::Packed(nv4, exact), d1, None, nvp);
-    assert_eq!(
-        (&nv_ok[128..136], nv_ok[136], &nvp.unpack_all(&nv_ok)[..3]),
-        (&blk[1..], 0x30, &[1.5, 0.25, 2.0][..])
-    );
-    for (sb, ts) in [(0x3a, 1.25f32), (0x7e, 2.0f32)] {
-        let bad = [
-            ts.to_le_bytes().as_slice(),
-            &[sb, 0x15, 0x06, 0, 0, 0, 0, 0, 0],
-        ]
-        .concat();
-        assert!(repack::repack_weight(Weight::Packed(nv4, bad), Some(d1), None, nvp).is_err());
+    assert_eq!((&g16[128..136], g16[136]), (&blk[1..], 0x38));
+    assert_eq!(tessera_engine::nvfp4p::tensor_scale(&g16), Some(1.0));
+    for (sb, ts) in [
+        (0x38, 0.00317),
+        (0x3a, 1.25),
+        (0x7e, 2.0),
+        (0x3c, 0.333333f32),
+    ] {
+        let b = [sb, 0x15, 0x06, 0, 0, 0, 0, 0, 0];
+        let src = [ts.to_le_bytes().as_slice(), &b].concat();
+        let got = pack_bytes(Weight::Packed(nv4, src.clone()), d1, None, nvp);
+        assert_eq!((&got[128..136], got[136]), (&b[1..], sb));
+        assert_eq!(tessera_engine::nvfp4p::tensor_scale(&got), Some(ts));
+        assert_eq!(nvp.unpack_all(&got), nv4.unpack_all(&src));
     }
+    let bad = [f32::NAN.to_le_bytes().as_slice(), &blk].concat();
+    assert!(repack::repack_weight(Weight::Packed(nv4, bad), Some(d1), None, nvp).is_err());
 }
 
 #[test]

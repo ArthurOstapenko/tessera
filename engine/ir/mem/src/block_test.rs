@@ -188,32 +188,40 @@ fn mxfp4p_roundtrip() {
 
 #[test]
 fn nvfp4p_and_w4a8p_roundtrip() {
-    use crate::block::NVFP4_G16;
-    use crate::nvfp4p::NVFP4P;
-    use crate::w4a8p::W4A8P;
+    use crate::nvfp4p::{NVFP4P, from_blocks, tensor_scale};
+    use crate::{block::NVFP4, w4a8p::W4A8P};
     let data: Vec<f32> = (0..130 * 256)
         .map(|i| (((i * 19 + 7) % 97) as f32 - 48.0) / 32.0)
         .collect();
     let nv = NVFP4P.pack(&data);
     assert!(NVFP4P.fits(data.len(), &nv) && NVFP4P.count(&nv) == Some(data.len()));
-    assert_eq!(NVFP4P.unpack_all(&nv), NVFP4_G16.roundtrip(&data));
+    assert_eq!(NVFP4P.unpack_all(&nv), NVFP4.roundtrip(&data));
     let xs = &data[..256];
-    assert!(
-        (NVFP4P.dot(xs, &nv, 256) - NVFP4_G16.dot(xs, &NVFP4_G16.pack(&data), 256)).abs() < 1e-5
-    );
+    assert!((NVFP4P.dot(xs, &nv, 256) - NVFP4.dot(xs, &NVFP4.pack(&data), 256)).abs() < 1e-5);
     let cut = NVFP4P.share(&nv, [2, 65, 256], [5, 10]).unwrap();
-    assert_eq!(NVFP4P.count(&cut), Some(2 * 10 * 256));
-
+    assert!(NVFP4P.count(&cut) == Some(5120) && tensor_scale(&cut) == tensor_scale(&nv));
+    let mut raw = NVFP4.pack(&data[..256]);
+    for ts in [0.00317f32, 0.00012345] {
+        raw[..4].copy_from_slice(&ts.to_le_bytes());
+        let s = from_blocks(&raw[4..], Some(ts)).unwrap();
+        assert!(tessera_graph::E4M3::from(ts).to_f32() != ts && tensor_scale(&s) == Some(ts));
+        assert_eq!(NVFP4P.unpack_all(&s), NVFP4.unpack_all(&raw));
+    }
+    // Legacy zero-padded header fails loudly.
+    let mut legacy = from_blocks(&raw[4..], None).unwrap();
+    legacy[32..36].fill(0);
+    assert!(tensor_scale(&legacy).is_none() && !NVFP4P.fits(256, &legacy));
+    assert!(NVFP4P.share(&legacy, [1, 1, 256], [0, 1]).is_none());
+    for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(from_blocks(&raw[4..], Some(bad)).is_err());
+    }
+    let zeros = NVFP4P.pack(&[0.0; 16]);
+    assert!(NVFP4P.fits(16, &zeros) && tensor_scale(&zeros) == Some(1.0));
     let w4 = W4A8P.pack_shape(&[130, 256], &data);
     assert!(W4A8P.fits_shape(&[130, 256], &w4) && W4A8P.bytes_shape(&[130, 256]) == w4.len());
     let back = W4A8P.unpack_all(&w4);
-    assert_eq!(back.len(), data.len());
-    assert!((back[129 * 256 + 131] - W4A8P.unpack(&w4, 129 * 256 + 131)).abs() == 0.0);
-    let ref_dot: f32 = xs
-        .iter()
-        .zip(&back[129 * 256..130 * 256])
-        .map(|(a, b)| a * b)
-        .sum();
-    assert!((W4A8P.dot(xs, &w4, 129 * 256) - ref_dot).abs() < 1e-4);
+    assert!(back.len() == data.len() && back[33155] == W4A8P.unpack(&w4, 33155));
+    let dot: f32 = xs.iter().zip(&back[33024..33280]).map(|(a, b)| a * b).sum();
+    assert!((W4A8P.dot(xs, &w4, 33024) - dot).abs() < 1e-4);
     assert_eq!(crate::form::named("w4a8_g128p"), Some(&W4A8P as &dyn Form));
 }

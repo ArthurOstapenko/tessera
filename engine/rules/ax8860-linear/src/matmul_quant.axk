@@ -17,6 +17,7 @@ param buffers = 8
 param pass_in = 1024
 param joined = 1
 param ahead = 6
+param raw_ring = 6
 
 include "constants"
 
@@ -33,6 +34,7 @@ let min_t = 16 * (format < 3) + 32 * (format == 3)
 let s_cap = max(min_t, max_pass / group)
 let ls_cap = max(load_in / group, (min(parts, joined) - 1) * (pass_in / group) + min_t)
 let p_scale_bytes = 128 * (format != 2) + 512 * (format == 2)
+let raws = min(each, raw_ring) * (format == 3) + (format != 3)
 
 assert outputs >= 1, "outputs must be positive"
 assert (format == 2 && inputs % 32 == 0) || (format != 2 && inputs % 64 == 0), "inputs must align to weight line"
@@ -103,7 +105,7 @@ def run_conv(dst, xs, wf, prms, part, p, unit) {
     }
 }
 
-def compute_loop(b, first, count, x, out_tile, partial, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to) {
+def compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to) {
     let batch_bytes = stored_outputs * (code_row + scale_row)
     let all_codes = batches * stored_outputs * code_row
     let all_scales = batches * stored_outputs * scale_row
@@ -184,9 +186,17 @@ def compute_loop(b, first, count, x, out_tile, partial, weights, scales, long, t
                 let xs = x[:, of..+line]
                 let wf = weights[buf][:, local_of..+line]
                 let prms = params[buf][..512 + p_scale_bytes * s_line]
-                run_conv(out_tile[i % each], xs, wf, prms, partial[i % each], p, unit)
-                if p == parts - 1 {
-                    out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                if format == 3 {
+                    run_conv(raw_tile[i % raws], xs, wf, prms, partial[i % each], p, unit)
+                    if p == parts - 1 {
+                        out_tile[i % each][:] = teng.mul(raw_tile[i % raws], ts_line[:, ..1]) on teng[unit]
+                        out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                    }
+                } else {
+                    run_conv(out_tile[i % each], xs, wf, prms, partial[i % each], p, unit)
+                    if p == parts - 1 {
+                        out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                    }
                 }
             }
         }
@@ -196,6 +206,13 @@ def compute_loop(b, first, count, x, out_tile, partial, weights, scales, long, t
 def with_weights(b, first, count, x, out_tile, partial, from, to) {
     one32 = load unity32
     tbl = load scale_table
+    buffer ts_line fp32[1, 8]
+    if format == 3 {
+        let ts_dram = fp32[1, 8] of w[32..+32]
+        ts_line[:] = load ts_dram on sdma[0]
+    }
+    let raw_rows = count * (format == 3) + (format != 3)
+    buffer raw_tile[raws] fp32[raw_rows, 128]
     buffer scales[buffers] u8[128, ls_cap]
     let t_rows = s_cap * (1 + (format < 3))
     buffer turned[buffers] fp8[t_rows, 128]
@@ -208,10 +225,10 @@ def with_weights(b, first, count, x, out_tile, partial, from, to) {
     buffer wide_s[buffers] fp32[wide_rows, 128]
     if format == 2 {
         buffer weights[buffers] fp8[128, load_in]
-        compute_loop(b, first, count, x, out_tile, partial, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
+        compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
     } else {
         buffer weights[buffers] fp4[128, load_in]
-        compute_loop(b, first, count, x, out_tile, partial, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
+        compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
     }
 }
 

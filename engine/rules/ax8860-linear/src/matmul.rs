@@ -60,6 +60,8 @@ tessera_lower::knob_table! {
     idma_pass_cycles = 15, knob 0..=1000;
     // Percent compute-to-weight-load ratio for DRAM channel pairing.
     pair_ratio_pct = 150, knob 0..=1000;
+    // FP32 output-tile ring slots for nvfp4p tensor scaling.
+    raw_ring = 6, knob 1..=1024;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -238,6 +240,7 @@ struct CostCtx {
     m: usize,
     k: usize,
     products: usize,
+    raw_ring: usize,
     seg_cycles: f64,
     load_cycles: f64,
 }
@@ -341,6 +344,14 @@ impl CostCtx {
         }
     }
 
+    fn raw_bytes(&self, rows: usize) -> usize {
+        if self.kind == Kind::Nvfp4p {
+            rows * JOB_OUTPUTS * 4
+        } else {
+            0
+        }
+    }
+
     fn ocm_safe(
         &self,
         pass_in: usize,
@@ -356,8 +367,10 @@ impl CostCtx {
         } else {
             0
         };
+        let raw_used = each.min(self.raw_ring).saturating_mul(self.raw_bytes(rows));
         let used = base
             .saturating_add(q_extra)
+            .saturating_add(raw_used)
             .saturating_add(each.saturating_mul(per_each));
         let ops_seg = each.saturating_mul(self.k.div_ceil(pass_in));
         used <= OCM_SAFE && ops_seg <= 160
@@ -368,7 +381,16 @@ impl CostCtx {
         if base >= OCM_BYTES {
             return 0;
         }
-        ((OCM_BYTES - base) / per_each.max(1)).min(self.products)
+        let free = OCM_BYTES - base;
+        let raw = self.raw_bytes(rows);
+        let e1 = (free / (per_each + raw).max(1)).min(self.raw_ring);
+        let ring = self.raw_ring.saturating_mul(raw);
+        let e2 = if ring < free {
+            (free - ring) / per_each.max(1)
+        } else {
+            0
+        };
+        e1.max(e2).min(self.products)
     }
 
     fn weight_dram(
@@ -779,6 +801,7 @@ fn build_kernel(
         _ => vec![("scale_table", Const::Words(kind.scale_table()))],
     };
     let mut base = base.to_vec();
+    let raw_ring = tune.raw_ring().max(1);
     if let Some(fmt) = match kind {
         Kind::Mxfp4p => Some(1),
         Kind::Mxfp8p => Some(2),
@@ -786,6 +809,7 @@ fn build_kernel(
         _ => None,
     } {
         base.push(("format", fmt));
+        base.push(("raw_ring", raw_ring));
     }
     let passes = kind.pass_candidates(site.k, kind.pass_inputs(tune));
     let cfg = FitCfg {
@@ -812,6 +836,7 @@ fn build_kernel(
         m: site.m,
         k: site.k,
         products,
+        raw_ring,
         seg_cycles: tune.seg_cycles() as f64,
         load_cycles: tune.load_cycles() as f64,
     };
