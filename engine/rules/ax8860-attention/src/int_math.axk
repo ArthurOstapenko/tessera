@@ -1,0 +1,112 @@
+# Shared integer conversion, flag, and floor-division helpers for NPU kernels.
+const byte_3 = teng.fp32(16777216.0)
+const whole = teng.fp32(12582912.0)
+const middle = teng.fp32(-32767.5)
+const down_16 = teng.fp32(1.0 / 65536)
+const up_16 = teng.fp32(-65536.0)
+
+def join(list, halves) {
+    list[:] = dau.pack(halves[:, ..1])
+}
+
+# Converts u32 ids to fp32, preserving large values like u32::MAX as >= 2^24.
+def to_values_u32(values, src, count) {
+    buffer digits bf16[count, 4]
+    to_digits(digits, src, count)
+    f1 = load byte_1
+    f2 = load byte_2
+    f3 = load byte_3
+    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
+    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[0]
+    values[:] = teng.mul_add(digits[:, 3..4], f3, values) on teng[0]
+}
+
+# Converts `count` (multiple of 8) non-negative integer fp32 values < 2^23 to s32.
+def to_s32(list, number, count) {
+    base = load whole
+    center = load middle
+    down = load down_16
+    up = load up_16
+    buffer high fp32[count, 1]
+    buffer low fp32[count, 1]
+    buffer parts fp32[count, 2]
+    high[:] = teng.add(number, center) on teng[0]
+    parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
+    high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
+    low[:] = teng.mul_add(high, up, number) on teng[0]
+    parts[:, ..1] = teng.add(low, base) on teng[0]
+    join(bf16[2 * count] of list, bf16[2 * count, 2] of parts)
+}
+
+# dst = 1.0 if integer a == b, else 0.0.
+def eq_flag(dst, a, b, one32, zero) {
+    buffer tmp fp32[1, 8]
+    tmp[:] = teng.sub(a, b) on teng[0]
+    tmp[:] = teng.mul(tmp, tmp) on teng[0]
+    tmp[:] = teng.sub(one32, tmp) on teng[0]
+    dst[:] = teng.max(tmp, zero) on teng[0]
+}
+
+# dst = 1.0 if integer a < b, else 0.0.
+def lt_flag(dst, a, b, one32, zero) {
+    buffer tmp fp32[1, 8]
+    tmp[:] = teng.sub(b, a) on teng[0]
+    tmp[:] = teng.max(tmp, zero) on teng[0]
+    dst[:] = teng.min(tmp, one32) on teng[0]
+}
+
+# Exact floor(n / d) in fp32 for integer n >= 0 and positive divisor d.
+def div_floor(q_out, n, inv_d, sh_d, d_f, dm1_f, one32, zero, m_one) {
+    base = load whole
+    buffer q fp32[1, 8]
+    buffer r fp32[1, 8]
+    buffer corr fp32[1, 8]
+    q[:] = teng.mul_sub(n, inv_d, sh_d) on teng[0]
+    q[:] = teng.add(q, base) on teng[0]
+    q[:] = teng.sub(q, base) on teng[0]
+    r[:] = teng.mul_sub(q, d_f, n) on teng[0]
+    r[:] = teng.sub(zero, r) on teng[0]
+    corr[:] = teng.max(r, m_one) on teng[0]
+    corr[:] = teng.min(corr, zero) on teng[0]
+    q[:] = teng.add(q, corr) on teng[0]
+    r[:] = teng.sub(r, dm1_f) on teng[0]
+    corr[:] = teng.min(r, one32) on teng[0]
+    corr[:] = teng.max(corr, zero) on teng[0]
+    q_out[:] = teng.add(q, corr) on teng[0]
+}
+
+# Exact quotient and remainder of n / d in fp32.
+def divmod(q_out, rem_out, n, inv_d, sh_d, d_f, dm1_f, one32, zero, m_one) {
+    div_floor(q_out, n, inv_d, sh_d, d_f, dm1_f, one32, zero, m_one)
+    buffer r fp32[1, 8]
+    r[:] = teng.mul_sub(q_out, d_f, n) on teng[0]
+    rem_out[:] = teng.sub(zero, r) on teng[0]
+}
+
+# Exact remainder ps % ring for a column of `all` integer positions in fp32.
+def ring_mod(rem, ps, all) {
+    zero = load zero32
+    one = load unity32
+    m_one = load minus_one
+    stride = load ring_f
+    cm1 = load ring_m1
+    ic = load inv_ring
+    sh = load ring_sh
+    base = load whole
+    buffer q fp32[all, 1]
+    buffer corr fp32[all, 1]
+    q[:] = teng.mul_sub(ps, ic, sh) on teng[0]
+    q[:] = teng.add(q, base) on teng[0]
+    q[:] = teng.sub(q, base) on teng[0]
+    rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
+    rem[:] = teng.sub(zero, rem) on teng[0]
+    corr[:] = teng.max(rem, m_one) on teng[0]
+    corr[:] = teng.min(corr, zero) on teng[0]
+    q[:] = teng.add(q, corr) on teng[0]
+    rem[:] = teng.sub(rem, cm1) on teng[0]
+    corr[:] = teng.min(rem, one) on teng[0]
+    corr[:] = teng.max(corr, zero) on teng[0]
+    q[:] = teng.add(q, corr) on teng[0]
+    rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
+    rem[:] = teng.sub(zero, rem) on teng[0]
+}

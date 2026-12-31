@@ -5,7 +5,10 @@ use tessera_lower::{Load, Ops};
 
 mod append;
 mod attention;
+mod cache_comp;
+mod dual_attend;
 mod mla;
+mod pool_kv;
 mod rope;
 
 /// Keys of one attention product.
@@ -16,6 +19,7 @@ pub(crate) const BEAT_BYTES: usize = 32;
 pub(crate) const ATTEND_INCLUDES: &[(&str, &str)] = &[
     ("ids.axk", IDS_AXK),
     ("attend_common.axk", include_str!("attend_common.axk")),
+    ("int_math.axk", include_str!("int_math.axk")),
 ];
 
 /// Cost model for one ragged attention launch.

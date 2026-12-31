@@ -82,6 +82,7 @@ if fp32_out == 1 {
 include "ids.axk"
 include "constants"
 include "attend_common.axk"
+include "int_math.axk"
 const next_span = teng.fp32(span)
 if window > 0 {
     const win_back = teng.fp32(1.0 * window)
@@ -94,76 +95,11 @@ if ring_kv == 1 {
     const ring_sh = teng.fp32(0.5 - 0.5 / context)
     const tail_last = teng.fp32(1.0 * ((keys - 1) % span))
 }
-if picked == 1 || ring_kv == 1 {
-    const whole = teng.fp32(12582912.0)
-}
 if picked == 1 {
     const ctx_f = teng.fp32(1.0 * context)
     const last_key = teng.fp32(1.0 * (context - 1))
     const last_slot = teng.fp32(1.0 * (slots - 1))
     const invalid_id = teng.fp32(100000000.0)
-    const byte_3 = teng.fp32(16777216.0)
-    const middle = teng.fp32(-32767.5)
-    const down_16 = teng.fp32(1.0 / 65536)
-    const up_16 = teng.fp32(-65536.0)
-}
-
-def join(list, halves) {
-    list[:] = dau.pack(halves[:, ..1])
-}
-
-def to_values_u32(values, src, count) {
-    buffer digits bf16[count, 4]
-    to_digits(digits, src, count)
-    f1 = load byte_1
-    f2 = load byte_2
-    f3 = load byte_3
-    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
-    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[0]
-    values[:] = teng.mul_add(digits[:, 3..4], f3, values) on teng[0]
-}
-
-def to_s32(list, number, count) {
-    base = load whole
-    center = load middle
-    down = load down_16
-    up = load up_16
-    buffer high fp32[count, 1]
-    buffer low fp32[count, 1]
-    buffer parts fp32[count, 2]
-    high[:] = teng.add(number, center) on teng[0]
-    parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
-    high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
-    low[:] = teng.mul_add(high, up, number) on teng[0]
-    parts[:, ..1] = teng.add(low, base) on teng[0]
-    join(bf16[2 * count] of list, bf16[2 * count, 2] of parts)
-}
-
-def ring_mod(rem, ps, all) {
-    zero = load zero32
-    one = load unity32
-    m_one = load minus_one
-    stride = load ring_f
-    cm1 = load ring_m1
-    ic = load inv_ring
-    sh = load ring_sh
-    base = load whole
-    buffer q fp32[all, 1]
-    buffer corr fp32[all, 1]
-    q[:] = teng.mul_sub(ps, ic, sh) on teng[0]
-    q[:] = teng.add(q, base) on teng[0]
-    q[:] = teng.sub(q, base) on teng[0]
-    rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
-    rem[:] = teng.sub(zero, rem) on teng[0]
-    corr[:] = teng.max(rem, m_one) on teng[0]
-    corr[:] = teng.min(corr, zero) on teng[0]
-    q[:] = teng.add(q, corr) on teng[0]
-    rem[:] = teng.sub(rem, cm1) on teng[0]
-    corr[:] = teng.min(rem, one) on teng[0]
-    corr[:] = teng.max(corr, zero) on teng[0]
-    q[:] = teng.add(q, corr) on teng[0]
-    rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
-    rem[:] = teng.sub(zero, rem) on teng[0]
 }
 
 def fetch_kv_rows(to, src, first, count, s, is_fp32, take_w, unit) {

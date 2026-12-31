@@ -1,0 +1,488 @@
+# DualAttend: shared-softmax MQA over sliding window, picked compressed keys, optional sinks.
+kernel dual_attend
+
+param n_cores = 1 in [1, 4]
+param by_row = 0 in [0, 1]
+param ragged = 1 in [0, 1]
+param slots = 1
+param batch = 1
+param heads = 8
+param dim = 64
+param swa_ctx = 16
+param swa_keys = 16
+param ring_swa = 0 in [0, 1]
+param comp_ctx = 16
+param window = 4
+param ratio = 2
+param id_stride = 8
+param topk = 8
+param no_sinks = 0 in [0, 1]
+param fp32_q = 0 in [0, 1]
+param fp32_swa = 0 in [0, 1]
+param fp32_comp = 0 in [0, 1]
+param fp32_sinks = 1 in [0, 1]
+param fp32_out = 0 in [0, 1]
+param q_tile = 32
+param products = 4
+param pick_products = 4
+
+cores n_cores
+
+let total_rows = batch * (ragged == 1) + slots * batch * (ragged == 0)
+let span = products * 128
+let pick_span = pick_products * 128
+let start = (core * heads / cores) * (1 - by_row)
+let own = ((core + 1) * heads / cores - start) * (1 - by_row) + heads * by_row
+let row_start = (core * total_rows / cores) * by_row
+let row_own = ((core + 1) * total_rows / cores - row_start) * by_row + total_rows * (1 - by_row)
+let own_lines = max(own, 2)
+let most_inputs = 384
+let q_parts = div_ceil(dim, most_inputs)
+let wide = div_ceil(dim, 128) * 128
+let max_comp = comp_ctx / ratio
+let comp_total = slots * max_comp * (ragged == 1) + slots * comp_ctx * (ragged == 0)
+
+assert own > 0, "each core must own heads"
+assert row_own > 0, "each core must own rows"
+assert dim % 16 == 0, "dim must be a multiple of 16"
+assert ratio >= 1, "ratio must be positive"
+assert window >= 1, "window must be positive"
+
+if fp32_q == 1 {
+    input q fp32[total_rows, heads, dim]
+} else {
+    input q bf16[total_rows, heads, dim]
+}
+if fp32_swa == 1 {
+    input swa fp32[slots * swa_ctx, dim]
+} else {
+    input swa bf16[slots * swa_ctx, dim]
+}
+if fp32_comp == 1 {
+    input comp fp32[comp_total, dim]
+} else {
+    input comp bf16[comp_total, dim]
+}
+input ids s32[total_rows, id_stride]
+if no_sinks == 0 {
+    if fp32_sinks == 1 {
+        input sinks fp32[heads]
+    } else {
+        input sinks bf16[heads]
+    }
+}
+if ragged == 1 {
+    input slot s32[batch]
+    input position s32[batch]
+}
+if fp32_out == 1 {
+    output out fp32[total_rows, heads, dim]
+} else {
+    output out bf16[total_rows, heads, dim]
+}
+
+include "ids.axk"
+include "constants"
+include "attend_common.axk"
+include "int_math.axk"
+const next_span = teng.fp32(span)
+const win_back = teng.fp32(1.0 * (window - 1))
+const slots_f = teng.fp32(1.0 * slots)
+const slots_m1 = teng.fp32(1.0 * (slots - 1))
+const pos_lim_f = teng.fp32(1.0 * comp_ctx * (ring_swa == 1) + 1.0 * swa_keys * (ring_swa == 0))
+if ring_swa == 1 {
+    const ring_f = teng.fp32(1.0 * swa_ctx)
+    const neg_ring = teng.fp32(-1.0 * swa_ctx)
+    const ring_m1 = teng.fp32(1.0 * (swa_ctx - 1))
+    const inv_ring = teng.fp32(1.0 / swa_ctx)
+    const ring_sh = teng.fp32(0.5 - 0.5 / swa_ctx)
+    const tail_last = teng.fp32(1.0 * ((swa_keys - 1) % span))
+}
+if topk > 0 && max_comp > 0 {
+    const comp_stride_f = teng.fp32(1.0 * max_comp * (ragged == 1) + 1.0 * comp_ctx * (ragged == 0))
+    const comp_lim = teng.fp32(1.0 * max(max_comp, 1) - 1.0)
+    const ratio_f = teng.fp32(1.0 * ratio)
+    const ratio_m1 = teng.fp32(1.0 * (ratio - 1))
+    const inv_ratio = teng.fp32(1.0 / ratio)
+    const div_shift = teng.fp32(0.5 - 0.5 / ratio)
+    const invalid_id = teng.fp32(100000000.0)
+}
+if ragged == 0 {
+    const batch_f = teng.fp32(1.0 * batch)
+    const inv_batch = teng.fp32(1.0 / batch)
+    const batch_m1 = teng.fp32(1.0 * (batch - 1))
+    const batch_shift = teng.fp32(0.5 - 0.5 / batch)
+}
+
+def fetch_swa_rows(to, first, count, s, unit) {
+    let there = min(count, swa_keys - first)
+    fetch(to[..there, :], swa[s * swa_ctx + first..+there, :], fp32_swa, unit)
+    if there < count {
+        zero = load zero32
+        clear(to[there..count, :], zero)
+    }
+}
+
+def init_sinks(best, weight, count) {
+    one32 = load unity32
+    least = load lowest
+    zero = load zero32
+    if no_sinks == 0 {
+        clear(weight, one32)
+        if fp32_sinks == 1 {
+            buffer sk fp32[own, 8]
+            for h in 0..own {
+                sk[h..+1, ..1] = load sinks[start + h..+1] on sdma[0]
+            }
+            for r in 0..count {
+                for h in 0..own {
+                    best[r * own_lines + h..+1, :] = teng.mul(sk[h..+1, ..1], one32) on teng[0]
+                }
+                for h in own..own_lines {
+                    best[r * own_lines + h..+1, :] = teng.mul(sk[..1, ..1], one32) on teng[0]
+                }
+            }
+        } else {
+            buffer sk bf16[own, 16]
+            for h in 0..own {
+                sk[h..+1, ..1] = load sinks[start + h..+1] on sdma[0]
+            }
+            for r in 0..count {
+                for h in 0..own {
+                    best[r * own_lines + h..+1, :] = teng.mul(sk[h..+1, ..1], one32) on teng[0]
+                }
+                for h in own..own_lines {
+                    best[r * own_lines + h..+1, :] = teng.mul(sk[..1, ..1], one32) on teng[0]
+                }
+            }
+        }
+    } else {
+        clear(best, least)
+        clear(weight, zero)
+    }
+}
+
+def qk_v_mqa(raw, columns, flat, ks, eye, one, t) {
+    let to = t * 128..+128
+    for part in 0..q_parts {
+        let of = most_inputs * part..min(most_inputs * part + most_inputs, dim)
+        raw[part][:, to] = conv.bf16(flat[:, of], ks[:, of], one) on conv[(t + part) % 4]
+    }
+    for c in 0..div_ceil(dim, 64) {
+        let w = min(64, dim - 64 * c)
+        columns[c * 64..+w, to] = conv.bf16(eye[..w, ..w], ks[:, c * 64..+w], one) on conv[(t + c + 2) % 4]
+    }
+}
+
+def sv_merge_mqa(best, weight, values, shares, columns, top, total, exp2, to_exp2, one, one32, n_lines, some, parts) {
+    buffer sums[parts] fp32[n_lines, wide]
+    for c in 0..wide / 128 {
+        for part in 0..parts {
+            let of = most_inputs * part..min(most_inputs * part + most_inputs, some)
+            sums[part][:, c * 128..+128] = conv.bf16(shares[:, of], columns[c * 128..+128, of], one) on conv[(c + part) % 4]
+        }
+    }
+    for part in 1..parts {
+        sums[0][:, ..dim] = teng.add(sums[0][:, ..dim], sums[part][:, ..dim]) on teng[1]
+    }
+    merge(best, weight, values, top, total, sums[0][:, ..dim], exp2, to_exp2, one32, n_lines)
+}
+
+for pass in 0..div_ceil(row_own, q_tile) {
+    let from_row = row_start + pass * q_tile
+    let count = min(q_tile, row_start + row_own - from_row)
+    let lines = count * own_lines
+    let all = div_ceil(count, 8) * 8
+    let numbers = div_ceil(max(max(span, slots), total_rows), 128) * 128
+    let ring_all = all * ring_swa + (1 - ring_swa)
+    segment {
+        keep buffer queries bf16[count, own_lines, dim]
+        keep buffer at_row fp32[2 * all, 1]
+        keep buffer row_ok fp32[count, 1]
+        keep buffer left fp32[2, all]
+        keep buffer far fp32[slots, all]
+        keep buffer used fp32[slots, 1]
+        keep buffer number fp32[1, numbers]
+        keep buffer best fp32[lines, 1]
+        keep buffer weight fp32[lines, 1]
+        keep buffer values fp32[lines, dim]
+        keep buffer pos_mod fp32[ring_all, 1]
+        keep buffer pos_lim fp32[ring_all, 1]
+        keep buffer p_rel fp32[ring_all, 1]
+        for r in 0..count {
+            fetch(queries[r, ..own, :], q[from_row + r, start..+own, :], fp32_q, r % 2)
+            for h in own..own_lines {
+                fetch(queries[r, h..+1, :], q[from_row + r, start..+1, :], fp32_q, r % 2)
+            }
+        }
+        low = load minus_one
+        one32 = load unity32
+        zero = load zero32
+        fill_ramp(number, numbers)
+        if ragged == 1 {
+            buffer ids_b s32[2, all]
+            ids_b[0, ..count] = load slot[from_row..+count]
+            ids_b[1, ..count] = load position[from_row..+count]
+            for r in count..all {
+                ids_b[0, r..+1] = load slot[from_row..+1]
+                ids_b[1, r..+1] = load position[from_row..+1]
+            }
+            to_values(at_row, ids_b, 2 * all)
+            sl_lim = load slots_f
+            pk_lim = load pos_lim_f
+            buffer ok_s fp32[1, 8]
+            buffer ok_p fp32[1, 8]
+            for r in 0..count {
+                lt_flag(ok_s, at_row[r..+1, :], sl_lim, one32, zero)
+                lt_flag(ok_p, at_row[all + r..+1, :], pk_lim, one32, zero)
+                row_ok[r..+1, :] = teng.mul(ok_s[:, ..1], ok_p[:, ..1]) on teng[0]
+            }
+            if ring_swa == 1 {
+                ring_mod(pos_mod, at_row[all.., :], all)
+                wb = load win_back
+                pos_lim[:] = teng.min(at_row[all.., :], wb) on teng[0]
+            }
+        } else {
+            bf = load batch_f
+            ib = load inv_batch
+            bm1 = load batch_m1
+            bsh = load batch_shift
+            buffer qv fp32[1, 8]
+            buffer rem fp32[1, 8]
+            for r in 0..all {
+                let gr = from_row + min(r, count - 1)
+                let rn = number[:, gr..+1]
+                div_floor(qv, rn, ib, bsh, bf, bm1, one32, zero, low)
+                at_row[r..+1, :] = teng.mul(qv[:, ..1], one32) on teng[0]
+                rem[:] = teng.mul_sub(qv, bf, rn) on teng[0]
+                at_row[all + r..+1, :] = teng.sub(zero, rem[:, ..1]) on teng[0]
+            }
+            clear(row_ok, one32)
+        }
+        find_slots(far, used, fp32[slots, 1] of number[0, ..slots], fp32[1, all] of at_row[..all, :], slots, all)
+        init_sinks(best, weight, count)
+        clear(values, zero)
+    }
+    # Phase 1: sliding window attention over swa bank.
+    for s in 0..slots {
+        for block in 0..div_ceil(swa_keys, span) {
+            let first = block * span
+            let some = min(span, div_ceil(swa_keys - first, 128) * 128)
+            let parts = div_ceil(some, most_inputs)
+            when s32[1] of used[s, :] {
+                segment {
+                    one = load one_scale
+                    eye = load identity
+                    exp2 = load exp2_table
+                    to_exp2 = load log2e
+                    factor = load scale
+                    one32 = load unity32
+                    zero = load zero32
+                    slope = load steep
+                    step = load next_span
+                    wb = load win_back
+                    if block == 0 {
+                        for i in 0..2 {
+                            left[i..+1, :] = teng.add(fp32[1, all] of at_row[all.., :], far[s..+1, :]) on teng[3]
+                        }
+                        if ring_swa == 1 {
+                            p_rel[:] = teng.mul(pos_mod, one32) on teng[3]
+                        }
+                    } else {
+                        left[:] = teng.sub(left, step) on teng[3]
+                        if ring_swa == 1 {
+                            p_rel[:] = teng.sub(p_rel, step) on teng[3]
+                        }
+                    }
+                    buffer seen fp32[count, some]
+                    buffer row_pen fp32[count, 1]
+                    row_pen[:] = teng.sub(row_ok, one32) on teng[3]
+                    if ring_swa == 1 {
+                        m_one = load minus_one
+                        n_ring = load neg_ring
+                        buffer diff fp32[count, some]
+                        buffer wrap fp32[count, some]
+                        buffer lim fp32[all, 1]
+                        diff[:] = teng.sub(p_rel[..count, :], number[:, ..some]) on teng[3]
+                        wrap[:] = teng.min(diff, zero) on teng[3]
+                        wrap[:] = teng.max(wrap, m_one) on teng[3]
+                        diff[:] = teng.mul_add(wrap, n_ring, diff) on teng[3]
+                        lim[:] = teng.add(pos_lim, fp32[all, 1] of far[s, :]) on teng[3]
+                        seen[:] = teng.sub(lim[..count, :], diff) on teng[3]
+                        seen[:] = teng.min(seen, zero) on teng[3]
+                        seen[:] = teng.mul(seen, slope) on teng[3]
+                        seen[:] = teng.mul_add(row_pen, slope, seen) on teng[3]
+                        if first + some > swa_keys {
+                            tl = load tail_last
+                            buffer in_ring fp32[1, some]
+                            in_ring[:] = teng.sub(tl, number[:, ..some]) on teng[3]
+                            in_ring[:] = teng.min(in_ring, zero) on teng[3]
+                            in_ring[:] = teng.mul(in_ring, slope) on teng[3]
+                            seen[:] = teng.add(seen, in_ring) on teng[3]
+                        }
+                    } else {
+                        buffer seen_lo fp32[count, some]
+                        seen[:] = teng.sub(fp32[count, 1] of left[0, ..count], number[:, ..some]) on teng[3]
+                        seen[:] = teng.min(seen, zero) on teng[3]
+                        seen[:] = teng.mul(seen, slope) on teng[3]
+                        seen_lo[:] = teng.sub(number[:, ..some], fp32[count, 1] of left[0, ..count]) on teng[3]
+                        seen_lo[:] = teng.add(seen_lo, wb) on teng[3]
+                        seen_lo[:] = teng.min(seen_lo, zero) on teng[3]
+                        seen[:] = teng.mul_add(seen_lo, slope, seen) on teng[3]
+                        seen[:] = teng.mul_add(row_pen, slope, seen) on teng[3]
+                    }
+                    let flat = bf16[lines, dim] of queries
+                    buffer raw[q_parts] fp32[lines, some]
+                    buffer columns bf16[wide, some]
+                    for t in 0..some / 128 {
+                        buffer ks bf16[128, dim]
+                        fetch_swa_rows(ks, first + t * 128, 128, s, 0)
+                        qk_v_mqa(raw, columns, flat, ks, eye, one, t)
+                    }
+                    buffer shares bf16[lines, some]
+                    buffer top fp32[lines, 1]
+                    buffer total fp32[lines, 1]
+                    for r in 0..count {
+                        for g in 0..div_ceil(own_lines, 8) {
+                            let begin = min(8 * g, own_lines - 2)
+                            let size = min(8 * g + 8, own_lines) - begin
+                            let at = r * own_lines + begin..+size
+                            let unit = (r + g + begin - 8 * g) % 4
+                            let fresh = r * own_lines + 8 * g..r * own_lines + min(8 * g + 8, own_lines)
+                            for part in 1..q_parts {
+                                raw[0][fresh, :] = teng.add(raw[0][fresh, :], raw[part][fresh, :]) on teng[unit]
+                            }
+                            softmax(shares[at, :], top[at, :], total[at, :], raw[0][at, :], seen[r..+1, :], exp2, to_exp2, factor, size, some, unit)
+                        }
+                    }
+                    sv_merge_mqa(best, weight, values, shares, columns, top, total, exp2, to_exp2, one, one32, lines, some, parts)
+                    advance_used(used, left, step, one32, zero, s)
+                }
+            }
+        }
+    }
+    # Phase 2: picked compressed keys bank, merged into the same softmax accumulators.
+    if topk > 0 && max_comp > 0 {
+        for r in 0..count {
+            let gr = from_row + r
+            let at_lines = r * own_lines..+own_lines
+            for block in 0..div_ceil(topk, pick_span) {
+                let first = block * pick_span
+                let here = min(pick_span, topk - first)
+                let some = div_ceil(here, 128) * 128
+                let parts = div_ceil(some, most_inputs)
+                segment {
+                    one = load one_scale
+                    eye = load identity
+                    exp2 = load exp2_table
+                    to_exp2 = load log2e
+                    factor = load scale
+                    one32 = load unity32
+                    zero = load zero32
+                    least = load lowest
+                    m_one = load minus_one
+                    slope = load steep
+                    sl_max = load slots_m1
+                    cs_f = load comp_stride_f
+                    cl = load comp_lim
+                    rf = load ratio_f
+                    rm1 = load ratio_m1
+                    inv_r = load inv_ratio
+                    sh_r = load div_shift
+                    inv = load invalid_id
+                    buffer p_plus1 fp32[1, 8]
+                    buffer klen fp32[1, 8]
+                    buffer safe_sl fp32[1, 1]
+                    buffer pen fp32[1, 1]
+                    p_plus1[:] = teng.add(at_row[all + r..+1, :], one32) on teng[0]
+                    div_floor(klen, p_plus1[:, ..1], inv_r, sh_r, rf, rm1, one32, zero, m_one)
+                    klen[:] = teng.sub(klen, one32) on teng[0]
+                    safe_sl[:] = teng.min(at_row[r..+1, :], sl_max) on teng[0]
+                    pen[:] = teng.sub(row_ok[r..+1, :], one32) on teng[3]
+                    buffer raw_ids s32[some]
+                    raw_ids[..here] = load ids[gr, first..+here] on sdma[0]
+                    for pad in here..some {
+                        raw_ids[pad..+1] = load ids[gr, first..+1] on sdma[0]
+                    }
+                    buffer id_vals fp32[some, 1]
+                    to_values_u32(id_vals, raw_ids, some)
+                    if here < some {
+                        clear(id_vals[here..some, :], inv)
+                    }
+                    buffer seen fp32[1, some]
+                    seen[:] = teng.sub(klen[:, ..1], fp32[1, some] of id_vals) on teng[3]
+                    seen[:] = teng.min(seen, zero) on teng[3]
+                    seen[:] = teng.mul(seen, slope) on teng[3]
+                    seen[:] = teng.mul_add(pen, slope, seen) on teng[3]
+                    buffer valid fp32[2, some]
+                    buffer any_valid fp32[2, 1]
+                    valid[0..+1, :] = teng.add(seen, one32) on teng[3]
+                    valid[0..+1, :] = teng.max(valid[0..+1, :], zero) on teng[3]
+                    valid[1..+1, :] = teng.mul(valid[0..+1, :], one32) on teng[3]
+                    any_valid[:] = teng.row_max(valid) on teng[3]
+                    buffer safe fp32[some, 1]
+                    safe[:] = teng.max(id_vals, zero) on teng[0]
+                    safe[:] = teng.min(safe, cl) on teng[0]
+                    if ragged == 1 {
+                        safe[:] = teng.mul_add(safe_sl, cs_f, safe) on teng[0]
+                    } else {
+                        safe[:] = teng.mul_add(safe, rf, rm1) on teng[0]
+                        safe[:] = teng.mul_add(safe_sl, cs_f, safe) on teng[0]
+                    }
+                    buffer order s32[some]
+                    to_s32(order, safe, some)
+                    let q_row = queries[r, :, :]
+                    buffer raw[q_parts] fp32[own_lines, some]
+                    buffer columns bf16[wide, some]
+                    for t in 0..some / 128 {
+                        let ord = order[t * 128..+128]
+                        buffer ks bf16[128, dim]
+                        if fp32_comp == 1 {
+                            long_k = load comp[ord, :] on sdma[0]
+                            ks[:] = teng.mul(long_k, one32) on teng[0]
+                        } else {
+                            ks[:] = load comp[ord, :] on sdma[0]
+                        }
+                        qk_v_mqa(raw, columns, q_row, ks, eye, one, t)
+                    }
+                    buffer shares bf16[own_lines, some]
+                    buffer top fp32[own_lines, 1]
+                    buffer total fp32[own_lines, 1]
+                    softmax_sets(shares, top, total, raw, seen, exp2, to_exp2, factor, own_lines, own_lines, 1, some, q_parts)
+                    buffer miss fp32[1, 1]
+                    miss[:] = teng.sub(one32, any_valid[..1, :]) on teng[3]
+                    top[:] = teng.mul_add(miss, least, top) on teng[3]
+                    total[:] = teng.mul(total, any_valid[..1, :]) on teng[3]
+                    shares[:] = teng.mul(shares, valid[0..+1, :]) on teng[3]
+                    sv_merge_mqa(best[at_lines, :], weight[at_lines, :], values[at_lines, :], shares, columns, top, total, exp2, to_exp2, one, one32, own_lines, some, parts)
+                }
+            }
+        }
+    }
+    segment {
+        one32 = load unity32
+        buffer safe_w fp32[lines, 1]
+        buffer rate fp32[lines, 1]
+        for r in 0..count {
+            let at = r * own_lines..+own_lines
+            buffer miss fp32[1, 1]
+            miss[:] = teng.sub(one32, row_ok[r..+1, :]) on teng[0]
+            safe_w[at, :] = teng.add(weight[at, :], miss) on teng[0]
+        }
+        rate[:] = teng.reciprocal(safe_w) on teng[0]
+        for r in 0..count {
+            let at = r * own_lines..+own
+            buffer eff fp32[own, 1]
+            eff[:] = teng.mul(rate[at, :], row_ok[r..+1, :]) on teng[r % 4]
+            if fp32_out == 1 {
+                buffer y fp32[own, dim]
+                y[:] = teng.mul(values[at, :], eff) on teng[r % 4]
+                out[from_row + r, start..+own, :] = store y on sdma[r % 2]
+            } else {
+                buffer y bf16[own, dim]
+                y[:] = teng.mul(values[at, :], eff) on teng[r % 4]
+                out[from_row + r, start..+own, :] = store y on sdma[r % 2]
+            }
+        }
+    }
+}
