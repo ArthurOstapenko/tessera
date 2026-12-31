@@ -301,31 +301,21 @@ fn read_u32_le(buf: &[u8], off: &mut usize) -> Option<usize> {
     Some(u32::from_le_bytes(bytes) as usize)
 }
 
-fn extract_req_slice(frame: &[u8], owner: usize, world: usize) -> Option<&[u8]> {
-    let mut off = 1usize;
+fn extract_block(
+    frame: &[u8],
+    mut off: usize,
+    unit: usize,
+    want: usize,
+    world: usize,
+) -> Option<&[u8]> {
     if frame.len() < off {
         return None;
     }
-    for o in 0..world {
-        let count = read_u32_le(frame, &mut off)?;
-        let bytes = count.checked_mul(SCALE_REQ_ITEM_BYTES)?;
-        let end = off.checked_add(bytes)?;
-        let slice = frame.get(off..end)?;
-        if o == owner {
-            return Some(slice);
-        }
-        off = end;
-    }
-    None
-}
-
-fn extract_rep_block(frame: &[u8], target: usize, world: usize) -> Option<&[u8]> {
-    let mut off = 0usize;
-    for r in 0..world {
-        let len = read_u32_le(frame, &mut off)?;
+    for i in 0..world {
+        let len = read_u32_le(frame, &mut off)?.checked_mul(unit)?;
         let end = off.checked_add(len)?;
         let slice = frame.get(off..end)?;
-        if r == target {
+        if i == want {
             return Some(slice);
         }
         off = end;
@@ -375,7 +365,7 @@ fn build_scale_reply(
     let slices: Vec<&[u8]> = (0..world)
         .map(|q| {
             reqs.get(q)
-                .and_then(|f| extract_req_slice(f, rank, world))
+                .and_then(|f| extract_block(f, 1, SCALE_REQ_ITEM_BYTES, rank, world))
                 .unwrap_or(&[])
         })
         .collect();
@@ -451,7 +441,7 @@ fn exchange_peer_scales<E>(
                     .iter()
                     .map(|it| inner.tables[it.ti as usize].scale_bytes)
                     .sum();
-                let block = extract_rep_block(&reps[o], rank, world);
+                let block = extract_block(&reps[o], 0, 1, rank, world);
                 if let Some(mut bytes) = block.filter(|b| b.len() == expect) {
                     for it in items {
                         let (ti, si) = (it.ti as usize, it.si as usize);
@@ -546,18 +536,12 @@ impl super::PleInner {
     }
 
     /// Fills `rows` as packed bytes or decoded `f32` values.
-    pub(super) fn fill_spec(
-        &mut self,
-        rows: &[crate::Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-        shard: Option<(usize, usize)>,
-        packed: bool,
-    ) -> io::Result<PrefetchOut> {
+    pub(super) fn fill_spec(&mut self, q: &super::pool::FetchQuery<'_>) -> io::Result<PrefetchOut> {
+        let &super::pool::FetchQuery(rows, filled, own, inv, shard, packed) = q;
         if packed {
-            let out = self.fill_packed_vec(rows, filled, own, inv, shard)?;
-            return Ok(PrefetchOut::Packed(out));
+            return Ok(PrefetchOut::Packed(
+                self.fill_packed_vec(rows, filled, own, inv, shard)?,
+            ));
         }
         let out = self.begin_fill_vec(rows, filled, own, inv, shard)?;
         let out = self.finish_fill_vec(out, (rows.len(), filled), own, inv, shard)?;
@@ -679,10 +663,11 @@ impl super::PleStore {
             return Ok(self.fill_owned_inv(rows, filled, own, inv)?);
         }
         self.last_warm.clear();
-        let bg = self.bg.as_ref();
-        let prefetched = self
-            .state
-            .take_prefetch_out(bg, rows, filled, own, inv, None, false);
+        let q = super::pool::FetchQuery(rows, filled, own, inv, None, false);
+        let prefetched = self.state.take_prefetch_out(self.bg.as_ref(), &q);
+        if prefetched.is_none() {
+            self.state.drop_overlap(rows);
+        }
         let inner = self.state.reclaim(self.bg.as_ref());
         let has_cache = inner
             .tables
@@ -746,6 +731,7 @@ impl super::PleStore {
     pub fn set_packed_prefetch(&mut self, on: bool) {
         if self.packed_prefetch != on {
             let _ = self.state.reclaim(self.bg.as_ref());
+            self.state.clear_bufs();
             self.packed_prefetch = on;
         }
     }
@@ -777,19 +763,17 @@ impl super::PleStore {
     #[cfg(test)]
     pub(crate) fn remote_scale_counts(&mut self) -> (usize, usize) {
         let inner = self.state.reclaim(self.bg.as_ref());
-        let (mut remote, mut disk) = (0usize, 0usize);
-        for t in &inner.tables {
-            for s in &t.spans {
-                if s.scale_bytes > 0 {
-                    if s.scale_remote {
-                        remote += 1;
-                    } else {
-                        disk += 1;
-                    }
-                }
-            }
-        }
-        (remote, disk)
+        inner
+            .tables
+            .iter()
+            .flat_map(|t| &t.spans)
+            .filter(|s| s.scale_bytes > 0)
+            .fold((0, 0), |(r, d), s| {
+                (
+                    r + usize::from(s.scale_remote),
+                    d + usize::from(!s.scale_remote),
+                )
+            })
     }
 
     #[cfg(test)]

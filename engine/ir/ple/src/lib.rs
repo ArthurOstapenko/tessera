@@ -81,27 +81,21 @@ impl PleTable {
     }
 
     fn misfit(&self, row_dim: usize) -> Option<String> {
-        let heads = self.heads();
+        let (heads, n_v, n_m) = (self.heads(), self.vocab_sizes.len(), self.multipliers.len());
         if row_dim == 0 {
             return Some("PLE row_dim must be positive".into());
         }
-        if self.vocab_sizes.len() != heads {
-            return Some(format!(
-                "{heads} offsets != {} vocab sizes",
-                self.vocab_sizes.len()
-            ));
+        if n_v != heads {
+            return Some(format!("{heads} offsets != {n_v} vocab sizes"));
         }
-        if self.multipliers.is_empty() {
+        if n_m == 0 {
             if heads != 1 {
                 return Some(format!("direct table requires 1 head, got {heads}"));
             }
         } else {
-            let orders = self.multipliers.len().saturating_sub(1);
+            let orders = n_m.saturating_sub(1);
             if orders == 0 {
-                return Some(format!(
-                    "{} multipliers, want 2 or more",
-                    self.multipliers.len()
-                ));
+                return Some(format!("{n_m} multipliers, want 2 or more"));
             }
             if heads == 0 || !heads.is_multiple_of(orders) {
                 return Some(format!(
@@ -183,13 +177,9 @@ impl PleConfig {
             cache_rows: None,
             trellis: None,
         };
-        Self {
-            tables: vec![table],
-            pad_token: 0,
-            stop_at_eos: false,
-            row_dim,
-            cache_rows,
-        }
+        let mut cfg = Self::single(table, 0, row_dim, cache_rows);
+        cfg.stop_at_eos = false;
+        cfg
     }
 
     /// Direct row-trellis embedding table indexed by token id.
@@ -334,37 +324,41 @@ impl TableReader {
         } else {
             vec![None; files.len()]
         };
-        let mut shards = Vec::with_capacity(cfg.shards.len());
         let base_scale = match cfg.format {
             PleRowFormat::Fp8(s) => s,
             _ => 1.0,
         };
         let mut row_start = 0u64;
-        for (s, file_idx) in cfg.shards.iter().zip(file_indices) {
-            let row_end = row_start + s.rows;
-            let (data_offset, scale_offset) = (s.data_offset, s.scale_offset.unwrap_or(0));
-            let fp8_scale = s.fp8_scale.unwrap_or(base_scale);
-            shards.push(ShardEntry {
-                file_idx,
-                data_offset,
-                scale_offset,
-                row_start,
-                row_end,
-                fp8_scale,
-            });
-            row_start = row_end;
-        }
+        let shards: Vec<_> = cfg
+            .shards
+            .iter()
+            .zip(file_indices)
+            .map(|(s, file_idx)| {
+                let row_end = row_start + s.rows;
+                let e = ShardEntry {
+                    file_idx,
+                    data_offset: s.data_offset,
+                    scale_offset: s.scale_offset.unwrap_or(0),
+                    row_start,
+                    row_end,
+                    fp8_scale: s.fp8_scale.unwrap_or(base_scale),
+                };
+                row_start = row_end;
+                e
+            })
+            .collect();
         let uniform_scale = shards[0].fp8_scale;
         let has_shard_scales = matches!(cfg.format, PleRowFormat::Fp8(_))
             && shards
                 .iter()
                 .any(|s| s.fp8_scale.to_bits() != uniform_scale.to_bits());
         let cap = cache_rows.max(1).next_power_of_two();
-        let disk_bytes = cfg.format.disk_bytes(row_dim);
-        let scale_bytes = cfg.format.scale_bytes(row_dim);
-        let cache_bytes = cfg.format.cache_bytes(row_dim);
-        let ways = cap.min(4);
-        let sets = cap / ways;
+        let (disk_bytes, scale_bytes, cache_bytes) = (
+            cfg.format.disk_bytes(row_dim),
+            cfg.format.scale_bytes(row_dim),
+            cfg.format.cache_bytes(row_dim),
+        );
+        let (ways, sets) = (cap.min(4), cap / cap.min(4));
         let read_buf = vec![0u8; COALESCE_BYTES.max(disk_bytes as u64) as usize];
         Ok(Self {
             files,
@@ -639,6 +633,7 @@ impl TableReader {
     }
 }
 
+#[derive(Default)]
 struct PleInner {
     tables: Vec<TableReader>,
     pool: Option<ReadPool>,
@@ -759,22 +754,19 @@ impl PleInner {
     fn queue_ids(&mut self, row_base: Option<usize>, shard: Option<(usize, usize)>, packed: bool) {
         let (mut h_off, mut col_off) = (0, 0);
         for (ti, table) in self.tables.iter().enumerate() {
-            let heads = table.cfg.heads();
+            let (heads, (start, step)) = (table.cfg.heads(), shard.unwrap_or((0, 1)));
             let unit = if packed {
                 table.cache_bytes
             } else {
                 table.row_dim
             };
-            let (start, step) = shard.unwrap_or((0, 1));
             for (lh, h) in (start..heads).step_by(step).enumerate() {
                 let id = self.ids_buf[h_off + h];
                 if id != u64::MAX {
-                    let dst_off = row_base.map_or(0, |b| b + col_off + lh * unit);
-                    self.jobs[ti].push((id, dst_off));
+                    self.jobs[ti].push((id, row_base.map_or(0, |b| b + col_off + lh * unit)));
                 }
             }
-            h_off += heads;
-            col_off += (heads / step) * unit;
+            (h_off, col_off) = (h_off + heads, col_off + (heads / step) * unit);
         }
     }
 
@@ -815,8 +807,7 @@ impl PleStore {
         if let Some(why) = cfg.misfit() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
-        let embed_dim = cfg.embed_dim();
-        let packed_form = cfg.packed_form();
+        let (embed_dim, packed_form) = (cfg.embed_dim(), cfg.packed_form());
         let stateful = cfg.tables.iter().any(|t| !t.multipliers.is_empty());
         let direct = match cfg.tables.as_slice() {
             [t] if t.multipliers.is_empty() && t.token_map.is_none() && t.offsets == [0] => {
@@ -829,23 +820,19 @@ impl PleStore {
             tessera_kv::mem_available(),
             os_page_size(),
         );
-        let n_tables = cfg.tables.len();
-        let mut tables = Vec::with_capacity(n_tables);
-        let (mut open_files, mut open_direct) = (HashMap::new(), HashMap::new());
-        for table in cfg.tables {
-            let (rd, cr) = (
-                table.row_dim.unwrap_or(cfg.row_dim),
-                table.cache_rows.unwrap_or(cfg.cache_rows),
-            );
-            tables.push(TableReader::open(
-                table,
-                rd,
-                cr,
-                use_direct,
-                &mut open_files,
-                &mut open_direct,
-            )?);
-        }
+        let (n_tables, mut open_files, mut open_direct) =
+            (cfg.tables.len(), HashMap::new(), HashMap::new());
+        let tables = cfg
+            .tables
+            .into_iter()
+            .map(|t| {
+                let (rd, cr) = (
+                    t.row_dim.unwrap_or(cfg.row_dim),
+                    t.cache_rows.unwrap_or(cfg.cache_rows),
+                );
+                TableReader::open(t, rd, cr, use_direct, &mut open_files, &mut open_direct)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let has_scales = tables.iter().any(|t| t.scale_bytes > 0);
         let packed_meta: Vec<_> = tables
             .iter()
@@ -865,22 +852,14 @@ impl PleStore {
             has_scales,
             head_meta: Vec::new(),
             packed_meta,
-            state: StoreState::Idle(Box::new(PleInner {
+            state: StoreState::idle(PleInner {
                 tables,
-                pool: None,
                 pad_token: cfg.pad_token,
                 stop_at_eos: cfg.stop_at_eos,
                 embed_dim,
-                shard: None,
-                tokens: Vec::new(),
                 jobs: vec![Vec::new(); n_tables],
-                multi: Vec::new(),
-                cold: Vec::new(),
-                ids_buf: Vec::new(),
-                warm_hist: Vec::new(),
-                repeat_buf: Vec::new(),
-                slot_last: Vec::new(),
-            })),
+                ..PleInner::default()
+            }),
             bg: None,
             hint: None,
             last_warm: Vec::new(),
@@ -941,8 +920,9 @@ impl PleStore {
             .fill_tokens(tokens, filled)
     }
 
-    #[cfg(test)]
-    pub(crate) fn table_stats(&mut self, table: usize) -> (usize, usize) {
+    /// Returns `(open_files, pending_spans)` for `table`.
+    #[doc(hidden)]
+    pub fn table_stats(&mut self, table: usize) -> (usize, usize) {
         let t = &self.state.reclaim(self.bg.as_ref()).tables[table];
         (t.files.len(), t.spans.len())
     }

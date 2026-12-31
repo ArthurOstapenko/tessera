@@ -31,16 +31,14 @@ pub(super) fn table_cache_bytes(cap: usize, cache_bytes: usize) -> u64 {
 
 /// Total on-disk data and scale bytes across PLE tables.
 pub(super) fn ple_disk_bytes(cfg: &super::PleConfig) -> u64 {
-    let mut total = 0u64;
-    for t in &cfg.tables {
+    cfg.tables.iter().fold(0u64, |acc, t| {
         let dim = t.row_dim.unwrap_or(cfg.row_dim);
         let row =
             (t.format.disk_bytes(dim) as u64).saturating_add(t.format.scale_bytes(dim) as u64);
-        for s in &t.shards {
-            total = total.saturating_add(s.rows.saturating_mul(row));
-        }
-    }
-    total
+        t.shards
+            .iter()
+            .fold(acc, |a, s| a.saturating_add(s.rows.saturating_mul(row)))
+    })
 }
 
 /// Whether split scale spans use OS page cache.
@@ -50,16 +48,13 @@ pub(super) fn buffer_scale_spans(disk_bytes: usize, scale_bytes: usize) -> bool 
 
 /// Returns whether PLE tables exceed host page-cache headroom.
 pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
-    if table_bytes < DIRECT_MIN_BYTES {
-        return false;
-    }
-    let Some(avail) = mem_avail else {
-        return true;
-    };
-    let need = table_bytes
-        .saturating_mul(2)
-        .max(table_bytes.saturating_add(SCALE_RESERVE));
-    avail < need
+    table_bytes >= DIRECT_MIN_BYTES
+        && mem_avail.is_none_or(|avail| {
+            avail
+                < table_bytes
+                    .saturating_mul(2)
+                    .max(table_bytes.saturating_add(SCALE_RESERVE))
+        })
 }
 
 /// Returns the host OS page size in bytes.
@@ -81,13 +76,8 @@ pub(super) fn os_page_size() -> usize {
 
 /// Selects `O_DIRECT` on large-page kernels or tight RAM.
 pub(super) fn direct_for_page(table_bytes: u64, mem_avail: Option<u64>, page_bytes: usize) -> bool {
-    if table_bytes < DIRECT_MIN_BYTES {
-        return false;
-    }
-    if page_bytes > super::COALESCE_BYTES as usize {
-        return true;
-    }
-    use_direct_io(table_bytes, mem_avail)
+    table_bytes >= DIRECT_MIN_BYTES
+        && (page_bytes > super::COALESCE_BYTES as usize || use_direct_io(table_bytes, mem_avail))
 }
 
 /// Minimum decoded floats before fanning out across worker threads.
@@ -224,14 +214,10 @@ pub fn ple_table_in(dir: &std::path::Path) -> (std::path::PathBuf, super::PleCon
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     std::fs::create_dir_all(dir).unwrap();
-    let path = dir.join(format!("ple-{id}.bin"));
-    let rows = 128usize;
-    let row_dim = 1usize;
-    let mut bytes = Vec::with_capacity(rows * row_dim * 2);
-    for r in 0..rows {
-        let v = ((r as f32) * 0.037).sin() * 0.2;
-        bytes.extend_from_slice(&Bf16::from(v).0.to_le_bytes());
-    }
+    let (path, rows) = (dir.join(format!("ple-{id}.bin")), 128usize);
+    let bytes: Vec<u8> = (0..rows)
+        .flat_map(|r| Bf16::from(((r as f32) * 0.037).sin() * 0.2).0.to_le_bytes())
+        .collect();
     std::fs::write(&path, &bytes).unwrap();
     let table = super::PleTable {
         shards: vec![PleShard::new(path.clone(), 0, rows as u64)],
@@ -244,49 +230,45 @@ pub fn ple_table_in(dir: &std::path::Path) -> (std::path::PathBuf, super::PleCon
         cache_rows: None,
         trellis: None,
     };
-    (path, super::PleConfig::single(table, 15, row_dim, 64))
+    (path, super::PleConfig::single(table, 15, 1, 64))
 }
 
 /// Writes `n_tables` Engram PLE tables into `dir`.
 pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig {
     std::fs::create_dir_all(dir).unwrap();
-    let row_dim = 4usize;
-    let stride = 128usize;
-    let heads = 4usize;
-    let vocab_sizes = vec![7i64, 11, 13, 17];
-    let mut offsets = Vec::with_capacity(heads);
-    let mut total_rows = 0i64;
-    for &v in &vocab_sizes {
-        offsets.push(total_rows);
-        total_rows += v;
-    }
-    let mut tables = Vec::with_capacity(n_tables);
-    for t in 0..n_tables {
-        let path = dir.join(format!("engram_{t}.bin"));
-        let mut raw = vec![0u8; total_rows as usize * stride];
-        for r in 0..total_rows as usize {
-            let off = r * stride;
-            let scale = Bf16::from(0.05 + (r % 7) as f32 * 0.02 + t as f32 * 0.01);
-            for d in 0..row_dim {
-                let v = (((r * 13 + d * 5 + t * 3) % 29) as f32 - 14.0) * 0.25;
-                raw[off + d] = E4M3::from(v).0;
+    let (row_dim, stride, vocab_sizes) = (4usize, 128usize, vec![7i64, 11, 13, 17]);
+    let (offsets, total_rows) = (vec![0i64, 7, 18, 31], 48usize);
+    let tables = (0..n_tables)
+        .map(|t| {
+            let (path, mut raw) = (
+                dir.join(format!("engram_{t}.bin")),
+                vec![0u8; total_rows * stride],
+            );
+            for r in 0..total_rows {
+                let (off, sc) = (
+                    r * stride,
+                    Bf16::from(0.05 + (r % 7) as f32 * 0.02 + t as f32 * 0.01),
+                );
+                for d in 0..row_dim {
+                    raw[off + d] =
+                        E4M3::from((((r * 13 + d * 5 + t * 3) % 29) as f32 - 14.0) * 0.25).0;
+                }
+                raw[off + row_dim..off + row_dim + 2].copy_from_slice(&sc.0.to_le_bytes());
             }
-            raw[off + row_dim..off + row_dim + 2].copy_from_slice(&scale.0.to_le_bytes());
-        }
-        std::fs::write(&path, &raw).unwrap();
-        let token_map: Vec<i32> = (0..32).map(|i| (i * 3 + t as i32) % 23).collect();
-        tables.push(super::PleTable {
-            shards: vec![PleShard::new(path, 0, total_rows as u64)],
-            format: PleRowFormat::Fp8RowScale { stride },
-            multipliers: vec![101 + t as i64 * 2, 211 + t as i64 * 2, 307 + t as i64 * 2],
-            offsets: offsets.clone(),
-            vocab_sizes: vocab_sizes.clone(),
-            token_map: Some(token_map),
-            row_dim: None,
-            cache_rows: None,
-            trellis: None,
-        });
-    }
+            std::fs::write(&path, &raw).unwrap();
+            super::PleTable {
+                shards: vec![PleShard::new(path, 0, total_rows as u64)],
+                format: PleRowFormat::Fp8RowScale { stride },
+                multipliers: vec![101 + t as i64 * 2, 211 + t as i64 * 2, 307 + t as i64 * 2],
+                offsets: offsets.clone(),
+                vocab_sizes: vocab_sizes.clone(),
+                token_map: Some((0..32).map(|i| (i * 3 + t as i32) % 23).collect()),
+                row_dim: None,
+                cache_rows: None,
+                trellis: None,
+            }
+        })
+        .collect();
     super::PleConfig {
         tables,
         pad_token: 31,
@@ -296,9 +278,43 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig
     }
 }
 
+impl super::TableReader {
+    pub(super) fn prewarm_direct(&mut self) -> std::io::Result<()> {
+        use tessera_kv::file_at::FileExt;
+        if !self.cfg.multipliers.is_empty() || self.cfg.heads() != 1 || self.scale_bytes > 0 {
+            return Ok(());
+        }
+        let rows = (self.cfg.vocab_sizes[0] as usize).min(self.tags.len());
+        if rows == 0 {
+            return Ok(());
+        }
+        let (rb, cb) = (self.disk_bytes, self.cache_bytes);
+        let chunk = (4 * 1024 * 1024 / rb).max(1).min(rows);
+        let (mut buf, mut row) = (vec![0u8; chunk * rb], self.cfg.offsets[0] as u64);
+        let (end_row, mut shard_idx) = (row + rows as u64, self.shard_for(row));
+        while row < end_row {
+            let s = &self.shards[shard_idx];
+            let take = ((s.row_end - row).min(end_row - row) as usize).min(chunk);
+            let at = s.data_offset + (row - s.row_start) * rb as u64;
+            self.files[s.file_idx].read_exact_at(&mut buf[..take * rb], at)?;
+            let row_end = s.row_end;
+            for i in 0..take {
+                let (row_id, src) = (row + i as u64, i * rb);
+                let idx = self.insert_slot(row_id, false);
+                self.data[idx * cb..idx * cb + cb].copy_from_slice(&buf[src..src + cb]);
+                self.tags[idx] = row_id;
+            }
+            row += take as u64;
+            shard_idx += usize::from(row == row_end);
+        }
+        Ok(())
+    }
+}
+
 impl super::PleStore {
     /// Configures rank-owned head sharding and loads owned scale tables.
     pub fn set_rank_shard(&mut self, rank: usize, world: usize) {
+        self.state.clear_bufs();
         let inner = self.state.reclaim(self.bg.as_ref());
         let ok = world > 1
             && rank < world
@@ -317,37 +333,33 @@ impl super::PleStore {
         if !ok {
             return;
         }
-        let sum = |r, w| {
-            inner.tables.iter().try_fold(0u64, |a, t| {
+        let sharded = inner
+            .tables
+            .iter()
+            .try_fold(0u64, |a, t| {
                 a.checked_add(RangeCache::strided_bytes(
                     &t.cfg.vocab_sizes,
                     t.scale_bytes,
-                    r,
-                    w,
+                    rank,
+                    world,
                 )?)
             })
-        };
-        let Some(sharded_bytes) = sum(rank, world).filter(|&n| n > 0 && n <= SCALE_RAM_CAP) else {
+            .filter(|&n| n > 0 && n <= SCALE_RAM_CAP);
+        let Some(sharded_bytes) = sharded else {
             return;
         };
-        let cache_bytes: u64 = inner
-            .tables
-            .iter()
-            .map(|t| table_cache_bytes(t.tags.len(), t.cache_bytes))
-            .fold(0u64, u64::saturating_add);
-        let has_room = sharded_bytes <= SCALE_TINY_BYTES
-            || tessera_kv::mem_available().is_some_and(|m| {
-                m >= sharded_bytes
-                    .saturating_add(cache_bytes)
-                    .saturating_add(SCALE_RESERVE)
-            });
-        if !has_room {
+        let cache_bytes = inner.tables.iter().fold(0u64, |a, t| {
+            a.saturating_add(table_cache_bytes(t.tags.len(), t.cache_bytes))
+        });
+        let need = sharded_bytes
+            .saturating_add(cache_bytes)
+            .saturating_add(SCALE_RESERVE);
+        if sharded_bytes > SCALE_TINY_BYTES
+            && !tessera_kv::mem_available().is_some_and(|m| m >= need)
+        {
             return;
         }
-        for t in &mut inner.tables {
-            if t.scale_bytes == 0 {
-                continue;
-            }
+        for t in inner.tables.iter_mut().filter(|t| t.scale_bytes > 0) {
             let sh: Vec<_> = t
                 .shards
                 .iter()
@@ -428,29 +440,31 @@ pub(super) fn open_shard_files(
     shards: &[super::PleShard],
     open_files: &mut std::collections::HashMap<std::path::PathBuf, Arc<std::fs::File>>,
 ) -> std::io::Result<(Vec<Arc<std::fs::File>>, Vec<usize>)> {
-    let mut files = Vec::new();
-    let mut local_idx = std::collections::HashMap::new();
-    let mut indices = Vec::with_capacity(shards.len());
+    let (mut files, mut local, mut indices) = (
+        Vec::new(),
+        std::collections::HashMap::new(),
+        Vec::with_capacity(shards.len()),
+    );
     for s in shards {
         let idx = if let Some(f) = &s.file {
             files.push(Arc::clone(f));
             files.len() - 1
-        } else if let Some(&i) = local_idx.get(&s.path) {
+        } else if let Some(&i) = local.get(&s.path) {
             i
         } else {
-            let file = match open_files.get(&s.path) {
-                Some(f) => Arc::clone(f),
-                None => {
-                    let f = Arc::new(std::fs::File::open(&s.path)?);
-                    advise_random(&f);
-                    open_files.insert(s.path.clone(), Arc::clone(&f));
-                    f
-                }
+            let file = if let Some(f) = open_files.get(&s.path) {
+                Arc::clone(f)
+            } else {
+                let f = Arc::new(std::fs::File::open(&s.path)?);
+                advise_random(&f);
+                open_files.insert(s.path.clone(), Arc::clone(&f));
+                f
             };
             files.push(file);
-            let i = files.len() - 1;
-            local_idx.insert(s.path.clone(), i);
-            i
+            *local
+                .entry(s.path.clone())
+                .insert_entry(files.len() - 1)
+                .get()
         };
         indices.push(idx);
     }

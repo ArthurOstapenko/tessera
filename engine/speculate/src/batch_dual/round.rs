@@ -327,6 +327,91 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         }
         Ok(())
     }
+
+    pub(super) fn hint_next_prefill(
+        &mut self,
+        packed: &[Packed<D::Pre>],
+        chunk: usize,
+        split_for: &impl Fn(u32, usize, usize, usize) -> usize,
+        taps_at: &impl Fn(&Self, &Prefill<D::Pre>, usize) -> bool,
+    ) {
+        if !self.core.target.has_ple()
+            || packed
+                .iter()
+                .any(|s| s.pos0 + s.len >= s.seq.request.tokens.len())
+        {
+            return;
+        }
+        let mut cands: Vec<(usize, u32, &Prefill<D::Pre>, usize)> =
+            Vec::with_capacity(self.prefilling.len() + packed.len());
+        for s in &self.prefilling {
+            if s.request.prompt_logprobs.is_some() {
+                return;
+            }
+            cands.push((
+                s.request.tokens.len().saturating_sub(s.pos),
+                s.slot,
+                s,
+                s.pos,
+            ));
+        }
+        for s in packed {
+            if s.seq.request.prompt_logprobs.is_some() {
+                return;
+            }
+            let end = s.pos0 + s.len;
+            cands.push((
+                s.seq.request.tokens.len().saturating_sub(end),
+                s.seq.slot,
+                &s.seq,
+                end,
+            ));
+        }
+        if cands.len() > 1 && cands.iter().any(|&(rem, _, s, _)| rem == 1 && !D::fast(s)) {
+            return;
+        }
+        let order = self.cfg.prefill_order;
+        cands.sort_by_key(|&(rem, slot, _, _)| {
+            let arrival = self.slot_arrival.get(slot as usize).copied().unwrap_or(0);
+            prefill_key(order, rem, arrival, slot)
+        });
+        let (mut budget, mut next_rows, mut next_taps) = (chunk, Vec::new(), false);
+        for (_, slot, s, pos0) in cands {
+            if budget == 0 {
+                break;
+            }
+            let n = s.request.tokens.len();
+            if pos0 >= n {
+                continue;
+            }
+            let cap = budget.min(
+                self.core
+                    .target
+                    .bounded_chunk_cap(slot)
+                    .unwrap_or(usize::MAX),
+            );
+            let raw = prefill_len(n, pos0, cap, D::fast(s));
+            let take = split_len(n, pos0, raw, split_for(slot, n, s.start_pos, pos0));
+            if take == 0 {
+                continue;
+            }
+            crate::spec_loop::span(
+                &mut next_rows,
+                slot,
+                pos0,
+                s.request.tokens[pos0..pos0 + take].iter().copied(),
+            );
+            next_taps |= taps_at(self, s, pos0 + take);
+            budget -= take;
+        }
+        if !next_rows.is_empty() {
+            if next_taps {
+                self.core.target.hint_ple_linear(next_rows);
+            } else {
+                self.core.target.hint_ple_discard(next_rows);
+            }
+        }
+    }
 }
 
 impl<'a, D: RoundDraft<'a>> Round<'a, D> {
@@ -436,7 +521,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             }
             return Err(err);
         }
-        self.hint_next_prefill(&packed, chunk, &split_for);
+        self.hint_next_prefill(&packed, chunk, &split_for, &D::taps_at);
         let launched = D::launch(self, &rows, &packed);
         let launched = match tessera_speculate_core::follow::sync_adopt(self.core.target, launched)
         {
@@ -518,91 +603,6 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             D::draft(self, jobs, &mut taps, host)?;
         }
         Ok(rows.len())
-    }
-
-    fn hint_next_prefill(
-        &mut self,
-        packed: &[Packed<D::Pre>],
-        chunk: usize,
-        split_for: &impl Fn(u32, usize, usize, usize) -> usize,
-    ) {
-        if !self.core.target.has_ple()
-            || !self.active.is_empty()
-            || packed
-                .iter()
-                .any(|s| s.pos0 + s.len >= s.seq.request.tokens.len())
-        {
-            return;
-        }
-        let mut cands: Vec<(usize, u32, &Prefill<D::Pre>, usize)> =
-            Vec::with_capacity(self.prefilling.len() + packed.len());
-        for s in &self.prefilling {
-            if s.request.prompt_logprobs.is_some() {
-                return;
-            }
-            cands.push((
-                s.request.tokens.len().saturating_sub(s.pos),
-                s.slot,
-                s,
-                s.pos,
-            ));
-        }
-        for s in packed {
-            if s.seq.request.prompt_logprobs.is_some() {
-                return;
-            }
-            let end = s.pos0 + s.len;
-            cands.push((
-                s.seq.request.tokens.len().saturating_sub(end),
-                s.seq.slot,
-                &s.seq,
-                end,
-            ));
-        }
-        if cands.len() > 1 && cands.iter().any(|&(rem, _, s, _)| rem == 1 && !D::fast(s)) {
-            return;
-        }
-        let order = self.cfg.prefill_order;
-        cands.sort_by_key(|&(rem, slot, _, _)| {
-            let arrival = self.slot_arrival.get(slot as usize).copied().unwrap_or(0);
-            prefill_key(order, rem, arrival, slot)
-        });
-        let (mut budget, mut next_rows, mut next_taps) = (chunk, Vec::new(), false);
-        for (_, slot, s, pos0) in cands {
-            if budget == 0 {
-                break;
-            }
-            let n = s.request.tokens.len();
-            if pos0 >= n {
-                continue;
-            }
-            let cap = budget.min(
-                self.core
-                    .target
-                    .bounded_chunk_cap(slot)
-                    .unwrap_or(usize::MAX),
-            );
-            let raw = prefill_len(n, pos0, cap, D::fast(s));
-            let take = split_len(n, pos0, raw, split_for(slot, n, s.start_pos, pos0));
-            if take == 0 {
-                continue;
-            }
-            crate::spec_loop::span(
-                &mut next_rows,
-                slot,
-                pos0,
-                s.request.tokens[pos0..pos0 + take].iter().copied(),
-            );
-            next_taps |= D::taps_at(self, s, pos0 + take);
-            budget -= take;
-        }
-        if !next_rows.is_empty() {
-            if next_taps {
-                self.core.target.hint_ple_linear(next_rows);
-            } else {
-                self.core.target.hint_ple_discard(next_rows);
-            }
-        }
     }
 
     /// Runs one bounded prompt-logprobs chunk for a prefilling prompt.
@@ -812,3 +812,5 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         Ok(())
     }
 }
+#[cfg(test)]
+mod round_test;
