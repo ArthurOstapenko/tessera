@@ -18,6 +18,13 @@ use tessera_models::shared::Swiglu;
 use tessera_models::{inkling2 as ik, qwen4_exp as q4};
 use tessera_trace::Norm;
 
+/// A recipe with no free memory floor for snapshots.
+fn snap_recipe() -> Recipe {
+    let mut r = Recipe::default();
+    r.shape.set("kv:snap_floor_mib", 0).unwrap();
+    r
+}
+
 fn open_ctl(g: fn() -> Graph, l: Option<(Sockets, Box<dyn Transport>)>, r: &Recipe) -> Engine {
     let settings = Settings {
         profile: Some(1),
@@ -110,7 +117,7 @@ fn save(l: &mut Engine, a: &mut Engine, s: bool) -> bool {
 
 /// Verifies ranked recurrent snapshot replay parity.
 pub fn ranks_replay_snaps() {
-    let (r, z) = (Recipe::default(), [row(0, 2, 0)]);
+    let (r, z) = (snap_recipe(), [row(0, 2, 0)]);
     let pick = |e: &mut Engine| is_wire(e.pick_hidden_ext(None, Some(&[0.0]), 1, None, false));
     let blocked = |e: &mut Engine| {
         is_wire(e.sync_min(4))
@@ -123,7 +130,7 @@ pub fn ranks_replay_snaps() {
 
     let [[s0, s1], [c0, c1]] = loopback_links();
     let follower = std::thread::spawn(move || {
-        let d = Recipe::default();
+        let d = snap_recipe();
         let mut e = open_pair(ink, Some([s1, c1]), &d);
         assert!(e.heed().unwrap().as_deref() == Some(b"1") && !e.retune(&d).unwrap());
         assert!(e.heed().unwrap().as_deref() == Some(b"2") && e.retune(&d).unwrap());
@@ -175,7 +182,7 @@ pub fn ranks_replay_ple() {
         c.stack.steps = tessera_engine::Steps::Masked;
         stepper::<Norm, Swiglu>(&c)
     }
-    let (r, z, v) = (Recipe::default(), [row(0, 2, 0)], [vec![2], vec![2]]);
+    let (r, z, v) = (snap_recipe(), [row(0, 2, 0)], [vec![2], vec![2]]);
     let (ple_path, cfg) = ple_table();
     let ple = move |e: &mut Engine| e.set_ple(PleStore::open(cfg.clone()).unwrap());
     with_ranks(
@@ -197,7 +204,7 @@ pub fn ranks_replay_ple() {
     let [[s0, s1], [c0, c1]] = loopback_links();
     let pf = ple.clone();
     let qf = std::thread::spawn(move || {
-        let mut e = open_pair(qwen, Some([s1, c1]), &Recipe::default());
+        let mut e = open_pair(qwen, Some([s1, c1]), &snap_recipe());
         pf(&mut e);
         assert!(e.follow().is_ok() && peek(&mut e) && e.follow().is_ok());
         assert!(e.commit(1).is_ok() && e.follow().is_ok());
@@ -268,7 +275,7 @@ pub fn ranks_replay_paged() {
     let z = [row(0, 2, 0)];
     let r = Recipe {
         kept: &kept::PAGED16,
-        ..Recipe::default()
+        ..snap_recipe()
     };
     let mut pl = with_ranks(ink, &r, |_| {}, |l, a| check_reuse(l, a, 50));
     let mut k = Kept::paged(2, 16, 4, 16);
@@ -290,7 +297,7 @@ pub fn ranks_replay_paged() {
         encode_state_frame(6, &[c, oob]),
     ];
     let bad_f = std::thread::spawn(move || {
-        let mut e = open_pair(ink, Some([s1, c1]), &Recipe::default());
+        let mut e = open_pair(ink, Some([s1, c1]), &snap_recipe());
         assert!(Hooks::copy_state_local(&mut e, 0, 4, true).unwrap());
         for i in 0..7 {
             let r = e.heed();
