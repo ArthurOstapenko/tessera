@@ -35,6 +35,9 @@ def rdeps_all($start):
     ($seen + ($pkgs | map(select(.deps_all | any(. as $d | $seen | index($d)))) | map(.name))) | unique;
   $start | known | unique | until(step(.) == .; step(.));
 
+def with_dependents($c):
+  [$c] + [$pkgs[] | select(.deps_all | index($c) != null) | .name];
+
 def fdeps_normal($start):
   def step($seen):
     ($seen + ($seen | map($pkg_map[.].deps_normal[]) | map(select($pkg_map[.] != null)))) | unique;
@@ -187,18 +190,19 @@ target("tessera-engine"; "((binary_id(tessera-engine::engine_test) & test(=engin
 ) as $workspace_wide |
 
 # Tests to run when only isolated crates change: whole packages plus filtered ones.
+# A backend crate also runs the crates that depend on it, dev-dependencies included.
 def crate_tests($c):
   def in_list($list): $list | index($c) != null;
   if in_list($cuda_only) then
-    {full: ([$c] + $gpu_models), targeted: [$t_gpu_parity, $t_engine_gpu, $t_batch_gpu]}
+    {full: (with_dependents($c) + $gpu_models), targeted: [$t_gpu_parity, $t_engine_gpu, $t_batch_gpu]}
   elif in_list($rocm_only) then
-    {full: ([$c] + $rocm_models), targeted: [parity("qwen3::resident_test")]}
+    {full: (with_dependents($c) + $rocm_models), targeted: [parity("qwen3::resident_test")]}
   elif in_list($gpu_shared) then
-    {full: ([$c] + $gpu_models + (rdeps_all([$c]) | keep($gpu_backends))), targeted: [$t_gpu_parity, $t_engine_gpu, $t_batch_gpu]}
+    {full: (with_dependents($c) + $gpu_models + (rdeps_all([$c]) | keep($gpu_backends))), targeted: [$t_gpu_parity, $t_engine_gpu, $t_batch_gpu]}
   elif in_list($metal_only) then
-    {full: [$c, "tessera-rules"], targeted: [target("tessera-models-moe"; "binary_id(tessera-models-moe::inkling2_test)")]}
+    {full: (with_dependents($c) + ["tessera-rules"]), targeted: [target("tessera-models-moe"; "binary_id(tessera-models-moe::inkling2_test)")]}
   elif in_list($intel_only) then
-    {full: [$c, "tessera-rules"], targeted: []}
+    {full: (with_dependents($c) + ["tessera-rules"]), targeted: []}
   elif ($model_tests | has($c)) then
     {full: [$c, "tessera-models"], targeted: [$model_tests[$c], $t_engine_models]}
   elif in_list($frontend_crates + $tools_crates) then

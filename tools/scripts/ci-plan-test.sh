@@ -137,6 +137,16 @@ assert_eq cuda-only arm64 false
 assert_eq cuda-only macos false
 assert_eq cuda-only queue_features false
 
+# 3b. A backend change also tests its direct dependents.
+run_case "$(printf 'engine/rules/cuda-mx4/src/grouped_mx4_prep.rs\n')"
+assert_contains cuda-dependents test_crates '-p tessera-cuda-relu2'
+assert_contains cuda-dependents test_filter 'package(=tessera-cuda-relu2)'
+assert_contains cuda-dependents test_crates '-p tessera-cuda-int8'
+assert_not_contains cuda-dependents test_crates 'tessera-cuda-conv'
+
+run_case "$(printf 'engine/rules/metal-mhc/src/lib.rs\n')"
+assert_contains metal-dependents test_crates '-p tessera-metal-kernels'
+
 # 4a. Pure ROCm kernels change (no feature flag).
 run_case "$(printf 'engine/rules/rocm-kernels/src/lib.rs\n')"
 assert_eq rocm-kernels scope scoped
