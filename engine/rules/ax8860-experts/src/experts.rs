@@ -23,6 +23,8 @@ tessera_lower::knob_table! {
     buffers = 8, knob 1..=1024;
     // Groups of 8 picks with own buffers.
     turns = 1, knob 1..=1024;
+    // OCM for a program that needs more than the default.
+    program = 1_048_576, knob 1..=7_259_136;
 }
 
 /// The kernel's number for the weight form of all sets.
@@ -93,7 +95,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let built = halves.into_iter().find_map(|buffers| {
         let mut params = params.clone();
         params.push(("buffers", buffers));
-        KERNEL.largest(tree, &params, "rows", site.rows)
+        // One row has the same segments, but compiles faster.
+        let mut one = params.clone();
+        one.retain(|(name, _)| *name != "batch");
+        one.push(("batch", 1));
+        if KERNEL.largest(tree, &one, "rows", 1).is_some() {
+            return KERNEL.largest(tree, &params, "rows", site.rows);
+        }
+        params.push(("program", tune.program()));
+        KERNEL.largest(tree, &params, "rows", 1)
     });
     let (text, rows) = built?;
 

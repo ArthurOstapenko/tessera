@@ -36,7 +36,12 @@ param rows = 1
 param buffers = 4
 # Groups of 8 picks with buffers of their own.
 param turns = 2
+# OCM bytes for the program of a segment. 0 is the default size.
+param program = 0
 
+if program > 0 {
+    program_bytes program
+}
 cores n_cores
 
 # Inputs of one product.
