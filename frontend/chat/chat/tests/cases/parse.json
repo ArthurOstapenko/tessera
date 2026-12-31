@@ -1289,6 +1289,29 @@
       }
     },
     {
+      "kind": "parser",
+      "name": "mistral5_builtin_thinking_off",
+      "parser": {
+        "format": "mistral5"
+      },
+      "thinking_off": [
+        {
+          "tools": false,
+          "want": [
+            "[THINK][/THINK]",
+            null
+          ]
+        },
+        {
+          "tools": true,
+          "want": [
+            "[THINK][/THINK]",
+            null
+          ]
+        }
+      ]
+    },
+    {
       "kind": "parse",
       "name": "mistral5_cut_in_args",
       "parser": {
