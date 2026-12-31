@@ -77,14 +77,19 @@ pub fn chosen(value: Option<&str>) -> Option<Pick> {
     }
     let named = Backend::named(value?)?;
     if !tessera_engine::built(named) {
-        let names: Vec<&str> = gpus().map(Backend::name).collect();
-        panic!(
-            "TESSERA_BACKEND={}: this build supports host, cpu and {}",
-            named.name(),
-            names.join(", ")
-        );
+        unusable(named.name());
     }
     Some(Pick::Gpu(named))
+}
+
+/// Stops on a `TESSERA_BACKEND` value this build cannot use.
+fn unusable(value: &str) -> ! {
+    let mut names = vec!["host", "cpu"];
+    names.extend(gpus().map(Backend::name));
+    panic!(
+        "TESSERA_BACKEND={value}: this build supports {}",
+        names.join(", ")
+    );
 }
 
 /// The `TESSERA_` variables.
@@ -391,7 +396,14 @@ pub fn knobs(knobs: &[(String, String)]) -> Result<(), String> {
 /// Reads `TESSERA_` variables. Bad values panic, empty ones are unset.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 fn parse(knobs: &[(String, String)]) -> Settings {
-    let mut set: Vec<(String, String)> = std::env::vars().filter(|(_, v)| !v.is_empty()).collect();
+    let mut set: Vec<(String, String)> = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        match (name.into_string(), value.into_string()) {
+            (Ok(name), Ok(value)) if !value.is_empty() => set.push((name, value)),
+            (Ok(name), Err(_)) if name.starts_with("TESSERA_") => panic!("{name}: want UTF-8 text"),
+            _ => {}
+        }
+    }
     for (name, value) in knobs {
         let var = knob_var(name);
         set.retain(|(k, _)| *k != var);
@@ -416,6 +428,9 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         tessera_engine::select(device);
     }
     let chose = chosen(env.backend.as_deref());
+    if let (Some(value), None) = (env.backend.as_deref(), chose) {
+        unusable(value);
+    }
     let cache = |dir: &str| Some(std::env::home_dir()?.join(".cache/tessera").join(dir));
     let costs = env.costs.or_else(|| cache("costs"));
     let check = env.check.or_else(|| cache("check"));

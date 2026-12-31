@@ -18,7 +18,7 @@ fn open() -> Hf {
         ranks += &format!("{} {}\n", b64(token.as_bytes()), 256 + i);
     }
     std::fs::write(dir.join("tiktoken.model"), ranks).unwrap();
-    let config = r#"{"pretokenize_regex":"\\p{L}+| ?\\p{L}+|\\s+","added_tokens_decoder":{"265":{"content":"<|end|>","special":true}}}"#;
+    let config = r#"{"pretokenize_regex":"\\p{L}+| ?\\p{L}+|\\s+","added_tokens_decoder":{"270":{"content":"<|end|>","special":true}}}"#;
     std::fs::write(dir.join("tokenizer_config.json"), config).unwrap();
     Hf::open_dir(&dir).unwrap()
 }
@@ -29,7 +29,7 @@ fn ranks_decide_merges() {
     // Vocabulary hits stay whole. Other words merge by rank.
     assert_eq!(tok.encode("hello world").unwrap(), [259, 264]);
     assert_eq!(tok.encode("hellow").unwrap(), [259, 119]);
-    assert_eq!(tok.encode("hello<|end|>").unwrap(), [259, 265]);
+    assert_eq!(tok.encode("hello<|end|>").unwrap(), [259, 270]);
     assert_eq!(tok.decode(&[259, 264]), "hello world");
     assert_eq!(tok.token_text(0x94), ("\u{fffd}".into(), vec![0x94]));
 }

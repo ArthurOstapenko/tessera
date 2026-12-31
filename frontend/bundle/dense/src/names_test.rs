@@ -3,7 +3,7 @@ use serde_json::json;
 use tessera_bundle_core::testing::{St, offered, written};
 use tessera_bundle_core::{Overrides, arch::parse_keys, load_named, pull};
 use tessera_checkpoint::Shards;
-use tessera_engine::{PathSeg, Steps, Weight, decoder::Config};
+use tessera_engine::{PathSeg, Steps, Weight, decoder::Config, qwen3_asr};
 
 #[test]
 fn untied_head_loads() {
@@ -37,6 +37,15 @@ fn old_llama_defaults() {
         "rms_norm_eps": 1e-6}"#;
     let c = parse_keys(config, |k| Config::read(k, 1, 8)).unwrap();
     assert_eq!((c.rope_theta, c.kv_heads), (1e4, 4));
+}
+
+/// A Qwen3-ASR config without `thinker_config` reports missing keys.
+#[test]
+fn asr_without_thinker() {
+    let config = r#"{"text_config": {"hidden_size": 1024, "num_attention_heads": 16}}"#;
+    let parsed = parse_keys(config, |k| qwen3_asr::Config::read(k, 1, 8));
+    let err = parsed.err().unwrap().to_string();
+    assert!(err.contains("thinker_config.text_config.hidden_size"));
 }
 
 #[test]

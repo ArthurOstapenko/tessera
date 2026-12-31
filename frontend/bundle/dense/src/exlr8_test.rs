@@ -224,6 +224,7 @@ fn nvfp4_qwen4_loads() {
     let dir = tessera_testkit::Scratch::new("qwen4-nvfp4");
     write_nvfp4_qwen4(&dir);
     let b = tessera_bundle_core::load(&dir, 1, 8).unwrap();
+    assert_eq!(b.stop, [15]);
     let pins = b.pins.clone().unwrap();
     let pin = |n: &str| pin_form(&b.graph, &pins, n).unwrap();
     assert_eq!(

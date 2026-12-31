@@ -74,7 +74,7 @@ pub(crate) fn load_voice(dir: &Path, name: &str) -> Result<Option<VoiceRecord>, 
     }
 }
 
-/// Lists all stored voices sorted by name.
+/// Lists voices sorted by name, skipping unreadable or invalid files.
 pub(crate) fn list_voices(dir: &Path) -> Result<Vec<VoiceRecord>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -91,10 +91,12 @@ pub(crate) fn list_voices(dir: &Path) -> Result<Vec<VoiceRecord>, String> {
         if fname.starts_with('.') || !fname.ends_with(".json") {
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let rec: VoiceRecord =
-            serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
-        out.push(rec);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Ok(rec) = serde_json::from_slice::<VoiceRecord>(&bytes) {
+            out.push(rec);
+        }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
