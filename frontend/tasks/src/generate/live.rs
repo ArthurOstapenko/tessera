@@ -101,7 +101,7 @@ impl LiveSequence for Live {
 
     fn generate(&mut self, params: Params, sink: Sink) -> Result<(), Error> {
         let request = self.generate.request(Vec::new(), &[], None, &params, 0)?;
-        let sink = Answer::new(self.generate.clone(), params, sink, None).into_sink();
+        let sink = Answer::new(self.generate.clone(), params, sink, None, &[]).into_sink();
         let id = self.id;
         self.line
             .call(false, move |batch| batch.live_generate(id, request, sink))

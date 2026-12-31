@@ -388,7 +388,8 @@ fn worst(got: &[f32], want: &Mat) -> f32 {
 
 #[test]
 fn forward_matches_reference() {
-    let c = Config::small();
+    let mut c = Config::small();
+    c.global[0] = true;
     let g = program::<Plain>(&c);
     let ws = filled(&g);
     let reference = Ref::new(&c, &g, &ws);

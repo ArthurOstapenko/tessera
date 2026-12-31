@@ -123,7 +123,7 @@ fn speculative_engine_gate() {
 }
 
 fn check_stop_token_identity() {
-    let file = r#"{"model":{"type":"WordLevel","vocab":{"preface ":0,"<think>é":1},"unk_token":"preface "},"decoder":{"type":"Fuse"}}"#.as_bytes();
+    let file = r#"{"normalizer":{"type":"Prepend","prepend":"▁"},"model":{"type":"WordLevel","vocab":{"▁preface▁":0,"<think>é":1},"unk_token":"▁preface▁"},"decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"Fuse"},{"type":"Strip","content":" ","start":1,"stop":0}]}}"#.as_bytes();
     let (jobs, queue) = mpsc::channel();
     let queued = make_queued(file, Steer::Guided(None), jobs);
     assert!(queued.supports_guides() && !queued.supports_guided_formats());
@@ -147,7 +147,7 @@ fn check_stop_token_identity() {
         token,
         text: s.into(),
     };
-    let mut want = vec![t(1, "preface"), t(1, " "), t(2, "<think>"), t(2, "é")];
+    let mut want = vec![t(1, " preface"), t(1, " "), t(2, "<think>"), t(2, "é")];
     want.extend([Step::Spec(want_spec), done(2, 0)]);
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), want);
     let (rx, mut engine_sink) = start("é");

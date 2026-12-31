@@ -1,10 +1,11 @@
 use super::ds41::{
-    Ds41Offer, is_ds41_1214_segment, mlp_shared_layers, parse_config, resolve_guard, rules_with,
+    Ds41Offer, is_ds41_1214_segment, mlp_shared_layers, parse_config, ple, resolve_guard,
+    rules_with,
 };
 use super::ds41_vision::vision_rules;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use tessera_bundle_core::arch::{parse_keys, spot};
+use tessera_bundle_core::arch::{Ask, parse_keys, spot};
 use tessera_bundle_core::names::{Rule, has_rotated_experts, resolve};
 use tessera_bundle_core::testing::{FloatOffer, ScaledOffer, slice};
 use tessera_checkpoint::{Offer, Slice, Stored};
@@ -139,6 +140,14 @@ fn ds41_rules_match() {
     assert_eq!(offer.floats("__ds41.yarn_cos").unwrap().len(), 64);
     let r2 = offer.packed_rows("__ds41.yarn_cos_r2", (1, 1)).unwrap();
     assert_eq!(r2.len(), 16);
+}
+#[test]
+fn engram_needs_index() {
+    let dir = tessera_testkit::Scratch::new("ds41-no-index");
+    let ov = tessera_bundle_core::Overrides::default();
+    let ask = Ask::plain(&dir, [2, 128], &ov, SAMPLE_CFG);
+    let got = ple(&ask, &tessera_bundle_core::Weights::Held(vec![]));
+    assert!(got.is_err_and(|e| e.to_string().contains("index.json")));
 }
 #[test]
 fn ds41_vision_check() {

@@ -88,3 +88,15 @@ fn compressed_vocab_normalizes() {
     assert_eq!(map[4], map[5]);
     assert_eq!(cvocab, 3);
 }
+
+#[test]
+fn keeps_leading_spaces() {
+    let vocab = r#""model": {"type": "WordLevel", "vocab": {"▁Paris": 0, "Paris": 1, "▁▁": 2}, "unk_token": "Paris"}"#;
+    let llama = r#""normalizer": {"type": "Prepend", "prepend": "▁"}, "decoder": {"type": "Sequence", "decoders": [{"type": "Replace", "pattern": {"String": "▁"}, "content": " "}, {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]}"#;
+    let meta = r#""pre_tokenizer": {"type": "Metaspace", "replacement": "▁"}, "decoder": {"type": "Metaspace", "replacement": "▁"}"#;
+    for layout in [llama, meta] {
+        let hf = Hf::from_json(format!("{{{layout}, {vocab}}}").as_bytes()).unwrap();
+        assert_eq!(hf.token_text(0), (" Paris".into(), b" Paris".to_vec()));
+        assert_eq!([hf.token_text(1).0, hf.token_text(2).0], ["Paris", "  "]);
+    }
+}

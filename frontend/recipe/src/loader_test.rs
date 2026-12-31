@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tessera_engine::ModelLoader;
 use tessera_engine::progress::Progress;
+use tessera_engine::{ModelLoader, Settings};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const SPEC: (&str, &str) = ("org/m", COMMIT);
@@ -33,7 +33,7 @@ fn safetensors(layer: &str, tensors: &[&str]) -> Vec<u8> {
 }
 
 /// A store holding `files` of catalog model `m` whole.
-fn store(dir: &Path, files: &[(&str, Vec<u8>)]) {
+fn store(dir: &Path, files: &[(&str, Vec<u8>)], commit: &str) {
     let mut man = Vec::new();
     let mut state = Vec::new();
     for (path, bytes) in files {
@@ -44,7 +44,7 @@ fn store(dir: &Path, files: &[(&str, Vec<u8>)]) {
         state.push(json!({"path": path, "complete": true, "held": [[0, 1]]}));
     }
     for (kind, body) in [
-        ("manifests", json!({"commit": COMMIT, "files": man})),
+        ("manifests", json!({"commit": commit, "files": man})),
         ("state", json!({"files": state})),
     ] {
         std::fs::create_dir_all(dir.join(kind).join("m")).unwrap();
@@ -137,7 +137,7 @@ fn mock(
     state: &'static str,
 ) -> (ModelLoader, Log<Value>, Log<String>) {
     let dir = tessera_testkit::scratch(&format!("{}-loader-{name}", std::process::id()));
-    store(&dir, files);
+    store(&dir, files, COMMIT);
     let asks = Arc::new(Mutex::new(Vec::new()));
     let deleted = Arc::new(Mutex::new(Vec::new()));
     let (seen, gone, token) = (asks.clone(), deleted.clone(), tcp.map(String::from));
@@ -397,27 +397,17 @@ fn serve_json(mut reply: impl FnMut(&str, &str) -> Value + Send + 'static) -> St
 #[test]
 fn p2p_snapshot_fallback() {
     let v2 = "12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let (mag_cat, mag_rec) = (
-        format!("magnet:?xt=urn:btmh:{v2}&dn=p2p-m"),
-        format!("magnet:?xt=urn:btmh:{}", v2.to_ascii_uppercase()),
-    );
+    let mag_cat = format!("magnet:?xt=urn:btmh:{v2}&dn=p2p-m");
+    let mag_rec = format!("magnet:?xt=urn:btmh:{}", v2.to_ascii_uppercase());
     let dir = tessera_testkit::scratch(&format!("{}-loader-p2p", std::process::id()));
-    let files = [
-        ("config.json", b"{}".to_vec()),
-        ("model.safetensors", safetensors("0", &["w"])),
-    ];
-    store(&dir, &files);
-    // Clear manifest commit to mirror peer-to-peer catalog entries.
-    let man_path = dir.join("manifests/m/main.json");
-    let raw = std::fs::read_to_string(&man_path).unwrap();
-    std::fs::write(&man_path, raw.replace(COMMIT, "")).unwrap();
-
+    // Peer-to-peer store manifests have an empty commit.
+    store(&dir, &[("config.json", b"{}".to_vec())], "");
     let cat = json!({"models": [{"name": "m", "revision": "main", "source": {"type": "p2p", "magnet": mag_cat}}]});
     let addr = serve_json(move |_, target| match target {
         "/catalog" => cat.clone(),
         _ => json!({"state": "ready", "revision": "main"}),
     });
-    let loader = loader_at(addr, dir.clone(), Some("t"));
+    let mut loader = loader_at(addr, dir.clone(), Some("t"));
     let (p, want) = (Progress::default(), dir.join("models/m/main"));
     let run = |t| snapshot_target(&loader, t, None, None, None, WHOLE, &p);
     let hub = |p2p| Target::Hub {
@@ -434,6 +424,16 @@ fn p2p_snapshot_fallback() {
     assert_eq!(run(magnet).unwrap(), want);
     assert_eq!(run(hub(true)).unwrap(), want);
     assert!(run(hub(false)).is_err());
+    // Companions skip the MODEL_LOADER_MODEL fallback.
+    let mut s = Settings::default();
+    loader.model = Some("m".into());
+    s.model_loader = Some(loader);
+    let text = format!("name=\"r\"\n[weights.extra]\ndraft=\"org/x@{COMMIT}\"");
+    let r = crate::Recipe::parse(&text, Path::new("r.toml")).unwrap();
+    let err = r
+        .extras_with_settings(Files::Whole, None, None, &p, Some(&s))
+        .unwrap_err();
+    assert!(err.to_string().contains("no entry"), "{err}");
 }
 
 #[test]
@@ -441,7 +441,7 @@ fn ask_renews_lease() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tessera_testkit::scratch(&format!("{}-loader-renew", std::process::id()));
-    store(&dir, &[("config.json", b"{}".to_vec())]);
+    store(&dir, &[("config.json", b"{}".to_vec())], COMMIT);
     let puts = Arc::new(AtomicUsize::new(0));
     let (seen, mut waits) = (puts.clone(), 0usize);
     let addr = serve_json(move |method, target| {

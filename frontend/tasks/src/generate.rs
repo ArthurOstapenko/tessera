@@ -329,7 +329,7 @@ impl Generator for Queued {
     ) -> Result<(), Error> {
         let watch = self.watch(&prompt, &visual, &params)?;
         let req = self.generate.request(prompt, &[], visual, &params, 0)?;
-        let ans = Answer::new(self.generate.clone(), params, sink, watch);
+        let ans = Answer::new(self.generate.clone(), params, sink, watch, &req.tokens);
         self.line()?.send(Job::new(req, ans.into_sink()))
     }
 
@@ -645,12 +645,23 @@ struct Answer {
 }
 
 impl Answer {
-    fn new(generate: Arc<Generate>, params: Params, sink: Sink, watch: Option<Box<Watch>>) -> Self {
+    fn new(
+        generate: Arc<Generate>,
+        params: Params,
+        sink: Sink,
+        watch: Option<Box<Watch>>,
+        prompt: &[u32],
+    ) -> Self {
+        // The first token's text depends on the prompt before it.
+        let spool = Spool::after(prompt, |ids| match params.raw {
+            true => generate.tokenizer.decode_raw(ids),
+            false => generate.tokenizer.decode(ids),
+        });
         Self {
             generate,
             sink,
             raw: params.raw,
-            spool: Spool::default(),
+            spool,
             stops: Stops::new(params.stop),
             tokens: 0,
             cached: 0,
