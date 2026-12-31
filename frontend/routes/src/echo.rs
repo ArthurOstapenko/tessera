@@ -333,9 +333,11 @@ pub(crate) fn next_step(
     seen: &mut usize,
 ) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
     match step {
-        Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) | Step::Error { .. } => {
-            (None, String::new(), None)
-        }
+        Step::Logprob(_)
+        | Step::PromptLogprobs(_)
+        | Step::Spec(_)
+        | Step::Stopped(_)
+        | Step::Error { .. } => (None, String::new(), None),
         Step::Token { text, .. } => {
             *seen += 1;
             (Some(*seen), text, None)

@@ -155,7 +155,8 @@ fn check_stop_token_identity() {
     assert!(engine_sink(Event::Logprob(lp.unwrap())) && !engine_sink(Event::Token(1)));
     let steps: Vec<Step> = rx.try_iter().collect();
     assert!(matches!(&steps[0], Step::Logprob(e) if e.token == "<think>é"));
-    assert!(matches!(&steps[1..], [Step::Done { text, .. }] if text == "<think>"));
+    assert_eq!(steps[1], Step::Stopped("é".into()));
+    assert!(matches!(&steps[2..], [Step::Done { text, .. }] if text == "<think>"));
 }
 
 /// Thinking limits and phases accept up to four-token markers.

@@ -651,7 +651,9 @@ fn execute(backend: Backend, spec: RunSpec, inbox: Sender<Input>) {
                 fail(&mut streamer, message);
                 return;
             }
-            Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => continue,
+            Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) | Step::Stopped(_) => {
+                continue;
+            }
         };
         if let Some(s) = &mut stream {
             s.push(&piece, &mut events);

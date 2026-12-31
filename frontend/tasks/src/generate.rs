@@ -789,18 +789,19 @@ impl Answer {
             if !parts.into_iter().all(|(t, s)| self.send_text(t, s)) {
                 return self.end();
             }
-            if !cut {
+            if cut.is_none() {
                 return true;
             }
-            (String::new(), true)
+            (String::new(), cut)
         } else {
             self.stops.push(&piece)
         };
-        if cut {
+        if let Some(stop) = cut {
             self.ended = true;
             if let Some(entry) = lp.filter(|_| !text.is_empty()) {
                 let _ = (self.sink)(Step::Logprob(entry));
             }
+            let _ = (self.sink)(Step::Stopped(stop));
             self.finish(text, Finish::Stop);
             return false;
         }

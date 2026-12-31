@@ -4,7 +4,7 @@ mod blocks;
 #[cfg(test)]
 mod messages_test;
 
-use self::blocks::Blocks;
+use self::blocks::{Blocks, sse, tool_block};
 use crate::answer::{STOPPED, check_calls, force_prefix, missing_call};
 use crate::http::{Body, Events, Peer, Request, Response};
 use crate::wire::{self, next_id};
@@ -457,28 +457,13 @@ fn tool_schemas(tools: Option<Vec<ToolDef>>, choice: Option<&Choice>) -> Result<
 }
 
 /// Maps engine finish state to Anthropic `stop_reason`.
-fn stop_reason(finish: Finish, called: bool) -> &'static str {
-    match (finish, called) {
-        (Finish::Stop, true) => "tool_use",
-        (Finish::Stop, false) => "end_turn",
-        (Finish::Length, _) => "max_tokens",
+fn stop_reason(finish: Finish, called: bool, matched: bool) -> &'static str {
+    match (finish, called, matched) {
+        (Finish::Stop, true, _) => "tool_use",
+        (Finish::Stop, false, true) => "stop_sequence",
+        (Finish::Stop, false, false) => "end_turn",
+        (Finish::Length, ..) => "max_tokens",
     }
-}
-
-/// Formats one Anthropic SSE event line pair.
-fn sse(event: &str, data: &Value) -> String {
-    format!("event: {event}\ndata: {data}")
-}
-
-/// Formats a parsed tool call as an Anthropic `tool_use` block.
-fn tool_block(tc: &ToolCall) -> Value {
-    let id = tc.id.clone().unwrap_or_else(|| next_id("toolu"));
-    let input = match &tc.function.arguments {
-        Value::Object(m) => Value::Object(m.clone()),
-        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
-        _ => json!({}),
-    };
-    json!({"type": "tool_use", "id": id, "name": tc.function.name, "input": input})
 }
 
 struct Started {
@@ -697,7 +682,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
 impl Started {
     fn whole(self, peer: &Peer) -> Response {
         let mut text = self.forced_prefix.clone();
-        let mut spec = None;
+        let (mut spec, mut stop) = (None, None);
         while let Some(step) = recv_step(&self.steps, || peer.disconnected()) {
             match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
@@ -705,6 +690,7 @@ impl Started {
                     return Fail::step_fail(message, retryable).response();
                 }
                 Step::Spec(s) => spec = Some(s),
+                Step::Stopped(s) => stop = Some(s),
                 Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
                     text.push_str(&piece)
                 }
@@ -715,7 +701,7 @@ impl Started {
                     cached,
                 } => {
                     text.push_str(&tail);
-                    return self.reply(&text, finish, tokens, cached, spec.as_ref());
+                    return self.reply(&text, finish, tokens, cached, spec.as_ref(), stop);
                 }
             }
         }
@@ -739,6 +725,7 @@ impl Started {
         tokens: usize,
         cached: usize,
         spec: Option<&tessera_engine::SpecStats>,
+        stop: Option<String>,
     ) -> Response {
         let mut content = Vec::new();
         let mut called = false;
@@ -805,8 +792,8 @@ impl Started {
             "role": "assistant",
             "content": content,
             "model": self.model,
-            "stop_reason": stop_reason(finish, called),
-            "stop_sequence": null,
+            "stop_reason": stop_reason(finish, called, stop.is_some()),
+            "stop_sequence": stop,
             "usage": usage,
         });
         Response::json(200, &body)
@@ -841,7 +828,7 @@ impl Started {
         let mut events = Vec::new();
         let mut blocks = Blocks::new(self.single);
         let mut raw = String::new();
-        let mut spec = None;
+        let (mut spec, mut stop) = (None, None);
         while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
             let (piece, end) = match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
@@ -851,6 +838,10 @@ impl Started {
                 }
                 Step::Spec(s) => {
                     spec = Some(s);
+                    continue;
+                }
+                Step::Stopped(s) => {
+                    stop = Some(s);
                     continue;
                 }
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
@@ -934,10 +925,10 @@ impl Started {
                     "cache_read_input_tokens": cached,
                 });
                 crate::answer::insert_spec(&mut usage, spec.as_ref());
-                let reason = stop_reason(finish, blocks.called);
+                let reason = stop_reason(finish, blocks.called, stop.is_some());
                 let delta = json!({
                     "type": "message_delta",
-                    "delta": {"stop_reason": reason, "stop_sequence": null},
+                    "delta": {"stop_reason": reason, "stop_sequence": stop},
                     "usage": usage,
                 });
                 let _ = send("message_delta", delta);

@@ -5,7 +5,7 @@ use crate::mocks::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Finish, Format, Tokens, ToolChoice};
+use tessera_tasks::api::{Finish, Format, Step, Tokens, ToolChoice};
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<think>","close":"</think>","content":"text"},
@@ -32,6 +32,10 @@ fn messages_whole_and_errors() {
     assert_eq!(mock.took().format, Some(Format::Schema(json!({}))));
     let (_, sse) = stream(&slot, "/v1/messages", req);
     assert!(res["usage"]["input_tokens"] == 11 && sse.contains("\"input_tokens\":11"));
+    let stop = vec![token(1, "1, 2, "), Step::Stopped("7".into()), done("", 1)];
+    let ((st, got), (_, sse)) = run(&steps_slot(stop, false, Some(tool_parser())), &Value::Null);
+    assert!(st == 200 && got["stop_reason"] == "stop_sequence" && got["stop_sequence"] == "7");
+    assert!(sse.contains(r#""delta":{"stop_reason":"stop_sequence","stop_sequence":"7"}"#));
     let msg = |m, max| json!({"model": m, "max_tokens": max, "messages": [{"role": "user", "content": "a"}]});
     assert_eq!(json(&slot, "/v1/messages", Some(msg("other", 2))).0, 404);
     assert_eq!(json(&slot, "/v1/messages", Some(msg("m", 0))).0, 400);
@@ -278,10 +282,7 @@ fn messages_tool_choice() {
     check_forced(&jp, false, &go, j_o, Some(&x1));
     check_forced(&wp, false, &go, wp_o, Some(&mt));
     check_forced(&wp, false, &go, qim, Some(&json!({"x": "<|im_end|>"})));
-    let mk2 = |pr, guides, a, b| {
-        let steps = vec![token(1, a), done(b, 1)];
-        steps_slot(steps, guides, Some(pr))
-    };
+    let mk2 = |pr, guides, a, b| steps_slot(vec![token(1, a), done(b, 1)], guides, Some(pr));
     let m2 =
         "{}}</tool_call><tool_call>\n{\"name\":\"go\",\"arguments\":{\"x\":1}}</tool_call>Done";
     let ((st, got), (ss, sse)) = run(&mk2(wp, false, "", m2), &go);
@@ -313,9 +314,8 @@ fn messages_tool_choice() {
     assert!(st == 200 && ss == 200 && arr.len() == 1);
     assert_eq!(arr[0]["input"], json!({"x": "text <tool_call|> text"}));
     assert!(sse.contains("text <tool_call|> text") && !sse.contains("text_delta"));
-    let r_a = "<think>\r";
     let r_b = "\nplan</think><tool>{\"name\":\"go\",\"arguments\":{}}</tool>";
-    let ((st, got), (ss, sse)) = run(&mk2(cfg(r_cfg), true, r_a, r_b), &go);
+    let ((st, got), (ss, sse)) = run(&mk2(cfg(r_cfg), true, "<think>\r", r_b), &go);
     assert!(st == 200 && ss == 200 && got["content"][0]["thinking"] == "plan");
     assert!(sse.contains("\"thinking\":\"plan\"") && !sse.contains("\\r\\nplan"));
     let ((st, got), (ss, sse)) = run(&glm53v(&["<tool_call>", "go</tool_call>"], None), &any);
