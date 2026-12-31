@@ -101,8 +101,8 @@ pub(crate) fn use_dmix_bn256_raw(on: usize, n: usize, tile_m: usize) -> bool {
         && ((n >= 2048 && tile_m == TILE) || (on >= 2 && matches!(tile_m, 64 | 128)))
 }
 const WIDE_MIN_X_ROWS: usize = 256;
-const SMEM_WIDE_M64_N256: usize = 66_368;
-const SMEM_WIDE_M128_N256: usize = 83_520;
+const SMEM_WIDE_M64_N256: usize = 74_560;
+const SMEM_WIDE_M128_N256: usize = 91_712;
 const SMEM_WIDE_M64_N384: usize = 90_944;
 pub(crate) const TILE: usize = 128;
 pub(crate) const BM_SMALL: usize = 64;

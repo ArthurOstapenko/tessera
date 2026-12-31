@@ -18,7 +18,9 @@ const SMEM_GU4_128_64: usize = 35_584;
 const SMEM_GU4_64_64: usize = 26_624;
 const SMEM_DM4_128_256: usize = 79_872;
 const SMEM_DM4_64_256: usize = 44_544;
+const SMEM_DM4_64_256_CP: usize = 66_560;
 const SMEM_DM4_128_128: usize = 36_352;
+const SMEM_DM4_128_128_CP: usize = 43_008;
 const SMEM_DM4_64_128: usize = 40_192;
 
 /// Builds MXFP4 quantization and sort drafts for W4A4 prefill.
@@ -163,11 +165,13 @@ pub(crate) fn w4a4_smem(k: &GroupedMx4) -> usize {
             _ => SMEM_GU4_128_64,
         }
     } else {
-        match (k.tile_m, k.dmix_bn256) {
-            (BM_SMALL, true) => SMEM_DM4_64_256,
-            (_, true) => SMEM_DM4_128_256,
-            (BM_SMALL, false) => SMEM_DM4_64_128,
-            (_, false) => SMEM_DM4_128_128,
+        match (k.tile_m, k.dmix_bn256, k.planar) {
+            (BM_SMALL, true, true) => SMEM_DM4_64_256,
+            (BM_SMALL, true, false) => SMEM_DM4_64_256_CP,
+            (_, true, _) => SMEM_DM4_128_256,
+            (BM_SMALL, false, _) => SMEM_DM4_64_128,
+            (_, false, true) => SMEM_DM4_128_128,
+            (_, false, false) => SMEM_DM4_128_128_CP,
         }
     }
 }
