@@ -1,0 +1,164 @@
+//! General TENG FP32 matmul for AX8860P.
+
+use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
+use tessera_graph::Op;
+use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+
+static KERNEL: Axk = Axk::new(include_str!("gemm.axk"));
+/// Bytes of one OCM beat.
+const BEAT_BYTES: usize = 32;
+/// Inner tile alignment in elements.
+const K_STEP: usize = 16;
+/// Alignment handled by `ax8860_matmul`.
+const CONV_STEP: usize = 16;
+
+tessera_lower::knob_table! {
+    kernel "ax8860_gemm" as GemmTune;
+    // Output rows sharing one weight tile per segment.
+    tile_m = 16, knob 1..=1024;
+    // Output columns accumulated per segment.
+    tile_n = 8, knob 1..=8;
+    // Inner elements loaded per K pass.
+    tile_k = 256, knob 16..=65536;
+    // Output rows needed to split across 4 cores.
+    core_rows = 4, knob 1..=1024;
+    // Maximum Neutron cores for one launch.
+    max_cores = 4, knob 1..=4;
+}
+
+/// Finite clamp bounds for `0..rem`, zeros beyond.
+fn tail_bounds(width: usize, tile: usize) -> (Vec<i32>, Vec<i32>) {
+    let rem = width % tile;
+    let len = if rem == 0 {
+        K_STEP
+    } else {
+        rem.next_multiple_of(K_STEP)
+    };
+    let (mut hi, mut lo) = (vec![0i32; len], vec![0i32; len]);
+    let hi_w = f32::MAX.to_bits().cast_signed();
+    let lo_w = (-f32::MAX).to_bits().cast_signed();
+    let keep = if rem == 0 { len } else { rem };
+    hi[..keep].fill(hi_w);
+    lo[..keep].fill(lo_w);
+    (hi, lo)
+}
+
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let node = tree.node(at);
+    if node.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    let (x, w) = (node.args[0], *node.args.get(1)?);
+    let (xn, wn) = (tree.node(x), tree.node(w));
+    if wn.shape.len() < 2 {
+        return None;
+    }
+    let lead = wn.shape.len() - 2;
+    let batches: usize = wn.shape[..lead].iter().product();
+    let n = wn.shape[lead];
+    let k = wn.shape[lead + 1];
+    if n == 0 || k == 0 || batches == 0 {
+        return None;
+    }
+    let x_elems = tree.elements(x);
+    if !x_elems.is_multiple_of(k) {
+        return None;
+    }
+    let m = x_elems / k;
+    let rows = m.max(batches);
+    let out_len = rows.checked_mul(n)?;
+    if m == 0
+        || !rows.is_multiple_of(m)
+        || !rows.is_multiple_of(batches)
+        || tree.elements(at) != out_len
+    {
+        return None;
+    }
+    let (x_div, w_div) = (rows / m, rows / batches);
+    // Defer 2D aligned BF16 leaf weights to `ax8860_matmul`.
+    if tree.leaf(w)
+        && wn.shape.len() == 2
+        && is_bf16(wn.form) == Some(true)
+        && n.is_multiple_of(CONV_STEP)
+        && k.is_multiple_of(CONV_STEP)
+    {
+        return None;
+    }
+    let fp32 = |form| is_bf16(form).map(|short| usize::from(!short));
+    let (fx, fw, fo) = (fp32(xn.form)?, fp32(wn.form)?, fp32(node.form)?);
+    let tune = GemmTune::at(&tree.knobs, plan_target(tree, rows));
+    let cores = if tune.max_cores() >= 4 && rows >= tune.core_rows().max(4) {
+        4
+    } else {
+        1
+    };
+    let tile_n_want = tune.tile_n().min(n).max(1);
+    let max_m = tune.tile_m().min(w_div).min(rows.div_ceil(cores)).max(1);
+    let mut tile_k = tune
+        .tile_k()
+        .min(k.next_multiple_of(K_STEP))
+        .next_multiple_of(K_STEP);
+    let (text, tile_m, tile_n) = loop {
+        let (hi, lo) = tail_bounds(k, tile_k);
+        let consts = [("tail_hi", Const::Words(hi)), ("tail_lo", Const::Words(lo))];
+        let base = [
+            ("n_cores", cores),
+            ("rows", rows),
+            ("m", m),
+            ("batches", batches),
+            ("n", n),
+            ("k", k),
+            ("x_div", x_div),
+            ("w_div", w_div),
+            ("fp32_x", fx),
+            ("fp32_w", fw),
+            ("fp32_out", fo),
+            ("tile_k", tile_k),
+        ];
+        let mut p1 = base.to_vec();
+        p1.push(("tile_m", 1));
+        if let Some((_, tn)) = KERNEL.largest_with(tree, &p1, &consts, "tile_n", tile_n_want) {
+            let mut pm = base.to_vec();
+            pm.push(("tile_n", tn));
+            if let Some((text, tm)) = KERNEL.largest_with(tree, &pm, &consts, "tile_m", max_m) {
+                break (text, tm, tn);
+            }
+        }
+        if tile_k <= K_STEP {
+            return None;
+        }
+        tile_k = (tile_k / 2).next_multiple_of(K_STEP);
+    };
+
+    let load = Load {
+        flight: BEAT_BYTES as f64,
+        reads: vec![
+            xn.form.bytes(m * k) as f64,
+            wn.form.bytes(batches * n * k) as f64,
+        ],
+        trip: Ops {
+            float: 16.0,
+            loads: 1.0,
+            width: BEAT_BYTES as f64,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        trips: (rows * n * k).div_ceil(8 * cores) as f64,
+        group: 1,
+        threads: cores,
+        written: node.form.bytes(out_len) as f64,
+        ..Load::default()
+    };
+    let kernel = AxKernel {
+        name: "ax8860_gemm",
+        text,
+        sizes: vec![rows, batches, n, k, tile_m, tile_n, tile_k],
+        work: rows * n * k,
+        reads: vec![xn.form, wn.form],
+        writes: vec![node.form],
+        load,
+    };
+    Some(vec![Draft::new(kernel, [x, w], out_len)])
+}
+
+tessera_lower::rule!("ax8860_gemm", propose, lacks = LACKS);

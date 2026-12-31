@@ -1,9 +1,9 @@
-use DimName::{Hidden, Rows, Vocab};
-use tessera_ax8860_axk::testutil::{Parity, bf16_pins};
+use DimName::{Heads, Hidden, Rows, Vocab};
+use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_rows as _;
-use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Port, Role, TensorType};
+use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::Tensor as Values;
-use tessera_lower::Pins;
+use tessera_lower::{Pins, form::named, lower};
 use tessera_testkit::graphs::{floats, residual_norm};
 use tessera_trace::{Embed, Model, Tensor, Weights, declare};
 
@@ -120,5 +120,100 @@ fn softmax_weighs_rows() {
             mixed.scale(width as f32 / 8.0).softmax()
         });
         check(&g, rows, &rules);
+    }
+}
+
+fn run_tiled(g: &Graph, knob: &str, u: bool, rules: &[&str]) {
+    let mut bfo = bf16_pins();
+    bfo.outputs = named("bf16").unwrap();
+    let sets: Vec<_> = match u {
+        true => vec![(Pins::default(), 0.0)],
+        false => vec![(Pins::default(), 2e-5), (bf16_pins(), 8e-3), (bfo, 8e-3)],
+    };
+    for (pins, lim) in sets {
+        let mut p = Parity::new(g, pins);
+        p.device.knobs.parse(knob).unwrap();
+        for r in [1u64, 5] {
+            let inp = p.inputs(&[(Rows, r)]);
+            assert!(p.step(&[(Rows, r)], &inp, rules) <= lim);
+        }
+    }
+}
+
+fn model(dims: &[(DimName, u64)]) -> Model {
+    let mut v = vec![Dim::bounded(Rows, 8)];
+    v.extend(dims.iter().map(|&(d, n)| Dim::fixed(d, n)));
+    Model::new(v)
+}
+
+#[test]
+fn reduces_axes() {
+    let r2 = ["ax8860_map", "ax8860_reduce"];
+    let r3 = ["ax8860_map", "ax8860_map", "ax8860_reduce"];
+    let bad = Pins {
+        outputs: named("f16").unwrap(),
+        ..Pins::default()
+    };
+    for count in [1u64, 4] {
+        for mode in 0..3 {
+            let m = model(&[(Heads, count), (Hidden, 37)]);
+            let (y, rules): (_, &[&str]) = if mode == 0 {
+                let ps = [floats([Rows, Heads, Hidden]), floats([Rows, Heads])];
+                let [x, w] = m.entry(EntryKind::Forward, ps);
+                (x.shift(0.5).mix(1, &w.shift(0.5)), &r3)
+            } else {
+                let [x] = m.entry(EntryKind::Forward, [floats([Rows, Heads, Hidden])]);
+                let xs = x.shift(0.5);
+                let out = [xs.mean(1), xs.max_axis(1)];
+                (out[mode - 1].clone(), &r2)
+            };
+            let g = m.finish([(Role::Logits, &y)]);
+            run_tiled(&g, "ax8860_reduce:tile_i=16", false, rules);
+            if count == 4 && mode == 1 {
+                assert!(lower(&g, 0, &[(Rows, 1)], &device(bad.clone())).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn copies_views() {
+    let (v1, v2) = (["ax8860_view"], ["ax8860_map", "ax8860_view"]);
+    let d3: &[(DimName, u64)] = &[(Heads, 3), (Hidden, 12)];
+    let d4: &[(DimName, u64)] = &[(Heads, 3), (Vocab, 5), (Hidden, 37)];
+    let de: &[(DimName, u64)] = &[(Heads, 1), (Hidden, 19)];
+    let a3: &[DimName] = &[Rows, Heads, Hidden];
+    let a4: &[DimName] = &[Rows, Heads, Vocab, Hidden];
+    for u in [false, true] {
+        let role = [Role::Logits, Role::Tokens][usize::from(u)];
+        let dt = [DType::F32, DType::U32][usize::from(u)];
+        let rv = |g: Graph, rs: &[&str]| run_tiled(&g, "ax8860_view:tile_w=16", u, rs);
+        let pt = |s: &[DimName]| Port {
+            role,
+            ty: TensorType::new(s.iter().map(|&d| DimExpr::Dim(d)).collect::<Vec<_>>(), dt),
+        };
+        let one = |ds, ax, f: fn(Tensor) -> Tensor| {
+            let m = model(ds);
+            let [x] = m.entry(EntryKind::Forward, [pt(ax)]);
+            m.finish([(role, &f(x))])
+        };
+        let (sl, rs): (fn(Tensor) -> Tensor, &[&str]) = match u {
+            true => (|x| x.slice(2, 3u64, 5u64), &v1),
+            false => (|x| x.shift(0.5).slice(2, 3u64, 5u64), &v2),
+        };
+        rv(one(d3, a3, sl), rs);
+        if !u {
+            let m = model(&[(Heads, 5), (Hidden, 7)]);
+            let ps = [pt(&[Rows, Heads]), pt(&[Rows, Hidden])];
+            let [a, b] = m.entry(EntryKind::Forward, ps);
+            rv(m.finish([(role, &a.concat(&b))]), &v1);
+            let bad = one(d3, a3, |x| x.permute(&[2, 1, 0]));
+            assert!(lower(&bad, 0, &[(Rows, 2)], &device(Pins::default())).is_err());
+            let dyn_sl = one(d3, a3, |x| x.slice(2, Rows, 2u64));
+            assert!(lower(&dyn_sl, 0, &[(Rows, 2)], &device(Pins::default())).is_err());
+        }
+        rv(one(de, a3, |x| x.expand(1, 3u64)), &v1);
+        // Permute splits d1 below 4, outer at 4+.
+        rv(one(d4, a4, |x| x.permute(&[0, 2, 1, 3])), &v1);
     }
 }

@@ -3,4 +3,15 @@
 mod argmax;
 mod gather;
 mod program;
+mod reduce;
 mod rows;
+mod view;
+
+/// Picks 1 or 4 Neutron cores from work and knobs.
+pub(crate) fn pick_cores(work: usize, threshold: usize, max_cores: usize) -> usize {
+    if max_cores >= 4 && work >= threshold.max(4) {
+        4
+    } else {
+        1
+    }
+}
