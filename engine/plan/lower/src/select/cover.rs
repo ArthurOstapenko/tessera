@@ -617,7 +617,7 @@ impl<'a> Cover<'a> {
         }
         // A kernel the device cannot run is not a way.
         let platform = &self.device.platform;
-        if drafts.iter().any(|d| !d.kernel.needs().fits(platform)) {
+        if drafts.iter().any(|d| !d.kernel.fits(platform)) {
             return Err(Why::Platform);
         }
         Ok(())
@@ -862,7 +862,7 @@ impl<'a> Cover<'a> {
             && favorite.propose.at(self.tree, n).is_some_and(|drafts| {
                 let p = &self.device.platform;
                 let runs = |d: &Draft| {
-                    fits(d, kind) && d.kernel.needs().fits(p) && grid_mismatch(d, kind).is_none()
+                    fits(d, kind) && d.kernel.fits(p) && grid_mismatch(d, kind).is_none()
                 };
                 ways(drafts).into_iter().any(|w| w.iter().all(runs))
             });

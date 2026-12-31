@@ -632,6 +632,27 @@ impl KernelRef {
         }))
     }
 
+    /// Whether it launches generated text that `platform` cannot compile.
+    fn uncompiled(&self, platform: &LowerPlatform) -> bool {
+        Backend::named(&platform.backend).is_some_and(|b| !b.generated())
+            && !self.needs().compiler
+            && !self.crosses()
+            && self.runs_on() == ZoneKind::Gpu
+    }
+
+    /// Whether `platform` can run this kernel.
+    pub fn fits(&self, platform: &LowerPlatform) -> bool {
+        self.needs().fits(platform) && !self.uncompiled(platform)
+    }
+
+    /// Why `platform` cannot run this kernel, if it cannot.
+    pub fn mismatch(&self, platform: &LowerPlatform) -> Option<String> {
+        if self.uncompiled(platform) {
+            return Some(format!("{} needs hand-written text", platform.backend));
+        }
+        self.needs().mismatch(platform)
+    }
+
     /// Cached `(entry, source_hash, is_generated)` for this kernel.
     pub fn identity_info(&self) -> (Arc<str>, u64, bool) {
         self.0

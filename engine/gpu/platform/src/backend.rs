@@ -56,6 +56,8 @@ struct Facts {
     persistent: bool,
     /// Host memory the device reads in place.
     pins: bool,
+    /// The device compiles the kernel text that tessera generates.
+    generated: bool,
 }
 
 const FACTS: ByBackend<Facts> = ByBackend([
@@ -65,6 +67,7 @@ const FACTS: ByBackend<Facts> = ByBackend([
         define: "TESSERA_METAL",
         persistent: false,
         pins: true,
+        generated: true,
     },
     Facts {
         name: "cuda",
@@ -72,6 +75,7 @@ const FACTS: ByBackend<Facts> = ByBackend([
         define: "TESSERA_CUDA",
         persistent: true,
         pins: true,
+        generated: true,
     },
     Facts {
         name: "rocm",
@@ -79,6 +83,7 @@ const FACTS: ByBackend<Facts> = ByBackend([
         define: "TESSERA_HIP",
         persistent: true,
         pins: true,
+        generated: true,
     },
     Facts {
         name: "intel",
@@ -86,6 +91,7 @@ const FACTS: ByBackend<Facts> = ByBackend([
         define: "TESSERA_INTEL",
         persistent: false,
         pins: false,
+        generated: true,
     },
     Facts {
         name: "ax8860",
@@ -93,6 +99,7 @@ const FACTS: ByBackend<Facts> = ByBackend([
         define: "TESSERA_AX8860",
         persistent: false,
         pins: false,
+        generated: false,
     },
 ]);
 
@@ -142,6 +149,11 @@ impl Backend {
 
     pub fn pins(self) -> bool {
         FACTS[self].pins
+    }
+
+    /// Whether the device compiles generated kernel text.
+    pub fn generated(self) -> bool {
+        FACTS[self].generated
     }
 
     /// The backends a kernel file's extension allows.

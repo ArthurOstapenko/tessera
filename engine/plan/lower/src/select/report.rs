@@ -268,7 +268,7 @@ fn check_rule(
     let mut best_secs: Option<f64> = None;
     for way in ways(drafts) {
         let mismatch = |d: &Draft| {
-            let needs = d.kernel.needs().mismatch(platform);
+            let needs = d.kernel.mismatch(platform);
             needs.or_else(|| grid_mismatch(d, kind))
         };
         if let Some(err) = way.iter().find_map(mismatch) {
