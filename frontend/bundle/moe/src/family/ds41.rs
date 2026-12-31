@@ -673,10 +673,9 @@ pub(crate) fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
         return Ok(None);
     };
     let idx_path = ask.dir.join("model.safetensors.index.json");
-    if !idx_path.is_file() {
-        return Ok(None);
-    }
-    let idx: StIndex = serde_json::from_str(&std::fs::read_to_string(&idx_path)?)?;
+    let idx_text = std::fs::read_to_string(&idx_path)
+        .map_err(|e| format!("engram tables need {}: {e}", idx_path.display()))?;
+    let idx: StIndex = serde_json::from_str(&idx_text)?;
     let specs = engram_specs(eng)?;
     let tok = tessera_tokenize::hf::Hf::open_dir(ask.dir)?;
     let (mut token_map, cvocab) = tok.compressed_vocab()?;
