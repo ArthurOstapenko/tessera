@@ -20,6 +20,7 @@ const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// JSON-RPC error codes.
 const PARSE: i64 = -32700;
+const INVALID: i64 = -32600;
 const METHOD: i64 = -32601;
 const PARAMS: i64 = -32602;
 
@@ -182,12 +183,24 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The reply to one message. Notifications get none.
+/// The reply to one line, a message or a batch.
 pub fn answer(servers: &mut Servers, line: &str) -> Option<Value> {
     let message: Value = match serde_json::from_str(line) {
         Ok(message) => message,
         Err(e) => return Some(failure(Value::Null, PARSE, &e.to_string())),
     };
+    let Value::Array(batch) = message else {
+        return reply(servers, &message);
+    };
+    if batch.is_empty() {
+        return Some(failure(Value::Null, INVALID, "empty batch"));
+    }
+    let replies: Vec<Value> = batch.iter().filter_map(|m| reply(servers, m)).collect();
+    (!replies.is_empty()).then_some(Value::Array(replies))
+}
+
+/// The reply to one message. Notifications get none.
+fn reply(servers: &mut Servers, message: &Value) -> Option<Value> {
     let id = message.get("id")?.clone();
     let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
     let result = match message["method"].as_str().unwrap_or_default() {

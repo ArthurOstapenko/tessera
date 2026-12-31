@@ -1,7 +1,9 @@
 //! Compiled block openers: literal strings or regex patterns.
 
 use super::closer::{find_literals_for, tail_hold};
-use super::pattern::{opener_branches, split_opt_prefix, trailing_lookahead_literal};
+use super::pattern::{
+    literal_prefix, opener_branches, split_opt_prefix, trailing_lookahead_literal, unescape_lit,
+};
 use super::spec::Strings;
 use fancy_regex::Regex;
 use std::collections::BTreeMap;
@@ -20,6 +22,8 @@ pub(super) enum Opener {
         regex: Box<Regex>,
         /// `regex` or empty, so searches stop at byte zero.
         at_zero: Option<Box<Regex>>,
+        /// Literal after `prefix` and optional whitespace.
+        next_lit: Option<String>,
     },
 }
 
@@ -37,6 +41,7 @@ impl Opener {
             };
             let regex = Box::new(Regex::new(&pat)?);
             let at_zero = Regex::new(&format!("(?:{pat})|()")).ok().map(Box::new);
+            let next_lit = ws_literal(&pat, &prefix);
             return Ok(Some(Opener::Pattern {
                 opt_prefix,
                 prefix,
@@ -45,6 +50,7 @@ impl Opener {
                 alt_needles,
                 regex,
                 at_zero,
+                next_lit,
             }));
         }
         let mut opens = open.map(Strings::list).unwrap_or_default();
@@ -83,22 +89,39 @@ impl Opener {
             Opener::Pattern {
                 opt_prefix: None,
                 prefix,
-                lead_ws,
+                next_lit,
                 ..
-            } if !prefix.is_empty() => text.find(prefix.as_str()).map(|at| {
-                (
-                    if *lead_ws {
-                        text[..at].trim_end().len()
-                    } else {
-                        at
-                    },
-                    0,
-                )
-            }),
+            } if !prefix.is_empty() => {
+                // A hit that may still match waits for more text.
+                for (at, hit) in self.hits(text) {
+                    if next_lit.is_none() || self.strip(&text[at..]).is_some() {
+                        return Some((at, 0));
+                    }
+                    if !eof && !self.dead(&text[hit..]) {
+                        return None;
+                    }
+                }
+                None
+            }
             Opener::Pattern { regex, .. } => {
                 regex.find(text).ok().flatten().map(|m| (m.start(), 0))
             }
         }
+    }
+
+    /// At eof, also a literal cut before trailing whitespace.
+    pub(super) fn find_cut(&self, text: &str, eof: bool) -> Option<(usize, usize)> {
+        let found = self.find_for(text, eof);
+        let (Opener::Literal(opens), None, true) = (self, found, eof) else {
+            return found;
+        };
+        let len = opens
+            .iter()
+            .map(|s| s.trim_end())
+            .filter(|h| !h.is_empty() && text.ends_with(h))
+            .map(str::len)
+            .max()?;
+        Some((text.len() - len, len))
     }
 
     /// Trailing bytes held to match this opener across chunks.
@@ -113,6 +136,7 @@ impl Opener {
                 prefix,
                 lead_ws,
                 alt_needles,
+                next_lit,
                 ..
             } => {
                 let mut needles: Vec<&str> = alt_needles.iter().map(String::as_str).collect();
@@ -123,6 +147,11 @@ impl Opener {
                     needles.push(opt.as_str());
                 }
                 let mut keep = tail_hold(buf, &needles);
+                if next_lit.is_some()
+                    && let Some((at, _)) = self.hits(buf).find(|&(_, hit)| !self.dead(&buf[hit..]))
+                {
+                    keep = keep.max(buf.len() - at);
+                }
                 if *lead_ws && !prefix.is_empty() {
                     keep = buf.len() - buf[..buf.len() - keep].trim_end().len();
                 }
@@ -202,4 +231,62 @@ impl Opener {
             }
         }
     }
+
+    /// Call start, at each prefix hit when `strict`.
+    pub(super) fn call_at(&self, text: &str, eof: bool, strict: bool) -> Option<usize> {
+        if strict && let Some((at, _)) = self.hits(text).next() {
+            return Some(at);
+        }
+        self.find_for(text, eof).map(|(at, _)| at)
+    }
+
+    /// Prefix hits as `(start, at)`, start before leading whitespace.
+    fn hits<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let (prefix, lead_ws) = match self {
+            Opener::Pattern {
+                opt_prefix: None,
+                prefix,
+                lead_ws,
+                ..
+            } => (prefix.as_str(), *lead_ws),
+            Opener::Pattern { .. } | Opener::Literal(_) => ("", false),
+        };
+        let mut from = 0;
+        std::iter::from_fn(move || {
+            if prefix.is_empty() {
+                return None;
+            }
+            let at = from + text[from..].find(prefix)?;
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+            let start = if lead_ws {
+                text[..at].trim_end().len()
+            } else {
+                at
+            };
+            Some((start, at))
+        })
+    }
+
+    /// Whether the opener cannot match at this prefix hit.
+    fn dead(&self, hit: &str) -> bool {
+        let Opener::Pattern {
+            prefix,
+            next_lit: Some(lit),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let rest = hit[prefix.len()..].trim_start();
+        !rest.is_empty() && !rest.starts_with(lit.as_str()) && !lit.starts_with(rest)
+    }
+}
+
+/// The literal `pat` needs after its prefix and `\s*`.
+fn ws_literal(pat: &str, prefix: &str) -> Option<String> {
+    let rest = pat.strip_prefix("\\s*").unwrap_or(pat);
+    let (head, tail) = rest.split_once("\\s*")?;
+    let lit = literal_prefix(tail);
+    let fits = unescape_lit(head)? == prefix && !lit.starts_with(char::is_whitespace);
+    (fits && !lit.is_empty()).then_some(lit)
 }

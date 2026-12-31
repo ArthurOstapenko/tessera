@@ -764,7 +764,7 @@ impl<'a> ResponseStream<'a> {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
-        let open = spec.open.find_for(&self.buf, eof).map(|(at, _)| at);
+        let open = spec.open.call_at(&self.buf, eof, true);
         let close = spec
             .outer
             .as_ref()
@@ -845,7 +845,7 @@ impl<'a> ResponseStream<'a> {
             pick(at, len, Hit::Stop);
         }
         if let Some(t) = &self.parser.thinking
-            && let Some((at, skip)) = t.open.find_for(&self.buf, eof)
+            && let Some((at, skip)) = t.open.find_cut(&self.buf, eof)
         {
             pick(at, skip, Hit::Thinking);
         }
@@ -863,7 +863,7 @@ impl<'a> ResponseStream<'a> {
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
-            && let Some((at, _)) = t.open.find_for(&self.buf, eof)
+            && let Some(at) = t.open.call_at(&self.buf, eof, self.bad_call.is_some())
         {
             // Keep opener bytes for matching when the block closes.
             pick(at, 0, Hit::ToolCall);

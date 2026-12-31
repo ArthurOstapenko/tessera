@@ -595,6 +595,21 @@
     },
     {
       "kind": "parse",
+      "name": "gemma4_thought_cut",
+      "parser": {
+        "format": "gemma4"
+      },
+      "chunks": [
+        "<|channel>",
+        "thought"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning_tokens": 2
+      }
+    },
+    {
+      "kind": "parse",
       "name": "gemma4_unclosed_string_keeps_next_call",
       "parser": {
         "format": "gemma4"
@@ -1798,6 +1813,20 @@
             "arguments": {}
           }
         ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen3_think_cut",
+      "parser": {
+        "format": "qwen3"
+      },
+      "chunks": [
+        "<think>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning_tokens": 1
       }
     },
     {

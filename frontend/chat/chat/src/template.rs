@@ -387,13 +387,12 @@ fn tojson(value: &Value, kwargs: Kwargs) -> Result<Value, minijinja::Error> {
     Ok(Value::from_safe_string(escape_ascii(&text)))
 }
 
-/// Removes Hugging Face `generation` training-mask block tags.
-fn strip_generation(source: String) -> String {
+/// Swaps Hugging Face `generation` tags for `if true` blocks.
+fn swap_generation(source: String) -> String {
     if !source.contains("generation") {
         return source;
     }
-    let mut out: Option<String> = None;
-    let mut copied = 0;
+    let mut out = String::with_capacity(source.len());
     let mut pos = 0;
     while let Some(rel) = source[pos..].find("{%") {
         let start = pos + rel;
@@ -403,20 +402,17 @@ fn strip_generation(source: String) -> String {
         let tag_end = start + 2 + end + 2;
         let inner = source[start + 2..start + 2 + end]
             .trim_matches(|c: char| c.is_whitespace() || c == '-');
-        if matches!(inner, "generation" | "endgeneration") {
-            let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
-            buf.push_str(&source[copied..start]);
-            copied = tag_end;
+        let tag = &source[start..tag_end];
+        out.push_str(&source[pos..start]);
+        match inner {
+            "generation" => out.push_str(&tag.replacen(inner, "if true", 1)),
+            "endgeneration" => out.push_str(&tag.replacen(inner, "endif", 1)),
+            _ => out.push_str(tag),
         }
         pos = tag_end;
     }
-    match out {
-        Some(mut buf) => {
-            buf.push_str(&source[copied..]);
-            buf
-        }
-        None => source,
-    }
+    out.push_str(&source[pos..]);
+    out
 }
 
 /// Strings forbidden in chat templates and probe output.
@@ -588,18 +584,18 @@ impl Template {
                 ))
             },
         );
-        let stripped = strip_generation(source);
+        let source = swap_generation(source);
         let flags = Flags {
             tool_prompt: false,
-            has_developer: stripped.contains("developer"),
-            closes_open_think: !stripped.contains("enable_thinking")
-                && (stripped.contains("<think>") || crate::dialect::has_think_slot(&stripped)),
-            effort_header: crate::dialect::effort_header(&stripped)?,
-            effort: crate::EffortStyle::of(&stripped),
+            has_developer: source.contains("developer"),
+            closes_open_think: !source.contains("enable_thinking")
+                && (source.contains("<think>") || crate::dialect::has_think_slot(&source)),
+            effort_header: crate::dialect::effort_header(&source)?,
+            effort: crate::EffortStyle::of(&source),
             content_format: crate::parts::ContentFormat::Auto,
             parts_roles: crate::parts::RoleMask::default(),
         };
-        env.add_template_owned("chat", stripped)?;
+        env.add_template_owned("chat", source)?;
         let mut tmpl = Self {
             kind: Kind::Jinja(Box::new(env)),
             bos_token: None,

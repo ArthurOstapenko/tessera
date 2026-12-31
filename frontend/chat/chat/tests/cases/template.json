@@ -675,6 +675,24 @@
     },
     {
       "kind": "render",
+      "name": "generation_own_line_tags",
+      "template": "{% for m in messages %}\n    {% generation %}\n{{ m.role }}: {{ m.content }}\n    {% endgeneration %}\n{% endfor %}",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        },
+        {
+          "role": "assistant",
+          "content": "ok"
+        }
+      ],
+      "want": {
+        "text": "user: hi\nassistant: ok\n"
+      }
+    },
+    {
+      "kind": "render",
       "name": "generation_plain_word",
       "template": "next generation: {{ messages[0].content }}",
       "messages": [
@@ -685,6 +703,24 @@
       ],
       "want": {
         "text": "next generation: ok"
+      }
+    },
+    {
+      "kind": "render",
+      "name": "generation_trim_tags",
+      "template": "{% for m in messages %}[ {%- generation -%} {{ m.role }} {%- endgeneration -%} ]{% endfor %}",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        },
+        {
+          "role": "assistant",
+          "content": "ok"
+        }
+      ],
+      "want": {
+        "text": "[user][assistant]"
       }
     },
     {
@@ -1701,20 +1737,6 @@
       "clock": "2026-03-04T10:00:00+00:00[UTC]",
       "want": {
         "text": "04 March 2026"
-      }
-    },
-    {
-      "kind": "render",
-      "name": "strips_generation_tags",
-      "template": "{% for m in messages %}{%- generation %}{{ m.content }}{%- endgeneration %}{% endfor %}",
-      "messages": [
-        {
-          "role": "assistant",
-          "content": "ok"
-        }
-      ],
-      "want": {
-        "text": "ok"
       }
     },
     {

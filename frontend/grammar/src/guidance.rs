@@ -19,14 +19,26 @@ impl TokenizerEnv for Env {
         &self.trie
     }
 
+    /// Special token text stays text: llguidance applies raw token bytes.
     fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        self.encode(s, TokTrie::decode_raw)
+    }
+
+    fn tokenize_bytes_special(&self, s: &[u8]) -> Vec<TokenId> {
+        self.encode(s, TokTrie::decode)
+    }
+}
+
+impl Env {
+    /// Hf ids, or greedy ids when `decode` changes the bytes.
+    fn encode(&self, s: &[u8], decode: fn(&TokTrie, &[TokenId]) -> Vec<u8>) -> Vec<TokenId> {
         // Forced bytes may end inside a character.
         let valid = std::str::from_utf8(s).map_or_else(|e| e.valid_up_to(), |_| s.len());
         let (text, rest) = s.split_at(valid);
         let text = std::str::from_utf8(text).unwrap_or_default();
         let mut ids = self.hf.encode(text).unwrap_or_default();
-        // A normalizer may change the bytes.
-        if self.trie.decode(&ids) != text.as_bytes() {
+        // A normalizer or a special token may change the bytes.
+        if decode(&self.trie, &ids) != text.as_bytes() {
             ids = self.trie.greedy_tokenize(text.as_bytes());
         }
         ids.extend(self.trie.greedy_tokenize(rest));
@@ -88,7 +100,7 @@ impl Vocab {
 
     /// Ids for `bytes`, even when they end inside a character.
     pub fn tokenize(&self, bytes: &[u8]) -> Vec<u32> {
-        self.factory.tok_env().tokenize_bytes(bytes)
+        self.factory.tok_env().tokenize_bytes_special(bytes)
     }
 
     /// Answers that match a JSON schema.
@@ -112,7 +124,7 @@ impl Vocab {
     }
 
     fn matcher(&self, grammar: TopLevelGrammar) -> Result<Matcher, Error> {
-        let parser = self.factory.create_parser(grammar)?;
+        let parser = self.factory.create_parser(grammar).map_err(untraced)?;
         Ok(Matcher {
             inner: llguidance::Matcher::new(Ok(parser)),
             stops: self.stops.clone(),
@@ -198,4 +210,13 @@ impl Matcher {
     pub fn stopped(&self) -> bool {
         self.inner.is_stopped()
     }
+}
+
+/// Drops the backtrace llguidance adds to a caught panic.
+fn untraced(e: impl std::fmt::Display) -> Error {
+    let mut text = e.to_string();
+    if let Some(at) = text.find("\n<backtrace>") {
+        text.truncate(at);
+    }
+    text.into()
 }
