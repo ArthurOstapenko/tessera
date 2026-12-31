@@ -11,6 +11,7 @@ default = []
 cuda = ["tessera-engine/cuda"]
 rocm = ["tessera-engine/rocm"]
 intel = ["tessera-engine/intel"]
+ax8860 = ["tessera-engine/ax8860"]
 # Answers held to a JSON format, through llguidance.
 guided = ["dep:tessera-grammar", "tessera-grammar/llguidance"]
 

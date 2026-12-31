@@ -18,6 +18,7 @@ tern = ["tessera-command/tern"]
 cuda = ["tessera-command/cuda"]
 rocm = ["tessera-command/rocm"]
 intel = ["tessera-command/intel"]
+ax8860 = ["tessera-command/ax8860"]
 
 [dependencies]
 tessera-command = { workspace = true, default-features = false }

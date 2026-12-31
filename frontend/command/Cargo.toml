@@ -15,6 +15,7 @@ tern = ["dep:tessera-tern"]
 cuda = ["tessera-serve/cuda"]
 rocm = ["tessera-serve/rocm"]
 intel = ["tessera-serve/intel"]
+ax8860 = ["tessera-serve/ax8860"]
 
 [dependencies]
 include_dir = "0.7"

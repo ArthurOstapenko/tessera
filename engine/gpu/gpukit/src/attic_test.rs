@@ -37,7 +37,6 @@ impl Vmm for MockVmm {
     fn granularity(&self) -> Option<usize> {
         self.gran
     }
-
     fn import_fd(&self, fd: i32) -> Result<u64, String> {
         if self.fail_import || fd < 0 {
             return Err("mock import failed".into());
@@ -46,42 +45,34 @@ impl Vmm for MockVmm {
         *h += 1;
         Ok(*h)
     }
-
     fn create(&self, _size: usize) -> Result<u64, String> {
         let mut h = self.next_h.borrow_mut();
         *h += 1;
         Ok(*h)
     }
-
     fn release(&self, _handle: u64) {}
-
     fn reserve(&self, size: usize, _align: usize) -> Result<u64, String> {
         let mut va = self.next_va.borrow_mut();
         let out = *va;
         *va += size as u64 + SLICE as u64;
         Ok(out)
     }
-
     fn free_va(&self, va: u64, size: usize) {
         self.freed_va.borrow_mut().push((va, size));
     }
-
     fn map(&self, va: u64, size: usize, _handle: u64) -> Result<(), String> {
         self.mapped.borrow_mut().push((va, size));
         Ok(())
     }
-
     fn unmap(&self, va: u64, size: usize) {
         self.unmapped.borrow_mut().push((va, size));
     }
-
     fn set_access(&self, _va: u64, size: usize) -> Result<(), String> {
         if self.fail_whole_access && size > 6 * SLICE {
             return Err("cross-segment access refused".into());
         }
         Ok(())
     }
-
     fn sync(&self) {
         *self.syncs.borrow_mut() += 1;
     }

@@ -18,6 +18,7 @@ default = []
 cuda = ["tessera-engine/cuda", "tessera-tasks/cuda"]
 rocm = ["tessera-engine/rocm", "tessera-tasks/rocm"]
 intel = ["tessera-engine/intel", "tessera-tasks/intel"]
+ax8860 = ["tessera-engine/ax8860", "tessera-tasks/ax8860"]
 # `response_format` through llguidance. Needs `--guided` at start.
 guided = ["tessera-tasks/guided"]
 

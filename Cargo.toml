@@ -90,6 +90,7 @@ tessera-dl = { path = "engine/gpu/dl" }
 tessera-ax8860 = { path = "engine/gpu/ax8860" }
 tessera-ax8860-attention = { path = "engine/rules/ax8860-attention" }
 tessera-ax8860-axk = { path = "engine/rules/ax8860-axk" }
+tessera-ax8860-rt = { path = "engine/gpu/ax8860-rt" }
 tessera-ax8860-linear = { path = "engine/rules/ax8860-linear" }
 tessera-ax8860-rows = { path = "engine/rules/ax8860-rows" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }

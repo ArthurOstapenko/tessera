@@ -33,15 +33,26 @@ pub fn available() -> Option<Backend> {
     if cfg!(target_os = "macos") {
         return Some(Backend::Metal);
     }
-    // Runtimes load only at dispatch, unless both are built.
-    match (cfg!(feature = "cuda"), cfg!(feature = "rocm")) {
-        (true, true) if !cuda_ready() && rocm_ready() => Some(Backend::Rocm),
-        (true, _) => Some(Backend::Cuda),
-        (false, true) => Some(Backend::Rocm),
-        (false, false) if cfg!(feature = "intel") => Some(Backend::Intel),
-        (false, false) if cfg!(feature = "ax8860") => Some(Backend::Ax8860),
-        (false, false) => None,
+    let built_list = [
+        (cfg!(feature = "cuda"), Backend::Cuda),
+        (cfg!(feature = "rocm"), Backend::Rocm),
+        (cfg!(feature = "intel"), Backend::Intel),
+        (cfg!(feature = "ax8860"), Backend::Ax8860),
+    ];
+    let count = built_list.iter().filter(|(on, _)| *on).count();
+    if count == 0 {
+        return None;
     }
+    if count == 1 {
+        return built_list.iter().find(|(on, _)| *on).map(|(_, b)| *b);
+    }
+    // Probe built runtimes in priority order when multiple exist.
+    for &(on, backend) in &built_list {
+        if on && ready(backend) {
+            return Some(backend);
+        }
+    }
+    built_list.iter().find(|(on, _)| *on).map(|(_, b)| *b)
 }
 
 /// Whether `backend` can run kernels here.

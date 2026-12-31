@@ -1,12 +1,7 @@
 //! Helpers for the backends whose runtimes load at run time.
 
 /// Opens a library once per process. `fail` words the error.
-#[cfg(any(
-    feature = "cuda",
-    feature = "rocm",
-    feature = "intel",
-    feature = "ax8860"
-))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "intel",))]
 pub(crate) fn once<T>(
     cell: &'static std::sync::OnceLock<Result<T, String>>,
     open: impl FnOnce() -> Result<T, String>,
