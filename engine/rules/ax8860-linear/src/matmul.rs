@@ -36,15 +36,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = elements / k;
     // Kernels use 1 or 4 cores. Each needs a product.
     let cores = if n.div_ceil(JOB_OUTPUTS) < 4 { 1 } else { 4 };
-    let params = [
+    let mut params = vec![
         ("n_cores", cores),
-        ("batch", m),
         ("inputs", k),
         ("outputs", n),
         ("fp32_inputs", usize::from(!is_bf16(x_form)?)),
         ("fp32_results", usize::from(!is_bf16(node.form)?)),
     ];
-    // Each segment loads the weights again.
+    // OCM limits both the loads and the microcode.
+    let products = n.div_ceil(JOB_OUTPUTS).div_ceil(cores);
+    let mut fit = |knob, most, small: &[_]| {
+        let (_, value) = KERNEL.largest(&[&params[..], small].concat(), knob, most)?;
+        params.push((knob, value));
+        Some(())
+    };
+    let one = [("batch", 1), ("rows", 1), ("each", 1)];
+    fit("joined", k.div_ceil(JOB_INPUTS), &one)?;
+    fit("each", products, &one[..2])?;
+    params.push(("batch", m));
+    // Each block of rows loads the weights again.
     let (text, rows) = KERNEL.largest(&params, "rows", m.min(MAX_ROWS))?;
     let weight_loads = m.div_ceil(rows);
     let load = Load {
