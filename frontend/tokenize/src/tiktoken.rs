@@ -75,11 +75,10 @@ pub(crate) fn bpe_document(
     let mut by_rank: Vec<(&Vec<u8>, u32)> = ranks.iter().map(|(t, r)| (t, *r)).collect();
     by_rank.sort_unstable_by_key(|(_, r)| *r);
     let (mut vocab, mut merges) = (Map::with_capacity(by_rank.len() + added.len()), Vec::new());
-    if offset > 0 {
-        for entry in &added {
-            if let (Some(content), Some(id)) = (entry["content"].as_str(), entry["id"].as_u64()) {
-                vocab.insert(content.to_string(), json!(id));
-            }
+    // Added tokens keep their ids only inside the vocabulary.
+    for entry in &added {
+        if let (Some(content), Some(id)) = (entry["content"].as_str(), entry["id"].as_u64()) {
+            vocab.insert(content.to_string(), json!(id));
         }
     }
     for (token, rank) in by_rank {
