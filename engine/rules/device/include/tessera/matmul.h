@@ -75,17 +75,21 @@ TESSERA_FN u32 smem_addr(const void* p) {
 template <u32 OFF = 0u>
 TESSERA_FN u32 lds_u32(u32 a) {
     u32 v;
-    if constexpr (OFF == 0u) asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
-    else asm("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF));
+    if constexpr (OFF == 0u) {
+        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a) : "memory");
+    } else {
+        asm volatile("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF) : "memory");
+    }
     return v;
 }
 template <u32 OFF = 0u>
 TESSERA_FN uint2 lds_v2_u32(u32 a) {
     uint2 v;
     if constexpr (OFF == 0u) {
-        asm("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a));
+        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a) : "memory");
     } else {
-        asm("ld.shared.v2.u32 {%0,%1}, [%2 + %3];" : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF));
+        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2 + %3];"
+                     : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF) : "memory");
     }
     return v;
 }
@@ -93,9 +97,10 @@ template <u32 OFF = 0u>
 TESSERA_FN float2 lds_v2_f32(u32 a) {
     float2 v;
     if constexpr (OFF == 0u) {
-        asm("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a));
+        asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a) : "memory");
     } else {
-        asm("ld.shared.v2.f32 {%0,%1}, [%2 + %3];" : "=f"(v.x), "=f"(v.y) : "r"(a), "n"(OFF));
+        asm volatile("ld.shared.v2.f32 {%0,%1}, [%2 + %3];"
+                     : "=f"(v.x), "=f"(v.y) : "r"(a), "n"(OFF) : "memory");
     }
     return v;
 }

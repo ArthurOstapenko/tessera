@@ -103,11 +103,21 @@ static __device__ __forceinline__ void r2a_scatter(const float acc[NT][4], float
 #if R2A_SM120
 static __device__ __forceinline__ u32 r2a_sm(const void* p) { return static_cast<u32>(__cvta_generic_to_shared(p)); }
 template <u32 OFF = 0u> static __device__ __forceinline__ u32 r2a_lds1(u32 a) {
-    u32 v; if constexpr (OFF == 0u) asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
-    else asm("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF)); return v;
+    u32 v;
+    if constexpr (OFF == 0u) asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a) : "memory");
+    else asm volatile("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF) : "memory");
+    return v;
 }
-static __device__ __forceinline__ uint2 r2a_lds2(u32 a) { uint2 v; asm("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a)); return v; }
-static __device__ __forceinline__ float2 r2a_ldsf2(u32 a) { float2 v; asm("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a)); return v; }
+static __device__ __forceinline__ uint2 r2a_lds2(u32 a) {
+    uint2 v;
+    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a) : "memory");
+    return v;
+}
+static __device__ __forceinline__ float2 r2a_ldsf2(u32 a) {
+    float2 v;
+    asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a) : "memory");
+    return v;
+}
 // Zero-initialized s8 m16n8k32 MMA.
 static __device__ __forceinline__ void r2a_mma_z(int d[4], const u32 a[4], uint2 b) {
     u32 z = 0u;
