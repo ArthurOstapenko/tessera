@@ -983,3 +983,16 @@ pub(super) fn draft_path<'a>(
         other => std::path::Path::new(other.unwrap_or_default()),
     }
 }
+
+/// Builds the digit vocabulary for progression suffix bypass.
+pub(super) fn prog_vocab(
+    generate: &tessera_tasks::Generate,
+) -> Option<Arc<tessera_engine::ProgVocab>> {
+    let tok = &generate.tokenizer;
+    let digits = tok
+        .digits()
+        .into_iter()
+        .map(|id| (id, tok.decode(&[id])))
+        .collect();
+    tessera_engine::ProgVocab::from_digits(&digits).map(Arc::new)
+}

@@ -3,7 +3,8 @@
 use crate::batch_spec::tuned::draft_temp_cap_of;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{check_solo_init, run_dflash_req, spec_entry};
-use crate::suffix::MtpPolicy;
+use crate::suffix::{MtpPolicy, ProgVocab};
+use std::sync::Arc;
 use tessera_engine_hooks::{Error, Hooks};
 use tessera_speculate_core::follow::SoloKept;
 use tessera_speculate_draft::Drafter;
@@ -92,6 +93,12 @@ impl<'a> Speculate<'a> {
         self.kept = Some(SoloKept::new(t));
         true
     }
+
+    /// Attaches a digit vocabulary for progression suffix bypass.
+    pub fn with_prog_vocab(mut self, vocab: Option<Arc<ProgVocab>>) -> Self {
+        self.policy.prog_vocab = vocab;
+        self
+    }
 }
 
 fn apply_dflash_live(
@@ -113,6 +120,8 @@ spec_entry!(
     draft_temp_cap = draft_temp_cap,
     tree = tree,
     |s, t, req, pol, emit| {
+        let mut pol = pol;
+        pol.prog_vocab = s.policy.prog_vocab.clone();
         let (sp, ov, kept) = (&mut s.policy.spec, s.dflash_overlap, s.kept.as_mut());
         run_dflash_req(t, s.drafter, sp, req, (pol, ov), kept, emit)
     }

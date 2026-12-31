@@ -77,7 +77,7 @@ pub use tessera_engine_hooks::{
 };
 pub use tessera_speculate::{
     BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftProbe, Drafter, DualSelector,
-    DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
+    DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, ProgVocab, SpecLen, SpecStats, Speculate,
     is_live_spec,
 };
 pub use tessera_speculate_flash::{BatchDFlash, BatchDfly};

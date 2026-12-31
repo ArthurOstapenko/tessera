@@ -310,6 +310,7 @@ fn mtp_policy_wide_codec() {
             draft_off: wc == 0,
             residual: wc != 25,
             wide_conf: wc,
+            prog_vocab: None,
         };
         let mut w = Writer(Vec::new());
         pol.encode(&mut w);

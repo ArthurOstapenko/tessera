@@ -524,7 +524,7 @@ impl BatchMtp<'_> {
             return None;
         }
         let (act, drop_before) = (&mut s.seq, pre.drop_before);
-        act.suffix = crate::suffix::SuffixState::new(self.core.suffix, &act.history);
+        act.suffix = self.core.suffix_state(self.core.suffix, &act.history);
         let n = act.start;
         let avail = usize::from(!self.core.draft_off) * act.room(self.core.max_ctx);
         let peer = self.draft.peer();

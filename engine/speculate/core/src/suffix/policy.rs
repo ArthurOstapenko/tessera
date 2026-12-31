@@ -1,7 +1,8 @@
 //! Solo DFlash suffix wrapper and MTP policy codec.
 
-use super::{SuffixCfg, SuffixState};
+use super::{ProgVocab, SuffixCfg, SuffixState};
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
+use std::sync::Arc;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Hooks, TapsBuf};
 use tessera_run::Run;
@@ -27,7 +28,7 @@ impl DFlashSuffix {
         let mut history = Vec::with_capacity(prompt.len() + 1);
         history.extend_from_slice(prompt);
         history.push(anchor);
-        let suffix = SuffixState::new(policy.suffix, &history);
+        let suffix = SuffixState::new(policy.suffix, &history).with_prog_vocab(policy.prog_vocab);
         Self {
             state: DFlashState::new(ctx_pos, skip, taps, policy.spec, max_stage_rows),
             history,
@@ -131,6 +132,7 @@ pub struct MtpPolicy {
     pub draft_off: bool,
     pub residual: bool,
     pub wide_conf: usize,
+    pub prog_vocab: Option<Arc<ProgVocab>>,
 }
 
 impl MtpPolicy {
@@ -142,6 +144,7 @@ impl MtpPolicy {
             draft_off: false,
             residual: true,
             wide_conf: DEFAULT_WIDE_CONF,
+            prog_vocab: None,
         }
     }
 
@@ -202,6 +205,7 @@ impl MtpPolicy {
             draft_off: flags & 1 != 0,
             residual: flags & 2 != 0,
             wide_conf,
+            prog_vocab: None,
         })
     }
 }

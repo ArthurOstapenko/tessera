@@ -3,7 +3,8 @@
 use crate::solo::run_mtp_req;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{check_solo_init, spec_entry};
-use crate::suffix::MtpPolicy;
+use crate::suffix::{MtpPolicy, ProgVocab};
+use std::sync::Arc;
 use tessera_engine_hooks::{Error, Hooks};
 use tessera_speculate_draft::MtpDrafter;
 
@@ -53,19 +54,29 @@ impl<'a> MtpSpeculate<'a> {
         self.policy.apply_knobs(&boot, &knob);
         self
     }
+
+    /// Attaches a digit vocabulary for progression suffix bypass.
+    pub fn with_prog_vocab(mut self, vocab: Option<Arc<ProgVocab>>) -> Self {
+        self.policy.prog_vocab = vocab;
+        self
+    }
 }
 
 spec_entry!(
     MtpSpeculate<'a>,
     MtpPolicy,
     policy,
-    |s, target, req, pol, emit| run_mtp_req(
-        target,
-        s.drafter,
-        s.depth,
-        &mut s.policy.spec,
-        req,
-        pol,
-        emit
-    )
+    |s, target, req, pol, emit| {
+        let mut pol = pol;
+        pol.prog_vocab = s.policy.prog_vocab.clone();
+        run_mtp_req(
+            target,
+            s.drafter,
+            s.depth,
+            &mut s.policy.spec,
+            req,
+            pol,
+            emit,
+        )
+    }
 );

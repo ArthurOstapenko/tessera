@@ -2,7 +2,7 @@
 use crate::spec_len::{
     BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, SpecStats, StepTiming,
 };
-use crate::suffix::{DEFAULT_WIDE_CONF, SuffixState};
+use crate::suffix::DEFAULT_WIDE_CONF;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
@@ -247,7 +247,7 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
             .core
             .suffix
             .when(act.guided.is_none() && act.request.min_tokens == 0);
-        act.suffix = SuffixState::new(suf_cfg, &act.history);
+        act.suffix = self.core.suffix_state(suf_cfg, &act.history);
         let mut rates = self.cfg.adaptive.new_slot();
         rates.scan(self.cfg.adaptive.tokens(), &[anchor]);
         let mut skip = BatchSkip::new(slot, tap_start - d_base, drafter.stage_cap());

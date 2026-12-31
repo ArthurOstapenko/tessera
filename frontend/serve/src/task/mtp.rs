@@ -24,7 +24,7 @@ use tessera_engine::progress::Progress;
 use tessera_engine::{
     BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftAllowance, Drafter,
     DualSelector, DualSpeculate, Engine, Graph, Knobs, ModeTokens, MtpDrafter, MtpSpeculate, Pins,
-    Place, PleConfig, Probe, Recipe, Settings, SpecLen,
+    Place, PleConfig, Probe, ProgVocab, Recipe, Settings, SpecLen,
 };
 use tessera_tasks::Generate;
 
@@ -331,7 +331,8 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
             .map_err(err)?
             .with_spec_len(sl)
             .with_knobs(knob)
-            .with_mode_tokens(modes);
+            .with_mode_tokens(modes)
+            .with_prog_vocab(super::prog_vocab(&served.generate));
         if let Some(rows) = o.max_batch_rows {
             batch = batch.with_prefill_chunk(rows);
         }
@@ -445,14 +446,14 @@ fn mtp_batch<'a>(
     load: &Load,
     engine: &'a mut Engine,
     drafter: &'a mut MtpDrafter,
-    cap: usize,
-    sl: &SpecLen,
+    (cap, sl, prog): (usize, &SpecLen, Option<Arc<ProgVocab>>),
 ) -> Result<BatchMtp<'a>, String> {
     let knob = engine.knob_reader();
     let batch = BatchMtp::new(engine, drafter, cap)
         .map_err(|e| e.to_string())?
         .with_spec_len(sl.clone())
-        .with_knobs(knob);
+        .with_knobs(knob)
+        .with_prog_vocab(prog);
     Ok(batch_options(load, batch))
 }
 
@@ -460,14 +461,14 @@ fn mtp_solo<'a>(
     o: &Options,
     engine: &'a mut Engine,
     drafter: &'a mut MtpDrafter,
-    depth: usize,
-    sl: &SpecLen,
+    (depth, sl, prog): (usize, &SpecLen, Option<Arc<ProgVocab>>),
 ) -> Result<MtpSpeculate<'a>, String> {
     let knob = engine.knob_reader();
     let mut spec = MtpSpeculate::new(engine, drafter, depth)
         .map_err(|e| e.to_string())?
         .with_spec_len(sl.clone())
-        .with_knobs(knob);
+        .with_knobs(knob)
+        .with_prog_vocab(prog);
     if let Some(rows) = o.max_batch_rows {
         spec = spec.with_prefill_chunk(rows);
     }
@@ -506,11 +507,12 @@ fn serve_mtp(
         true,
         o.slots == 1 && mtp_auto(load),
     ));
+    let prog = super::prog_vocab(&served.generate);
     if o.ranks.follows() {
         load.ready();
         let followed = match batched {
-            true => mtp_batch(load, &mut engine, &mut drafter, cap, &sl)?.follow(),
-            false => mtp_solo(o, &mut engine, &mut drafter, depth, &sl)?.follow(),
+            true => mtp_batch(load, &mut engine, &mut drafter, (cap, &sl, prog))?.follow(),
+            false => mtp_solo(o, &mut engine, &mut drafter, (depth, &sl, prog))?.follow(),
         };
         return followed.map_err(|e| e.to_string());
     }
@@ -519,11 +521,11 @@ fn serve_mtp(
     loop {
         let asked = match batched {
             true => {
-                let mut b = mtp_batch(load, &mut engine, &mut drafter, cap, &sl)?;
+                let mut b = mtp_batch(load, &mut engine, &mut drafter, (cap, &sl, prog.clone()))?;
                 drive_tuned(&mut b, &mut jobs, tuner.as_deref(), load.priority.as_ref())?
             }
             false => {
-                let mut s = mtp_solo(o, &mut engine, &mut drafter, depth, &sl)?;
+                let mut s = mtp_solo(o, &mut engine, &mut drafter, (depth, &sl, prog.clone()))?;
                 serve_tuned(
                     settings,
                     &mut jobs,
@@ -975,7 +977,8 @@ pub(super) fn open_dual_at(
         let knob = engine.knob_reader();
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
             .map_err(|e| e.to_string())?
-            .with_knobs(knob);
+            .with_knobs(knob)
+            .with_prog_vocab(super::prog_vocab(&served.generate));
         let mut batch = batch_options(load, batch);
         drive_batch(load, &mut batch, served)?;
     } else {

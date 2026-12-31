@@ -10,7 +10,6 @@ use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 use tessera_speculate_draft::DraftBatch;
 
 use crate::spec_len::StepTiming;
-use crate::suffix::SuffixState;
 use std::time::Instant;
 use tessera_engine_hooks::notify_kept;
 use tessera_speculate::round::{
@@ -452,7 +451,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             .core
             .suffix
             .when(act.guided.is_none() && act.request.min_tokens == 0);
-        act.suffix = SuffixState::new(suf_cfg, &act.history);
+        act.suffix = r.core.suffix_state(suf_cfg, &act.history);
         let draft_k = r.draft.drafter.draft_k();
         let avail = if r.core.draft_off {
             0

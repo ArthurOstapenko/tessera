@@ -2,11 +2,13 @@
 
 use crate::testing::helpers::{assert_chi2, prob};
 use crate::testing::{open_dflash, spec_events};
-use tessera_engine::Sampling;
 use tessera_engine::comm::{Reader, Writer};
-use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
+use tessera_engine::testing::{
+    collect_ids, float_weights, gen_ids, host_settings, open_engine, open_target, req,
+};
+use tessera_engine::{Recipe, Sampling, qwen35 as q};
 use tessera_engine_hooks::sample::{Sampler, Target, Weights, accept};
-use tessera_speculate::{CostModel, SpecLen, Speculate};
+use tessera_speculate::{BatchCore, BatchMtp, CostModel, MtpDrafter, SpecLen, Speculate};
 use tessera_speculate_core::suffix::{ProgVocab, SuffixCfg, SuffixState};
 use tessera_testkit::{Noise, weights};
 
@@ -29,6 +31,7 @@ pub(super) fn run_dirac_checks() {
     check_high_m_e2e();
     check_sam_template();
     check_suffix_prog();
+    check_prog_wired();
 }
 
 fn check_dirac_analytical() {
@@ -717,4 +720,47 @@ fn check_suffix_prog() {
         st_sq.peek_bypass(&h_sq, &[], &spec_flat, 5),
         Some(vec![t102, t4, comma_sp, t108, t9])
     );
+}
+
+fn check_prog_wired() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let digits: HashMap<u32, String> = (0u32..10).map(|d| (10 + d, d.to_string())).collect();
+    let vocab = Arc::new(ProgVocab::from_digits(&digits).unwrap());
+    let hist = [11u32, 5, 12, 5, 13, 5];
+    let mut flat = CostModel::dflash();
+    (flat.base_ms, flat.per_row_ms) = (40.0, 0.5);
+    let spec = SpecLen::fixed(6).with_cost(flat);
+    let (s, r, mut c) = (host_settings(), Recipe::default(), q::small());
+    (c.stack.max_seqs, c.stack.max_context) = (1, 32);
+    c.stack.taps = vec![q::mtp_tap_layer(&c)];
+    let (tg, mg) = (q::stepper(&c), q::mtp_stepper(&q::mtp_config(&c)));
+    let (tw, mw) = (weights(&tg, &mut Noise(11)), float_weights(&mg, 13));
+    let mut e = open_engine(&tg, &tw, 32, &r, &s);
+    {
+        let mut core = BatchCore::new(&mut e, 1, 32, false);
+        let mut plain = core.suffix_state(SuffixCfg::default(), &hist);
+        assert!(plain.peek_bypass(&hist, &[], &spec, 14).is_none());
+        core.prog_vocab = Some(vocab.clone());
+        let mut wired = core.suffix_state(SuffixCfg::default(), &hist);
+        let got = wired.peek_bypass(&hist, &[], &spec, 14).unwrap();
+        assert_eq!(&got[..4], &[14, 5, 15, 5]);
+    }
+    let mut d = MtpDrafter::open(mg, 32, &r, &s).unwrap();
+    d.load(&mw).unwrap();
+    let mut batch = BatchMtp::new(&mut e, &mut d, 2)
+        .unwrap()
+        .with_spec_len(spec.clone())
+        .with_prog_vocab(Some(vocab));
+    batch.submit(req(&hist, 4), Box::new(|_| true));
+    while batch.active.is_empty() {
+        batch.step().unwrap();
+    }
+    let got = batch.active[0]
+        .seq
+        .suffix
+        .peek_bypass(&hist, &[], &spec, 14)
+        .unwrap();
+    assert_eq!(&got[..4], &[14, 5, 15, 5]);
 }

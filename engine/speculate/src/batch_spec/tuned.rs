@@ -4,7 +4,8 @@ use super::admit::Headroom;
 use super::mode::Lone;
 use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
 use crate::batch_dual::round::{Round, RoundDraft, SlotDraft};
-use crate::suffix::{DEFAULT_WIDE_CONF, SuffixCfg};
+use crate::suffix::{DEFAULT_WIDE_CONF, ProgVocab, SuffixCfg, SuffixState};
+use std::sync::Arc;
 use tessera_speculate_core::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
@@ -166,6 +167,19 @@ impl BatchCore<'_> {
     /// `pages` grown by `kv:grow_percent`, doubled by default.
     pub(crate) fn grown(&self, pages: usize) -> usize {
         pages * self.pool[0] / 100
+    }
+
+    /// Builds a suffix tracker with the batch progression vocabulary.
+    pub fn suffix_state(&self, cfg: SuffixCfg, history: &[u32]) -> SuffixState {
+        SuffixState::new(cfg, history).with_prog_vocab(self.prog_vocab.clone())
+    }
+}
+
+impl<'a, D: SlotDraft<'a>> Round<'a, D> {
+    /// Attaches a digit vocabulary for progression suffix bypass.
+    pub fn with_prog_vocab(mut self, vocab: Option<Arc<ProgVocab>>) -> Self {
+        self.core.prog_vocab = vocab;
+        self
     }
 }
 

@@ -6,8 +6,8 @@ use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{FNV_SEED, span};
-use crate::suffix::{SuffixCfg, SuffixState};
-use std::collections::VecDeque;
+use crate::suffix::{ProgVocab, SuffixCfg, SuffixState};
+use std::{collections::VecDeque, sync::Arc};
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
     Error, Event, ExactAdopt, Hooks, Kept, Marks, Reason, Request, Row, Sink, SlotSnaps, TapsBuf,
@@ -70,6 +70,7 @@ pub struct BatchCore<'a> {
     /// KV pool growth, then idle pool size, as percents.
     pub pool: [usize; 2],
     pub suffix: SuffixCfg,
+    pub prog_vocab: Option<Arc<ProgVocab>>,
     pub gumbel_coupled: bool,
     /// Verify redraws from residual weights, not plain draws.
     pub residual_verify: bool,
@@ -97,10 +98,9 @@ impl<'a> BatchCore<'a> {
         let kept = paged
             .then(|| target.lanes().map(|l| mk(l.pages(), l.page)))
             .flatten();
-        let free = if kept.is_some() {
-            Vec::new()
-        } else {
-            (0..slots as u32).rev().collect()
+        let free = match kept.is_some() {
+            true => Vec::new(),
+            false => (0..slots as u32).rev().collect(),
         };
         Self {
             target,
@@ -117,6 +117,7 @@ impl<'a> BatchCore<'a> {
             admit: Box::new(admit::Headroom::default()),
             pool: [200, 200],
             suffix: SuffixCfg::default(),
+            prog_vocab: None,
             gumbel_coupled: false,
             residual_verify: true,
             draft_temp_cap_milli: 0,
@@ -580,7 +581,7 @@ impl BatchMtp<'_> {
         act.spec = self.cfg.spec_len.fresh();
         let cap = self.core.target.draft_vocab_cap();
         act.d.draft_vocab = DraftVocabState::new(&act.seq.history, cap);
-        act.seq.suffix = SuffixState::new(self.core.suffix, &act.seq.history);
+        act.seq.suffix = self.core.suffix_state(self.core.suffix, &act.seq.history);
     }
 
     /// Builds a prefilled answer. True when it ended.

@@ -14,7 +14,7 @@ use super::{Flag, Load, phase};
 use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use tessera_bundle::dflash::DFlash;
 use tessera_bundle::{Bundle, Weights};
 use tessera_engine::comm::Transport;
@@ -22,8 +22,8 @@ use tessera_engine::note;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
     BatchDFlash, BoundedKvConfig, CostModel, DraftAllowance, Drafter, Engine, Event, Graph, Knobs,
-    ModeTokens, Pins, Place, PleConfig, PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen,
-    SpecStats, Speculate, Steps,
+    ModeTokens, Pins, Place, PleConfig, PleStore, Probe, ProgVocab, Recipe, Request, Settings,
+    Sink, SpecLen, SpecStats, Speculate, Steps,
 };
 use tessera_tasks::{Generate, Job, Steer};
 
@@ -728,6 +728,7 @@ fn drain_live<T>(
 }
 
 type DFlashKeep = (Recipe, Recipe, Option<DraftBundle>);
+type DFlashCfg<'a> = (&'a SpecLen, Option<&'a ModeTokens>, Option<Arc<ProgVocab>>);
 
 fn serve_dflash(
     (load, settings): (&Load, &Settings),
@@ -738,13 +739,14 @@ fn serve_dflash(
 ) -> Result<(), String> {
     let (o, batched) = (load.options, load.options.slots > 1 || load.options.live());
     let modes = (batched && sl.is_adaptive()).then(|| super::mtp::mode_tokens(&served.generate));
+    let cfg = (&sl, modes.as_ref(), super::prog_vocab(&served.generate));
     if o.ranks.follows() {
         load.ready();
         let run = |eng: &mut Engine| {
             if batched {
-                dflash_batch(o, (eng, &mut drafter), &sl, modes.as_ref(), reuse)?.follow()
+                dflash_batch(o, (eng, &mut drafter), &cfg, reuse)?.follow()
             } else {
-                dflash_solo(o, (eng, &mut drafter), &sl)?.follow()
+                dflash_solo(o, (eng, &mut drafter), (&sl, cfg.2.as_ref()))?.follow()
             }
             .map_err(|e| e.to_string())
         };
@@ -756,7 +758,7 @@ fn serve_dflash(
     let mut jobs = served.queue(load);
     loop {
         let slow = if batched {
-            let mut b = dflash_batch(o, (engine, &mut drafter), &sl, modes.as_ref(), reuse)?;
+            let mut b = dflash_batch(o, (engine, &mut drafter), &cfg, reuse)?;
             let apply =
                 |b: &mut BatchDFlash<'_>, r: &Recipe| b.apply_knobs(&r.shape, o.max_batch_rows);
             drain_live(
@@ -766,7 +768,7 @@ fn serve_dflash(
                 apply,
             )?
         } else {
-            let mut s = dflash_solo(o, (engine, &mut drafter), &sl)?;
+            let mut s = dflash_solo(o, (engine, &mut drafter), (&sl, cfg.2.as_ref()))?;
             if reuse && !s.reuse() && load.on("--reuse-prefix") {
                 eprintln!("warning: prefix reuse is off for one slot on this target");
             }
@@ -871,30 +873,26 @@ pub(in crate::task) fn settle(
     fatal: Option<String>,
     record: impl FnOnce(&Tuner),
 ) -> Result<(), String> {
-    match fatal {
-        Some(f) => {
-            tuner.close(f.clone());
-            Err(f)
-        }
-        None => {
-            record(tuner);
-            Ok(())
-        }
+    if let Some(f) = fatal {
+        tuner.close(f.clone());
+        return Err(f);
     }
+    record(tuner);
+    Ok(())
 }
 
 fn dflash_batch<'a>(
     o: &Options,
     (engine, drafter): (&'a mut Engine, &'a mut Drafter),
-    sl: &SpecLen,
-    modes: Option<&ModeTokens>,
+    (sl, modes, prog): &DFlashCfg<'_>,
     reuse: bool,
 ) -> Result<BatchDFlash<'a>, String> {
     let knob = engine.knob_reader();
     let mut b = BatchDFlash::new(engine, drafter).map_err(|e| e.to_string())?;
-    b = b.with_spec_len(sl.clone()).with_knobs(knob);
+    b = b.with_spec_len((*sl).clone()).with_knobs(knob);
+    b = b.with_prog_vocab(prog.clone());
     if let Some(m) = modes {
-        b = b.with_mode_tokens(m.clone());
+        b = b.with_mode_tokens((*m).clone());
     }
     if let Some(rows) = o.max_batch_rows {
         b = b.with_prefill_chunk(rows);
@@ -908,11 +906,12 @@ fn dflash_batch<'a>(
 fn dflash_solo<'a>(
     o: &Options,
     (engine, drafter): (&'a mut Engine, &'a mut Drafter),
-    sl: &SpecLen,
+    (sl, prog): (&SpecLen, Option<&Arc<ProgVocab>>),
 ) -> Result<Speculate<'a>, String> {
     let knob = engine.knob_reader();
     let mut s = Speculate::new(engine, drafter).map_err(|e| e.to_string())?;
     s = s.with_spec_len(sl.clone()).with_knobs(knob);
+    s = s.with_prog_vocab(prog.cloned());
     if let Some(rows) = o.max_batch_rows {
         s = s.with_prefill_chunk(rows);
     }
