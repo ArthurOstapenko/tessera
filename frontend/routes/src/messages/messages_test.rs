@@ -33,13 +33,13 @@ fn messages_whole_and_errors() {
     let (_, sse) = stream(&slot, "/v1/messages", req);
     assert!(res["usage"]["input_tokens"] == 11 && sse.contains("\"input_tokens\":11"));
     let msg = |m, max| json!({"model": m, "max_tokens": max, "messages": [{"role": "user", "content": "a"}]});
-    assert_eq!(json(&slot, "/v1/messages", Some(msg("other", 2))).0, 404);
-    assert_eq!(json(&slot, "/v1/messages", Some(msg("m", 0))).0, 400);
+    let st = |b| json(&slot, "/v1/messages", Some(b)).0;
+    let one = |r, n| json!({"model": "m", "max_tokens": 2, "messages": [{"role": r, "content": "a".repeat(n)}]});
+    assert!(st(msg("other", 2)) == 404 && st(msg("m", 0)) == 400 && st(one("wizard", 1)) == 400);
     let said = |m: Value| json(&slot, "/v1/messages", Some(m)).1["error"]["message"].clone();
     let over = "input length and `max_tokens` exceed context limit: 6 + 300 > 16, decrease input length or `max_tokens` and try again";
     assert_eq!(said(msg("m", 300)), over);
-    let long = json!({"model": "m", "max_tokens": 2, "messages": [{"role": "user", "content": "a".repeat(300)}]});
-    assert_eq!(said(long), "prompt is too long: 305 tokens > 16 maximum");
+    assert!(said(one("system", 300)) == "prompt is too long: 307 tokens > 16 maximum");
 }
 #[test]
 fn messages_tools_and_stream() {

@@ -639,6 +639,17 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
+/// A message role that the Anthropic Messages API defines.
+pub(crate) fn anthropic_role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let role = String::deserialize(d)?;
+    match role.as_str() {
+        "user" | "assistant" | "system" => Ok(role),
+        _ => Err(de::Error::custom(format!(
+            "unsupported message role `{role}`"
+        ))),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct Kwargs {
     pub(crate) enable_thinking: Option<bool>,

@@ -142,6 +142,7 @@ enum Content {
 
 #[derive(Deserialize)]
 struct Turn {
+    #[serde(deserialize_with = "wire::anthropic_role")]
     role: String,
     content: Content,
 }
