@@ -57,11 +57,8 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
         nd(w_op, vec![], wt),
         nd(Op::Matmul, vec![NodeId(0), NodeId(1)], yt),
     ]);
-    let outputs = vec![Output {
-        role,
-        node: NodeId(2),
-    }];
-    let kind = EntryKind::Forward;
+    let (node, kind) = (NodeId(2), EntryKind::Forward);
+    let outputs = vec![Output { role, node }];
     g.entries.push(Entry {
         kind,
         inputs,
@@ -71,7 +68,7 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
 }
 
 #[test]
-fn lowered_kernels_multiply() {
+fn bf16_kernels_multiply() {
     for (m, k, n) in [(1, 2048, 1024), (5, 528, 400), (48, 8192, 144)] {
         let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
         check(&g, bf16_pins(), m, &["ax8860_matmul"; 2], 4e-3);
@@ -80,17 +77,21 @@ fn lowered_kernels_multiply() {
         let g = dense(64, 256, n, 0);
         check(&g, bf16_pins(), m, &["ax8860_matmul"], 4e-3);
     }
+}
+
+#[test]
+fn bf16_large_head() {
     // An output head with more than 512 MB of weights.
     let head = dense(64, 2560, 151_936, 0);
     assert!(lower(&head, 0, &[(Rows, 1)], &device(bf16_pins())).is_ok());
+}
+
+#[test]
+fn quant_kernels_multiply() {
     assert!(named("nvfp4p").is_some() && named("w4a8p") == named("w4a8_g128p"));
     let cg = chain(&[Dim::bounded(Rows, 64)], 2048, 512, 1);
-    for (f, lim) in [
-        ("mxfp4p", 5e-3),
-        ("mxfp8p", 5e-3),
-        ("nvfp4p", 5e-3),
-        ("w4a8p", 2.5e-2),
-    ] {
+    for f in ["mxfp4p", "mxfp8p", "nvfp4p", "w4a8p"] {
+        let lim = if f == "w4a8p" { 2.5e-2 } else { 5e-3 };
         let pins = Pins::all(named(f).unwrap()).activations(BF16_FORM);
         for m in [1u64, 9] {
             check(&cg, pins.clone(), m, &["ax8860_matmul"; 2], lim);
@@ -111,6 +112,10 @@ fn lowered_kernels_multiply() {
         let inp = p.inputs(&[(Rows, 4)]);
         assert!(p.step(&[(Rows, 4)], &inp, &["ax8860_matmul"]) < 2.5e-2);
     }
+}
+
+#[test]
+fn quantized_beats_bf16() {
     for m in [1u64, 64] {
         let bf = sim_cycles("bf16", m, 4096, 4096);
         for f in ["mxfp8p", "mxfp4p", "nvfp4p", "w4a8p"] {
@@ -136,11 +141,7 @@ fn stitches_two_stages() {
         format: Format::S8 { scale: 1.0 },
         codes: Some(table),
     };
-    let total = |m| {
-        simulate(&write_axmodel(m).unwrap(), &Costs::AX8860P)
-            .unwrap()
-            .total
-    };
+    let run = |m| simulate(&write_axmodel(m).unwrap(), &Costs::AX8860P).unwrap();
     let stage = |name: &str| StageSpec {
         name: name.into(),
         input: "x".into(),
@@ -149,7 +150,7 @@ fn stitches_two_stages() {
         matmul,
     };
     let both = stitch_monokernel("gate_up", &["gate", "up"].map(stage)).unwrap();
-    assert!(total(&both) < 2.0 * total(&matmul.module().unwrap()) - 80_000.0);
+    assert!(run(&both).total < 2.0 * run(&matmul.module().unwrap()).total - 80_000.0);
     assert_eq!(split_batches(130, 2048, 4096, 1).unwrap().len(), 4);
 }
 
@@ -172,9 +173,8 @@ fn gemm_multiplies_general() {
         }
     };
     for g in &graphs {
-        for (pins, lim) in [(Pins::default(), 5e-5), (bf.clone(), 1.2e-2)] {
-            run(g, pins, &["ax8860_gemm"], lim);
-        }
+        run(g, Pins::default(), &["ax8860_gemm"], 5e-5);
+        run(g, bf.clone(), &["ax8860_gemm"], 1.2e-2);
     }
     // Step 2 uses `conv.bf16` for unaligned outputs.
     for out_n in [11, 136] {
@@ -185,9 +185,8 @@ fn gemm_multiplies_general() {
         g.nodes[1..=4]
             .iter_mut()
             .for_each(|n| pad(&mut n.ty.shape.0));
-        for pins in [bf16_pins(), bf.clone()] {
-            run(&g, pins, &["ax8860_gemm"; 2], 1.5e-2);
-        }
+        run(&g, bf16_pins(), &["ax8860_gemm"; 2], 1.5e-2);
+        run(&g, bf.clone(), &["ax8860_gemm"; 2], 1.5e-2);
     }
     bf.outputs = named("f16").unwrap();
     assert!(lower(&graphs[1], 0, &[(Rows, 2)], &device(bf)).is_err());
