@@ -20,7 +20,6 @@ use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const K4: &str = "trellis_k4_mul1";
 const ROWS: &str = "trellis_rows_mul1";
-const PLAIN: &str = "picked_trellis_rows_mul1";
 const PF_DN: &str = "picked_trellis_r2_pf_rows";
 const GROUPED: u32 = 1;
 const ROW_IN: u32 = 1 << 11;
@@ -139,7 +138,7 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
         return;
     };
     // A chip without a table row still multiplies f16 tiles.
-    if sizes[0] > 16 && plat.fp16_tile().is_none() {
+    if plat.fp16_tile().is_none() {
         let mut row = Platform::preset("cuda", "sm_121").unwrap().row.unwrap();
         row.mxfp8_tile = None;
         plat.row = Some(row);
@@ -177,7 +176,7 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
         (4, named(ROWS).unwrap(), &dn_p[..]),
     ];
     let go = |plan: Plan, ins: &[Tensor]| run_pair(plan, &settings, &g, &w, pk, ins);
-    let fused = plat.mxfp8_tile().is_some();
+    let mx8 = plat.mxfp8_tile().is_some();
     for bf16 in [false, true] {
         let dev = r2_device(&plat, [K4, ROWS], bf16, Compute::Bf16, 1, 0);
         let (mut skips, mut flat, mut quad) = (dev.clone(), dev.clone(), dev.clone());
@@ -198,17 +197,14 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
             let ins = [x, Tensor::u32(vec![rows, 2], ids)];
             let plan = low(&g, rows as u64, &dev);
             let dense = rows > 16;
-            // Without FP8 tiles the plain row-set kernel reads the down.
             if dense {
                 assert!(names(&plan).contains(&PF_DN), "{tag} {:?}", names(&plan));
                 let entry = [
                     "r2_pf_dn1_rows_f16",
                     "r2_pf_dn1_rows_mx8",
                     "r2_pf16_dn1_rows_mx8",
-                ][usize::from(fused) * (1 + usize::from(rows >= 128))];
+                ][usize::from(mx8) * (1 + usize::from(rows >= 128))];
                 assert_eq!(entry_of(&plan, PF_DN), entry, "{tag}");
-            } else if !fused {
-                assert!(names(&plan).contains(&PLAIN), "{tag}");
             } else {
                 let steps: &[&str] = if rows > 1 { &[GRP, UP, DN] } else { &[UP, DN] };
                 assert_eq!(names(&plan), steps, "{tag}");
@@ -218,7 +214,7 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
             let (cos, err) = (cosine_f32(&all, &want), max_abs_diff(&all, &want));
             let rel = rel_l2(&all, &want);
             // 8-bit activation tiles: the bound of the rotated prefill.
-            let (lim, rlim, clim) = match (dense && fused, bf16) {
+            let (lim, rlim, clim) = match (dense && mx8, bf16) {
                 (true, _) => (5e-2, 1e-1, 0.995),
                 (_, true) => (5e-2, 5e-2, 0.999),
                 _ => (5e-3, 1e-2, 0.999),
@@ -232,7 +228,7 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
                 let off = go(low(&g, rows as u64, &whole), &ins).0;
                 assert!(bits(&all) == bits(&off), "{tag}: the row skip");
             }
-            if dense && dead && fused {
+            if dense && dead && mx8 {
                 // The sixteen-tile kernel takes small slots too.
                 let [off, on] = wide.each_ref().map(|d| {
                     let plan = low(&g, rows as u64, d);
@@ -251,7 +247,7 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
             let four = go(low(&g, rows as u64, &quad), &ins).0;
             assert!(rel_l2(&four, &want) < rlim, "{tag}: four warps a tile");
             let plan = low(&g, rows as u64, &skips);
-            assert!(!fused || up_flags(&plan) & ROW_ALL == 0, "{tag}");
+            assert_eq!(up_flags(&plan) & ROW_ALL, 0, "{tag}");
             let live = go(plan, &ins).0;
             let same = bits(&all) == bits(&live);
             assert!(same, "{tag}: the live map changes the output");
