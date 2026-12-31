@@ -92,7 +92,7 @@ fn loading_flags() {
     }
     assert!(o.flag("--reads", "bogus".into()).is_none());
     assert!(o.flag("--read-threads", "8".into()).is_some() && o.read_threads == Some(8));
-    assert!(o.flag("--read-threads", "0".into()).is_none());
+    let _ = ["--read-threads", "--slots"].map(|f| assert!(o.flag(f, "0".into()).is_none()));
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
     let def = crate::start::http_limits(&o);
@@ -102,7 +102,7 @@ fn loading_flags() {
     for (raw, want) in [("256M", 256 << 20), ("1G", 1 << 30), ("1024", 1024)] {
         assert!(o.flag("--max-body", raw.into()).is_some() && o.max_body == Some(want));
     }
-    assert!(o.flag("--max-body", "0".into()).is_none());
+    let _ = ["--max-body", "--max-model-len"].map(|f| assert!(o.flag(f, "0".into()).is_none()));
     assert!(o.flag("--max-body", "bogus".into()).is_none());
     let custom = crate::start::http_limits(&o);
     let custom = ["/v1/chat/completions", "/v1/diarize"].map(|p| custom.body_limit(p));

@@ -383,9 +383,10 @@ impl Options {
             "--port" => self.port = value.parse().ok()?,
             "--port-file" => self.port_file = Some(value.into()),
             "--max-model-len" => {
-                (self.max_model_len, self.max_model_len_explicit) = (value.parse().ok()?, true);
+                self.max_model_len = value.parse().ok().filter(|&n| n > 0)?;
+                self.max_model_len_explicit = true;
             }
-            "--slots" => self.slots = value.parse().ok()?,
+            "--slots" => self.slots = value.parse().ok().filter(|&n| n > 0)?,
             "--max-batch-rows" => {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
