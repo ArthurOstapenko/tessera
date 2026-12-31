@@ -104,6 +104,7 @@ fn keep_alive_stream() {
     assert_eq!(crate::base64(&big).len(), 136);
     let any = crate::base64_decode_any;
     assert_eq!(any(" aGVs\n bG8= ").unwrap(), b"hello");
+    assert_eq!(any("QQ==\r\n\r\n").unwrap(), b"A");
     assert!(any("ab=c").is_err() && any("abc").is_err());
     assert_eq!(any("-_8=").unwrap(), [0xfb, 0xff]);
     assert!(crate::base64_decode("-_8=").is_err());

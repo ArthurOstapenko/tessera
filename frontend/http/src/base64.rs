@@ -237,8 +237,7 @@ fn decode_with(lut: &Table, text: &str) -> Result<Vec<u8>, &'static str> {
     if raw.len().is_multiple_of(4) {
         match clean(lut, raw) {
             Ok(out) => return Ok(out),
-            Err(WS) => {}
-            Err(PAD) => return Err("unexpected base64 padding"),
+            Err(WS | PAD) => {}
             Err(_) => return Err("invalid base64 character"),
         }
     }
