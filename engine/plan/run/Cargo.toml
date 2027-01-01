@@ -15,7 +15,7 @@ intel = ["tessera-gpukit/intel"]
 ax8860 = ["tessera-gpukit/ax8860"]
 
 [dependencies]
-tessera-engine-comm = { workspace = true }
+tessera-hostmem = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-graph = { workspace = true }

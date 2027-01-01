@@ -1,4 +1,4 @@
-use tessera_engine_comm::{Reader, Writer};
+use tessera_mem::{Reader, Writer};
 
 #[test]
 fn words_roundtrip_bounds() {

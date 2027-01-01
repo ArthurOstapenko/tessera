@@ -3,7 +3,6 @@
 use crate::fabric::{Fabric, HEADER, Lane, Peer, Wiring, parts};
 use crate::ibv::{self, Gid, Lib, Mr, QpAttr, QpInitAttr, mask};
 use crate::pace::{Step, Waiting};
-use crate::pin::{Pinned, Pinning};
 use crate::verbs_lane::{LanePost, LaneSlice, PostCtx, poll_cq_one, quiesce_link};
 use crate::{Error, Transport};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -12,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
+use tessera_hostmem::{Pinned, Pinning};
 
 /// How long a round may take once rank 0 posts.
 const ROUND: Duration = Duration::from_secs(300);

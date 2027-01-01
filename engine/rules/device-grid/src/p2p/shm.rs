@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tessera_engine_comm::Mapped;
+use tessera_hostmem::Mapped;
 
 unsafe extern "C" {
     fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32;

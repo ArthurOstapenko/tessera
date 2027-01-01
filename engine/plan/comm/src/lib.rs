@@ -17,13 +17,9 @@ mod memory;
 mod pace;
 #[cfg(test)]
 mod pace_test;
-mod pin;
 mod pin_cpu;
 #[cfg(test)]
 mod pin_cpu_test;
-mod shared;
-#[cfg(test)]
-mod shared_test;
 mod shm;
 #[cfg(test)]
 mod socket_link;
@@ -39,15 +35,12 @@ pub use control::{CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport};
 pub use fabric::{Fabric, Port};
 pub use link::{Blocking, Link, Put, Span, exchange_regions};
 pub use memory::Memory;
-pub use pin::{Pinned, Pinning};
-pub use shared::{Backed, HostPool, SharedPool};
-pub use shm::{Mapped, Shm, ShmLink};
+pub use shm::{Shm, ShmLink};
 pub use sockets::Sockets;
+pub use tessera_hostmem::{Backed, Error, HostPool};
 pub use tessera_mem::{Reader, Writer};
 pub use verbs::{RoundLimit, Verbs};
 pub use verbs_link::VerbsLink;
-
-use std::io;
 
 /// Moves bytes between ranks. One round trip per call.
 pub trait Transport {
@@ -310,16 +303,4 @@ pub fn exchange_max_u128<T: Transport + ?Sized>(
     mine: &[u128],
 ) -> Result<Vec<u128>, Error> {
     exchange_max(t, mine, u128::to_le_bytes, u128::from_le_bytes, "u128")
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("io: {0}")]
-    Io(#[from] io::Error),
-    /// A handle, slot or round the ranks do not fit.
-    #[error("fit: {0}")]
-    Fit(String),
-    /// The RDMA devices or a peer failed.
-    #[error("link: {0}")]
-    Link(String),
 }

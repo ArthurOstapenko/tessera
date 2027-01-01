@@ -1,7 +1,7 @@
 //! One pool of bytes that a box's ranks map.
 
 use crate::Error;
-use crate::shm::{BLOCK, Mapped, ROUND};
+use crate::mapped::{BLOCK, Mapped, ROUND};
 use std::fs::File;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -131,7 +131,7 @@ impl SharedPool {
             Backed::Follow(offer) => (Self::follow(offer, len, ROUND).ok()?, offer.into()),
         };
         // Rank 0 registers first, so its node holds the pages.
-        pool.dev = register(pool.map.base(), pool.map.len())? + Self::HEAD as u64;
+        pool.dev = register(pool.map.base(), pool.map.size())? + Self::HEAD as u64;
         pool.offer = offer;
         Some(pool)
     }
@@ -143,7 +143,7 @@ impl SharedPool {
 
     /// The whole mapping: its address and length.
     pub fn mapping(&self) -> (*mut u8, usize) {
-        (self.map.base(), self.map.len())
+        (self.map.base(), self.map.size())
     }
 
     /// Whether this rank writes the pool.

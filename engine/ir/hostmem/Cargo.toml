@@ -1,0 +1,13 @@
+[package]
+name = "tessera-hostmem"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Host memory that ranks share by file and devices map"
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

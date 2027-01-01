@@ -34,6 +34,7 @@ and tokens.
 <tr><td colspan="3"><a href="ir"><b>ir/</b></a></td></tr>
 <tr><td>&emsp;<a href="ir/graph">graph/</a></td><td>tessera-graph</td><td>The model graph: typed nodes, symbolic shapes, a JSON form</td></tr>
 <tr><td>&emsp;<a href="ir/graph-passes">graph-passes/</a></td><td>tessera-graph-passes</td><td>Graph passes: tensor and expert parallel splits, owned rows</td></tr>
+<tr><td>&emsp;<a href="ir/hostmem">hostmem/</a></td><td>tessera-hostmem</td><td>Host memory that ranks share by file and devices map</td></tr>
 <tr><td>&emsp;<a href="ir/ibv">ibv/</a></td><td>tessera-ibv</td><td>Types and constants of infiniband/verbs.h</td></tr>
 <tr><td>&emsp;<a href="ir/interp">interp/</a></td><td>tessera-interp</td><td>The CPU reference for every plan: runs a graph op by op</td></tr>
 <tr><td>&emsp;<a href="ir/kv">kv/</a></td><td>tessera-kv</td><td>Pages of kept rows, shared between runs by refcount</td></tr>

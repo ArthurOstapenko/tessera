@@ -2,7 +2,6 @@
 
 use crate::fabric::Fabric;
 use crate::pace::{Pace, Spinning, Step};
-use crate::pin::Pinning;
 use crate::pin_cpu;
 use crate::verbs::{Engine, Region};
 use crate::verbs_lane::{LaneEngine, SharedEngine};
@@ -12,6 +11,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use tessera_hostmem::Pinning;
 
 /// Send buffer bytes per parity.
 pub const SEND_BYTES: usize = 64 << 20;

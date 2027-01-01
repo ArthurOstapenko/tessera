@@ -3651,6 +3651,7 @@ dependencies = [
  "tessera-device",
  "tessera-engine-comm",
  "tessera-gpukit",
+ "tessera-hostmem",
  "tessera-lower",
  "tessera-mem",
  "tessera-p2p-ce",
@@ -3771,10 +3772,10 @@ name = "tessera-engine-comm"
 version = "0.1.0"
 dependencies = [
  "tessera-dl",
+ "tessera-hostmem",
  "tessera-ibv",
  "tessera-mem",
  "tessera-testkit",
- "thiserror",
 ]
 
 [[package]]
@@ -4038,6 +4039,14 @@ version = "0.1.0"
 dependencies = [
  "tessera-codegen",
  "tessera-graph",
+]
+
+[[package]]
+name = "tessera-hostmem"
+version = "0.1.0"
+dependencies = [
+ "tessera-testkit",
+ "thiserror",
 ]
 
 [[package]]
@@ -5147,10 +5156,10 @@ name = "tessera-run"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-hostmem",
  "tessera-interp",
  "tessera-jit",
  "tessera-lower",

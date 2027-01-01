@@ -17,6 +17,7 @@ ax8860 = ["tessera-gpukit/ax8860"]
 tessera-device = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
+tessera-hostmem = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-p2p-ce = { workspace = true }

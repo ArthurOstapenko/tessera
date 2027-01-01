@@ -3,13 +3,13 @@
 use crate::fabric::Fabric;
 use crate::ibv::{self, SendWr, Sge, Wc};
 use crate::link::{Link, Put, Span, fit};
-use crate::pin::Pinning;
 use crate::verbs::Engine;
 use crate::{Error, Transport};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tessera_hostmem::Pinning;
 
 /// The longest `reset`, or wait for a relay slot.
 const DRAIN: Duration = Duration::from_secs(10);

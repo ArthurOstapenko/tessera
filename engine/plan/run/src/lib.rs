@@ -109,7 +109,7 @@ pub use tessera_profile::cache::CacheTrim;
 pub use run::{Base, Outcome, Reload, Run, device_budget, device_reserve};
 pub use slice::{SliceOut, SlicedPlan};
 pub use tap_stage::{DEFAULT_STAGE_ROWS, TapStageOp, TapStageOut, TapsBuf, TapsIn};
-pub use tessera_engine_comm::{Backed, HostPool, SharedPool};
+pub use tessera_hostmem::{Backed, HostPool, SharedPool};
 
 /// Opaque pinned host KV pool kept across reloads.
 pub struct SavedKv(Box<dyn std::any::Any + Send>);
@@ -161,7 +161,7 @@ pub enum Error {
     #[error("memory: {0}")]
     Memory(#[from] tessera_mem::Error),
     #[error("comm: {0}")]
-    Comm(#[from] tessera_engine_comm::Error),
+    Comm(#[from] tessera_hostmem::Error),
     #[error("{0} is hand-written")]
     Handwritten(&'static str),
     #[error("{arg:?} as {param:?} on the host")]
@@ -280,8 +280,8 @@ impl Error {
 }
 
 use std::sync::Arc;
-use tessera_engine_comm::{Error as CommError, Pinned, Pinning};
 use tessera_engine_settings::{Backend, Settings};
+use tessera_hostmem::{Error as CommError, Pinned, Pinning};
 use tessera_lower::ir::Param;
 use tessera_lower::{Arg, Plan};
 

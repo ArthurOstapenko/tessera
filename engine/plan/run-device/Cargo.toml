@@ -15,7 +15,6 @@ ax8860 = ["tessera-run/ax8860", "tessera-gpukit/ax8860"]
 
 [dependencies]
 tessera-run = { workspace = true }
-tessera-run-rank = { workspace = true }
 tessera-steps = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }
@@ -25,6 +24,7 @@ tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]
+tessera-run-rank = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-trace = { workspace = true }
