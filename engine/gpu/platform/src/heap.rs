@@ -8,9 +8,12 @@ pub(crate) const M_MMAP_THRESHOLD: i32 = -3;
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) const M_ARENA_MAX: i32 = -8;
 
-/// Default glibc arena cap and mmap/trim thresholds.
+/// Fewest glibc arenas, and the mmap/trim thresholds.
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) const HEAP_ARENAS: i32 = 4;
+/// Most arenas on Arm, where the GPU shares host memory.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+pub(crate) const HEAP_ARENAS_ARM: i32 = 8;
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) const HEAP_MMAP_BYTES: i32 = 1 << 20;
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
@@ -95,9 +98,18 @@ fn tunable_set(tunables: Option<&str>, name: &str, min: u64) -> bool {
     found
 }
 
+/// One arena per core, bounded on `arm` hosts.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+pub(crate) fn heap_arenas(cores: usize, arm: bool) -> i32 {
+    let most = if arm { HEAP_ARENAS_ARM } else { i32::MAX };
+    i32::try_from(cores)
+        .unwrap_or(i32::MAX)
+        .clamp(HEAP_ARENAS, most)
+}
+
 /// Returns glibc `mallopt` pairs not overridden by environment variables.
 #[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
-pub(crate) fn heap_opts(env: impl Fn(&str) -> Option<String>) -> Vec<(i32, i32)> {
+pub(crate) fn heap_opts(arenas: i32, env: impl Fn(&str) -> Option<String>) -> Vec<(i32, i32)> {
     let tunables = env("GLIBC_TUNABLES");
     let has = |var, tunable, min| {
         env(var).is_some_and(|v| parse_size(&v).is_some_and(|n| n >= min))
@@ -105,7 +117,7 @@ pub(crate) fn heap_opts(env: impl Fn(&str) -> Option<String>) -> Vec<(i32, i32)>
     };
     let mut opts = Vec::with_capacity(3);
     if !has("MALLOC_ARENA_MAX", "glibc.malloc.arena_max", 1) {
-        opts.push((M_ARENA_MAX, HEAP_ARENAS));
+        opts.push((M_ARENA_MAX, arenas));
     }
     if !has("MALLOC_MMAP_THRESHOLD_", "glibc.malloc.mmap_threshold", 0) {
         opts.push((M_MMAP_THRESHOLD, HEAP_MMAP_BYTES));
@@ -131,7 +143,10 @@ pub unsafe fn configure_heap() {
         unsafe extern "C" {
             fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
         }
-        for (param, value) in heap_opts(|k| std::env::var(k).ok()) {
+        // glibc latches the cap when it first adds an arena.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let arenas = heap_arenas(cores, cfg!(target_arch = "aarch64"));
+        for (param, value) in heap_opts(arenas, |k| std::env::var(k).ok()) {
             // SAFETY: single-threaded startup with valid glibc `mallopt` pair.
             unsafe {
                 let _ = mallopt(param, value);
