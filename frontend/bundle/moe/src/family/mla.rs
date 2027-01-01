@@ -301,7 +301,8 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
     ];
     let every = match (&h.indexer_types, h.index_topk_freq) {
         (Some(types), _) => indexer_every(types, h.num_hidden_layers, h.first_k_dense_replace)?,
-        (None, freq) => freq.unwrap_or(1),
+        // A zero frequency indexes every layer, as in transformers.
+        (None, freq) => freq.unwrap_or(1).max(1),
     };
     let index = match (h.index_n_heads, h.index_head_dim, h.index_topk) {
         (Some(heads), Some(dim), Some(keep)) => Some(Index {
@@ -313,6 +314,12 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         }),
         _ => None,
     };
+    // Shared layers reuse the keys an earlier layer picked.
+    if index.is_some() && h.first_k_dense_replace == 0 && every > 1 {
+        return Err(serde::de::Error::custom(format_args!(
+            "config.json: layer 0 cannot have shared indexer (dense=0, every={every})"
+        )));
+    }
     let looped = match (
         h.loop_prelude_layers,
         h.loop_layers,

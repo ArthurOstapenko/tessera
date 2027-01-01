@@ -127,6 +127,10 @@ const CONFIG: &str = r#"{
 fn rotated_names_resolve() {
     let c = config(CONFIG, 1, 8).unwrap();
     assert!(c.index.unwrap().rope_interleave);
+    let all_moe = CONFIG.replace(r#"dense_replace": 1"#, r#"dense_replace": 0"#);
+    let freq = |f| config(&all_moe.replace(r#"freq": 1"#, f), 1, 8);
+    assert_eq!(freq(r#"freq": 0"#).unwrap().index.unwrap().every, 1);
+    assert!(freq(r#"freq": 2"#).is_err());
     let split = CONFIG.replace(
         r#""index_topk_freq": 1"#,
         r#""index_topk_freq": 1, "indexer_rope_interleave": false"#,
